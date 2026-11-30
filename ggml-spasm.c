@@ -3688,7 +3688,7 @@ static enum ggml_status op_rope(
     memcpy(&freq_base,  ip + 5, sizeof(float));
     memcpy(&freq_scale, ip + 6, sizeof(float));
 
-    const float log2_th_scale = (-2.0f / (float)n_dims) * log2f(freq_base);
+    const float log2_th_scale = (n_dims > 0 && freq_base > 0.0f) ? ((-2.0f / (float)n_dims) * log2f(freq_base)) : 0.0f;
     const bool is_mrope = (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE);
 
     const uint32_t ne0    = (uint32_t)src0->ne[0];
@@ -7593,8 +7593,11 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                     return false;
                 }
             }
-            if (n_dims <= 0 || (n_dims % 2) != 0 || n_offs < 0 || (n_offs % 2) != 0 ||
+            if (n_dims < 0 || (n_dims % 2) != 0 || n_offs < 0 || (n_offs % 2) != 0 ||
                 n_offs + n_dims > src0->ne[0]) {
+                return false;
+            }
+            if (n_dims == 0 && (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE)) {
                 return false;
             }
             if (src2 != NULL) {
