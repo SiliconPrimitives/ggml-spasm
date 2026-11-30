@@ -1,0 +1,456 @@
+; RDNA4 (gfx1201) Dual-Half-Wave 8-Row/Wave (16 lanes x 2 half-waves) MUL_MAT_ID Q6_K x Q8_1 -> F32
+; Lanes 0..15 compute rows 0..3 (2 superblocks = 512 elems/iter), lanes 16..31 compute rows 4..7 sharing X!
+; ZERO idle lanes for K=512, ZERO redundant ql/qh loads! Requires K % 512 == 0 and M % 8 == 0.
+; Launch: grid = ((M / 8) * 32, n_used, n_tok), wg = (32, 1, 1)
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[40:43], s[0:1], 0x40 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    v_lshrrev_b32      v3, 5, v0
+    v_readfirstlane_b32 s14, v3            ; wave_id (0..3)
+    v_and_b32          v0, 31, v0          ; lane (0..31)
+
+    ; row0 = ttmp9 * 32 + wave_id * 8 (M % 8 == 0 guaranteed by caller)
+    s_lshl_b32         s4, ttmp9, 5
+    s_lshl_b32         s14, s14, 3
+    s_add_co_u32       s4, s4, s14
+    s_cmp_ge_u32       s4, s30
+    s_cbranch_scc1     done
+
+    s_and_b32          s11, ttmp7, 0xffff  ; e
+    s_lshr_b32         s12, ttmp7, 16      ; t
+    v_mov_b32          v3, s11
+    v_mul_lo_u32       v4, v3, s29
+    v_mul_hi_u32       v5, v3, s29
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s40, s40, s14
+    s_add_co_ci_u32    s41, s41, s15
+    v_mov_b32          v3, s12
+    v_mul_lo_u32       v4, v3, s42
+    v_mul_hi_u32       v5, v3, s42
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s40, s40, s14
+    s_add_co_ci_u32    s41, s41, s15
+    s_load_b32         s13, s[40:41], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    s_cmp_lt_i32       s13, 0
+    s_cbranch_scc1     zero_out
+
+    ; ptr_a0 += row0 * nb01 + expert_id * nb02
+    v_mov_b32          v3, s4
+    v_mul_lo_u32       v4, v3, s25
+    v_mul_hi_u32       v5, v3, s25
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s16, s16, s14
+    s_add_co_ci_u32    s17, s17, s15
+    v_mov_b32          v3, s13
+    v_mul_lo_u32       v4, v3, s26
+    v_mul_hi_u32       v5, v3, s26
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s16, s16, s14
+    s_add_co_ci_u32    s17, s17, s15
+
+    ; ptr_a1..ptr_a3 (relative offsets +1, +2, +3 rows)
+    s_add_co_u32       s6, s16, s25
+    s_add_co_ci_u32    s7, s17, 0
+    s_add_co_u32       s44, s6, s25
+    s_add_co_ci_u32    s45, s7, 0
+    s_add_co_u32       s46, s44, s25
+    s_add_co_ci_u32    s47, s45, 0
+
+    ; Q8_1 column index s8
+    v_mov_b32          v3, s12
+    v_mul_lo_u32       v4, v3, s31
+    v_readfirstlane_b32 s8, v4
+    s_cmp_eq_u32       s43, 0
+    s_cbranch_scc1     q8_col_done
+    s_add_co_u32       s8, s8, s11
+q8_col_done:
+    v_mov_b32          v3, s8
+    v_mul_lo_u32       v4, v3, s24
+    v_mul_hi_u32       v5, v3, s24
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s18, s18, s14
+    s_add_co_ci_u32    s19, s19, s15
+    s_lshr_b32         s9, s24, 2
+    v_mul_lo_u32       v4, v3, s9
+    v_mul_hi_u32       v5, v3, s9
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s20, s20, s14
+    s_add_co_ci_u32    s21, s21, s15
+
+    ; ptr_c += e * nb1 + t * nb2 + row0 * 4
+    v_mov_b32          v3, s11
+    v_mul_lo_u32       v4, v3, s27
+    v_mul_hi_u32       v5, v3, s27
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s22, s22, s14
+    s_add_co_ci_u32    s23, s23, s15
+    v_mov_b32          v3, s12
+    v_mul_lo_u32       v4, v3, s28
+    v_mul_hi_u32       v5, v3, s28
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s22, s22, s14
+    s_add_co_ci_u32    s23, s23, s15
+    s_lshl_b32         s14, s4, 2
+    s_add_co_u32       s22, s22, s14
+    s_add_co_ci_u32    s23, s23, 0
+
+    ; Dual-half-wave offsets: hw = lane >> 4 (0 or 1), l16 = lane & 15
+    ; sb = l16 >> 3 (0..1), l8 = l16 & 7, half = l8 >> 2, q = (l8 >> 1) & 1, h = l8 & 1
+    ; Lanes 16..31 add 4 * nb01 to v1..v4 (so they compute rows 4..7)!
+    v_lshrrev_b32      v17, 4, v0          ; hw (0 or 1)
+    s_lshl_b32         s14, s25, 2         ; 4 * nb01
+    v_mul_lo_u32       v17, v17, s14       ; hw_row_off = hw * 4 * nb01
+
+    v_and_b32          v16, 15, v0         ; l16 (0..15)
+    v_lshrrev_b32      v10, 3, v16         ; sb (0..1)
+    v_and_b32          v11, 7, v16         ; l8 (0..7)
+    v_lshrrev_b32      v12, 2, v11         ; half
+    v_lshrrev_b32      v13, 1, v11
+    v_and_b32          v13, 1, v13         ; q
+    v_and_b32          v14, 1, v11         ; h
+    v_mul_lo_u32       v15, v10, 210       ; sb * 210
+    v_add_nc_u32       v15, v15, v17       ; sb * 210 + hw * 4 * nb01 (weight base offset!)
+
+    v_lshlrev_b32      v1, 4, v11
+    v_add_nc_u32       v1, v15, v1         ; v1 = ql_off
+    v_lshlrev_b32      v2, 5, v12          ; half * 32
+    v_lshlrev_b32      v16, 4, v14         ; h * 16
+    v_add_nc_u32       v2, v2, v16
+    v_add_nc_u32       v2, 128, v2
+    v_add_nc_u32       v2, v15, v2         ; v2 = qh_off
+    v_lshlrev_b32      v3, 3, v12          ; half * 8
+    v_lshlrev_b32      v16, 1, v13         ; q * 2
+    v_add_nc_u32       v3, v3, v16
+    v_add_nc_u32       v3, v3, v14         ; + h
+    v_add_nc_u32       v3, 192, v3
+    v_add_nc_u32       v3, v15, v3         ; v3 = sc_off
+    v_add_nc_u32       v4, 208, v15        ; v4 = d_off
+
+    ; X offsets (shared across both half-waves!)
+    v_lshlrev_b32      v5, 8, v10          ; sb * 256
+    v_lshlrev_b32      v16, 7, v12         ; half * 128
+    v_add_nc_u32       v5, v5, v16
+    v_lshlrev_b32      v16, 5, v13         ; q * 32
+    v_add_nc_u32       v5, v5, v16
+    v_lshlrev_b32      v16, 4, v14         ; h * 16
+    v_add_nc_u32       v5, v5, v16         ; v5 = qs_x_off
+    v_lshlrev_b32      v6, 6, v10          ; sb * 64
+    v_lshlrev_b32      v16, 5, v12         ; half * 32
+    v_add_nc_u32       v6, v6, v16
+    v_lshlrev_b32      v16, 3, v13         ; q * 8
+    v_add_nc_u32       v6, v6, v16         ; v6 = ds_x_off
+    v_lshlrev_b32      v8, 1, v13          ; v8 = q * 2
+    v_sub_nc_u32       v7, 4, v8           ; v7 = 4 - q * 2
+    v_lshlrev_b32      v9, 4, v14          ; v9 = h * 16
+
+    s_mov_b32          s37, 0x0f0f0f0f
+    s_mov_b32          s38, 0x30303030
+    s_lshr_b32         s33, s24, 9         ; n_iters = K / 512
+
+    v_mov_b32          v10, 0
+    v_mov_b32          v11, 0
+    v_mov_b32          v12, 0
+    v_mov_b32          v13, 0
+
+k_loop:
+    global_load_b128   v[14:17], v5, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[18:21], v5, s[18:19] offset:64 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[22:23], v6, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[24:25], v6, s[20:21] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
+
+    global_load_b128   v[26:29], v1, s[16:17] offset:0  scope:SCOPE_CU
+    global_load_b128   v[30:33], v2, s[16:17] offset:0  scope:SCOPE_CU
+    global_load_i8     v34,      v3, s[16:17] offset:0  scope:SCOPE_CU
+    global_load_i8     v35,      v3, s[16:17] offset:4  scope:SCOPE_CU
+    global_load_u16    v36,      v4, s[16:17] offset:0  scope:SCOPE_CU
+
+    global_load_b128   v[37:40], v1, s[6:7]   offset:0  scope:SCOPE_CU
+    global_load_b128   v[41:44], v2, s[6:7]   offset:0  scope:SCOPE_CU
+    global_load_i8     v45,      v3, s[6:7]   offset:0  scope:SCOPE_CU
+    global_load_i8     v46,      v3, s[6:7]   offset:4  scope:SCOPE_CU
+    global_load_u16    v47,      v4, s[6:7]   offset:0  scope:SCOPE_CU
+
+    s_wait_loadcnt     5
+    v_bfe_i32          v23, v23, v9, 16
+    v_lshlrev_b32      v23, 5, v23
+    v_bfe_i32          v25, v25, v9, 16
+    v_lshlrev_b32      v25, 5, v25
+    v_and_b32          v50, s37, v26
+    v_lshlrev_b32      v51, v7, v30
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v14, 0
+    v_and_b32          v50, s37, v27
+    v_lshlrev_b32      v51, v7, v31
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v15, v48
+    v_and_b32          v50, s37, v28
+    v_lshlrev_b32      v51, v7, v32
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v16, v48
+    v_and_b32          v50, s37, v29
+    v_lshlrev_b32      v51, v7, v33
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v17, v48
+    v_lshrrev_b32      v50, 4, v26
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v30
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v18, 0
+    v_lshrrev_b32      v50, 4, v27
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v31
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v19, v49
+    v_lshrrev_b32      v50, 4, v28
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v32
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v20, v49
+    v_lshrrev_b32      v50, 4, v29
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v33
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v21, v49
+    v_sub_nc_u32       v48, v48, v23
+    v_sub_nc_u32       v49, v49, v25
+    v_mul_i32_i24      v48, v48, v34
+    v_mul_i32_i24      v49, v49, v35
+    v_cvt_f32_i32      v48, v48
+    v_cvt_f32_i32      v49, v49
+    v_mul_f32          v48, v48, v22
+    v_fma_f32          v48, v49, v24, v48
+    v_cvt_f32_f16_e32  v50, v36
+    v_fma_f32          v10, v48, v50, v10
+    global_load_b128   v[26:29], v1, s[44:45] offset:0 scope:SCOPE_CU
+    global_load_b128   v[30:33], v2, s[44:45] offset:0 scope:SCOPE_CU
+    global_load_i8     v34,       v3, s[44:45] offset:0 scope:SCOPE_CU
+    global_load_i8     v35,       v3, s[44:45] offset:4 scope:SCOPE_CU
+    global_load_u16    v36,           v4, s[44:45] offset:0 scope:SCOPE_CU
+    s_wait_loadcnt     5
+    v_and_b32          v50, s37, v37
+    v_lshlrev_b32      v51, v7, v41
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v14, 0
+    v_and_b32          v50, s37, v38
+    v_lshlrev_b32      v51, v7, v42
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v15, v48
+    v_and_b32          v50, s37, v39
+    v_lshlrev_b32      v51, v7, v43
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v16, v48
+    v_and_b32          v50, s37, v40
+    v_lshlrev_b32      v51, v7, v44
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v17, v48
+    v_lshrrev_b32      v50, 4, v37
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v41
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v18, 0
+    v_lshrrev_b32      v50, 4, v38
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v42
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v19, v49
+    v_lshrrev_b32      v50, 4, v39
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v43
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v20, v49
+    v_lshrrev_b32      v50, 4, v40
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v44
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v21, v49
+    v_sub_nc_u32       v48, v48, v23
+    v_sub_nc_u32       v49, v49, v25
+    v_mul_i32_i24      v48, v48, v45
+    v_mul_i32_i24      v49, v49, v46
+    v_cvt_f32_i32      v48, v48
+    v_cvt_f32_i32      v49, v49
+    v_mul_f32          v48, v48, v22
+    v_fma_f32          v48, v49, v24, v48
+    v_cvt_f32_f16_e32  v50, v47
+    v_fma_f32          v11, v48, v50, v11
+    global_load_b128   v[37:40], v1, s[46:47] offset:0 scope:SCOPE_CU
+    global_load_b128   v[41:44], v2, s[46:47] offset:0 scope:SCOPE_CU
+    global_load_i8     v45,       v3, s[46:47] offset:0 scope:SCOPE_CU
+    global_load_i8     v46,       v3, s[46:47] offset:4 scope:SCOPE_CU
+    global_load_u16    v47,           v4, s[46:47] offset:0 scope:SCOPE_CU
+    s_wait_loadcnt     5
+    v_and_b32          v50, s37, v26
+    v_lshlrev_b32      v51, v7, v30
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v14, 0
+    v_and_b32          v50, s37, v27
+    v_lshlrev_b32      v51, v7, v31
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v15, v48
+    v_and_b32          v50, s37, v28
+    v_lshlrev_b32      v51, v7, v32
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v16, v48
+    v_and_b32          v50, s37, v29
+    v_lshlrev_b32      v51, v7, v33
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v17, v48
+    v_lshrrev_b32      v50, 4, v26
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v30
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v18, 0
+    v_lshrrev_b32      v50, 4, v27
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v31
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v19, v49
+    v_lshrrev_b32      v50, 4, v28
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v32
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v20, v49
+    v_lshrrev_b32      v50, 4, v29
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v33
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v21, v49
+    v_sub_nc_u32       v48, v48, v23
+    v_sub_nc_u32       v49, v49, v25
+    v_mul_i32_i24      v48, v48, v34
+    v_mul_i32_i24      v49, v49, v35
+    v_cvt_f32_i32      v48, v48
+    v_cvt_f32_i32      v49, v49
+    v_mul_f32          v48, v48, v22
+    v_fma_f32          v48, v49, v24, v48
+    v_cvt_f32_f16_e32  v50, v36
+    v_fma_f32          v12, v48, v50, v12
+    s_wait_loadcnt     0
+    v_and_b32          v50, s37, v37
+    v_lshlrev_b32      v51, v7, v41
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v14, 0
+    v_and_b32          v50, s37, v38
+    v_lshlrev_b32      v51, v7, v42
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v15, v48
+    v_and_b32          v50, s37, v39
+    v_lshlrev_b32      v51, v7, v43
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v16, v48
+    v_and_b32          v50, s37, v40
+    v_lshlrev_b32      v51, v7, v44
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v48, v50, v17, v48
+    v_lshrrev_b32      v50, 4, v37
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v41
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v18, 0
+    v_lshrrev_b32      v50, 4, v38
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v42
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v19, v49
+    v_lshrrev_b32      v50, 4, v39
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v43
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v20, v49
+    v_lshrrev_b32      v50, 4, v40
+    v_and_b32          v50, s37, v50
+    v_lshrrev_b32      v51, v8, v44
+    v_and_or_b32       v50, v51, s38, v50
+    v_dot4_i32_i8      v49, v50, v21, v49
+    v_sub_nc_u32       v48, v48, v23
+    v_sub_nc_u32       v49, v49, v25
+    v_mul_i32_i24      v48, v48, v45
+    v_mul_i32_i24      v49, v49, v46
+    v_cvt_f32_i32      v48, v48
+    v_cvt_f32_i32      v49, v49
+    v_mul_f32          v48, v48, v22
+    v_fma_f32          v48, v49, v24, v48
+    v_cvt_f32_f16_e32  v50, v47
+    v_fma_f32          v13, v48, v50, v13
+
+    s_add_co_u32       s16, s16, 420
+    s_add_co_ci_u32    s17, s17, 0
+    s_add_co_u32       s6,  s6,  420
+    s_add_co_ci_u32    s7,  s7,  0
+    s_add_co_u32       s44, s44, 420
+    s_add_co_ci_u32    s45, s45, 0
+    s_add_co_u32       s46, s46, 420
+    s_add_co_ci_u32    s47, s47, 0
+    s_add_co_u32       s18, s18, 512
+    s_add_co_ci_u32    s19, s19, 0
+    s_add_co_u32       s20, s20, 128
+    s_add_co_ci_u32    s21, s21, 0
+    s_sub_co_u32       s33, s33, 1
+    s_cmp_lg_u32       s33, 0
+    s_cbranch_scc1     k_loop
+
+    ; 16-lane half-wave reduction (lanes 0..15 -> lane 0, lanes 16..31 -> lane 16)
+    v_add_f32_dpp      v10, v10, v10 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v11, v11, v11 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v12, v12, v12 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v13, v13, v13 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v10, v10, v10 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v11, v11, v11 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v12, v12, v12 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v13, v13, v13 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v10, v10, v10 row_xmask:4
+    v_add_f32_dpp      v11, v11, v11 row_xmask:4
+    v_add_f32_dpp      v12, v12, v12 row_xmask:4
+    v_add_f32_dpp      v13, v13, v13 row_xmask:4
+    v_add_f32_dpp      v10, v10, v10 row_xmask:8
+    v_add_f32_dpp      v11, v11, v11 row_xmask:8
+    v_add_f32_dpp      v12, v12, v12 row_xmask:8
+    v_add_f32_dpp      v13, v13, v13 row_xmask:8
+
+store_out:
+    ; Lane 0 writes rows 0..3 (off=0), Lane 16 writes rows 4..7 (off=16) via b128!
+    v_and_b32          v40, 15, v0
+    v_cmp_eq_u32       vcc_lo, 0, v40
+    s_and_saveexec_b32 s14, vcc_lo
+    s_cbranch_execz    done
+    global_store_b128  v0, v[10:13], s[22:23] offset:0 scope:SCOPE_CU
+    s_wait_storecnt    0
+done:
+    s_endpgm
+
+zero_out:
+    v_mov_b32          v3, s11
+    v_mul_lo_u32       v4, v3, s27
+    v_mul_hi_u32       v5, v3, s27
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s22, s22, s14
+    s_add_co_ci_u32    s23, s23, s15
+    v_mov_b32          v3, s12
+    v_mul_lo_u32       v4, v3, s28
+    v_mul_hi_u32       v5, v3, s28
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_co_u32       s22, s22, s14
+    s_add_co_ci_u32    s23, s23, s15
+    s_lshl_b32         s14, s4, 2
+    s_add_co_u32       s22, s22, s14
+    s_add_co_ci_u32    s23, s23, 0
+    v_mov_b32          v10, 0
+    v_mov_b32          v11, 0
+    v_mov_b32          v12, 0
+    v_mov_b32          v13, 0
+    s_branch           store_out

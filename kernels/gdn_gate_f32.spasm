@@ -1,0 +1,42 @@
+; RDNA4 (gfx1201) Fused GDN Gate F32: dst[i] = softplus(a[i] + b[i]) * c[i]
+; Matches softplus_f32.spasm accuracy (exact log1p(e) for x < -10, linear x for x > 20).
+; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 48 bytes, ka_gdn_gate):
+;   [0x00] ptr_a (s[4:5]), [0x08] ptr_b (s[6:7]), [0x10] ptr_c (s[8:9]), [0x18] ptr_dst (s[10:11])
+;   [0x20] n (s12), [0x24] pad[3]
+
+.arch gfx1201
+
+    s_load_b256        s[4:11], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b32         s12, s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s12, v1
+    s_and_saveexec_b32 s15, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_CU
+    global_load_b32    v4, v2, s[6:7] scope:SCOPE_CU
+    global_load_b32    v8, v2, s[8:9] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    v_add_f32          v4, v3, v4          ; x = a + b
+    v_mul_f32          v6, 0x3fb8aa3b, v4  ; x * log2(e)
+    v_exp_f32          v6, v6              ; e = exp(x)
+    v_add_f32          v5, 1.0, v6         ; 1 + e
+    v_log_f32          v5, v5              ; log2(1 + e)
+    v_mul_f32          v5, 0x3f317218, v5  ; ln(1 + e)
+    v_fma_f32          v7, -0.5, v6, 1.0   ; 1 - 0.5*e
+    v_mul_f32          v7, v6, v7          ; e - 0.5*e^2
+    v_cmp_gt_f32       vcc_lo, 0xc1200000, v4  ; -10.0f > x
+    v_cndmask_b32      v5, v5, v7
+    v_cmp_lt_f32       vcc_lo, 0x41a00000, v4  ; 20.0f < x
+    v_cndmask_b32      v5, v5, v4
+    v_mul_f32          v5, v5, v8          ; softplus(a + b) * c
+    global_store_b32   v2, v5, s[10:11] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

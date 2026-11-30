@@ -1,5 +1,7 @@
-; RDNA4 (gfx1201) 4-Row/Wave 512B-LUT v_dot4 MUL_MAT_ID MXFP4 x Q8_1 -> F32
+; RDNA4 (gfx1201) 4-Wave/WG (16 rows/WG) Shared-512B-LUT Pipelined-LDS v_dot4 MUL_MAT_ID MXFP4 x Q8_1 -> F32
 ; 1 lane/block (32 blocks = 1024 elems/iter + masked tail), handles ANY K % 32 == 0.
+; Optional fused ADD_ID bias via ka[0x50] ptr_bias (0 = none), ka[0x58] bias_nb1.
+; Launch: grid = (((M + 15) / 16) * 128, n_used, n_tok), wg = (128, 1, 1)
 .arch gfx1201
 .wg_dims 3
 .lds 528
@@ -8,7 +10,48 @@
     s_load_b128        s[40:43], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
 
-    s_lshl_b32         s4, ttmp9, 2
+    ; Build shared 512B dual-nibble LUT in LDS[0..511] across all 128 threads (2 entries/thread)
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s14, vcc_lo
+    v_mov_b32          v16, 512
+    v_mov_b32          v20, 0x03020100
+    v_mov_b32          v21, 0x0c080604
+    v_mov_b32          v22, 0xfdfeff00
+    v_mov_b32          v23, 0xf4f8fafc
+    ds_store_b128      v16, v[20:23]
+    s_mov_b32          exec_lo, s14
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Entry 0: byte_val = tid (0..127); Entry 1: byte_val = tid + 128 (128..255)
+    v_and_b32          v17, 15, v0
+    v_add_nc_u32       v17, 512, v17
+    v_lshrrev_b32      v18, 4, v0
+    v_add_nc_u32       v18, 512, v18
+    v_add_nc_u32       v16, 128, v0
+    v_lshrrev_b32      v22, 4, v16
+    v_add_nc_u32       v22, 512, v22
+    ds_load_u8         v19, v17
+    ds_load_u8         v20, v18
+    ds_load_u8         v23, v22
+    s_wait_dscnt       0
+    v_lshl_or_b32      v24, v20, 8, v19
+    v_lshl_or_b32      v25, v23, 8, v19
+    v_lshlrev_b32      v21, 1, v0
+    ds_store_b16       v21, v24
+    ds_store_b16       v21, v25 offset:256
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Extract wave_id (0..3) and lane (0..31)
+    v_lshrrev_b32      v1, 5, v0
+    v_readfirstlane_b32 s48, v1            ; wave_id (0..3)
+    v_and_b32          v0, 31, v0          ; lane (0..31)
+    s_lshl_b32         s4, ttmp9, 4        ; wgid_x * 16
+    s_lshl_b32         s14, s48, 2         ; wave_id * 4
+    s_add_co_u32       s4, s4, s14         ; row0 = wgid_x * 16 + wave_id * 4
     s_cmp_ge_u32       s4, s30
     s_cbranch_scc1     done
     s_sub_co_u32       s5, s30, s4
@@ -107,35 +150,6 @@ q8_col_done:
     s_add_co_u32       s22, s22, s14
     s_add_co_ci_u32    s23, s23, 0
 
-    ; Build 512B dual-nibble LUT in LDS[0..511] from 16B base LUT at LDS[512..527]
-    v_cmp_eq_u32       vcc_lo, 0, v0
-    s_and_saveexec_b32 s14, vcc_lo
-    v_mov_b32          v16, 512
-    v_mov_b32          v20, 0x03020100
-    v_mov_b32          v21, 0x0c080604
-    v_mov_b32          v22, 0xfdfeff00
-    v_mov_b32          v23, 0xf4f8fafc
-    ds_store_b128      v16, v[20:23]
-    s_mov_b32          exec_lo, s14
-    s_wait_dscnt       0
-    s_mov_b32          s14, 0
-lut_init_loop:
-    v_add_nc_u32       v16, s14, v0        ; byte_val 0..255
-    v_and_b32          v17, 15, v16
-    v_add_nc_u32       v17, 512, v17
-    v_lshrrev_b32      v18, 4, v16
-    v_add_nc_u32       v18, 512, v18
-    ds_load_u8         v19, v17
-    ds_load_u8         v20, v18
-    s_wait_dscnt       0
-    v_lshl_or_b32      v19, v20, 8, v19    ; [hi_byte : lo_byte]
-    v_lshlrev_b32      v21, 1, v16         ; byte_val * 2
-    ds_store_b16       v21, v19
-    s_add_co_u32       s14, s14, 32
-    s_cmp_lt_u32       s14, 256
-    s_cbranch_scc1     lut_init_loop
-    s_wait_dscnt       0
-
     ; Per-lane offsets (1 lane = 1 MXFP4 block = 17 B, 32 Q8_1 bytes, 8 ds bytes)
     v_mul_lo_u32       v1, v0, 17          ; e_off = lane * 17
     v_add_nc_u32       v2, 1, v1           ; qs_a_off = lane * 17 + 1
@@ -187,13 +201,6 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v25
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v25
@@ -202,17 +209,17 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v25
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
+    v_dot4_i32_i8      v40, v43, v10, 0
+    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v26
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v26
@@ -225,13 +232,13 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
+    s_wait_dscnt       4
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
+    v_dot4_i32_i8      v40, v43, v11, v40
+    v_dot4_i32_i8      v40, v44, v15, v40
     v_lshlrev_b32      v41, 1, v27
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v27
@@ -240,18 +247,24 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v27
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
+    v_dot4_i32_i8      v40, v43, v12, v40
+    v_dot4_i32_i8      v40, v44, v16, v40
+    s_wait_dscnt       0
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
+    v_perm_b32         v43, v42, v41, s39
+    v_perm_b32         v44, v42, v41, s48
     v_dot4_i32_i8      v40, v43, v13, v40
     v_dot4_i32_i8      v40, v44, v17, v40
-    ; E8M0 v20 -> d_a, accumulate into v6
     v_cmp_gt_u32       vcc_lo, 2, v20
     v_lshlrev_b32      v41, v20, v5
     v_add_nc_u32       v42, -1, v20
@@ -273,13 +286,6 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v29
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v29
@@ -288,17 +294,17 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v29
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
+    v_dot4_i32_i8      v40, v43, v10, 0
+    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v30
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v30
@@ -311,13 +317,13 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
+    s_wait_dscnt       4
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
+    v_dot4_i32_i8      v40, v43, v11, v40
+    v_dot4_i32_i8      v40, v44, v15, v40
     v_lshlrev_b32      v41, 1, v31
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v31
@@ -326,18 +332,24 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v31
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
+    v_dot4_i32_i8      v40, v43, v12, v40
+    v_dot4_i32_i8      v40, v44, v16, v40
+    s_wait_dscnt       0
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
+    v_perm_b32         v43, v42, v41, s39
+    v_perm_b32         v44, v42, v41, s48
     v_dot4_i32_i8      v40, v43, v13, v40
     v_dot4_i32_i8      v40, v44, v17, v40
-    ; E8M0 v21 -> d_a, accumulate into v7
     v_cmp_gt_u32       vcc_lo, 2, v21
     v_lshlrev_b32      v41, v21, v5
     v_add_nc_u32       v42, -1, v21
@@ -359,13 +371,6 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v33
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v33
@@ -374,17 +379,17 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v33
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
+    v_dot4_i32_i8      v40, v43, v10, 0
+    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v34
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v34
@@ -397,13 +402,13 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
+    s_wait_dscnt       4
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
+    v_dot4_i32_i8      v40, v43, v11, v40
+    v_dot4_i32_i8      v40, v44, v15, v40
     v_lshlrev_b32      v41, 1, v35
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v35
@@ -412,18 +417,24 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v35
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
+    v_dot4_i32_i8      v40, v43, v12, v40
+    v_dot4_i32_i8      v40, v44, v16, v40
+    s_wait_dscnt       0
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
+    v_perm_b32         v43, v42, v41, s39
+    v_perm_b32         v44, v42, v41, s48
     v_dot4_i32_i8      v40, v43, v13, v40
     v_dot4_i32_i8      v40, v44, v17, v40
-    ; E8M0 v22 -> d_a, accumulate into v8
     v_cmp_gt_u32       vcc_lo, 2, v22
     v_lshlrev_b32      v41, v22, v5
     v_add_nc_u32       v42, -1, v22
@@ -445,13 +456,6 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v37
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v37
@@ -460,17 +464,17 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v37
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
+    v_dot4_i32_i8      v40, v43, v10, 0
+    v_dot4_i32_i8      v40, v44, v14, v40
     v_lshlrev_b32      v41, 1, v38
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v38
@@ -483,13 +487,13 @@ k_loop:
     ds_load_u16        v46, v42
     ds_load_u16        v47, v43
     ds_load_u16        v48, v44
-    s_wait_dscnt       0
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
+    s_wait_dscnt       4
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
+    v_dot4_i32_i8      v40, v43, v11, v40
+    v_dot4_i32_i8      v40, v44, v15, v40
     v_lshlrev_b32      v41, 1, v39
     v_and_b32          v41, s37, v41
     v_lshrrev_b32      v42, 7, v39
@@ -498,18 +502,24 @@ k_loop:
     v_and_b32          v43, s37, v43
     v_lshrrev_b32      v44, 23, v39
     v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       0
+    ds_load_u16        v49, v41
+    ds_load_u16        v50, v42
+    ds_load_u16        v51, v43
+    ds_load_u16        v52, v44
+    s_wait_dscnt       4
     v_perm_b32         v41, v46, v45, s38
     v_perm_b32         v42, v48, v47, s38
     v_perm_b32         v43, v42, v41, s39
     v_perm_b32         v44, v42, v41, s48
+    v_dot4_i32_i8      v40, v43, v12, v40
+    v_dot4_i32_i8      v40, v44, v16, v40
+    s_wait_dscnt       0
+    v_perm_b32         v41, v50, v49, s38
+    v_perm_b32         v42, v52, v51, s38
+    v_perm_b32         v43, v42, v41, s39
+    v_perm_b32         v44, v42, v41, s48
     v_dot4_i32_i8      v40, v43, v13, v40
     v_dot4_i32_i8      v40, v44, v17, v40
-    ; E8M0 v23 -> d_a, accumulate into v9
     v_cmp_gt_u32       vcc_lo, 2, v23
     v_lshlrev_b32      v41, v23, v5
     v_add_nc_u32       v42, -1, v23
@@ -579,11 +589,48 @@ reduce:
     v_add_f32          v8, v8, v42
     v_add_f32          v9, v9, v43
 
-store_out:
+    ; Optional fused ADD_ID bias (ka[0x50]: ptr_bias, ka[0x58]: bias_nb1)
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s14, vcc_lo
     s_cbranch_execz    done
     v_mov_b32          v40, 0
+    s_load_b128        s[52:55], s[0:1], 0x50 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    s_or_b32           s55, s52, s53
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     store_vals
+    ; ptr_bias += expert_id (s13) * bias_nb1 (s54) + row0 (s4) * 4
+    v_mov_b32          v41, s13
+    v_mul_lo_u32       v42, v41, s54
+    v_mul_hi_u32       v43, v41, s54
+    v_readfirstlane_b32 s14, v42
+    v_readfirstlane_b32 s15, v43
+    s_add_co_u32       s52, s52, s14
+    s_add_co_ci_u32    s53, s53, s15
+    s_lshl_b32         s14, s4, 2
+    s_add_co_u32       s52, s52, s14
+    s_add_co_ci_u32    s53, s53, 0
+    v_mov_b32          v42, 0
+    v_mov_b32          v43, 0
+    v_mov_b32          v44, 0
+    global_load_b32    v41, v40, s[52:53] offset:0  scope:SCOPE_CU
+    s_cmp_ge_u32       s49, 2
+    s_cbranch_scc0     bias_wait
+    global_load_b32    v42, v40, s[52:53] offset:4  scope:SCOPE_CU
+    s_cmp_ge_u32       s49, 3
+    s_cbranch_scc0     bias_wait
+    global_load_b32    v43, v40, s[52:53] offset:8  scope:SCOPE_CU
+    s_cmp_ge_u32       s49, 4
+    s_cbranch_scc0     bias_wait
+    global_load_b32    v44, v40, s[52:53] offset:12 scope:SCOPE_CU
+bias_wait:
+    s_wait_loadcnt     0
+    v_add_f32          v6, v6, v41
+    v_add_f32          v7, v7, v42
+    v_add_f32          v8, v8, v43
+    v_add_f32          v9, v9, v44
+
+store_vals:
     global_store_b32   v40, v6, s[22:23] offset:0  scope:SCOPE_CU
     s_cmp_ge_u32       s49, 2
     s_cbranch_scc0     store_wait
@@ -621,4 +668,8 @@ zero_out:
     v_mov_b32          v7, 0
     v_mov_b32          v8, 0
     v_mov_b32          v9, 0
-    s_branch           store_out
+    v_cmp_eq_u32       vcc_lo, 0, v0
+    s_and_saveexec_b32 s14, vcc_lo
+    s_cbranch_execz    done
+    v_mov_b32          v40, 0
+    s_branch           store_vals

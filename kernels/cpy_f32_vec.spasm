@@ -1,0 +1,30 @@
+; RDNA4 (gfx1201) Fast 4x-Coalesced b128 Contiguous F32/I32 Copy (n_elem % 4096 == 0)
+; Each WG (256 threads) copies 4096 floats (16 KB) via 4 coalesced global_load_b128 / store_b128.
+; Launch: grid = ((n_elem / 4096) * 256, 1, 1), wg = (256, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_cpy layout): [0x00] ptr_src (s[4:5]), [0x08] ptr_dst (s[6:7])
+
+.arch gfx1201
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    ; wg_byte_off = (u64)wgid_x * 16384 (s8:s9)
+    s_lshl_b32         s8, ttmp9, 14
+    s_lshr_b32         s9, ttmp9, 18
+    s_add_co_u32       s4, s4, s8
+    s_add_co_ci_u32    s5, s5, s9
+    s_add_co_u32       s6, s6, s8
+    s_add_co_ci_u32    s7, s7, s9
+
+    v_lshlrev_b32      v1, 4, v0           ; tid * 16 (0..4080)
+    global_load_b128   v[4:7],   v1, s[4:5] offset:0     scope:SCOPE_CU
+    global_load_b128   v[8:11],  v1, s[4:5] offset:4096  scope:SCOPE_CU
+    global_load_b128   v[12:15], v1, s[4:5] offset:8192  scope:SCOPE_CU
+    global_load_b128   v[16:19], v1, s[4:5] offset:12288 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    global_store_b128  v1, v[4:7],   s[6:7] offset:0     scope:SCOPE_CU
+    global_store_b128  v1, v[8:11],  s[6:7] offset:4096  scope:SCOPE_CU
+    global_store_b128  v1, v[12:15], s[6:7] offset:8192  scope:SCOPE_CU
+    global_store_b128  v1, v[16:19], s[6:7] offset:12288 scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_endpgm
