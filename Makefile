@@ -1,6 +1,6 @@
 LLAMA_DIR       ?= /home/noname/code/llama.cpp
-LLAMA_BUILD_DIR ?= ../target/llama-cpu-build
-SPASM_ROOT      ?= ..
+SPASM_ROOT      ?= ../spasm
+LLAMA_BUILD_DIR ?= $(SPASM_ROOT)/target/llama-cpu-build
 SPASM_LIB_DIR   ?= $(abspath $(SPASM_ROOT)/target/release)
 SPASM_CLI       ?= $(SPASM_LIB_DIR)/spasm
 
