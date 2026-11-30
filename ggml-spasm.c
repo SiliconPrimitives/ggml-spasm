@@ -2119,6 +2119,62 @@ static enum ggml_status op_concat(
     );
 }
 
+static bool cpy_map_reshaped_dst_strides(
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * dst,
+    uint64_t d_nb[4]
+) {
+    if (ggml_nelements(src0) != ggml_nelements(dst)) {
+        return false;
+    }
+    const uint64_t esz = (uint64_t)ggml_type_size(dst->type);
+    if (dst->ne[0] > 1 && dst->nb[0] != esz) {
+        return false;
+    }
+
+    int64_t  blk_ne[4];
+    uint64_t blk_nb[4];
+    int n_blk = 0;
+    for (int i = 0; i < 4; i++) {
+        if (dst->ne[i] <= 1) {
+            continue;
+        }
+        const uint64_t cur_nb = (i == 0) ? esz : (uint64_t)dst->nb[i];
+        if (n_blk > 0 && cur_nb == blk_nb[n_blk - 1] * (uint64_t)blk_ne[n_blk - 1]) {
+            blk_ne[n_blk - 1] *= dst->ne[i];
+        } else {
+            blk_ne[n_blk] = dst->ne[i];
+            blk_nb[n_blk] = cur_nb;
+            n_blk++;
+        }
+    }
+
+    int bi = 0;
+    int64_t  rem = (n_blk > 0) ? blk_ne[0] : 1;
+    uint64_t cur = (n_blk > 0) ? blk_nb[0] : esz;
+    for (int i = 0; i < 4; i++) {
+        const int64_t n = src0->ne[i];
+        if (n <= 1) {
+            d_nb[i] = (i == 0) ? esz : 0u;
+            continue;
+        }
+        if (bi >= n_blk || rem < n || (rem % n) != 0) {
+            return false;
+        }
+        d_nb[i] = cur;
+        cur *= (uint64_t)n;
+        rem /= n;
+        if (rem == 1) {
+            bi++;
+            if (bi < n_blk) {
+                rem = blk_ne[bi];
+                cur = blk_nb[bi];
+            }
+        }
+    }
+    return bi == n_blk;
+}
+
 static enum ggml_status op_cpy(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -2177,34 +2233,69 @@ static enum ggml_status op_cpy(
         );
     }
 
-    /* 3D-batched strided copy: handles same-shape non-contiguous AND reshaped CONT/CPY into contiguous dst */
+    /* 3D-batched strided copy: handles same-shape, reshaped into contiguous dst, contiguous src into reshaped dst, and reshaped non-contiguous dst */
     const uint64_t base_s = tensor_va(src0);
     const uint64_t base_d = tensor_va(dst);
-    const int64_t  ne0    = src0->ne[0];
-    const int64_t  ne1    = src0->ne[1];
-    const int64_t  ne2    = src0->ne[2];
-    const int64_t  ne3    = src0->ne[3];
 
-    uint64_t d_nb0, d_nb1, d_nb2, d_nb3;
     if (ggml_is_contiguous(dst)) {
-        d_nb0 = (uint64_t)ggml_type_size(dst->type);
-        d_nb1 = (uint64_t)ggml_row_size(dst->type, ne0);
-        d_nb2 = d_nb1 * (uint64_t)ne1;
-        d_nb3 = d_nb2 * (uint64_t)ne2;
-    } else {
-        d_nb0 = (uint64_t)dst->nb[0];
-        d_nb1 = (uint64_t)dst->nb[1];
-        d_nb2 = (uint64_t)dst->nb[2];
-        d_nb3 = (uint64_t)dst->nb[3];
+        const int64_t  ne0   = src0->ne[0];
+        const int64_t  ne1   = src0->ne[1];
+        const int64_t  ne2   = src0->ne[2];
+        const int64_t  ne3   = src0->ne[3];
+        const uint64_t d_nb0 = (uint64_t)ggml_type_size(dst->type);
+        const uint64_t d_nb1 = (uint64_t)ggml_row_size(dst->type, ne0);
+        const uint64_t d_nb2 = d_nb1 * (uint64_t)ne1;
+        const uint64_t d_nb3 = d_nb2 * (uint64_t)ne2;
+        return dispatch_cpy_like_3d(
+            bctx, kern,
+            base_s, base_d,
+            is_q8 ? (ne0 / 32) : ne0, ne1, ne2, ne3,
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            d_nb0, d_nb1, d_nb2, d_nb3
+        );
     }
 
-    return dispatch_cpy_like_3d(
-        bctx, kern,
-        base_s, base_d,
-        is_q8 ? (ne0 / 32) : ne0, ne1, ne2, ne3,
-        src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
-        d_nb0, d_nb1, d_nb2, d_nb3
-    );
+    if (ggml_are_same_shape(src0, dst)) {
+        const int64_t ne0 = src0->ne[0];
+        return dispatch_cpy_like_3d(
+            bctx, kern,
+            base_s, base_d,
+            is_q8 ? (ne0 / 32) : ne0, src0->ne[1], src0->ne[2], src0->ne[3],
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3]
+        );
+    }
+
+    if (ggml_is_contiguous(src0)) {
+        const int64_t  ne0   = dst->ne[0];
+        const int64_t  ne1   = dst->ne[1];
+        const int64_t  ne2   = dst->ne[2];
+        const int64_t  ne3   = dst->ne[3];
+        const uint64_t s_nb0 = (uint64_t)ggml_type_size(src0->type);
+        const uint64_t s_nb1 = (uint64_t)ggml_row_size(src0->type, ne0);
+        const uint64_t s_nb2 = s_nb1 * (uint64_t)ne1;
+        const uint64_t s_nb3 = s_nb2 * (uint64_t)ne2;
+        return dispatch_cpy_like_3d(
+            bctx, kern,
+            base_s, base_d,
+            is_q8 ? (ne0 / 32) : ne0, ne1, ne2, ne3,
+            s_nb0, s_nb1, s_nb2, s_nb3,
+            dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
+        );
+    }
+
+    uint64_t d_nb[4];
+    if (!is_q8 && cpy_map_reshaped_dst_strides(src0, dst, d_nb)) {
+        return dispatch_cpy_like_3d(
+            bctx, kern,
+            base_s, base_d,
+            src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            d_nb[0], d_nb[1], d_nb[2], d_nb[3]
+        );
+    }
+
+    return GGML_STATUS_FAILED;
 }
 
 static enum ggml_status op_norm_f32(
@@ -6020,12 +6111,22 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                 return src0->ne[0] <= (int64_t)UINT32_MAX &&
                        src0->nb[0] <= (size_t)UINT32_MAX;
             }
-            if (!ggml_are_same_shape(src0, op)) {
-                return false;
+            if (ggml_are_same_shape(src0, op)) {
+                return op->ne[0] <= (int64_t)UINT32_MAX &&
+                       src0->nb[0] <= (size_t)UINT32_MAX &&
+                       op->nb[0] <= (size_t)UINT32_MAX;
             }
-            return op->ne[0] <= (int64_t)UINT32_MAX &&
-                   src0->nb[0] <= (size_t)UINT32_MAX &&
-                   op->nb[0] <= (size_t)UINT32_MAX;
+            if (ggml_is_contiguous(src0)) {
+                return op->ne[0] <= (int64_t)UINT32_MAX &&
+                       op->nb[0] <= (size_t)UINT32_MAX;
+            }
+            uint64_t d_nb[4];
+            if (cpy_map_reshaped_dst_strides(src0, op, d_nb)) {
+                return src0->ne[0] <= (int64_t)UINT32_MAX &&
+                       src0->nb[0] <= (size_t)UINT32_MAX &&
+                       d_nb[0] <= (uint64_t)UINT32_MAX;
+            }
+            return false;
         }
 
         case GGML_OP_RMS_NORM:
