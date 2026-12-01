@@ -129,7 +129,8 @@ head_a_done:
     s_mov_b32          s41, 0x0f0f0f0f
     s_mov_b32          s42, 0xc3000000
     s_mov_b32          s43, 0x07070707
-    s_mov_b32          s44, 0x01010101
+    s_mov_b32          s44, 0x08080808
+    v_mov_b32          v125, 0x00008000
     v_mov_b32          v128, 0x3f2d1801
     v_mov_b32          v129, 0x766a5d4f
     v_mov_b32          v130, 0xa6998d81
@@ -222,9 +223,8 @@ head_a_done:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -241,9 +241,8 @@ head_a_done:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -261,9 +260,8 @@ head_a_done:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -280,9 +278,8 @@ head_a_done:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -361,9 +358,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -380,9 +376,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -400,9 +395,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -419,9 +413,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -498,9 +491,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -517,9 +509,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -537,9 +528,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -556,9 +546,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -635,9 +624,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -654,9 +642,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -674,9 +661,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -693,9 +679,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -772,9 +757,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -791,9 +775,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -811,9 +794,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -830,9 +812,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -909,9 +890,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -928,9 +908,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -948,9 +927,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -967,9 +945,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1046,9 +1023,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1065,9 +1041,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1085,9 +1060,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1104,9 +1078,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1183,9 +1156,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1202,9 +1174,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1222,9 +1193,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1241,9 +1211,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1329,9 +1298,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1348,9 +1316,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1368,9 +1335,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
@@ -1387,9 +1353,8 @@ sb_loop:
     v_and_b32          v19, s43, v16
     v_perm_b32         v17, v129, v128, v19
     v_perm_b32         v18, v131, v130, v19
-    v_lshrrev_b32      v19, 3, v16
-    v_and_b32          v19, s44, v19
-    v_mul_lo_u32       v19, 255, v19
+    v_and_b32          v19, s44, v16
+    v_perm_b32         v19, 0, v125, v19
     v_bfi_b32          v16, v19, v18, v17
     v_cvt_f32_ubyte0   v17, v16
     v_cvt_f32_ubyte1   v18, v16
