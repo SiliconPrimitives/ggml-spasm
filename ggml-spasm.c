@@ -159,6 +159,8 @@ struct ka_unary_mul {
     uint64_t ptr_dst;
     uint32_t n;
     uint32_t mode;
+    uint64_t ptr_add;
+    uint32_t pad[2];
 };
 
 struct ka_gdn_gate {
@@ -196,7 +198,8 @@ struct ka_rms_norm_mul {
     float    inv_ne00;
     uint32_t src_nb2;
     uint32_t dst_nb2;
-    uint32_t pad[3];
+    float    scale;
+    uint32_t pad[2];
 };
 
 struct ka_add_rms_norm_mul {
@@ -211,6 +214,8 @@ struct ka_add_rms_norm_mul {
     uint32_t nb1;
     uint32_t nb2;
     uint32_t pad;
+    uint64_t ptr_scale;
+    uint32_t pad2[2];
 };
 
 struct ka_soft_max {
@@ -325,6 +330,27 @@ struct ka_mul_mat_id_wmma32 {
     uint32_t pad[4];
 };
 
+struct ka_mul_mat_id_f32 {
+    uint64_t ptr_a;
+    uint64_t ptr_b;
+    uint64_t ptr_c;
+    uint64_t ptr_ids;
+    uint32_t k;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t m;
+    uint32_t ids_nb0;
+    uint32_t ids_nb1;
+    uint64_t ptr_scale;
+    uint32_t scale_nb1;
+    uint32_t scale_nb2;
+    uint32_t pad[2];
+};
+
 struct ka_set_rows {
     uint64_t ptr_src;
     uint64_t ptr_idx;
@@ -383,6 +409,35 @@ struct ka_mrope {
     uint32_t sec1;
     uint32_t sec2;
     uint32_t sect_dims;
+};
+
+struct ka_rope_fused {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint64_t ptr_pos;
+    uint64_t ptr_ff;
+    uint64_t ptr_w;
+    uint64_t ptr_idx;
+    uint32_t ne0;
+    uint32_t n_dims;
+    uint32_t n_offs;
+    uint32_t flags;
+    uint32_t src_nb1;
+    uint32_t src_nb2;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    uint32_t pos_nb0;
+    uint32_t idx_or_plane;
+    float    freq_scale;
+    float    log2_th_scale;
+    float    eps;
+    float    inv_ne0;
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t mrope_idx_nb0;
+    uint32_t pad;
 };
 
 struct ka_ssm_conv {
@@ -894,6 +949,16 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_id_q5_k_wmma32;
     spasm_kernel * k_mul_mat_id_q6_k_wmma32;
     spasm_kernel * k_mul_mat_id_iq4_xs_wmma32;
+    spasm_kernel * k_mul_mat_id_q5_k_f32_k512;
+    spasm_kernel * k_mul_mat_id_q6_k_f32_k512;
+    spasm_kernel * k_mul_mat_id_q8_0_f32;
+    spasm_kernel * k_mul_mat_id_q5_0_f32;
+    spasm_kernel * k_rms_norm_mul_rope_f32;
+    spasm_kernel * k_rms_norm_mul_mrope_f32;
+    spasm_kernel * k_rope_set_rows_f16;
+    spasm_kernel * k_rope_set_rows_q8_0;
+    spasm_kernel * k_mrope_set_rows_f16;
+    spasm_kernel * k_mrope_set_rows_q8_0;
 
     struct spasm_ref_slot * ref_table;
     uint32_t ref_cap;
@@ -2592,7 +2657,8 @@ static enum ggml_status op_rms_norm_mul(
     struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_tensor * norm_node,
     const struct ggml_tensor * w,
-    struct ggml_tensor * dst
+    struct ggml_tensor * dst,
+    float scale
 ) {
     const struct ggml_tensor * src0 = norm_node->src[0];
     if (ggml_nelements(dst) == 0) {
@@ -2627,7 +2693,8 @@ static enum ggml_status op_rms_norm_mul(
                 .inv_ne00 = inv_ne00,
                 .src_nb2  = (uint32_t)src0->nb[2],
                 .dst_nb2  = (uint32_t)dst->nb[2],
-                .pad      = {0, 0, 0},
+                .scale    = scale,
+                .pad      = {0, 0},
             };
             enum ggml_status st = dispatch_async(
                 bctx, bctx->k_rms_norm_mul_f32,
@@ -2652,7 +2719,8 @@ static enum ggml_status op_rms_norm_mul(
                 .inv_ne00 = inv_ne00,
                 .src_nb2  = 0u,
                 .dst_nb2  = 0u,
-                .pad      = {0, 0, 0},
+                .scale    = scale,
+                .pad      = {0, 0},
             };
             enum ggml_status st = dispatch_async(
                 bctx, bctx->k_rms_norm_mul_f32,
@@ -2671,6 +2739,8 @@ static enum ggml_status op_rms_norm_mul(
 static enum ggml_status op_add_rms_norm_mul(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * add_node,
+    struct ggml_tensor * add_out_node,
+    const struct ggml_tensor * scale_tensor,
     const struct ggml_tensor * norm_node,
     const struct ggml_tensor * w,
     struct ggml_tensor * norm_dst
@@ -2689,9 +2759,10 @@ static enum ggml_status op_add_rms_norm_mul(
     const float    inv_ne00 = 1.0f / (float)ne00;
     const uint64_t base_a   = tensor_va(src_a);
     const uint64_t base_b   = tensor_va(src_b);
-    const uint64_t base_ao  = tensor_va(add_node);
+    const uint64_t base_ao  = tensor_va(add_out_node);
     const uint64_t base_w   = tensor_va(w);
     const uint64_t base_no  = tensor_va(norm_dst);
+    const uint64_t base_sc  = scale_tensor ? tensor_va(scale_tensor) : 0u;
 
     const bool can_2d =
         add_node->ne[2] <= 65535 &&
@@ -2712,6 +2783,8 @@ static enum ggml_status op_add_rms_norm_mul(
                 .nb1          = (uint32_t)add_node->nb[1],
                 .nb2          = (uint32_t)add_node->nb[2],
                 .pad          = 0u,
+                .ptr_scale    = base_sc,
+                .pad2         = {0u, 0u},
             };
             enum ggml_status st = dispatch_async(
                 bctx, bctx->k_add_rms_norm_mul_f32,
@@ -2738,6 +2811,8 @@ static enum ggml_status op_add_rms_norm_mul(
                 .nb1          = (uint32_t)add_node->nb[1],
                 .nb2          = 0u,
                 .pad          = 0u,
+                .ptr_scale    = base_sc,
+                .pad2         = {0u, 0u},
             };
             enum ggml_status st = dispatch_async(
                 bctx, bctx->k_add_rms_norm_mul_f32,
@@ -3965,6 +4040,183 @@ static enum ggml_status op_rope(
     return GGML_STATUS_SUCCESS;
 }
 
+static enum ggml_status op_rope_fused(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * norm_node,
+    const struct ggml_tensor * w,
+    const struct ggml_tensor * rope_node,
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * idx
+) {
+    if (ggml_nelements(src0) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const uint32_t ne0    = (uint32_t)src0->ne[0];
+    const uint32_t n_head = (uint32_t)src0->ne[1];
+    const uint32_t n_tok  = (uint32_t)src0->ne[2];
+    const bool is_set_rows = (idx != NULL);
+
+    float eps = 0.0f;
+    if (norm_node != NULL) {
+        memcpy(&eps, norm_node->op_params, sizeof(float));
+    }
+
+    bool     is_mrope      = false;
+    int32_t  n_dims        = 0;
+    int32_t  n_offs        = 0;
+    uint32_t flags         = 0u;
+    float    freq_scale    = 1.0f;
+    float    log2_th_scale = 0.0f;
+    uint64_t ptr_pos       = 0u;
+    uint64_t ptr_ff        = 0u;
+    uint32_t pos_nb0       = 0u;
+    uint32_t idx_or_plane  = 0u;
+    uint32_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+    uint32_t mrope_idx_nb0 = is_set_rows ? (uint32_t)idx->nb[0] : 0u;
+
+    if (norm_node != NULL) {
+        flags |= 8u;
+    }
+    if (w != NULL) {
+        flags |= 16u;
+    }
+
+    if (rope_node != NULL) {
+        const struct ggml_tensor * pos = rope_node->src[1];
+        const struct ggml_tensor * ff  = rope_node->src[2];
+        const int32_t * ip = (const int32_t *)rope_node->op_params;
+        n_dims = ip[1];
+        const int32_t mode = ip[2];
+        n_offs = ip[15];
+
+        float freq_base = 10000.0f;
+        memcpy(&freq_base,  ip + 5, sizeof(float));
+        memcpy(&freq_scale, ip + 6, sizeof(float));
+        log2_th_scale = (n_dims > 0 && freq_base > 0.0f) ? ((-2.0f / (float)n_dims) * log2f(freq_base)) : 0.0f;
+        is_mrope = (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE);
+
+        ptr_pos = tensor_va(pos);
+        ptr_ff  = ff ? tensor_va(ff) : 0u;
+        pos_nb0 = (uint32_t)pos->nb[0];
+        if (ff != NULL) {
+            flags |= 2u;
+        }
+
+        if (is_mrope) {
+            if (mode == GGML_ROPE_TYPE_IMROPE) {
+                flags |= 1u;
+            }
+            const uint32_t sec0 = (uint32_t)ip[11];
+            const uint32_t sec1 = (uint32_t)ip[12];
+            const uint32_t sec2 = (uint32_t)ip[13];
+            const uint32_t sec3 = (uint32_t)ip[14];
+            idx_or_plane = (uint32_t)((uint64_t)n_tok * pos->nb[0]);
+            p0 = sec0;
+            p1 = sec1;
+            p2 = sec2;
+            p3 = sec0 + sec1 + sec2 + sec3;
+        } else {
+            if (mode == GGML_ROPE_TYPE_NEOX) {
+                flags |= 1u;
+            }
+            idx_or_plane = is_set_rows ? (uint32_t)idx->nb[0] : 0u;
+
+            const int32_t n_ctx_orig = ip[4];
+            const bool    truncate   = (ip[3] == 0);
+            float ext_factor  = 0.0f;
+            float attn_factor = 1.0f;
+            float beta_fast   = 32.0f;
+            float beta_slow   = 1.0f;
+            memcpy(&ext_factor,  ip + 7,  sizeof(float));
+            memcpy(&attn_factor, ip + 8,  sizeof(float));
+            memcpy(&beta_fast,   ip + 9,  sizeof(float));
+            memcpy(&beta_slow,   ip + 10, sizeof(float));
+
+            float corr_low      = 0.0f;
+            float inv_corr_span = 1.0f;
+            float mscale_eff    = attn_factor;
+            if (ext_factor != 0.0f) {
+                flags |= 4u;
+                const float inv_denom = 1.0f / (2.0f * logf(freq_base));
+                const float two_pi    = 6.28318530717958647692f;
+                float c_start = (float)n_dims * logf((float)n_ctx_orig / (beta_fast * two_pi)) * inv_denom;
+                float c_end   = (float)n_dims * logf((float)n_ctx_orig / (beta_slow * two_pi)) * inv_denom;
+                if (truncate) {
+                    c_start = floorf(c_start);
+                    c_end   = ceilf(c_end);
+                }
+                corr_low = fmaxf(0.0f, c_start);
+                const float corr_high = fminf((float)(n_dims - 1), c_end);
+                inv_corr_span = 1.0f / fmaxf(0.001f, corr_high - corr_low);
+                mscale_eff *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+            }
+            memcpy(&p0, &ext_factor,    sizeof(uint32_t));
+            memcpy(&p1, &mscale_eff,    sizeof(uint32_t));
+            memcpy(&p2, &corr_low,      sizeof(uint32_t));
+            memcpy(&p3, &inv_corr_span, sizeof(uint32_t));
+        }
+    } else {
+        /* Pure RMS_NORM + [MUL] + SET_ROWS (no RoPE) */
+        idx_or_plane = (uint32_t)idx->nb[0];
+    }
+
+    spasm_kernel * kern = NULL;
+    uint32_t dst_nb1 = 0u;
+    uint32_t dst_nb2 = 0u;
+    uint32_t lds_bytes = 0u;
+    if (!is_set_rows) {
+        kern = is_mrope ? bctx->k_rms_norm_mul_mrope_f32 : bctx->k_rms_norm_mul_rope_f32;
+        dst_nb1 = (uint32_t)dst->nb[1];
+        dst_nb2 = (uint32_t)dst->nb[2];
+    } else if (dst->type == GGML_TYPE_F16) {
+        kern = is_mrope ? bctx->k_mrope_set_rows_f16 : bctx->k_rope_set_rows_f16;
+        dst_nb1 = (uint32_t)dst->nb[1];
+        dst_nb2 = ne0 * 2u;
+    } else {
+        kern = is_mrope ? bctx->k_mrope_set_rows_q8_0 : bctx->k_rope_set_rows_q8_0;
+        dst_nb1 = (uint32_t)dst->nb[1];
+        dst_nb2 = (ne0 >> 5) * 34u;
+        lds_bytes = 4096u;
+    }
+
+    struct ka_rope_fused ka = {
+        .ptr_src       = tensor_va(src0),
+        .ptr_dst       = tensor_va(dst),
+        .ptr_pos       = ptr_pos,
+        .ptr_ff        = ptr_ff,
+        .ptr_w         = w ? tensor_va(w) : 0u,
+        .ptr_idx       = is_set_rows ? tensor_va(idx) : 0u,
+        .ne0           = ne0,
+        .n_dims        = (uint32_t)n_dims,
+        .n_offs        = (uint32_t)n_offs,
+        .flags         = flags,
+        .src_nb1       = (uint32_t)src0->nb[1],
+        .src_nb2       = (uint32_t)src0->nb[2],
+        .dst_nb1       = dst_nb1,
+        .dst_nb2       = dst_nb2,
+        .pos_nb0       = pos_nb0,
+        .idx_or_plane  = idx_or_plane,
+        .freq_scale    = freq_scale,
+        .log2_th_scale = log2_th_scale,
+        .eps           = eps,
+        .inv_ne0       = 1.0f / (float)ne0,
+        .p0            = p0,
+        .p1            = p1,
+        .p2            = p2,
+        .p3            = p3,
+        .mrope_idx_nb0 = mrope_idx_nb0,
+        .pad           = 0u,
+    };
+    return dispatch_async(
+        bctx, kern,
+        n_head * 32u, n_tok, 1u,
+        32u, 1u, 1u,
+        lds_bytes, &ka, sizeof(ka)
+    );
+}
+
 static enum ggml_status op_clamp_f32(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -4459,11 +4711,57 @@ static spasm_kernel * select_mmid_wmma32_kernel(
     return kern;
 }
 
+static spasm_kernel * select_mmid_f32_decode_kernel(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * as,
+    const struct ggml_tensor * b,
+    const struct ggml_tensor * ids,
+    const struct ggml_tensor * dst
+) {
+    const int64_t K      = as->ne[0];
+    const int64_t M      = as->ne[1];
+    const int64_t n_mats = as->ne[2];
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    if (M <= 0 || n_used <= 0 || n_tok <= 0 || n_tok > 65535 ||
+        b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float) ||
+        dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+        as->nb[1] > (size_t)UINT32_MAX || as->nb[2] > (size_t)UINT32_MAX ||
+        b->nb[1]  > (size_t)UINT32_MAX || b->nb[2]  > (size_t)UINT32_MAX ||
+        dst->nb[1] > (size_t)UINT32_MAX || dst->nb[2] > (size_t)UINT32_MAX ||
+        ids->nb[0] > (size_t)UINT32_MAX || ids->nb[1] > (size_t)UINT32_MAX) {
+        return NULL;
+    }
+    /* Prefer wmma32 / grp8 when batch is large enough for expert bucketing */
+    if (select_mmid_wmma32_kernel(bctx, as, b, ids, dst, NULL) != NULL) {
+        return NULL;
+    }
+    const int64_t total_pairs = n_tok * n_used;
+    if ((n_tok >= 8 || (n_tok >= 4 && total_pairs * 2 >= n_mats)) &&
+        n_mats >= 1 && n_mats <= 512 && n_used <= 64 && total_pairs <= 524288) {
+        return NULL;
+    }
+    if (as->type == GGML_TYPE_Q5_K && K >= 512 && K < 2048 && (K % 512) == 0) {
+        return bctx->k_mul_mat_id_q5_k_f32_k512;
+    }
+    if (as->type == GGML_TYPE_Q6_K && K >= 512 && K < 2048 && (K % 512) == 0) {
+        return bctx->k_mul_mat_id_q6_k_f32_k512;
+    }
+    if (as->type == GGML_TYPE_Q8_0 && K >= 32 && (K % 32) == 0 && (K < 2048 || (K % 512) != 0)) {
+        return bctx->k_mul_mat_id_q8_0_f32;
+    }
+    if (as->type == GGML_TYPE_Q5_0 && K >= 32 && K < 2048 && (K % 32) == 0) {
+        return bctx->k_mul_mat_id_q5_0_f32;
+    }
+    return NULL;
+}
+
 static enum ggml_status op_mul_mat_id_ex(
     struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_tensor * mmid_node,
     struct ggml_tensor * dst,
-    const struct ggml_tensor * bias
+    const struct ggml_tensor * bias,
+    const struct ggml_tensor * scale
 ) {
     const struct ggml_tensor * as  = mmid_node->src[0];
     const struct ggml_tensor * b   = mmid_node->src[1];
@@ -4543,6 +4841,39 @@ static enum ggml_status op_mul_mat_id_ex(
                 (uint32_t)(((M + 63) / 64) * 128), (uint32_t)wmma_max_tiles, 1u,
                 128u, 1u, 1u,
                 0u, &wka, sizeof(wka)
+            );
+        }
+    }
+
+    /* Direct-F32 small-K MMID decode path (skips quantize_q8_1 + barrier, optional fused MUL(scale)) */
+    if (bias == NULL) {
+        spasm_kernel * f32_kern = select_mmid_f32_decode_kernel(bctx, as, b, ids, dst);
+        if (f32_kern != NULL) {
+            struct ka_mul_mat_id_f32 fka = {
+                .ptr_a     = base_a,
+                .ptr_b     = base_b,
+                .ptr_c     = base_c,
+                .ptr_ids   = base_ids,
+                .k         = (uint32_t)K,
+                .nb01      = (uint32_t)as->nb[1],
+                .nb02      = (uint32_t)as->nb[2],
+                .nb11      = (b->ne[1] > 1) ? (uint32_t)b->nb[1] : 0u,
+                .nb12      = (uint32_t)b->nb[2],
+                .nb1       = (uint32_t)dst->nb[1],
+                .nb2       = (uint32_t)dst->nb[2],
+                .m         = (uint32_t)M,
+                .ids_nb0   = (uint32_t)ids->nb[0],
+                .ids_nb1   = (uint32_t)ids->nb[1],
+                .ptr_scale = scale ? tensor_va(scale) : 0u,
+                .scale_nb1 = (scale && scale->ne[1] > 1) ? (uint32_t)scale->nb[1] : 0u,
+                .scale_nb2 = (scale && scale->ne[2] > 1) ? (uint32_t)scale->nb[2] : 0u,
+                .pad       = {0u, 0u},
+            };
+            return dispatch_async(
+                bctx, f32_kern,
+                (((uint32_t)M + 15u) / 16u) * 128u, (uint32_t)n_used, (uint32_t)n_tok,
+                128u, 1u, 1u,
+                0u, &fka, sizeof(fka)
             );
         }
     }
@@ -4847,7 +5178,7 @@ static enum ggml_status op_mul_mat_id(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
 ) {
-    return op_mul_mat_id_ex(bctx, dst, dst, NULL);
+    return op_mul_mat_id_ex(bctx, dst, dst, NULL, NULL);
 }
 
 /* ========================================================================= */
@@ -5041,6 +5372,16 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_id_q5_k_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_q6_k_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_iq4_xs_wmma32);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q5_k_f32_k512);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q6_k_f32_k512);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q8_0_f32);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q5_0_f32);
+        spasm_kernel_unload(bctx->k_rms_norm_mul_rope_f32);
+        spasm_kernel_unload(bctx->k_rms_norm_mul_mrope_f32);
+        spasm_kernel_unload(bctx->k_rope_set_rows_f16);
+        spasm_kernel_unload(bctx->k_rope_set_rows_q8_0);
+        spasm_kernel_unload(bctx->k_mrope_set_rows_f16);
+        spasm_kernel_unload(bctx->k_mrope_set_rows_q8_0);
         if (bctx->q8_1_scratch) {
             spasm_buffer_free(bctx->q8_1_scratch);
         }
@@ -5281,21 +5622,44 @@ static bool can_fuse_rms_norm_mul(
     const struct ggml_tensor * node,
     struct ggml_tensor ** out_next,
     const struct ggml_tensor ** out_w,
+    float * out_scale,
     int * out_last_idx
 ) {
-    if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+    if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, node) != 1u) {
         return false;
     }
     int next_idx = next_compute_node_idx(cgraph, i, n_nodes);
     if (next_idx < 0) {
         return false;
     }
+    const struct ggml_tensor * prev_t = node;
+    float scale = 1.0f;
     struct ggml_tensor * next = ggml_graph_node((struct ggml_cgraph *)cgraph, next_idx);
+    if (next->op == GGML_OP_SCALE &&
+        next->src[0] == node &&
+        next->type == GGML_TYPE_F32 &&
+        ggml_are_same_shape(node->src[0], next) &&
+        (next->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+        ref_table_get(bctx, next) == 1u) {
+        float sc = 1.0f, bias = 0.0f;
+        memcpy(&sc,   (const char *)next->op_params + 0, sizeof(float));
+        memcpy(&bias, (const char *)next->op_params + 4, sizeof(float));
+        if (bias == 0.0f) {
+            int mul_idx = next_compute_node_idx(cgraph, next_idx, n_nodes);
+            if (mul_idx >= 0) {
+                scale    = sc;
+                prev_t   = next;
+                next_idx = mul_idx;
+                next     = ggml_graph_node((struct ggml_cgraph *)cgraph, next_idx);
+            }
+        }
+    }
     if (next->op != GGML_OP_MUL ||
-        (next->src[0] != node && next->src[1] != node)) {
+        (next->src[0] != prev_t && next->src[1] != prev_t)) {
         return false;
     }
-    const struct ggml_tensor * w = (next->src[0] == node) ? next->src[1] : next->src[0];
+    const struct ggml_tensor * w = (next->src[0] == prev_t) ? next->src[1] : next->src[0];
     if (w == NULL ||
         w->type != GGML_TYPE_F32 ||
         w->ne[0] != node->ne[0] ||
@@ -5307,11 +5671,11 @@ static bool can_fuse_rms_norm_mul(
         next->nb[1] > (size_t)UINT32_MAX) {
         return false;
     }
-    if (ref_table_get(bctx, node) != 1u) {
-        return false;
-    }
     *out_next     = next;
     *out_w        = w;
+    if (out_scale) {
+        *out_scale = scale;
+    }
     *out_last_idx = next_idx;
     return true;
 }
@@ -5322,6 +5686,8 @@ static bool can_fuse_add_rms_norm_mul(
     int i,
     int n_nodes,
     const struct ggml_tensor * add_node,
+    struct ggml_tensor ** out_add_out,
+    const struct ggml_tensor ** out_scale_t,
     struct ggml_tensor ** out_norm,
     struct ggml_tensor ** out_mul,
     const struct ggml_tensor ** out_w,
@@ -5336,26 +5702,72 @@ static bool can_fuse_add_rms_norm_mul(
         add_node->nb[1] > (size_t)UINT32_MAX) {
         return false;
     }
-    int norm_idx = next_compute_node_idx(cgraph, i, n_nodes);
-    if (norm_idx < 0) {
+    int next_idx = next_compute_node_idx(cgraph, i, n_nodes);
+    if (next_idx < 0) {
         return false;
+    }
+    struct ggml_tensor * add_out = (struct ggml_tensor *)add_node;
+    const struct ggml_tensor * scale_t = NULL;
+    int norm_idx = next_idx;
+    struct ggml_tensor * cand = ggml_graph_node((struct ggml_cgraph *)cgraph, next_idx);
+    if (cand->op == GGML_OP_MUL &&
+        (add_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+        ref_table_get(bctx, add_node) == 1u &&
+        cand->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(cand) &&
+        ggml_are_same_shape(cand, add_node)) {
+        const struct ggml_tensor * sc = NULL;
+        if (cand->src[0] == add_node && cand->src[1] != add_node) {
+            sc = cand->src[1];
+        } else if (cand->src[1] == add_node && cand->src[0] != add_node) {
+            sc = cand->src[0];
+        }
+        if (sc && sc->type == GGML_TYPE_F32 && ggml_nelements(sc) == 1) {
+            int ni = next_compute_node_idx(cgraph, next_idx, n_nodes);
+            if (ni >= 0) {
+                add_out  = cand;
+                scale_t  = sc;
+                norm_idx = ni;
+            }
+        }
     }
     struct ggml_tensor * norm_node = ggml_graph_node((struct ggml_cgraph *)cgraph, norm_idx);
     if (norm_node->op != GGML_OP_RMS_NORM ||
-        norm_node->src[0] != add_node) {
+        norm_node->src[0] != add_out) {
         return false;
     }
     struct ggml_tensor * mul_node = NULL;
     const struct ggml_tensor * w = NULL;
+    float rms_sc = 1.0f;
     int mul_idx = norm_idx;
-    if (!can_fuse_rms_norm_mul(bctx, cgraph, norm_idx, n_nodes, norm_node, &mul_node, &w, &mul_idx)) {
+    if (!can_fuse_rms_norm_mul(bctx, cgraph, norm_idx, n_nodes, norm_node, &mul_node, &w, &rms_sc, &mul_idx) ||
+        rms_sc != 1.0f) {
         return false;
     }
     if (!ggml_is_contiguous(mul_node) ||
-        add_node->data == w->data ||
-        mul_node->data == add_node->data) {
+        add_out->data == w->data ||
+        mul_node->data == add_out->data) {
         return false;
     }
+    if (scale_t != NULL) {
+        struct spasm_va_range r_ao, r_no, r_s;
+        if (tensor_va_range(add_out, &r_ao)) {
+            if ((tensor_va_range(a, &r_s) && va_overlaps(&r_ao, &r_s) && add_out->data != a->data) ||
+                (tensor_va_range(b, &r_s) && va_overlaps(&r_ao, &r_s) && add_out->data != b->data) ||
+                (tensor_va_range(scale_t, &r_s) && va_overlaps(&r_ao, &r_s)) ||
+                (tensor_va_range(w, &r_s) && va_overlaps(&r_ao, &r_s))) {
+                return false;
+            }
+        }
+        if (tensor_va_range(mul_node, &r_no)) {
+            if ((tensor_va_range(scale_t, &r_s) && va_overlaps(&r_no, &r_s)) ||
+                (tensor_va_range(add_out, &r_s) && va_overlaps(&r_no, &r_s))) {
+                return false;
+            }
+        }
+    }
+    *out_add_out  = add_out;
+    *out_scale_t  = scale_t;
     *out_norm     = norm_node;
     *out_mul      = mul_node;
     *out_w        = w;
@@ -5429,11 +5841,13 @@ static bool can_fuse_add_chain(
             break;
         }
         /* Leave residual ADD + RMS_NORM + MUL intact for fuse_add_rms */
+        struct ggml_tensor * dao = NULL;
+        const struct ggml_tensor * dsc = NULL;
         struct ggml_tensor * dn = NULL;
         struct ggml_tensor * dm = NULL;
         const struct ggml_tensor * dw = NULL;
         int dlast = next_idx;
-        if (can_fuse_add_rms_norm_mul(bctx, cgraph, next_idx, n_nodes, cand, &dn, &dm, &dw, &dlast)) {
+        if (can_fuse_add_rms_norm_mul(bctx, cgraph, next_idx, n_nodes, cand, &dao, &dsc, &dn, &dm, &dw, &dlast)) {
             break;
         }
         const struct ggml_tensor * other = NULL;
@@ -5547,6 +5961,7 @@ static enum ggml_status op_unary_mul(
     struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_tensor * a,
     const struct ggml_tensor * b,
+    const struct ggml_tensor * add_other,
     struct ggml_tensor * dst,
     uint32_t mode
 ) {
@@ -5560,6 +5975,8 @@ static enum ggml_status op_unary_mul(
         .ptr_dst = tensor_va(dst),
         .n       = (uint32_t)n,
         .mode    = mode,
+        .ptr_add = add_other ? tensor_va(add_other) : 0u,
+        .pad     = {0u, 0u},
     };
     return dispatch_async(
         bctx, bctx->k_unary_mul_f32,
@@ -5789,6 +6206,7 @@ static bool can_fuse_unary_mul(
     const struct ggml_tensor * u_node,
     const struct ggml_tensor ** out_a,
     const struct ggml_tensor ** out_b,
+    const struct ggml_tensor ** out_add,
     struct ggml_tensor ** out_dst,
     uint32_t * out_mode,
     int * out_last_idx
@@ -5843,24 +6261,80 @@ static bool can_fuse_unary_mul(
         return false;
     }
 
-    struct spasm_va_range d_rng, s_rng;
-    if (tensor_va_range(mul_node, &d_rng)) {
-        if (tensor_va_range(a, &s_rng) && va_overlaps(&d_rng, &s_rng)) {
-            if (mode == 2u || mul_node->data != a->data) {
-                return false;
+    struct ggml_tensor * dst_node = mul_node;
+    const struct ggml_tensor * add_other = NULL;
+    int last_idx = mul_idx;
+
+    /* Optionally fuse trailing ADD: dst = unary(a) * b + c (e.g. Qwen3.6 moe_out + ffn_shexp_gated) */
+    if ((mul_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+        ref_table_get(bctx, mul_node) == 1u) {
+        int add_idx = next_compute_node_idx(cgraph, mul_idx, n_nodes);
+        if (add_idx >= 0) {
+            struct ggml_tensor * add_node = ggml_graph_node((struct ggml_cgraph *)cgraph, add_idx);
+            if (add_node->op == GGML_OP_ADD &&
+                add_node->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(add_node) &&
+                ggml_nelements(add_node) == n) {
+                struct ggml_tensor * dao = NULL, * dn = NULL, * dm = NULL;
+                const struct ggml_tensor * dsc = NULL, * dw = NULL;
+                int dlast = add_idx;
+                if (!can_fuse_add_rms_norm_mul(bctx, cgraph, add_idx, n_nodes, add_node, &dao, &dsc, &dn, &dm, &dw, &dlast)) {
+                    const struct ggml_tensor * c = NULL;
+                    const struct ggml_tensor * m_op = NULL;
+                    if (is_flat_zero_view_of(bctx, add_node->src[0], mul_node)) {
+                        m_op = add_node->src[0];
+                        c    = add_node->src[1];
+                    } else if (is_flat_zero_view_of(bctx, add_node->src[1], mul_node)) {
+                        m_op = add_node->src[1];
+                        c    = add_node->src[0];
+                    }
+                    if (c && c->type == GGML_TYPE_F32 && ggml_is_contiguous(c) &&
+                        ggml_are_same_shape(m_op, c) && ggml_are_same_shape(m_op, add_node)) {
+                        bool alias_ok = true;
+                        struct spasm_va_range rd, rs;
+                        if (tensor_va_range(add_node, &rd)) {
+                            if (tensor_va_range(a, &rs) && va_overlaps(&rd, &rs) && (mode == 2u || add_node->data != a->data)) {
+                                alias_ok = false;
+                            }
+                            if (tensor_va_range(b, &rs) && va_overlaps(&rd, &rs) && add_node->data != b->data) {
+                                alias_ok = false;
+                            }
+                            if (tensor_va_range(c, &rs) && va_overlaps(&rd, &rs) && add_node->data != c->data) {
+                                alias_ok = false;
+                            }
+                        }
+                        if (alias_ok) {
+                            dst_node  = add_node;
+                            add_other = c;
+                            last_idx  = add_idx;
+                        }
+                    }
+                }
             }
         }
-        if (tensor_va_range(b, &s_rng) && va_overlaps(&d_rng, &s_rng) &&
-            mul_node->data != b->data) {
-            return false;
+    }
+
+    if (add_other == NULL) {
+        struct spasm_va_range d_rng, s_rng;
+        if (tensor_va_range(mul_node, &d_rng)) {
+            if (tensor_va_range(a, &s_rng) && va_overlaps(&d_rng, &s_rng)) {
+                if (mode == 2u || mul_node->data != a->data) {
+                    return false;
+                }
+            }
+            if (tensor_va_range(b, &s_rng) && va_overlaps(&d_rng, &s_rng) &&
+                mul_node->data != b->data) {
+                return false;
+            }
         }
     }
 
     *out_a        = a;
     *out_b        = b;
-    *out_dst      = mul_node;
+    *out_add      = add_other;
+    *out_dst      = dst_node;
     *out_mode     = mode;
-    *out_last_idx = mul_idx;
+    *out_last_idx = last_idx;
     return true;
 }
 
@@ -6365,11 +6839,13 @@ static bool can_fuse_mul_mat_add(
         return false;
     }
     /* Keep ADD + RMS_NORM + MUL fusion intact if this ADD feeds an RMS_NORM */
+    struct ggml_tensor * dao = NULL;
+    const struct ggml_tensor * dsc = NULL;
     struct ggml_tensor * dn = NULL;
     struct ggml_tensor * dm = NULL;
     const struct ggml_tensor * dw = NULL;
     int dlast = next_idx;
-    if (can_fuse_add_rms_norm_mul(bctx, cgraph, next_idx, n_nodes, next, &dn, &dm, &dw, &dlast)) {
+    if (can_fuse_add_rms_norm_mul(bctx, cgraph, next_idx, n_nodes, next, &dao, &dsc, &dn, &dm, &dw, &dlast)) {
         return false;
     }
 
@@ -6475,6 +6951,401 @@ static bool can_fuse_mul_mat_id_add_id(
     return true;
 }
 
+static bool can_fuse_mul_mat_id_mul(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const struct ggml_tensor * mmid_node,
+    const struct ggml_tensor ** out_scale,
+    struct ggml_tensor ** out_dst,
+    int * out_last_idx
+) {
+    if ((mmid_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, mmid_node) != 1u ||
+        mmid_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const struct ggml_tensor * as  = mmid_node->src[0];
+    const struct ggml_tensor * b   = mmid_node->src[1];
+    const struct ggml_tensor * ids = mmid_node->src[2];
+    if (!as || !b || !ids ||
+        select_mmid_f32_decode_kernel(bctx, as, b, ids, mmid_node) == NULL) {
+        return false;
+    }
+
+    int next_idx = next_compute_node_idx(cgraph, i, n_nodes);
+    if (next_idx < 0) {
+        return false;
+    }
+    struct ggml_tensor * next = ggml_graph_node((struct ggml_cgraph *)cgraph, next_idx);
+    if (next->op != GGML_OP_MUL ||
+        next->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(mmid_node, next) ||
+        next->nb[0] != sizeof(float) ||
+        next->nb[1] > (size_t)UINT32_MAX ||
+        next->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    /* Keep MUL + ADD_N fusion intact if it would fire on next */
+    const struct ggml_tensor * dummy_a = NULL, * dummy_b = NULL;
+    struct ggml_tensor * dummy_dst = NULL;
+    int dummy_last = next_idx;
+    if (can_fuse_mul_add_n(bctx, cgraph, next_idx, n_nodes, next, &dummy_a, &dummy_b, &dummy_dst, &dummy_last)) {
+        return false;
+    }
+    const struct ggml_tensor * sc = NULL;
+    if (next->src[0] == mmid_node && next->src[1] != mmid_node) {
+        sc = next->src[1];
+    } else if (next->src[1] == mmid_node && next->src[0] != mmid_node) {
+        sc = next->src[0];
+    } else {
+        return false;
+    }
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    if (!sc || sc->type != GGML_TYPE_F32 ||
+        sc->ne[0] != 1 ||
+        (sc->ne[1] != n_used && sc->ne[1] != 1) ||
+        (sc->ne[2] != n_tok  && sc->ne[2] != 1) ||
+        sc->ne[3] != 1 ||
+        sc->nb[1] > (size_t)UINT32_MAX ||
+        sc->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    struct spasm_va_range r_d, r_s;
+    if (tensor_va_range(next, &r_d)) {
+        if ((tensor_va_range(as, &r_s)  && va_overlaps(&r_d, &r_s)) ||
+            (tensor_va_range(b, &r_s)   && va_overlaps(&r_d, &r_s)) ||
+            (tensor_va_range(ids, &r_s) && va_overlaps(&r_d, &r_s)) ||
+            (tensor_va_range(sc, &r_s)  && va_overlaps(&r_d, &r_s))) {
+            return false;
+        }
+    }
+    *out_scale    = sc;
+    *out_dst      = next;
+    *out_last_idx = next_idx;
+    return true;
+}
+
+static bool is_valid_fused_rope(
+    const struct ggml_tensor * rope_node,
+    const struct ggml_tensor * expected_src0
+) {
+    if (!rope_node || rope_node->op != GGML_OP_ROPE ||
+        rope_node->src[0] != expected_src0 ||
+        rope_node->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(rope_node, expected_src0) ||
+        rope_node->ne[2] <= 0 || rope_node->ne[2] > 65535 || rope_node->ne[3] != 1 ||
+        rope_node->nb[0] != sizeof(float) ||
+        rope_node->nb[1] > (size_t)UINT32_MAX ||
+        rope_node->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    const struct ggml_tensor * pos = rope_node->src[1];
+    if (!pos || pos->type != GGML_TYPE_I32 || pos->nb[0] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    const int32_t * ip = (const int32_t *)rope_node->op_params;
+    const int32_t n_dims = ip[1];
+    const int32_t mode   = ip[2];
+    const int32_t n_offs = ip[15];
+    if (n_dims < 0 || (n_dims & 1) != 0 || n_offs < 0 ||
+        (int64_t)n_offs + (int64_t)n_dims > expected_src0->ne[0]) {
+        return false;
+    }
+    if (mode != GGML_ROPE_TYPE_NORMAL &&
+        mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE &&
+        mode != GGML_ROPE_TYPE_IMROPE) {
+        return false;
+    }
+    if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+        const uint32_t sect_dims = (uint32_t)ip[11] + (uint32_t)ip[12] + (uint32_t)ip[13] + (uint32_t)ip[14];
+        if (sect_dims == 0u ||
+            (uint64_t)rope_node->ne[2] * pos->nb[0] > (uint64_t)UINT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int next_compute_node_idx_skip(
+    const struct ggml_cgraph * cgraph,
+    int after_idx,
+    int n_nodes,
+    const uint8_t * node_done
+) {
+    for (int k = after_idx + 1; k < n_nodes; k++) {
+        if (node_done && node_done[k]) {
+            continue;
+        }
+        struct ggml_tensor * t = ggml_graph_node((struct ggml_cgraph *)cgraph, k);
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
+            t->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        return k;
+    }
+    return -1;
+}
+
+static struct ggml_tensor * try_match_set_rows_after(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int prev_idx,
+    int n_nodes,
+    const uint8_t * node_done,
+    const struct ggml_tensor * prev_node,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * w,
+    const struct ggml_tensor * rope_node,
+    const struct ggml_tensor ** out_idx,
+    int * out_sr_idx
+) {
+    if ((prev_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, prev_node) != 1u) {
+        return NULL;
+    }
+    const int64_t head_dim = prev_node->ne[0];
+    const int64_t n_head   = prev_node->ne[1];
+    const int64_t n_tok    = prev_node->ne[2];
+    if (prev_node->nb[0] != sizeof(float) ||
+        prev_node->nb[1] != (size_t)head_dim * sizeof(float)) {
+        return NULL;
+    }
+
+    /* Scan up to 4 compute nodes ahead (ISWA graphs emit v_cur between k_cur and cpy_k) */
+    int sr_idx = -1;
+    int scan_idx = prev_idx;
+    struct ggml_tensor * sr = NULL;
+    for (int step = 0; step < 4; step++) {
+        int cand_idx = next_compute_node_idx_skip(cgraph, scan_idx, n_nodes, node_done);
+        if (cand_idx < 0) {
+            break;
+        }
+        struct ggml_tensor * cand = ggml_graph_node((struct ggml_cgraph *)cgraph, cand_idx);
+        if (cand->op == GGML_OP_SET_ROWS && cand->src[0] && cand->src[0]->view_src == prev_node) {
+            sr_idx = cand_idx;
+            sr = cand;
+            break;
+        }
+        scan_idx = cand_idx;
+    }
+    if (sr == NULL) {
+        return NULL;
+    }
+    if ((sr->type != GGML_TYPE_F16 && sr->type != GGML_TYPE_Q8_0) ||
+        sr->ne[0] != head_dim * n_head ||
+        sr->ne[2] != 1 || sr->ne[3] != 1 ||
+        sr->nb[1] > (size_t)UINT32_MAX) {
+        return NULL;
+    }
+    if (sr->type == GGML_TYPE_Q8_0 && ((head_dim % 32) != 0 || head_dim > 1024)) {
+        return NULL;
+    }
+    const struct ggml_tensor * v   = sr->src[0];
+    const struct ggml_tensor * idx = sr->src[1];
+    if (!v || !idx ||
+        v->view_src != prev_node || v->view_offs != 0u ||
+        v->type != GGML_TYPE_F32 ||
+        (v->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, v) != 1u ||
+        v->ne[0] != head_dim * n_head || v->ne[1] != n_tok || v->ne[2] != 1 || v->ne[3] != 1 ||
+        v->nb[0] != sizeof(float) ||
+        (n_tok > 1 && v->nb[1] != prev_node->nb[2]) ||
+        idx->type != GGML_TYPE_I64 ||
+        idx->ne[0] != n_tok || idx->ne[1] != 1 || idx->ne[2] != 1 || idx->ne[3] != 1 ||
+        idx->nb[0] > (size_t)UINT32_MAX) {
+        return NULL;
+    }
+    struct spasm_va_range r_d, r_idx, r_s;
+    const bool has_rd   = tensor_va_range(sr, &r_d);
+    const bool has_ridx = tensor_va_range(idx, &r_idx);
+    if (has_rd) {
+        if ((tensor_va_range(src0, &r_s) && va_overlaps(&r_d, &r_s)) ||
+            (w && tensor_va_range(w, &r_s) && va_overlaps(&r_d, &r_s)) ||
+            (has_ridx && va_overlaps(&r_d, &r_idx))) {
+            return NULL;
+        }
+        if (rope_node) {
+            if ((rope_node->src[1] && tensor_va_range(rope_node->src[1], &r_s) && va_overlaps(&r_d, &r_s)) ||
+                (rope_node->src[2] && tensor_va_range(rope_node->src[2], &r_s) && va_overlaps(&r_d, &r_s))) {
+                return NULL;
+            }
+        }
+    }
+    /* Verify no intervening compute node reads/writes sr or writes idx */
+    for (int m = prev_idx + 1; m < sr_idx; m++) {
+        if (node_done && node_done[m]) {
+            continue;
+        }
+        const struct ggml_tensor * mid = ggml_graph_node((struct ggml_cgraph *)cgraph, m);
+        if ((mid->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            mid->op == GGML_OP_NONE || mid->op == GGML_OP_RESHAPE ||
+            mid->op == GGML_OP_VIEW || mid->op == GGML_OP_PERMUTE ||
+            mid->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (tensor_va_range(mid, &r_s)) {
+            if ((has_rd && va_overlaps(&r_d, &r_s)) ||
+                (has_ridx && va_overlaps(&r_idx, &r_s))) {
+                return NULL;
+            }
+        }
+        if (has_rd) {
+            for (int s = 0; s < GGML_MAX_SRC; s++) {
+                if (mid->src[s] && tensor_va_range(mid->src[s], &r_s) && va_overlaps(&r_d, &r_s)) {
+                    return NULL;
+                }
+            }
+        }
+    }
+    *out_idx    = idx;
+    *out_sr_idx = sr_idx;
+    return sr;
+}
+
+static bool can_fuse_rms_rope_set_rows(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const uint8_t * node_done,
+    const struct ggml_tensor * norm_node,
+    const struct ggml_tensor ** out_w,
+    const struct ggml_tensor ** out_rope,
+    const struct ggml_tensor ** out_idx,
+    struct ggml_tensor ** out_dst,
+    int * out_last_idx,
+    int * out_skip_idx
+) {
+    const struct ggml_tensor * src0 = norm_node->src[0];
+    if (!src0 ||
+        (norm_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, norm_node) != 1u ||
+        src0->type != GGML_TYPE_F32 ||
+        src0->ne[0] <= 0 || src0->ne[0] > 1024 ||
+        src0->ne[1] <= 0 || src0->ne[1] > 65535 ||
+        src0->ne[2] <= 0 || src0->ne[2] > 65535 ||
+        src0->ne[3] != 1 ||
+        src0->nb[0] != sizeof(float) ||
+        src0->nb[1] > (size_t)UINT32_MAX ||
+        src0->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+
+    const struct ggml_tensor * cur_node = norm_node;
+    int cur_idx = i;
+    const struct ggml_tensor * w = NULL;
+
+    /* Optional MUL(w) right after RMS_NORM */
+    struct ggml_tensor * mul_node = NULL;
+    const struct ggml_tensor * cand_w = NULL;
+    float rms_sc = 1.0f;
+    int mul_idx = i;
+    if (can_fuse_rms_norm_mul(bctx, cgraph, i, n_nodes, norm_node, &mul_node, &cand_w, &rms_sc, &mul_idx) &&
+        rms_sc == 1.0f) {
+        w        = cand_w;
+        cur_node = mul_node;
+        cur_idx  = mul_idx;
+    }
+
+    /* Try ROPE/MROPE after cur_node */
+    const struct ggml_tensor * rope_node = NULL;
+    if ((cur_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+        ref_table_get(bctx, cur_node) == 1u) {
+        int r_idx = next_compute_node_idx_skip(cgraph, cur_idx, n_nodes, node_done);
+        if (r_idx >= 0) {
+            struct ggml_tensor * r = ggml_graph_node((struct ggml_cgraph *)cgraph, r_idx);
+            if (is_valid_fused_rope(r, cur_node)) {
+                rope_node = r;
+                cur_node  = r;
+                cur_idx   = r_idx;
+            }
+        }
+    }
+
+    /* Try VIEW + SET_ROWS after cur_node (works both with and without ROPE, including ISWA lookahead!) */
+    const struct ggml_tensor * idx = NULL;
+    int sr_idx = -1;
+    struct ggml_tensor * sr = try_match_set_rows_after(
+        bctx, cgraph, cur_idx, n_nodes, node_done, cur_node, src0, w, rope_node, &idx, &sr_idx);
+    if (sr != NULL) {
+        *out_w        = w;
+        *out_rope     = rope_node;
+        *out_idx      = idx;
+        *out_dst      = sr;
+        *out_last_idx = cur_idx;
+        *out_skip_idx = sr_idx;
+        return true;
+    }
+
+    /* Without SET_ROWS, require ROPE so plain RMS_NORM+MUL stays on 256-thread vectorized kernel */
+    if (rope_node == NULL) {
+        return false;
+    }
+    struct ggml_tensor * r_dst = (struct ggml_tensor *)rope_node;
+    struct spasm_va_range r_d, r_s;
+    if (tensor_va_range(r_dst, &r_d)) {
+        if (tensor_va_range(src0, &r_s) && va_overlaps(&r_d, &r_s)) {
+            if (r_dst->data != src0->data ||
+                r_dst->nb[1] != src0->nb[1] ||
+                r_dst->nb[2] != src0->nb[2]) {
+                return false;
+            }
+        }
+        if ((w && tensor_va_range(w, &r_s) && va_overlaps(&r_d, &r_s)) ||
+            (rope_node->src[1] && tensor_va_range(rope_node->src[1], &r_s) && va_overlaps(&r_d, &r_s)) ||
+            (rope_node->src[2] && tensor_va_range(rope_node->src[2], &r_s) && va_overlaps(&r_d, &r_s))) {
+            return false;
+        }
+    }
+    *out_w        = w;
+    *out_rope     = rope_node;
+    *out_idx      = NULL;
+    *out_dst      = r_dst;
+    *out_last_idx = cur_idx;
+    *out_skip_idx = -1;
+    return true;
+}
+
+static bool can_fuse_rope_set_rows(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const uint8_t * node_done,
+    const struct ggml_tensor * rope_node,
+    const struct ggml_tensor ** out_idx,
+    struct ggml_tensor ** out_dst,
+    int * out_skip_idx
+) {
+    const struct ggml_tensor * src0 = rope_node->src[0];
+    if (!src0 ||
+        src0->type != GGML_TYPE_F32 ||
+        src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[1] > 65535 ||
+        src0->nb[0] != sizeof(float) ||
+        src0->nb[1] > (size_t)UINT32_MAX ||
+        src0->nb[2] > (size_t)UINT32_MAX ||
+        !is_valid_fused_rope(rope_node, src0)) {
+        return false;
+    }
+    const struct ggml_tensor * idx = NULL;
+    int sr_idx = -1;
+    struct ggml_tensor * sr = try_match_set_rows_after(
+        bctx, cgraph, i, n_nodes, node_done, rope_node, src0, NULL, rope_node, &idx, &sr_idx);
+    if (sr == NULL) {
+        return false;
+    }
+    *out_idx      = idx;
+    *out_dst      = sr;
+    *out_skip_idx = sr_idx;
+    return true;
+}
+
 static enum ggml_status spasm_backend_graph_compute(
     ggml_backend_t backend,
     struct ggml_cgraph * cgraph
@@ -6520,7 +7391,18 @@ static enum ggml_status spasm_backend_graph_compute(
         }
     }
 
+    uint8_t node_done_stack[8192];
+    uint8_t * node_done = (n_nodes <= (int)sizeof(node_done_stack))
+        ? node_done_stack
+        : (uint8_t *)calloc((size_t)(n_nodes > 0 ? n_nodes : 1), 1);
+    if (node_done == node_done_stack && n_nodes > 0) {
+        memset(node_done, 0, (size_t)n_nodes);
+    }
+
     for (int i = 0; i < n_nodes; i++) {
+        if (node_done && node_done[i]) {
+            continue;
+        }
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
@@ -6546,6 +7428,7 @@ static enum ggml_status spasm_backend_graph_compute(
             t0 = now_us();
         }
 
+        struct ggml_tensor * fused_add_out = NULL;
         struct ggml_tensor * fused_norm = NULL;
         struct ggml_tensor * fused_next = NULL;
         struct ggml_tensor * fused_ids  = NULL;
@@ -6553,18 +7436,21 @@ static enum ggml_status spasm_backend_graph_compute(
         const struct ggml_tensor * fused_a = NULL;
         const struct ggml_tensor * fused_b = NULL;
         const struct ggml_tensor * fused_c = NULL;
+        const struct ggml_tensor * fused_rope = NULL;
+        const struct ggml_tensor * fused_idx  = NULL;
         float    fused_scale = 1.0f;
         float    fused_cmin  = 0.0f;
         float    fused_cmax  = 0.0f;
         uint32_t fused_mode  = 0u;
         int fused_last_idx = i;
+        int fused_skip_idx = -1;
         const struct ggml_tensor * add_chain_srcs[8];
         int add_chain_count = 0;
         struct ggml_tensor * add_chain_dst = NULL;
         int add_chain_last_idx = i;
 
         const bool fuse_add_rms = (node->op == GGML_OP_ADD) &&
-            can_fuse_add_rms_norm_mul(bctx, cgraph, i, n_nodes, node, &fused_norm, &fused_next, &fused_w, &fused_last_idx);
+            can_fuse_add_rms_norm_mul(bctx, cgraph, i, n_nodes, node, &fused_add_out, &fused_c, &fused_norm, &fused_next, &fused_w, &fused_last_idx);
         const bool fuse_gdn_gate = (!fuse_add_rms) && (node->op == GGML_OP_ADD) &&
             can_fuse_gdn_gate(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_b, &fused_c, &fused_next, &fused_last_idx);
         const bool fuse_topk_postsm = (!fuse_add_rms) && (!fuse_gdn_gate) &&
@@ -6574,26 +7460,32 @@ static enum ggml_status spasm_backend_graph_compute(
             can_fuse_topk_moe_presm(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_ids, &fused_next, &fused_mode, &fused_cmin, &fused_cmax, &fused_last_idx);
         const bool fuse_add_n = (!fuse_add_rms) && (!fuse_gdn_gate) && (!fuse_topk_postsm) && (node->op == GGML_OP_ADD) &&
             can_fuse_add_chain(bctx, cgraph, i, n_nodes, node, add_chain_srcs, &add_chain_count, &add_chain_dst, &add_chain_last_idx);
-        const bool fuse_rms = (node->op == GGML_OP_RMS_NORM) &&
-            can_fuse_rms_norm_mul(bctx, cgraph, i, n_nodes, node, &fused_next, &fused_w, &fused_last_idx);
-        const bool fuse_rms_scale = (!fuse_rms) && (node->op == GGML_OP_RMS_NORM) &&
+        const bool fuse_rms_rope = (node->op == GGML_OP_RMS_NORM) &&
+            can_fuse_rms_rope_set_rows(bctx, cgraph, i, n_nodes, node_done, node, &fused_w, &fused_rope, &fused_idx, &fused_next, &fused_last_idx, &fused_skip_idx);
+        const bool fuse_rms = (!fuse_rms_rope) && (node->op == GGML_OP_RMS_NORM) &&
+            can_fuse_rms_norm_mul(bctx, cgraph, i, n_nodes, node, &fused_next, &fused_w, &fused_scale, &fused_last_idx);
+        const bool fuse_rms_scale = (!fuse_rms_rope) && (!fuse_rms) && (node->op == GGML_OP_RMS_NORM) &&
             can_fuse_rms_norm_scale(bctx, cgraph, i, n_nodes, node, &fused_next, &fused_scale, &fused_last_idx);
+        const bool fuse_rope_sr = (node->op == GGML_OP_ROPE) &&
+            can_fuse_rope_set_rows(bctx, cgraph, i, n_nodes, node_done, node, &fused_idx, &fused_next, &fused_skip_idx);
         const bool fuse_ssm_silu = (node->op == GGML_OP_SSM_CONV) &&
             can_fuse_ssm_conv_silu(bctx, cgraph, i, n_nodes, node, &fused_next, &fused_last_idx);
         const bool fuse_unary_mul = (node->op == GGML_OP_UNARY) &&
-            can_fuse_unary_mul(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_b, &fused_next, &fused_mode, &fused_last_idx);
+            can_fuse_unary_mul(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_b, &fused_c, &fused_next, &fused_mode, &fused_last_idx);
         const bool fuse_mul_add_n = (node->op == GGML_OP_MUL) &&
             can_fuse_mul_add_n(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_b, &fused_next, &fused_last_idx);
         const bool fuse_mm_add = (node->op == GGML_OP_MUL_MAT) &&
             can_fuse_mul_mat_add(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
         const bool fuse_mmid_add_id = (node->op == GGML_OP_MUL_MAT_ID) &&
             can_fuse_mul_mat_id_add_id(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
+        const bool fuse_mmid_mul = (!fuse_mmid_add_id) && (node->op == GGML_OP_MUL_MAT_ID) &&
+            can_fuse_mul_mat_id_mul(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
 
         if (!prof) {
             if (fuse_add_rms) {
-                const struct ggml_tensor * fdsts[2] = { node, fused_next };
-                const struct ggml_tensor * fsrcs[3] = { node->src[0], node->src[1], fused_w };
-                bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, 3);
+                const struct ggml_tensor * fdsts[2] = { fused_add_out, fused_next };
+                const struct ggml_tensor * fsrcs[4] = { node->src[0], node->src[1], fused_w, fused_c };
+                bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, fused_c ? 4 : 3);
             } else if (fuse_gdn_gate) {
                 const struct ggml_tensor * fsrcs[3] = { fused_a, fused_b, fused_c };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 3);
@@ -6603,6 +7495,25 @@ static enum ggml_status spasm_backend_graph_compute(
                 bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, fused_b ? 2 : 1);
             } else if (fuse_add_n) {
                 bctx->next_no_barrier = hazard_prepare(&haz, add_chain_dst, add_chain_srcs, add_chain_count);
+            } else if (fuse_rms_rope) {
+                const struct ggml_tensor * fsrcs[5];
+                int n_fsrcs = 0;
+                fsrcs[n_fsrcs++] = node->src[0];
+                if (fused_w) fsrcs[n_fsrcs++] = fused_w;
+                if (fused_rope) {
+                    if (fused_rope->src[1]) fsrcs[n_fsrcs++] = fused_rope->src[1];
+                    if (fused_rope->src[2]) fsrcs[n_fsrcs++] = fused_rope->src[2];
+                }
+                if (fused_idx) fsrcs[n_fsrcs++] = fused_idx;
+                bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, n_fsrcs);
+            } else if (fuse_rope_sr) {
+                const struct ggml_tensor * fsrcs[4];
+                int n_fsrcs = 0;
+                fsrcs[n_fsrcs++] = node->src[0];
+                if (node->src[1]) fsrcs[n_fsrcs++] = node->src[1];
+                if (node->src[2]) fsrcs[n_fsrcs++] = node->src[2];
+                fsrcs[n_fsrcs++] = fused_idx;
+                bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, n_fsrcs);
             } else if (fuse_rms) {
                 const struct ggml_tensor * fsrcs[2] = { node->src[0], fused_w };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 2);
@@ -6612,13 +7523,16 @@ static enum ggml_status spasm_backend_graph_compute(
             } else if (fuse_ssm_silu) {
                 const struct ggml_tensor * fsrcs[2] = { node->src[0], node->src[1] };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 2);
-            } else if (fuse_unary_mul || fuse_mul_add_n) {
+            } else if (fuse_unary_mul) {
+                const struct ggml_tensor * fsrcs[3] = { fused_a, fused_b, fused_c };
+                bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, fused_c ? 3 : 2);
+            } else if (fuse_mul_add_n) {
                 const struct ggml_tensor * fsrcs[2] = { fused_a, fused_b };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 2);
             } else if (fuse_mm_add) {
                 const struct ggml_tensor * fsrcs[3] = { node->src[0], node->src[1], fused_b };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 3);
-            } else if (fuse_mmid_add_id) {
+            } else if (fuse_mmid_add_id || fuse_mmid_mul) {
                 const struct ggml_tensor * fsrcs[4] = { node->src[0], node->src[1], node->src[2], fused_b };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 4);
             } else {
@@ -6641,7 +7555,8 @@ static enum ggml_status spasm_backend_graph_compute(
             struct spasm_va_range d_rng;
             const struct ggml_tensor * primary_dst =
                 fuse_add_n ? add_chain_dst :
-                (fused_next != NULL && !fuse_add_rms) ? fused_next : node;
+                fuse_add_rms ? fused_add_out :
+                (fused_next != NULL) ? fused_next : node;
             if (tensor_va_range(primary_dst, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
                 bctx->q8_1_valid = false;
             }
@@ -6666,7 +7581,10 @@ static enum ggml_status spasm_backend_graph_compute(
 
             case GGML_OP_MUL_MAT_ID:
                 if (fuse_mmid_add_id) {
-                    st = op_mul_mat_id_ex(bctx, node, fused_next, fused_b);
+                    st = op_mul_mat_id_ex(bctx, node, fused_next, fused_b, NULL);
+                    i = fused_last_idx;
+                } else if (fuse_mmid_mul) {
+                    st = op_mul_mat_id_ex(bctx, node, fused_next, NULL, fused_b);
                     i = fused_last_idx;
                 } else {
                     st = op_mul_mat_id(bctx, node);
@@ -6675,7 +7593,7 @@ static enum ggml_status spasm_backend_graph_compute(
 
             case GGML_OP_ADD:
                 if (fuse_add_rms) {
-                    st = op_add_rms_norm_mul(bctx, node, fused_norm, fused_w, fused_next);
+                    st = op_add_rms_norm_mul(bctx, node, fused_add_out, fused_c, fused_norm, fused_w, fused_next);
                     i = fused_last_idx;
                 } else if (fuse_gdn_gate) {
                     st = op_gdn_gate(bctx, fused_a, fused_b, fused_c, fused_next);
@@ -6751,7 +7669,7 @@ static enum ggml_status spasm_backend_graph_compute(
 
             case GGML_OP_UNARY: {
                 if (fuse_unary_mul) {
-                    st = op_unary_mul(bctx, fused_a, fused_b, fused_next, fused_mode);
+                    st = op_unary_mul(bctx, fused_a, fused_b, fused_c, fused_next, fused_mode);
                     i = fused_last_idx;
                 } else {
                     enum ggml_unary_op uop = ggml_get_unary_op(node);
@@ -6784,8 +7702,14 @@ static enum ggml_status spasm_backend_graph_compute(
                 break;
 
             case GGML_OP_RMS_NORM:
-                if (fuse_rms) {
-                    st = op_rms_norm_mul(bctx, node, fused_w, fused_next);
+                if (fuse_rms_rope) {
+                    st = op_rope_fused(bctx, node->src[0], node, fused_w, fused_rope, fused_next, fused_idx);
+                    if (fused_skip_idx >= 0 && node_done) {
+                        node_done[fused_skip_idx] = 1u;
+                    }
+                    i = fused_last_idx;
+                } else if (fuse_rms) {
+                    st = op_rms_norm_mul(bctx, node, fused_w, fused_next, fused_scale);
                     i = fused_last_idx;
                 } else if (fuse_rms_scale) {
                     st = op_norm_f32_ex(bctx, node, fused_next, bctx->k_rms_norm_f32, fused_scale);
@@ -6840,7 +7764,14 @@ static enum ggml_status spasm_backend_graph_compute(
                 break;
 
             case GGML_OP_ROPE:
-                st = op_rope(bctx, node);
+                if (fuse_rope_sr) {
+                    st = op_rope_fused(bctx, node->src[0], NULL, NULL, node, fused_next, fused_idx);
+                    if (fused_skip_idx >= 0 && node_done) {
+                        node_done[fused_skip_idx] = 1u;
+                    }
+                } else {
+                    st = op_rope(bctx, node);
+                }
                 break;
 
             case GGML_OP_SSM_CONV:
@@ -6862,12 +7793,14 @@ static enum ggml_status spasm_backend_graph_compute(
 
             default:
                 fprintf(stderr, "ggml-spasm: unsupported op %s\n", ggml_op_desc(node));
+                if (node_done && node_done != node_done_stack) free(node_done);
                 return GGML_STATUS_FAILED;
         }
 
         bctx->next_no_barrier = false;
 
         if (st != GGML_STATUS_SUCCESS) {
+            if (node_done && node_done != node_done_stack) free(node_done);
             return st;
         }
         if (prof && node->op < GGML_OP_COUNT) {
@@ -6887,6 +7820,10 @@ static enum ggml_status spasm_backend_graph_compute(
                         dd, dt);
             }
         }
+    }
+
+    if (node_done && node_done != node_done_stack) {
+        free(node_done);
     }
 
     bctx->batch_doorbell = false;
@@ -7196,6 +8133,16 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q5_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_K_WMMA32,      "mul_mat_id_q5_k_wmma32");
     bctx->k_mul_mat_id_q6_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q6_K_WMMA32,      "mul_mat_id_q6_k_wmma32");
     bctx->k_mul_mat_id_iq4_xs_wmma32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_XS_WMMA32,    SPASM_KLEN_MUL_MAT_ID_IQ4_XS_WMMA32,    "mul_mat_id_iq4_xs_wmma32");
+    bctx->k_mul_mat_id_q5_k_f32_k512    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_F32_K512,    SPASM_KLEN_MUL_MAT_ID_Q5_K_F32_K512,    "mul_mat_id_q5_k_f32_k512");
+    bctx->k_mul_mat_id_q6_k_f32_k512    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_F32_K512,    SPASM_KLEN_MUL_MAT_ID_Q6_K_F32_K512,    "mul_mat_id_q6_k_f32_k512");
+    bctx->k_mul_mat_id_q8_0_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q8_0_F32,         SPASM_KLEN_MUL_MAT_ID_Q8_0_F32,         "mul_mat_id_q8_0_f32");
+    bctx->k_mul_mat_id_q5_0_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_0_F32,         SPASM_KLEN_MUL_MAT_ID_Q5_0_F32,         "mul_mat_id_q5_0_f32");
+    bctx->k_rms_norm_mul_rope_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_MUL_ROPE_F32,       SPASM_KLEN_RMS_NORM_MUL_ROPE_F32,       "rms_norm_mul_rope_f32");
+    bctx->k_rms_norm_mul_mrope_f32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_MUL_MROPE_F32,      SPASM_KLEN_RMS_NORM_MUL_MROPE_F32,      "rms_norm_mul_mrope_f32");
+    bctx->k_rope_set_rows_f16           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ROPE_SET_ROWS_F16,           SPASM_KLEN_ROPE_SET_ROWS_F16,           "rope_set_rows_f16");
+    bctx->k_rope_set_rows_q8_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ROPE_SET_ROWS_Q8_0,          SPASM_KLEN_ROPE_SET_ROWS_Q8_0,          "rope_set_rows_q8_0");
+    bctx->k_mrope_set_rows_f16          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MROPE_SET_ROWS_F16,          SPASM_KLEN_MROPE_SET_ROWS_F16,          "mrope_set_rows_f16");
+    bctx->k_mrope_set_rows_q8_0         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MROPE_SET_ROWS_Q8_0,         SPASM_KLEN_MROPE_SET_ROWS_Q8_0,         "mrope_set_rows_q8_0");
 
     if (!bctx->k_quantize_q8_1 || !bctx->k_mul_mat_f32 || !bctx->k_mul_mat_f32_vec4 || !bctx->k_mul_mat_f32_sk || !bctx->k_mul_mat_f16 || !bctx->k_mul_mat_f16_vec || !bctx->k_mul_mat_f16_vec4 || !bctx->k_mul_mat_f16_vec1 || !bctx->k_mul_mat_f16_wmma ||
         !bctx->k_mul_mat_q8_0 || !bctx->k_mul_mat_q8_0_vec || !bctx->k_mul_mat_q8_0_vec4 || !bctx->k_mul_mat_q8_0_q8_1 || !bctx->k_mul_mat_q8_0_wmma || !bctx->k_mul_mat_q8_0_wmma_lg ||
@@ -7246,7 +8193,12 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_q5_0_wmma32 || !bctx->k_mul_mat_id_iq4_nl_wmma32 ||
         !bctx->k_mul_mat_id_mxfp4_wmma32 || !bctx->k_mul_mat_id_nvfp4_wmma32 ||
         !bctx->k_mul_mat_id_q4_k_wmma32 || !bctx->k_mul_mat_id_q5_k_wmma32 ||
-        !bctx->k_mul_mat_id_q6_k_wmma32 || !bctx->k_mul_mat_id_iq4_xs_wmma32) {
+        !bctx->k_mul_mat_id_q6_k_wmma32 || !bctx->k_mul_mat_id_iq4_xs_wmma32 ||
+        !bctx->k_mul_mat_id_q5_k_f32_k512 || !bctx->k_mul_mat_id_q6_k_f32_k512 ||
+        !bctx->k_mul_mat_id_q8_0_f32 || !bctx->k_mul_mat_id_q5_0_f32 ||
+        !bctx->k_rms_norm_mul_rope_f32 || !bctx->k_rms_norm_mul_mrope_f32 ||
+        !bctx->k_rope_set_rows_f16 || !bctx->k_rope_set_rows_q8_0 ||
+        !bctx->k_mrope_set_rows_f16 || !bctx->k_mrope_set_rows_q8_0) {
         ggml_backend_t tmp = (ggml_backend_t)calloc(1, sizeof(*tmp));
         if (tmp) {
             tmp->context = bctx;

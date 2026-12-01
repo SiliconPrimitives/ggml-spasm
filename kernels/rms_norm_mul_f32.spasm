@@ -13,7 +13,8 @@
 ;   [0x28] inv_ne00 : f32
 ;   [0x2c] src_nb2  : u32
 ;   [0x30] dst_nb2  : u32
-;   [0x34] pad[3]
+;   [0x34] scale    : f32 (s29, default 1.0f; fused RMS_NORM + SCALE + MUL)
+;   [0x38] pad[2]
 
 .arch gfx1201
 .wg_dims 2
@@ -135,6 +136,7 @@ sum_tail_done:
     v_mov_b32          v6, s23             ; eps
     v_fma_f32          v1, v1, s26, v6     ; mean_sq + eps
     v_rsq_f32          v1, v1              ; rsqrt
+    v_mul_f32          v1, s29, v1         ; rsqrt * scale
 
     s_cmp_eq_u32       s10, 0
     s_cbranch_scc1     out_vec_done

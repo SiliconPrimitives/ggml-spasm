@@ -1,5 +1,5 @@
-; RDNA4 (gfx1201) 2D-Batched Vectorized Fused ADD + RMS_NORM + broadcast MUL F32
-; add_out[i0, i1, i2]  = a[i0, i1, i2] + b[i0, i1, i2]
+; RDNA4 (gfx1201) 2D-Batched Vectorized Fused ADD + [MUL(scalar)] + RMS_NORM + broadcast MUL F32
+; add_out[i0, i1, i2]  = (a[i0, i1, i2] + b[i0, i1, i2]) * (ptr_scale ? *ptr_scale : 1.0f)
 ; norm_out[i0, i1, i2] = rms_norm(add_out[i0, i1, i2]) * w[i0]
 ; 8 Wave32s per workgroup (wg_x = 256), global_load_b128/store_b128 + 32B LDS reduction.
 ; Launch: grid = (ne01 * 256, ne02, 1), wg = (256, 1, 1)
@@ -15,13 +15,23 @@
 ;   [0x34] nb1          : u32 (s29, contiguous row stride = ne00 * 4)
 ;   [0x38] nb2          : u32 (s30, contiguous plane stride = ne01 * nb1)
 ;   [0x3c] pad          : u32 (s31)
+;   [0x40] ptr_scale    : u64 (s[32:33], optional 1-float scalar multiplier, 0 = none)
 
 .arch gfx1201
 .wg_dims 2
 .lds 32
 
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b64         s[32:33], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
+
+    s_mov_b32          s34, 0x3f800000     ; scale = 1.0f
+    s_or_b32           s35, s32, s33
+    s_cmp_eq_u32       s35, 0
+    s_cbranch_scc1     no_scale
+    s_load_b32         s34, s[32:33], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+no_scale:
 
     s_and_b32          s4, ttmp7, 0xffff   ; i2
 
@@ -71,6 +81,10 @@ sum_vec_loop:
     v_add_f32          v5, v5, v9
     v_add_f32          v6, v6, v10
     v_add_f32          v7, v7, v11
+    v_mul_f32          v4, s34, v4
+    v_mul_f32          v5, s34, v5
+    v_mul_f32          v6, s34, v6
+    v_mul_f32          v7, s34, v7
     global_store_b128  v3, v[4:7], s[20:21] scope:SCOPE_CU
     v_fma_f32          v1, v4, v4, v1
     v_fma_f32          v1, v5, v5, v1
@@ -94,6 +108,7 @@ sum_vec_done:
     global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_add_f32          v4, v4, v5
+    v_mul_f32          v4, s34, v4
     global_store_b32   v3, v4, s[20:21] scope:SCOPE_CU
     v_fma_f32          v1, v4, v4, v1
 sum_tail_skip:

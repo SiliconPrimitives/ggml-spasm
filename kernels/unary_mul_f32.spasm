@@ -1,14 +1,16 @@
-; RDNA4 (gfx1201) Fused Unary + Mul F32 (contiguous 1D/flat):
-;   mode 0: dst[i] = silu(a[i]) * b[i]
-;   mode 1: dst[i] = sigmoid(a[i]) * b[i]
-;   mode 2: dst[i] = sigmoid(a[0]) * b[i]  (scalar broadcast!)
+; RDNA4 (gfx1201) Fused Unary + Mul + [Add] F32 (contiguous 1D/flat):
+;   mode 0: dst[i] = silu(a[i]) * b[i] [+ add[i]]
+;   mode 1: dst[i] = sigmoid(a[i]) * b[i] [+ add[i]]
+;   mode 2: dst[i] = sigmoid(a[0]) * b[i] [+ add[i]]  (scalar broadcast!)
 ; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
-; Kernarg (s[0:1], 32 bytes, ka_unary_mul):
+; Kernarg (s[0:1], 48 bytes, ka_unary_mul):
 ;   [0x00] ptr_a (s[4:5]), [0x08] ptr_b (s[6:7]), [0x10] ptr_dst (s[8:9]), [0x18] n (s10), [0x1c] mode (s11)
+;   [0x20] ptr_add (s[16:17], optional, 0 = none), [0x28] pad[2]
 
 .arch gfx1201
 
     s_load_b256        s[4:11], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b64         s[16:17], s[0:1], 0x20 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     v_lshl_add_u32     v1, ttmp9, 6, v0
@@ -33,9 +35,7 @@
     v_mul_f32          v5, v3, v5          ; silu(a) = a * sigmoid(a)
 do_mul:
     v_mul_f32          v5, v5, v4
-    global_store_b32   v2, v5, s[8:9] scope:SCOPE_CU
-    s_wait_storecnt    0
-    s_endpgm
+    s_branch           opt_add
 
 mode_scalar_sig:
     s_load_b32         s12, s[4:5], 0x0 scope:SCOPE_CU
@@ -48,6 +48,15 @@ mode_scalar_sig:
     v_rcp_f32          v5, v5
     s_wait_loadcnt     0
     v_mul_f32          v5, v5, v4
+
+opt_add:
+    s_or_b32           s14, s16, s17
+    s_cmp_eq_u32       s14, 0
+    s_cbranch_scc1     do_store
+    global_load_b32    v6, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v5, v5, v6
+do_store:
     global_store_b32   v2, v5, s[8:9] scope:SCOPE_CU
     s_wait_storecnt    0
 
