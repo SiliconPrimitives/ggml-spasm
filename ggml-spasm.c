@@ -1662,12 +1662,15 @@ static enum ggml_status op_mul_mat_ex(
                     .m        = (uint32_t)M,
                     .n        = (uint32_t)N,
                 };
+                const bool is_wg128_2row = (q8_1_kern == bctx->k_mul_mat_iq4_xs_q8_1);
                 const bool is_v1_layout = is_m3_q8_1 ||
                     q8_1_kern == bctx->k_mul_mat_q4_k_q8_1_v1 ||
                     q8_1_kern == bctx->k_mul_mat_q6_k_q8_1_v1 ||
                     q8_1_kern == bctx->k_mul_mat_q4_0_q8_1_v1;
-                const uint32_t mm_gx_k = is_v1_layout ? ((((uint32_t)M + 3u) / 4u) * 32u) : ((((uint32_t)M + 15u) / 16u) * 256u);
-                const uint32_t mm_wg_k = is_v1_layout ? 32u : 256u;
+                const uint32_t mm_gx_k = is_wg128_2row
+                    ? ((((uint32_t)M + 7u) / 8u) * 128u)
+                    : (is_v1_layout ? ((((uint32_t)M + 3u) / 4u) * 32u) : ((((uint32_t)M + 15u) / 16u) * 256u));
+                const uint32_t mm_wg_k = is_wg128_2row ? 128u : (is_v1_layout ? 32u : 256u);
                 const uint32_t mm_gy   = is_v1_layout ? (uint32_t)N : (((uint32_t)N + 7u) / 8u);
                 enum ggml_status st = dispatch_async(
                     bctx, q8_1_kern,
