@@ -83,11 +83,16 @@
     s_mov_b32          s31, 0x42fe0000     ; 127.0f
     s_mov_b32          s32, 0x00000400     ; perm lo2
     s_mov_b32          s33, 0x05040100     ; perm pack4
+    s_mov_b32          s34, 0x80000000     ; sign bit
+    v_mov_b32          v5,  0x3effffff     ; nextafterf(0.5f, 0.0f)
 
-    v_mul_f32          v20, s30, v4        ; d = amax / 127.0f
+    v_mul_f32          v20, s30, v4        ; q = amax * (1/127.0f)
+    v_fma_f32          v6, -s31, v20, v4   ; rem = amax - 127.0f * q
+    v_fma_f32          v20, v6, s30, v20   ; d = amax / 127.0f
+    v_rcp_f32          v6, v20
+    v_fma_f32          v7, -v20, v6, 1.0
+    v_fma_f32          v6, v6, v7, v6      ; id = 1.0f / d (IEEE)
     v_cvt_f16_f32      v20, v20            ; d_f16
-    v_rcp_f32          v6, v4
-    v_mul_f32          v6, s31, v6
     v_cmp_lt_f32       vcc_lo, 0, v4
     v_cndmask_b32      v6, 0, v6
     v_mov_b32          v7, v6
@@ -104,14 +109,23 @@
     v_med3_num_f32     v13, v13, -s31, s31
     v_med3_num_f32     v14, v14, -s31, s31
     v_med3_num_f32     v15, v15, -s31, s31
-    v_rndne_f32        v8,  v8
-    v_rndne_f32        v9,  v9
-    v_rndne_f32        v10, v10
-    v_rndne_f32        v11, v11
-    v_rndne_f32        v12, v12
-    v_rndne_f32        v13, v13
-    v_rndne_f32        v14, v14
-    v_rndne_f32        v15, v15
+    ; roundf (half-away-from-zero): trunc(x + copysign(0x3effffff, x))
+    v_and_or_b32       v4,  v8,  s34, v5
+    v_add_f32          v8,  v8,  v4
+    v_and_or_b32       v4,  v9,  s34, v5
+    v_add_f32          v9,  v9,  v4
+    v_and_or_b32       v4,  v10, s34, v5
+    v_add_f32          v10, v10, v4
+    v_and_or_b32       v4,  v11, s34, v5
+    v_add_f32          v11, v11, v4
+    v_and_or_b32       v4,  v12, s34, v5
+    v_add_f32          v12, v12, v4
+    v_and_or_b32       v4,  v13, s34, v5
+    v_add_f32          v13, v13, v4
+    v_and_or_b32       v4,  v14, s34, v5
+    v_add_f32          v14, v14, v4
+    v_and_or_b32       v4,  v15, s34, v5
+    v_add_f32          v15, v15, v4
     v_cvt_i32_f32      v8,  v8
     v_cvt_i32_f32      v9,  v9
     v_cvt_i32_f32      v10, v10

@@ -1,0 +1,75 @@
+; RDNA4 (gfx1201) 3D-Batched Q4_0 -> F32 Copy/Dequantize (16 lanes/blk, 4 blks/WG)
+; Launch: grid = (((n_blks + 3) / 4) * 64, ne1, ne2), wg = (64, 1, 1)
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s4, ttmp7, 0xffff   ; i1
+    s_lshr_b32         s5, ttmp7, 16       ; i2
+
+    v_mov_b32          v8, s4
+    v_mul_lo_u32       v9, v8, s23
+    v_mul_hi_u32       v10, v8, s23
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v8, s5
+    v_mul_lo_u32       v9, v8, s25
+    v_mul_hi_u32       v10, v8, s25
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v8, s4
+    v_mul_lo_u32       v9, v8, s24
+    v_mul_hi_u32       v10, v8, s24
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    v_mov_b32          v8, s5
+    v_mul_lo_u32       v9, v8, s26
+    v_mul_hi_u32       v10, v8, s26
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    s_lshl_b32         s8, ttmp9, 2
+    v_lshrrev_b32      v1, 4, v0           ; local_blk (0..3)
+    v_add_nc_u32       v1, s8, v1          ; blk
+    v_and_b32          v2, 15, v0          ; sub (0..15)
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    done
+
+    v_mul_lo_u32       v3, v1, 18
+    v_add_nc_u32       v4, 2, v2
+    v_add_nc_u32       v4, v3, v4
+    global_load_u16    v6, v3, s[16:17] offset:0 scope:SCOPE_CU ; d
+    global_load_u8     v8, v4, s[16:17] offset:0 scope:SCOPE_CU ; qs[sub]
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v6, v6
+    v_and_b32          v9, 15, v8
+    v_lshrrev_b32      v10, 4, v8
+    v_add_nc_u32       v9, -8, v9
+    v_add_nc_u32       v10, -8, v10
+    v_cvt_f32_i32      v9, v9
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v9, v9, v6
+    v_mul_f32          v10, v10, v6
+    v_lshlrev_b32      v3, 7, v1
+    v_lshlrev_b32      v4, 2, v2
+    v_add_nc_u32       v3, v3, v4
+    global_store_b32   v3, v9,  s[18:19] offset:0  scope:SCOPE_CU
+    global_store_b32   v3, v10, s[18:19] offset:64 scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm
