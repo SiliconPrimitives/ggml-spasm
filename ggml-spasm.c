@@ -735,9 +735,11 @@ struct spasm_ggml_device_ctx {
     spasm_arch     arch;
     uint64_t       vram_total;
     char           name[32];
+    char           host_name[40];
     char           description[128];
     char           pci_bus_id[32];
     struct ggml_backend_buffer_type buft;
+    struct ggml_backend_buffer_type host_buft;
 };
 
 struct spasm_ggml_buffer_ctx {
@@ -745,6 +747,19 @@ struct spasm_ggml_buffer_ctx {
     spasm_buffer * buf;
     uint64_t       gpu_va;
     size_t         size;
+};
+
+struct spasm_ggml_host_buffer_ctx {
+    struct spasm_ggml_device_ctx * dev_ctx;
+    spasm_buffer * buf;
+    void         * host_ptr;
+    uint64_t       gpu_va;
+    size_t         size;
+};
+
+struct spasm_ggml_event_ctx {
+    struct spasm_ggml_backend_ctx * bctx;
+    bool recorded;
 };
 
 struct spasm_ref_slot {
@@ -1342,6 +1357,38 @@ static void spasm_buf_get_tensor(
     }
 }
 
+static bool spasm_buf_cpy_tensor(
+    ggml_backend_buffer_t buffer,
+    const struct ggml_tensor * src,
+    struct ggml_tensor * dst
+) {
+    struct spasm_ggml_buffer_ctx * dst_bctx = (struct spasm_ggml_buffer_ctx *)buffer->context;
+    struct spasm_ggml_device_ctx * dctx = dst_bctx->dev_ctx;
+    const size_t nbytes = ggml_nbytes(src);
+    if (nbytes == 0 || nbytes != ggml_nbytes(dst) || !src->buffer || !dctx->dev) {
+        return false;
+    }
+    const uint64_t dst_va = (uint64_t)(uintptr_t)dst->data;
+    if (src->buffer->buft == &dctx->buft) {
+        const uint64_t src_va = (uint64_t)(uintptr_t)src->data;
+        if (spasm_device_dma_copy(dctx->dev, dst_va, src_va, nbytes, SPASM_SYNC_TIMEOUT_MS) == SPASM_OK) {
+            return true;
+        }
+        return false;
+    }
+    if (src->buffer->buft == &dctx->host_buft) {
+        struct spasm_ggml_host_buffer_ctx * src_hctx = (struct spasm_ggml_host_buffer_ctx *)src->buffer->context;
+        if (src_hctx && src_hctx->gpu_va != 0 && nbytes >= 256u) {
+            const size_t src_off = (size_t)((const char *)src->data - (const char *)src_hctx->host_ptr);
+            if (spasm_device_dma_copy(dctx->dev, dst_va, src_hctx->gpu_va + (uint64_t)src_off, nbytes, SPASM_SYNC_TIMEOUT_MS) == SPASM_OK) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 static void spasm_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     struct spasm_ggml_buffer_ctx * bctx = (struct spasm_ggml_buffer_ctx *)buffer->context;
     spasm_status st = spasm_buffer_memset(bctx->buf, 0, value, bctx->size);
@@ -1360,12 +1407,167 @@ static const struct ggml_backend_buffer_i spasm_buf_i = {
     /* .get_tensor    = */ spasm_buf_get_tensor,
     /* .set_tensor_2d = */ NULL,
     /* .get_tensor_2d = */ NULL,
-    /* .cpy_tensor    = */ NULL,
+    /* .cpy_tensor    = */ spasm_buf_cpy_tensor,
     /* .clear         = */ spasm_buf_clear,
     /* .reset         = */ NULL,
     /* .set_tensor_n  = */ NULL,
     /* .get_tensor_n  = */ NULL,
     /* .cpy_tensor_n  = */ NULL,
+};
+
+/* ========================================================================= */
+/* Host (pinned GTT) buffer interface                                        */
+/* ========================================================================= */
+
+static void spasm_host_buf_free(ggml_backend_buffer_t buffer) {
+    struct spasm_ggml_host_buffer_ctx * hctx = (struct spasm_ggml_host_buffer_ctx *)buffer->context;
+    if (hctx) {
+        if (hctx->buf) {
+            spasm_buffer_free(hctx->buf);
+        } else {
+            free(hctx->host_ptr);
+        }
+        free(hctx);
+    }
+}
+
+static void * spasm_host_buf_get_base(ggml_backend_buffer_t buffer) {
+    struct spasm_ggml_host_buffer_ctx * hctx = (struct spasm_ggml_host_buffer_ctx *)buffer->context;
+    return hctx->host_ptr;
+}
+
+static void spasm_host_buf_memset_tensor(
+    ggml_backend_buffer_t buffer,
+    struct ggml_tensor * tensor,
+    uint8_t value,
+    size_t offset,
+    size_t size
+) {
+    GGML_UNUSED(buffer);
+    memset((char *)tensor->data + offset, value, size);
+}
+
+static void spasm_host_buf_set_tensor(
+    ggml_backend_buffer_t buffer,
+    struct ggml_tensor * tensor,
+    const void * data,
+    size_t offset,
+    size_t size
+) {
+    GGML_UNUSED(buffer);
+    memcpy((char *)tensor->data + offset, data, size);
+}
+
+static void spasm_host_buf_get_tensor(
+    ggml_backend_buffer_t buffer,
+    const struct ggml_tensor * tensor,
+    void * data,
+    size_t offset,
+    size_t size
+) {
+    GGML_UNUSED(buffer);
+    memcpy(data, (const char *)tensor->data + offset, size);
+}
+
+static bool spasm_host_buf_cpy_tensor(
+    ggml_backend_buffer_t buffer,
+    const struct ggml_tensor * src,
+    struct ggml_tensor * dst
+) {
+    struct spasm_ggml_host_buffer_ctx * dst_hctx = (struct spasm_ggml_host_buffer_ctx *)buffer->context;
+    struct spasm_ggml_device_ctx * dctx = dst_hctx->dev_ctx;
+    const size_t nbytes = ggml_nbytes(src);
+    if (nbytes == 0 || nbytes != ggml_nbytes(dst) || !src->buffer) {
+        return false;
+    }
+    if (src->buffer->buft == &dctx->buft && dst_hctx->gpu_va != 0 && dctx->dev && nbytes >= 256u) {
+        const size_t dst_off = (size_t)((char *)dst->data - (char *)dst_hctx->host_ptr);
+        const uint64_t src_va = (uint64_t)(uintptr_t)src->data;
+        if (spasm_device_dma_copy(dctx->dev, dst_hctx->gpu_va + (uint64_t)dst_off, src_va, nbytes, SPASM_SYNC_TIMEOUT_MS) == SPASM_OK) {
+            return true;
+        }
+    }
+    if (ggml_backend_buffer_is_host(src->buffer)) {
+        memcpy(dst->data, src->data, nbytes);
+        return true;
+    }
+    return false;
+}
+
+static void spasm_host_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    struct spasm_ggml_host_buffer_ctx * hctx = (struct spasm_ggml_host_buffer_ctx *)buffer->context;
+    memset(hctx->host_ptr, value, hctx->size);
+}
+
+static const struct ggml_backend_buffer_i spasm_host_buf_i = {
+    /* .free_buffer   = */ spasm_host_buf_free,
+    /* .get_base      = */ spasm_host_buf_get_base,
+    /* .init_tensor   = */ NULL,
+    /* .memset_tensor = */ spasm_host_buf_memset_tensor,
+    /* .set_tensor    = */ spasm_host_buf_set_tensor,
+    /* .get_tensor    = */ spasm_host_buf_get_tensor,
+    /* .set_tensor_2d = */ NULL,
+    /* .get_tensor_2d = */ NULL,
+    /* .cpy_tensor    = */ spasm_host_buf_cpy_tensor,
+    /* .clear         = */ spasm_host_buf_clear,
+    /* .reset         = */ NULL,
+    /* .set_tensor_n  = */ NULL,
+    /* .get_tensor_n  = */ NULL,
+    /* .cpy_tensor_n  = */ NULL,
+};
+
+static const char * spasm_host_buft_get_name(ggml_backend_buffer_type_t buft) {
+    struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)buft->context;
+    return dctx->host_name;
+}
+
+static ggml_backend_buffer_t spasm_host_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)buft->context;
+    struct spasm_ggml_host_buffer_ctx * hctx =
+        (struct spasm_ggml_host_buffer_ctx *)calloc(1, sizeof(*hctx));
+    if (!hctx) {
+        return NULL;
+    }
+    hctx->dev_ctx = dctx;
+    hctx->size    = size;
+
+    const size_t alloc_size = size > 0 ? size : 4096u;
+    if (alloc_size <= (256u << 20) && ensure_device_open(dctx) &&
+        spasm_buffer_alloc_ex(dctx->dev, alloc_size, SPASM_MEM_HOST_COHERENT, &hctx->buf) == SPASM_OK) {
+        hctx->host_ptr = spasm_buffer_host_ptr(hctx->buf);
+        hctx->gpu_va   = spasm_buffer_gpu_va(hctx->buf);
+    } else {
+        hctx->buf = NULL;
+        hctx->gpu_va = 0;
+        const size_t aligned = (alloc_size + (size_t)SPASM_BUFFER_ALIGN - 1u) & ~((size_t)SPASM_BUFFER_ALIGN - 1u);
+        if (posix_memalign(&hctx->host_ptr, SPASM_BUFFER_ALIGN, aligned) != 0 || !hctx->host_ptr) {
+            free(hctx);
+            return NULL;
+        }
+    }
+
+    return ggml_backend_buffer_init(buft, spasm_host_buf_i, hctx, size);
+}
+
+static size_t spasm_host_buft_get_alignment(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return SPASM_BUFFER_ALIGN;
+}
+
+static bool spasm_host_buft_is_host(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return true;
+}
+
+static const struct ggml_backend_buffer_type_i spasm_host_buft_i = {
+    /* .get_name         = */ spasm_host_buft_get_name,
+    /* .alloc_buffer     = */ spasm_host_buft_alloc_buffer,
+    /* .alloc_buffer_n   = */ NULL,
+    /* .get_alignment    = */ spasm_host_buft_get_alignment,
+    /* .get_max_size     = */ NULL,
+    /* .get_alloc_size   = */ NULL,
+    /* .get_alloc_size_n = */ NULL,
+    /* .is_host          = */ spasm_host_buft_is_host,
 };
 
 /* ========================================================================= */
@@ -8297,6 +8499,33 @@ static enum ggml_status spasm_backend_graph_compute(
     return GGML_STATUS_SUCCESS;
 }
 
+static void spasm_backend_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    struct spasm_ggml_backend_ctx * bctx = (struct spasm_ggml_backend_ctx *)backend->context;
+    struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
+    if (!bctx || !ectx) {
+        return;
+    }
+    spasm_queue_flush(bctx->queue);
+    ectx->bctx = bctx;
+    ectx->recorded = true;
+}
+
+static void spasm_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    struct spasm_ggml_backend_ctx * wait_bctx = (struct spasm_ggml_backend_ctx *)backend->context;
+    struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
+    if (!ectx || !ectx->recorded || !ectx->bctx) {
+        return;
+    }
+    if (ectx->bctx == wait_bctx) {
+        return;
+    }
+    if (spasm_queue_sync(ectx->bctx->queue, SPASM_SYNC_TIMEOUT_MS) != SPASM_OK) {
+        fprintf(stderr, "ggml-spasm: event_wait sync failed: %s\n", spasm_last_error());
+    }
+    ectx->bctx->pending_dispatches = 0;
+    ectx->recorded = false;
+}
+
 static const struct ggml_backend_i spasm_backend_i = {
     /* .get_name            = */ spasm_backend_get_name,
     /* .free                = */ spasm_backend_free,
@@ -8311,8 +8540,8 @@ static const struct ggml_backend_i spasm_backend_i = {
     /* .graph_plan_update   = */ NULL,
     /* .graph_plan_compute  = */ NULL,
     /* .graph_compute       = */ spasm_backend_graph_compute,
-    /* .event_record        = */ NULL,
-    /* .event_wait          = */ NULL,
+    /* .event_record        = */ spasm_backend_event_record,
+    /* .event_wait          = */ spasm_backend_event_wait,
     /* .graph_optimize      = */ NULL,
 };
 
@@ -8361,9 +8590,9 @@ static void spasm_dev_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_
     props->device_id   = dctx->pci_bus_id[0] ? dctx->pci_bus_id : NULL;
     spasm_dev_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps.async                 = true;
-    props->caps.host_buffer           = false;
+    props->caps.host_buffer           = true;
     props->caps.buffer_from_host_ptr  = false;
-    props->caps.events                = false;
+    props->caps.events                = true;
     props->caps.mmap_support          = false;
     props->caps.fast_async_host_input = false;
 }
@@ -9460,6 +9689,48 @@ static bool spasm_dev_offload_op(ggml_backend_dev_t dev, const struct ggml_tenso
     return false;
 }
 
+static ggml_backend_buffer_type_t spasm_dev_get_host_buffer_type(ggml_backend_dev_t dev) {
+    struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)dev->context;
+    return &dctx->host_buft;
+}
+
+static ggml_backend_event_t spasm_dev_event_new(ggml_backend_dev_t dev) {
+    struct ggml_backend_event * ev = (struct ggml_backend_event *)calloc(1, sizeof(*ev));
+    struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)calloc(1, sizeof(*ectx));
+    if (!ev || !ectx) {
+        free(ev);
+        free(ectx);
+        return NULL;
+    }
+    ev->device  = dev;
+    ev->context = ectx;
+    return ev;
+}
+
+static void spasm_dev_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    if (!event) {
+        return;
+    }
+    free(event->context);
+    free(event);
+}
+
+static void spasm_dev_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    if (!event || !event->context) {
+        return;
+    }
+    struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
+    if (ectx->recorded && ectx->bctx) {
+        if (spasm_queue_sync(ectx->bctx->queue, SPASM_SYNC_TIMEOUT_MS) != SPASM_OK) {
+            fprintf(stderr, "ggml-spasm: event_synchronize failed: %s\n", spasm_last_error());
+        }
+        ectx->bctx->pending_dispatches = 0;
+        ectx->recorded = false;
+    }
+}
+
 static const struct ggml_backend_device_i spasm_dev_i = {
     /* .get_name             = */ spasm_dev_get_name,
     /* .get_description      = */ spasm_dev_get_description,
@@ -9468,14 +9739,14 @@ static const struct ggml_backend_device_i spasm_dev_i = {
     /* .get_props            = */ spasm_dev_get_props,
     /* .init_backend         = */ spasm_dev_init_backend,
     /* .get_buffer_type      = */ spasm_dev_get_buffer_type,
-    /* .get_host_buffer_type = */ NULL,
+    /* .get_host_buffer_type = */ spasm_dev_get_host_buffer_type,
     /* .buffer_from_host_ptr = */ NULL,
     /* .supports_op          = */ spasm_dev_supports_op,
     /* .supports_buft        = */ spasm_dev_supports_buft,
     /* .offload_op           = */ spasm_dev_offload_op,
-    /* .event_new            = */ NULL,
-    /* .event_free           = */ NULL,
-    /* .event_synchronize    = */ NULL,
+    /* .event_new            = */ spasm_dev_event_new,
+    /* .event_free           = */ spasm_dev_event_free,
+    /* .event_synchronize    = */ spasm_dev_event_synchronize,
 };
 
 /* ========================================================================= */
@@ -9552,6 +9823,7 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             spasm_ctx_device_pci_bus_id(g_reg_ctx.ctx, i, dctx->pci_bus_id, sizeof(dctx->pci_bus_id));
 
             snprintf(dctx->name, sizeof(dctx->name), "SPASM%zu", slot);
+            snprintf(dctx->host_name, sizeof(dctx->host_name), "SPASM%zu_Host", slot);
             snprintf(dctx->description, sizeof(dctx->description),
                      "SPASM RDNA4 (%s, %u CUs, %s)",
                      arch_label(dctx->arch), dctx->cu_count,
@@ -9565,6 +9837,10 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             dctx->buft.iface   = spasm_buft_i;
             dctx->buft.device  = gdev;
             dctx->buft.context = dctx;
+
+            dctx->host_buft.iface   = spasm_host_buft_i;
+            dctx->host_buft.device  = gdev;
+            dctx->host_buft.context = dctx;
         }
     }
 
