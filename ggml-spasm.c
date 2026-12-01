@@ -858,8 +858,10 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_get_rows_q4_k;
     spasm_kernel * k_get_rows_q6_k;
     spasm_kernel * k_set_rows_f32_f16;
+    spasm_kernel * k_set_rows_f32_bf16;
     spasm_kernel * k_set_rows_f32_f32;
     spasm_kernel * k_set_rows_f32_q8_0;
+    spasm_kernel * k_set_rows_f32_q4_0;
     spasm_kernel * k_swiglu_f32;
     spasm_kernel * k_fill_f32;
     spasm_kernel * k_fill_f16;
@@ -3297,7 +3299,9 @@ static enum ggml_status op_set_rows(
     }
 
     spasm_kernel * kern = (dst->type == GGML_TYPE_F16)  ? bctx->k_set_rows_f32_f16
+                        : (dst->type == GGML_TYPE_BF16) ? bctx->k_set_rows_f32_bf16
                         : (dst->type == GGML_TYPE_Q8_0) ? bctx->k_set_rows_f32_q8_0
+                        : (dst->type == GGML_TYPE_Q4_0) ? bctx->k_set_rows_f32_q4_0
                                                         : bctx->k_set_rows_f32_f32;
 
     const uint32_t ne00   = (uint32_t)src0->ne[0];
@@ -3708,7 +3712,11 @@ static enum ggml_status op_flash_attn_ext(
 
     const bool k_q8     = (k->type == GGML_TYPE_Q8_0);
     const bool v_q8     = (v->type == GGML_TYPE_Q8_0);
-    const bool any_q8   = k_q8 || v_q8;
+    const bool k_bf16   = (k->type == GGML_TYPE_BF16);
+    const bool v_bf16   = (v->type == GGML_TYPE_BF16);
+    const bool k_q4     = (k->type == GGML_TYPE_Q4_0);
+    const bool v_q4     = (v->type == GGML_TYPE_Q4_0);
+    const bool any_ext  = k_q8 || v_q8 || k_bf16 || v_bf16 || k_q4 || v_q4;
     const bool has_bias = (bias_table != NULL && bias_indices != NULL);
     const bool need_576 = (dk > 512u);
     const bool need_512 = (dk > 256u || dv > 256u);
@@ -3721,6 +3729,10 @@ static enum ggml_status op_flash_attn_ext(
     if (k_q8)                  flags |= 16u;
     if (v_q8)                  flags |= 32u;
     if (has_bias)              flags |= 128u;
+    if (k_bf16)                flags |= 256u;
+    if (v_bf16)                flags |= 512u;
+    if (k_q4)                  flags |= 1024u;
+    if (v_q4)                  flags |= 2048u;
 
     struct ka_flash_attn ka = {
         .ptr_q         = tensor_va(q),
@@ -3775,11 +3787,11 @@ static enum ggml_status op_flash_attn_ext(
 
     const bool can_wmma =
         (dk <= 576u && dv <= 512u) &&
-        (!need_576 || !any_q8) &&
+        (!need_576 || !any_ext) &&
         nq >= 16u &&
         (dk % 16u == 0u) && (dv % 16u == 0u) &&
-        (!k_q8 || (dk % 32u == 0u)) &&
-        (!v_q8 || (dv % 32u == 0u)) &&
+        ((!k_q8 && !k_q4) || (dk % 32u == 0u)) &&
+        ((!v_q8 && !v_q4) || (dv % 32u == 0u)) &&
         (k->nb[1] <= (size_t)(UINT32_MAX / 32u)) &&
         (v->nb[1] <= (size_t)(UINT32_MAX / 32u)) &&
         ((uint64_t)nq * q->nb[1] <= (uint64_t)UINT32_MAX) &&
@@ -3790,7 +3802,7 @@ static enum ggml_status op_flash_attn_ext(
 
     if (can_wmma) {
         spasm_kernel * kern;
-        if (any_q8) {
+        if (any_ext) {
             if (need_512) {
                 kern = bctx->k_flash_attn_q8_0_wmma_512;
             } else if (dk <= 128u && dv <= 128u) {
@@ -3825,6 +3837,7 @@ static enum ggml_status op_flash_attn_ext(
     const uint32_t n_q_groups = (rk2 > 0u) ? ((hq / rk2) * g_per_kv) : 0u;
     const bool can_gqa8 =
         !has_bias &&
+        !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
         nq == 1u &&
         rk2 == rv2 && rk2 >= 4u &&
         n_q_groups > 0u && n_q_groups <= 65535u && b <= 65535u &&
@@ -3982,7 +3995,7 @@ static enum ggml_status op_flash_attn_ext(
 
     spasm_kernel * vec_kern = need_512
         ? bctx->k_flash_attn_q8_0_vec_512
-        : ((any_q8 || has_bias) ? bctx->k_flash_attn_q8_0_vec : bctx->k_flash_attn_f16_vec);
+        : ((any_ext || has_bias) ? bctx->k_flash_attn_q8_0_vec : bctx->k_flash_attn_f16_vec);
     return dispatch_async(
         bctx, vec_kern,
         nq * 128u, hq, b,
@@ -5624,8 +5637,10 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_get_rows_q4_k);
         spasm_kernel_unload(bctx->k_get_rows_q6_k);
         spasm_kernel_unload(bctx->k_set_rows_f32_f16);
+        spasm_kernel_unload(bctx->k_set_rows_f32_bf16);
         spasm_kernel_unload(bctx->k_set_rows_f32_f32);
         spasm_kernel_unload(bctx->k_set_rows_f32_q8_0);
+        spasm_kernel_unload(bctx->k_set_rows_f32_q4_0);
         spasm_kernel_unload(bctx->k_swiglu_f32);
         spasm_kernel_unload(bctx->k_fill_f32);
         spasm_kernel_unload(bctx->k_fill_f16);
@@ -8420,8 +8435,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_get_rows_q4_k    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q4_K,    SPASM_KLEN_GET_ROWS_Q4_K,    "get_rows_q4_k");
     bctx->k_get_rows_q6_k    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q6_K,    SPASM_KLEN_GET_ROWS_Q6_K,    "get_rows_q6_k");
     bctx->k_set_rows_f32_f16  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SET_ROWS_F32_F16,  SPASM_KLEN_SET_ROWS_F32_F16,  "set_rows_f32_f16");
+    bctx->k_set_rows_f32_bf16 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SET_ROWS_F32_BF16, SPASM_KLEN_SET_ROWS_F32_BF16, "set_rows_f32_bf16");
     bctx->k_set_rows_f32_f32  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SET_ROWS_F32_F32,  SPASM_KLEN_SET_ROWS_F32_F32,  "set_rows_f32_f32");
     bctx->k_set_rows_f32_q8_0 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SET_ROWS_F32_Q8_0, SPASM_KLEN_SET_ROWS_F32_Q8_0, "set_rows_f32_q8_0");
+    bctx->k_set_rows_f32_q4_0 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SET_ROWS_F32_Q4_0, SPASM_KLEN_SET_ROWS_F32_Q4_0, "set_rows_f32_q4_0");
     bctx->k_swiglu_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SWIGLU_F32,       SPASM_KLEN_SWIGLU_F32,       "swiglu_f32");
     bctx->k_fill_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FILL_F32,         SPASM_KLEN_FILL_F32,         "fill_f32");
     bctx->k_fill_f16         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FILL_F16,         SPASM_KLEN_FILL_F16,         "fill_f16");
@@ -8561,7 +8578,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_rms_norm_f32 || !bctx->k_rms_norm_f32_w32 || !bctx->k_rms_norm_mul_f32 || !bctx->k_add_rms_norm_mul_f32 || !bctx->k_l2_norm_f32 || !bctx->k_soft_max_f32 ||
         !bctx->k_get_rows_f32 || !bctx->k_get_rows_f32_vec || !bctx->k_get_rows_f16 || !bctx->k_get_rows_q8_0 ||
         !bctx->k_get_rows_q4_0 || !bctx->k_get_rows_q4_k || !bctx->k_get_rows_q6_k ||
-        !bctx->k_set_rows_f32_f16 || !bctx->k_set_rows_f32_f32 || !bctx->k_set_rows_f32_q8_0 ||
+        !bctx->k_set_rows_f32_f16 || !bctx->k_set_rows_f32_bf16 || !bctx->k_set_rows_f32_f32 || !bctx->k_set_rows_f32_q8_0 || !bctx->k_set_rows_f32_q4_0 ||
         !bctx->k_swiglu_f32 || !bctx->k_fill_f32 || !bctx->k_fill_f16 || !bctx->k_rope_f32 ||
         !bctx->k_mrope_f32 || !bctx->k_ssm_conv_f32 || !bctx->k_ssm_conv_f32_tiled || !bctx->k_gdn_128_f32 || !bctx->k_gdn_128_prefill_f32 || !bctx->k_gdn_gen_f32 ||
         !bctx->k_flash_attn_f16_vec || !bctx->k_flash_attn_f16_wmma_128 || !bctx->k_flash_attn_f16_wmma_256 || !bctx->k_flash_attn_f16_wmma_512 || !bctx->k_flash_attn_f16_wmma_576 ||
@@ -9122,10 +9139,12 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             const struct ggml_tensor * src1 = op->src[1];
             if (src0->type != GGML_TYPE_F32 ||
                 (src1->type != GGML_TYPE_I64 && src1->type != GGML_TYPE_I32) ||
-                (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_Q8_0)) {
+                (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_BF16 && op->type != GGML_TYPE_F32 &&
+                 op->type != GGML_TYPE_Q8_0 && op->type != GGML_TYPE_Q4_0)) {
                 return false;
             }
-            if (op->type == GGML_TYPE_Q8_0 && (src0->ne[0] <= 0 || (src0->ne[0] % 32) != 0)) {
+            if ((op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_Q4_0) &&
+                (src0->ne[0] <= 0 || (src0->ne[0] % 32) != 0)) {
                 return false;
             }
             if (src0->nb[0] != sizeof(float) ||
@@ -9334,15 +9353,15 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                 return false;
             }
             if (q->type != GGML_TYPE_F32 ||
-                (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
-                (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0) ||
+                (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) ||
+                (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_Q8_0 && v->type != GGML_TYPE_Q4_0) ||
                 op->type != GGML_TYPE_F32) {
                 return false;
             }
-            if (k->type == GGML_TYPE_Q8_0 && (k->ne[0] % 32) != 0) {
+            if ((k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (k->ne[0] % 32) != 0) {
                 return false;
             }
-            if (v->type == GGML_TYPE_Q8_0 && (v->ne[0] % 32) != 0) {
+            if ((v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) && (v->ne[0] % 32) != 0) {
                 return false;
             }
             if (q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(k->type) ||
