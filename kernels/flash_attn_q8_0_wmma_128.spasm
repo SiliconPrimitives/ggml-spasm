@@ -681,7 +681,10 @@ mask_check_active:
     v_or_b32           v48, v48, v51
     v_readfirstlane_b32 s58, v48
     s_cmp_eq_u32       s58, 0
-    s_cbranch_scc1     kv_tile_next
+    s_cbranch_scc0     mask_skip_done
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+    s_branch           kv_tile_next
 mask_skip_done:
 
     ; --- Step 4b: Load K tile (32 x dk -> f16) into K_lds ---
