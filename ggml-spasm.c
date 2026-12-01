@@ -773,6 +773,17 @@ struct spasm_ggml_backend_ctx {
     uint32_t       q8_1_nb11;
     uint32_t       q8_1_nb12;
 
+    bool           moe_tiles_valid;
+    uint64_t       moe_tiles_ids_lo;
+    uint64_t       moe_tiles_ids_hi;
+    uint32_t       moe_tiles_ids_nb0;
+    uint32_t       moe_tiles_ids_nb1;
+    uint32_t       moe_tiles_n_used;
+    uint32_t       moe_tiles_n_tok;
+    uint32_t       moe_tiles_n_mats;
+    uint32_t       moe_tiles_cols;
+    uint32_t       moe_tiles_max_tiles;
+
     spasm_kernel * k_quantize_q8_1;
     spasm_kernel * k_mul_mat_f32;
     spasm_kernel * k_mul_mat_f32_vec4;
@@ -939,11 +950,13 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_iq4_xs_wmma;
     spasm_kernel * k_mul_mat_iq4_xs_wmma_lg;
     spasm_kernel * k_moe_group_ids_32;
+    spasm_kernel * k_moe_group_ids_64;
     spasm_kernel * k_mul_mat_id_q8_0_wmma32;
     spasm_kernel * k_mul_mat_id_q4_0_wmma32;
     spasm_kernel * k_mul_mat_id_q5_0_wmma32;
     spasm_kernel * k_mul_mat_id_iq4_nl_wmma32;
     spasm_kernel * k_mul_mat_id_mxfp4_wmma32;
+    spasm_kernel * k_mul_mat_id_mxfp4_wmma64;
     spasm_kernel * k_mul_mat_id_nvfp4_wmma32;
     spasm_kernel * k_mul_mat_id_q4_k_wmma32;
     spasm_kernel * k_mul_mat_id_q5_k_wmma32;
@@ -1057,6 +1070,7 @@ static bool ensure_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t nee
         bctx->q8_1_scratch_va = 0;
         bctx->q8_1_scratch_size = 0;
         bctx->q8_1_valid = false;
+        bctx->moe_tiles_valid = false;
     }
     size_t alloc_bytes = need_bytes < (4u << 20) ? (4u << 20) : ((need_bytes + 4095u) & ~(size_t)4095u);
     spasm_status st = spasm_buffer_alloc_ex(bctx->dev_ctx->dev, alloc_bytes, SPASM_MEM_VRAM_PUBLIC, &bctx->q8_1_scratch);
@@ -1733,6 +1747,7 @@ static enum ggml_status op_mul_mat_ex(
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
                 if (!cache_hit) {
+                    bctx->moe_tiles_valid = false;
                     struct ka_quantize_q8_1 qka = {
                         .ptr_src = base_b + (uint64_t)i3 * src1->nb[3],
                         .ptr_qs  = ptr_qs,
@@ -3289,7 +3304,7 @@ static enum ggml_status op_glu_2d(
     const size_t   nb_c1   = dst->nb[1];
     const uint64_t off_a   = (!src1 && swapped)  ? (uint64_t)nc * sizeof(float) : 0u;
     const uint64_t off_b   = (!src1 && !swapped) ? (uint64_t)nc * sizeof(float) : 0u;
-    const uint32_t grid_x  = align_up_u32((uint32_t)nc, 64u);
+    const uint32_t grid_x  = align_up_u32((uint32_t)((nc + 3) / 4), 64u);
 
     for (int64_t r0 = 0; r0 < nr; r0 += 65535) {
         const uint32_t chunk_r = (uint32_t)((nr - r0 > 65535) ? 65535 : (nr - r0));
@@ -3666,6 +3681,7 @@ static enum ggml_status op_flash_attn_ext(
         const size_t need_bytes = (size_t)base_wgs * (size_t)n_splits * (size_t)partial_bytes;
         if (need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
             bctx->q8_1_valid = false;
+            bctx->moe_tiles_valid = false;
             const uint32_t split_kv = (nkv + n_splits - 1u) / n_splits;
             struct ka_flash_attn ka_sp = ka;
             ka_sp.ptr_dst       = bctx->q8_1_scratch_va;
@@ -4816,41 +4832,75 @@ static enum ggml_status op_mul_mat_id_ex(
     const uint64_t base_ids = tensor_va(ids);
     const uint64_t base_c   = tensor_va(dst);
 
-    /* Expert-grouped 64x32x32 FP16 WMMA prefill path (no quantize_q8_1 needed) */
+    /* Expert-grouped FP16 WMMA prefill path (no quantize_q8_1 needed) */
     int64_t wmma_max_tiles = 0;
     spasm_kernel * wmma32_kern = select_mmid_wmma32_kernel(bctx, as, b, ids, dst, &wmma_max_tiles);
     if (wmma32_kern != NULL) {
-        const size_t tiles_bytes = (size_t)wmma_max_tiles * 256u;
+        const int64_t n_mats = as->ne[2];
+        const int64_t total_pairs = n_tok * n_used;
+        const bool use_wmma64 =
+            (as->type == GGML_TYPE_MXFP4) &&
+            (total_pairs >= n_mats * 24) &&
+            (as->nb[1] <= (size_t)(UINT32_MAX / 128u));
+        const uint32_t tile_cols  = use_wmma64 ? 64u : 32u;
+        const size_t   tile_bytes = use_wmma64 ? 512u : 256u;
+        int64_t max_tiles = use_wmma64 ? ((n_mats + 1) + (total_pairs / 64)) : wmma_max_tiles;
+        if (max_tiles > total_pairs) {
+            max_tiles = total_pairs;
+        }
+        const size_t tiles_bytes = (size_t)max_tiles * tile_bytes;
         if (ensure_q8_1_scratch(bctx, tiles_bytes)) {
             bctx->q8_1_valid = false;
             const uint64_t ptr_tiles = bctx->q8_1_scratch_va;
-            const int64_t n_mats = as->ne[2];
-            const int64_t total_pairs = n_tok * n_used;
-            const uint32_t n_used_mul = (n_used >= 2)
-                ? (uint32_t)((((uint64_t)1u << 32) + (uint64_t)n_used - 1u) / (uint64_t)n_used)
-                : 0u;
-            struct ka_moe_group gka = {
-                .ptr_ids     = base_ids,
-                .ptr_tiles   = ptr_tiles,
-                .ids_nb0     = (uint32_t)ids->nb[0],
-                .ids_nb1     = (uint32_t)ids->nb[1],
-                .n_used      = (uint32_t)n_used,
-                .n_tok       = (uint32_t)n_tok,
-                .n_mats      = (uint32_t)n_mats,
-                .max_tiles   = (uint32_t)wmma_max_tiles,
-                .n_used_mul  = n_used_mul,
-                .total_pairs = (uint32_t)total_pairs,
-                .pad         = {0u, 0u, 0u, 0u},
-            };
-            bctx->next_no_barrier = false;
-            enum ggml_status st = dispatch_async(
-                bctx, bctx->k_moe_group_ids_32,
-                256u, 1u, 1u,
-                256u, 1u, 1u,
-                0u, &gka, sizeof(gka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            const bool tiles_hit = bctx->moe_tiles_valid &&
+                bctx->moe_tiles_ids_lo    == base_ids &&
+                bctx->moe_tiles_ids_nb0   == (uint32_t)ids->nb[0] &&
+                bctx->moe_tiles_ids_nb1   == (uint32_t)ids->nb[1] &&
+                bctx->moe_tiles_n_used    == (uint32_t)n_used &&
+                bctx->moe_tiles_n_tok     == (uint32_t)n_tok &&
+                bctx->moe_tiles_n_mats    == (uint32_t)n_mats &&
+                bctx->moe_tiles_cols      == tile_cols &&
+                bctx->moe_tiles_max_tiles == (uint32_t)max_tiles;
+            if (!tiles_hit) {
+                const uint32_t n_used_mul = (n_used >= 2)
+                    ? (uint32_t)((((uint64_t)1u << 32) + (uint64_t)n_used - 1u) / (uint64_t)n_used)
+                    : 0u;
+                struct ka_moe_group gka = {
+                    .ptr_ids     = base_ids,
+                    .ptr_tiles   = ptr_tiles,
+                    .ids_nb0     = (uint32_t)ids->nb[0],
+                    .ids_nb1     = (uint32_t)ids->nb[1],
+                    .n_used      = (uint32_t)n_used,
+                    .n_tok       = (uint32_t)n_tok,
+                    .n_mats      = (uint32_t)n_mats,
+                    .max_tiles   = (uint32_t)max_tiles,
+                    .n_used_mul  = n_used_mul,
+                    .total_pairs = (uint32_t)total_pairs,
+                    .pad         = {0u, 0u, 0u, 0u},
+                };
+                bctx->next_no_barrier = false;
+                enum ggml_status st = dispatch_async(
+                    bctx, use_wmma64 ? bctx->k_moe_group_ids_64 : bctx->k_moe_group_ids_32,
+                    256u, 1u, 1u,
+                    256u, 1u, 1u,
+                    0u, &gka, sizeof(gka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    bctx->moe_tiles_valid = false;
+                    return st;
+                }
+                const uint64_t ids_span = (uint64_t)(n_tok - 1) * (uint64_t)ids->nb[1] +
+                                          (uint64_t)(n_used - 1) * (uint64_t)ids->nb[0] + 4u;
+                bctx->moe_tiles_valid     = true;
+                bctx->moe_tiles_ids_lo    = base_ids;
+                bctx->moe_tiles_ids_hi    = base_ids + ids_span;
+                bctx->moe_tiles_ids_nb0   = (uint32_t)ids->nb[0];
+                bctx->moe_tiles_ids_nb1   = (uint32_t)ids->nb[1];
+                bctx->moe_tiles_n_used    = (uint32_t)n_used;
+                bctx->moe_tiles_n_tok     = (uint32_t)n_tok;
+                bctx->moe_tiles_n_mats    = (uint32_t)n_mats;
+                bctx->moe_tiles_cols      = tile_cols;
+                bctx->moe_tiles_max_tiles = (uint32_t)max_tiles;
             }
             struct ka_mul_mat_id_wmma32 wka = {
                 .ptr_a      = base_a,
@@ -4870,10 +4920,20 @@ static enum ggml_status op_mul_mat_id_ex(
                 .ptr_bias   = bias ? tensor_va(bias) : 0u,
                 .pad        = {0u, 0u, 0u, 0u},
             };
-            bctx->next_no_barrier = false;
+            if (!tiles_hit) {
+                bctx->next_no_barrier = false;
+            }
+            if (use_wmma64) {
+                return dispatch_async(
+                    bctx, bctx->k_mul_mat_id_mxfp4_wmma64,
+                    (uint32_t)(((M + 127) / 128) * 256), (uint32_t)max_tiles, 1u,
+                    256u, 1u, 1u,
+                    0u, &wka, sizeof(wka)
+                );
+            }
             return dispatch_async(
                 bctx, wmma32_kern,
-                (uint32_t)(((M + 63) / 64) * 128), (uint32_t)wmma_max_tiles, 1u,
+                (uint32_t)(((M + 63) / 64) * 128), (uint32_t)max_tiles, 1u,
                 128u, 1u, 1u,
                 0u, &wka, sizeof(wka)
             );
@@ -4992,6 +5052,7 @@ static enum ggml_status op_mul_mat_id_ex(
                 bctx->q8_1_nb11   == (uint32_t)b->nb[1] &&
                 bctx->q8_1_nb12   == (uint32_t)b->nb[2];
             if (!cache_hit) {
+                bctx->moe_tiles_valid = false;
                 struct ka_quantize_q8_1 qka = {
                     .ptr_src = base_b,
                     .ptr_qs  = ptr_qs,
@@ -5033,6 +5094,7 @@ static enum ggml_status op_mul_mat_id_ex(
                 bctx->q8_1_nb12   = (uint32_t)b->nb[2];
             }
             if (grp8_kern != NULL) {
+                bctx->moe_tiles_valid = false;
                 const uint64_t ptr_tiles = bctx->q8_1_scratch_va + (uint64_t)tiles_off;
                 const uint32_t n_used_mul = (n_used >= 2)
                     ? (uint32_t)((((uint64_t)1u << 32) + (uint64_t)n_used - 1u) / (uint64_t)n_used)
@@ -5397,11 +5459,13 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_iq4_xs_wmma);
         spasm_kernel_unload(bctx->k_mul_mat_iq4_xs_wmma_lg);
         spasm_kernel_unload(bctx->k_moe_group_ids_32);
+        spasm_kernel_unload(bctx->k_moe_group_ids_64);
         spasm_kernel_unload(bctx->k_mul_mat_id_q8_0_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_q4_0_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_q5_0_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_iq4_nl_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_mxfp4_wmma32);
+        spasm_kernel_unload(bctx->k_mul_mat_id_mxfp4_wmma64);
         spasm_kernel_unload(bctx->k_mul_mat_id_nvfp4_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_q4_k_wmma32);
         spasm_kernel_unload(bctx->k_mul_mat_id_q5_k_wmma32);
@@ -7407,6 +7471,7 @@ static enum ggml_status spasm_backend_graph_compute(
     haz.n_reads  = 0;
     bctx->next_no_barrier = false;
     bctx->q8_1_valid      = false;
+    bctx->moe_tiles_valid = false;
     bctx->batch_doorbell  = !prof;
 
     ref_table_reset(bctx, n_nodes);
@@ -7585,21 +7650,35 @@ static enum ggml_status spasm_backend_graph_compute(
             bctx->next_no_barrier = false;
         }
 
-        if (bctx->q8_1_valid) {
-            struct spasm_va_range q_rng = { bctx->q8_1_src_lo, bctx->q8_1_src_hi };
+        if (bctx->q8_1_valid || bctx->moe_tiles_valid) {
             struct spasm_va_range d_rng;
             const struct ggml_tensor * primary_dst =
                 fuse_add_n ? add_chain_dst :
                 fuse_add_rms ? fused_add_out :
                 (fused_next != NULL) ? fused_next : node;
-            if (tensor_va_range(primary_dst, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
-                bctx->q8_1_valid = false;
+            if (bctx->q8_1_valid) {
+                struct spasm_va_range q_rng = { bctx->q8_1_src_lo, bctx->q8_1_src_hi };
+                if (tensor_va_range(primary_dst, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
+                    bctx->q8_1_valid = false;
+                }
+                if (fuse_add_rms && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
+                    bctx->q8_1_valid = false;
+                }
+                if ((fuse_topk_presm || fuse_topk_postsm) && tensor_va_range(fused_ids, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
+                    bctx->q8_1_valid = false;
+                }
             }
-            if (fuse_add_rms && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
-                bctx->q8_1_valid = false;
-            }
-            if ((fuse_topk_presm || fuse_topk_postsm) && tensor_va_range(fused_ids, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
-                bctx->q8_1_valid = false;
+            if (bctx->moe_tiles_valid) {
+                struct spasm_va_range m_rng = { bctx->moe_tiles_ids_lo, bctx->moe_tiles_ids_hi };
+                if (tensor_va_range(primary_dst, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
+                    bctx->moe_tiles_valid = false;
+                }
+                if (fuse_add_rms && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
+                    bctx->moe_tiles_valid = false;
+                }
+                if ((fuse_topk_presm || fuse_topk_postsm) && tensor_va_range(fused_ids, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
+                    bctx->moe_tiles_valid = false;
+                }
             }
         }
 
@@ -8158,11 +8237,13 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_iq4_xs_wmma         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA,         SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA,         "mul_mat_iq4_xs_wmma");
     bctx->k_mul_mat_iq4_xs_wmma_lg      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_LG,      SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_LG,      "mul_mat_iq4_xs_wmma_lg");
     bctx->k_moe_group_ids_32            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MOE_GROUP_IDS_32,            SPASM_KLEN_MOE_GROUP_IDS_32,            "moe_group_ids_32");
+    bctx->k_moe_group_ids_64            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MOE_GROUP_IDS_64,            SPASM_KLEN_MOE_GROUP_IDS_64,            "moe_group_ids_64");
     bctx->k_mul_mat_id_q8_0_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q8_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q8_0_WMMA32,      "mul_mat_id_q8_0_wmma32");
     bctx->k_mul_mat_id_q4_0_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q4_0_WMMA32,      "mul_mat_id_q4_0_wmma32");
     bctx->k_mul_mat_id_q5_0_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_0_WMMA32,      "mul_mat_id_q5_0_wmma32");
     bctx->k_mul_mat_id_iq4_nl_wmma32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_NL_WMMA32,    SPASM_KLEN_MUL_MAT_ID_IQ4_NL_WMMA32,    "mul_mat_id_iq4_nl_wmma32");
     bctx->k_mul_mat_id_mxfp4_wmma32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_MXFP4_WMMA32,     SPASM_KLEN_MUL_MAT_ID_MXFP4_WMMA32,     "mul_mat_id_mxfp4_wmma32");
+    bctx->k_mul_mat_id_mxfp4_wmma64     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_MXFP4_WMMA64,     SPASM_KLEN_MUL_MAT_ID_MXFP4_WMMA64,     "mul_mat_id_mxfp4_wmma64");
     bctx->k_mul_mat_id_nvfp4_wmma32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_NVFP4_WMMA32,     SPASM_KLEN_MUL_MAT_ID_NVFP4_WMMA32,     "mul_mat_id_nvfp4_wmma32");
     bctx->k_mul_mat_id_q4_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q4_K_WMMA32,      "mul_mat_id_q4_k_wmma32");
     bctx->k_mul_mat_id_q5_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_K_WMMA32,      "mul_mat_id_q5_k_wmma32");
@@ -8223,10 +8304,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_nvfp4_wmma || !bctx->k_mul_mat_nvfp4_wmma_lg ||
         !bctx->k_mul_mat_q5_k_wmma || !bctx->k_mul_mat_q5_k_wmma_lg ||
         !bctx->k_mul_mat_iq4_xs_wmma || !bctx->k_mul_mat_iq4_xs_wmma_lg ||
-        !bctx->k_moe_group_ids_32 ||
+        !bctx->k_moe_group_ids_32 || !bctx->k_moe_group_ids_64 ||
         !bctx->k_mul_mat_id_q8_0_wmma32 || !bctx->k_mul_mat_id_q4_0_wmma32 ||
         !bctx->k_mul_mat_id_q5_0_wmma32 || !bctx->k_mul_mat_id_iq4_nl_wmma32 ||
-        !bctx->k_mul_mat_id_mxfp4_wmma32 || !bctx->k_mul_mat_id_nvfp4_wmma32 ||
+        !bctx->k_mul_mat_id_mxfp4_wmma32 || !bctx->k_mul_mat_id_mxfp4_wmma64 || !bctx->k_mul_mat_id_nvfp4_wmma32 ||
         !bctx->k_mul_mat_id_q4_k_wmma32 || !bctx->k_mul_mat_id_q5_k_wmma32 ||
         !bctx->k_mul_mat_id_q6_k_wmma32 || !bctx->k_mul_mat_id_iq4_xs_wmma32 ||
         !bctx->k_mul_mat_id_q5_k_f32_k512 || !bctx->k_mul_mat_id_q6_k_f32_k512 ||
