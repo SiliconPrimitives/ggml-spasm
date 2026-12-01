@@ -924,6 +924,10 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_swiglu_oai_f32;
     spasm_kernel * k_pad_f32;
     spasm_kernel * k_flash_attn_q8_0_vec_512;
+    spasm_kernel * k_flash_attn_gqa8_vec_64;
+    spasm_kernel * k_flash_attn_gqa8_vec_128;
+    spasm_kernel * k_flash_attn_gqa8_vec;
+    spasm_kernel * k_flash_attn_gqa8_vec_512;
     spasm_kernel * k_get_rows_q5_0;
     spasm_kernel * k_get_rows_iq4_nl;
     spasm_kernel * k_get_rows_nvfp4;
@@ -3797,6 +3801,104 @@ static enum ggml_status op_flash_attn_ext(
         );
     }
 
+    /* High-GQA multi-Q-head decode path: up to 8 Q heads share 1 KV head via LDS */
+    const uint32_t rk2 = ka.rk2;
+    const uint32_t rv2 = ka.rv2;
+    const uint32_t g_per_kv = (rk2 + 7u) / 8u;
+    const uint32_t n_q_groups = (rk2 > 0u) ? ((hq / rk2) * g_per_kv) : 0u;
+    const bool can_gqa8 =
+        !has_bias &&
+        nq == 1u &&
+        rk2 == rv2 && rk2 >= 4u &&
+        n_q_groups > 0u && n_q_groups <= 65535u && b <= 65535u &&
+        dk <= 512u && dv <= 512u &&
+        (dk % 2u == 0u) && (dv % 2u == 0u) &&
+        (!k_q8 || (dk % 32u == 0u)) &&
+        (!v_q8 || (dv % 32u == 0u));
+
+    if (can_gqa8) {
+        spasm_kernel * gqa_kern;
+        uint32_t gqa_bkv;
+        if (need_512) {
+            gqa_kern = bctx->k_flash_attn_gqa8_vec_512;
+            gqa_bkv = 8u;
+        } else if (dk <= 64u && dv <= 64u) {
+            gqa_kern = bctx->k_flash_attn_gqa8_vec_64;
+            gqa_bkv = 32u;
+        } else if (dk <= 128u && dv <= 128u) {
+            gqa_kern = bctx->k_flash_attn_gqa8_vec_128;
+            gqa_bkv = 16u;
+        } else {
+            gqa_kern = bctx->k_flash_attn_gqa8_vec;
+            gqa_bkv = 8u;
+        }
+        const uint64_t gqa_base_wgs = (uint64_t)n_q_groups * (uint64_t)b;
+        uint32_t gqa_splits = 1u;
+        if (nkv >= 128u && gqa_base_wgs < 256u) {
+            const uint32_t target_wgs = (nkv >= 2048u && gqa_base_wgs <= 8u) ? 256u : 128u;
+            uint32_t max_by_kv = nkv / gqa_bkv;
+            const uint32_t max_splits = (hq >= 32u) ? 32u : 64u;
+            if (max_by_kv > max_splits) max_by_kv = max_splits;
+            gqa_splits = (uint32_t)((target_wgs + gqa_base_wgs - 1u) / gqa_base_wgs);
+            if (gqa_splits > max_by_kv) gqa_splits = max_by_kv;
+            if (gqa_splits < 2u) gqa_splits = 1u;
+        }
+        if (gqa_splits > 1u && (uint64_t)gqa_splits * 256u <= (uint64_t)UINT32_MAX) {
+            const uint32_t split_kv = (((nkv + gqa_splits - 1u) / gqa_splits) + (gqa_bkv - 1u)) & ~(gqa_bkv - 1u);
+            gqa_splits = (nkv + split_kv - 1u) / split_kv;
+            const uint32_t partial_bytes = need_512 ? 2064u : 1040u;
+            const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)gqa_splits * (size_t)partial_bytes;
+            if (gqa_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                struct ka_flash_attn ka_sp = ka;
+                ka_sp.ptr_dst       = bctx->q8_1_scratch_va;
+                ka_sp.flags        |= 64u;
+                ka_sp.n_splits      = gqa_splits;
+                ka_sp.split_kv      = split_kv;
+                ka_sp.partial_bytes = partial_bytes;
+
+                enum ggml_status st = dispatch_async(
+                    bctx, gqa_kern,
+                    gqa_splits * 256u, n_q_groups, b,
+                    256u, 1u, 1u,
+                    0u, &ka_sp, sizeof(ka_sp)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+
+                struct ka_flash_attn_reduce ka_red = {
+                    .ptr_partials  = bctx->q8_1_scratch_va,
+                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
+                    .ptr_dst       = tensor_va(dst),
+                    .dv            = dv,
+                    .nq            = 1u,
+                    .hq            = hq,
+                    .n_splits      = gqa_splits,
+                    .partial_bytes = partial_bytes,
+                    .flags         = flags,
+                    .dst_nb1       = (uint32_t)dst->nb[1],
+                    .dst_nb2       = (uint32_t)dst->nb[2],
+                    .dst_nb3       = (uint32_t)dst->nb[3],
+                    .pad           = 0u,
+                };
+                return dispatch_async(
+                    bctx, bctx->k_flash_attn_split_reduce,
+                    32u, hq, b,
+                    32u, 1u, 1u,
+                    0u, &ka_red, sizeof(ka_red)
+                );
+            }
+        }
+        return dispatch_async(
+            bctx, gqa_kern,
+            256u, n_q_groups, b,
+            256u, 1u, 1u,
+            0u, &ka, sizeof(ka)
+        );
+    }
+
     /* Split-KV decode path for Q8_0 and F16 KV when WGs < 256 and nkv >= 256 */
     const uint64_t base_wgs = (uint64_t)nq * (uint64_t)hq * (uint64_t)b;
     uint32_t n_splits = 1u;
@@ -5572,6 +5674,10 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_swiglu_oai_f32);
         spasm_kernel_unload(bctx->k_pad_f32);
         spasm_kernel_unload(bctx->k_flash_attn_q8_0_vec_512);
+        spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec_64);
+        spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec_128);
+        spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec);
+        spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec_512);
         spasm_kernel_unload(bctx->k_get_rows_q5_0);
         spasm_kernel_unload(bctx->k_get_rows_iq4_nl);
         spasm_kernel_unload(bctx->k_get_rows_nvfp4);
@@ -8362,6 +8468,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_swiglu_oai_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SWIGLU_OAI_F32,         SPASM_KLEN_SWIGLU_OAI_F32,         "swiglu_oai_f32");
     bctx->k_pad_f32                = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_PAD_F32,                SPASM_KLEN_PAD_F32,                "pad_f32");
     bctx->k_flash_attn_q8_0_vec_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_VEC_512, SPASM_KLEN_FLASH_ATTN_Q8_0_VEC_512, "flash_attn_q8_0_vec_512");
+    bctx->k_flash_attn_gqa8_vec_64  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_64,  SPASM_KLEN_FLASH_ATTN_GQA8_VEC_64,  "flash_attn_gqa8_vec_64");
+    bctx->k_flash_attn_gqa8_vec_128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_128, SPASM_KLEN_FLASH_ATTN_GQA8_VEC_128, "flash_attn_gqa8_vec_128");
+    bctx->k_flash_attn_gqa8_vec     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC,     SPASM_KLEN_FLASH_ATTN_GQA8_VEC,     "flash_attn_gqa8_vec");
+    bctx->k_flash_attn_gqa8_vec_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_512, SPASM_KLEN_FLASH_ATTN_GQA8_VEC_512, "flash_attn_gqa8_vec_512");
     bctx->k_get_rows_q5_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q5_0,          SPASM_KLEN_GET_ROWS_Q5_0,          "get_rows_q5_0");
     bctx->k_get_rows_iq4_nl        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_IQ4_NL,        SPASM_KLEN_GET_ROWS_IQ4_NL,        "get_rows_iq4_nl");
     bctx->k_get_rows_nvfp4         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_NVFP4,         SPASM_KLEN_GET_ROWS_NVFP4,         "get_rows_nvfp4");
@@ -8449,7 +8559,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_bf16 || !bctx->k_mul_mat_id_bf16_vec ||
         !bctx->k_mul_mat_id_q5_k_q8_1 || !bctx->k_mul_mat_id_q5_k_q8_1_k512 || !bctx->k_mul_mat_id_q6_k_q8_1_k512 || !bctx->k_mul_mat_id_iq4_xs_q8_1 || !bctx->k_mul_mat_id_mxfp4_q8_1 ||
         !bctx->k_tanh_f32 || !bctx->k_gelu_f32 || !bctx->k_log_f32 || !bctx->k_cpy_i32_f32 ||
-        !bctx->k_geglu_f32 || !bctx->k_swiglu_oai_f32 || !bctx->k_pad_f32 || !bctx->k_flash_attn_q8_0_vec_512 ||
+        !bctx->k_geglu_f32 || !bctx->k_swiglu_oai_f32 || !bctx->k_pad_f32 || !bctx->k_flash_attn_q8_0_vec_512 || !bctx->k_flash_attn_gqa8_vec_64 || !bctx->k_flash_attn_gqa8_vec_128 || !bctx->k_flash_attn_gqa8_vec || !bctx->k_flash_attn_gqa8_vec_512 ||
         !bctx->k_get_rows_q5_0 || !bctx->k_get_rows_iq4_nl || !bctx->k_get_rows_nvfp4 ||
         !bctx->k_mul_mat_q5_0_q8_1 || !bctx->k_mul_mat_iq4_nl_q8_1 || !bctx->k_mul_mat_nvfp4_q8_1 ||
         !bctx->k_mul_mat_id_q5_0_q8_1 || !bctx->k_mul_mat_id_iq4_nl_q8_1 || !bctx->k_mul_mat_id_nvfp4_q8_1 ||
