@@ -769,6 +769,18 @@ struct spasm_ref_slot {
     uint32_t epoch;
 };
 
+#define SPASM_ASYNC_STAGING_BYTES (4u * 1024u * 1024u)
+#define SPASM_DEFERRED_GET_MAX    64u
+
+struct spasm_deferred_get {
+    void       * dst;
+    const void * src;
+    size_t       size;
+    size_t       n_copies;
+    size_t       stride_dst;
+    size_t       stride_src;
+};
+
 struct spasm_ggml_backend_ctx {
     struct spasm_ggml_device_ctx * dev_ctx;
     spasm_queue  * queue;
@@ -776,6 +788,16 @@ struct spasm_ggml_backend_ctx {
     uint32_t       concurrent_dispatches;
     bool           next_no_barrier;
     bool           batch_doorbell;
+
+    spasm_event  * ev_compute_done;
+    spasm_event  * ev_dma_done;
+    spasm_buffer * async_staging;
+    uint8_t      * async_staging_ptr;
+    uint64_t       async_staging_va;
+    size_t         async_staging_cursor;
+    bool           dma_pending;
+    struct spasm_deferred_get deferred_gets[SPASM_DEFERRED_GET_MAX];
+    uint32_t       n_deferred_gets;
 
     spasm_buffer * q8_1_scratch;
     uint64_t       q8_1_scratch_va;
@@ -6006,11 +6028,77 @@ static void spasm_backend_free(ggml_backend_t backend) {
         if (bctx->q8_1_scratch) {
             spasm_buffer_free(bctx->q8_1_scratch);
         }
+        if (bctx->dma_pending || bctx->n_deferred_gets > 0) {
+            spasm_device_dma_sync(bctx->dev_ctx->dev, SPASM_SYNC_TIMEOUT_MS);
+        }
+        if (bctx->async_staging) {
+            spasm_buffer_free(bctx->async_staging);
+        }
+        if (bctx->ev_compute_done) {
+            spasm_event_destroy(bctx->ev_compute_done);
+        }
+        if (bctx->ev_dma_done) {
+            spasm_event_destroy(bctx->ev_dma_done);
+        }
         free(bctx->ref_table);
         spasm_queue_destroy(bctx->queue);
         free(bctx);
     }
     free(backend);
+}
+
+static bool ensure_async_dma_resources(struct spasm_ggml_backend_ctx * bctx) {
+    struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
+    if (!dctx->dev) {
+        return false;
+    }
+    if (!bctx->ev_compute_done) {
+        if (spasm_event_create(dctx->dev, &bctx->ev_compute_done) != SPASM_OK) {
+            return false;
+        }
+    }
+    if (!bctx->ev_dma_done) {
+        if (spasm_event_create(dctx->dev, &bctx->ev_dma_done) != SPASM_OK) {
+            return false;
+        }
+    }
+    if (!bctx->async_staging) {
+        if (spasm_buffer_alloc_ex(dctx->dev, SPASM_ASYNC_STAGING_BYTES, SPASM_MEM_HOST_COHERENT, &bctx->async_staging) != SPASM_OK) {
+            return false;
+        }
+        bctx->async_staging_ptr    = (uint8_t *)spasm_buffer_host_ptr(bctx->async_staging);
+        bctx->async_staging_va     = spasm_buffer_gpu_va(bctx->async_staging);
+        bctx->async_staging_cursor = 0;
+    }
+    return true;
+}
+
+static void spasm_backend_drain_dma(struct spasm_ggml_backend_ctx * bctx) {
+    if (!bctx->dma_pending && bctx->n_deferred_gets == 0) {
+        return;
+    }
+    if (bctx->dev_ctx->dev) {
+        spasm_status st = spasm_device_dma_sync(bctx->dev_ctx->dev, SPASM_SYNC_TIMEOUT_MS);
+        if (st != SPASM_OK) {
+            fprintf(stderr, "ggml-spasm: dma_sync failed (%d): %s\n",
+                    (int)st, spasm_last_error());
+        }
+    }
+    bctx->dma_pending = false;
+    for (uint32_t i = 0; i < bctx->n_deferred_gets; i++) {
+        const struct spasm_deferred_get * g = &bctx->deferred_gets[i];
+        if (g->n_copies == 1u || (g->size == g->stride_dst && g->size == g->stride_src)) {
+            memcpy(g->dst, g->src, g->size * g->n_copies);
+        } else {
+            for (size_t r = 0; r < g->n_copies; r++) {
+                memcpy((char *)g->dst + r * g->stride_dst,
+                       (const char *)g->src + r * g->stride_src,
+                       g->size);
+            }
+        }
+    }
+    bctx->n_deferred_gets = 0;
+    bctx->async_staging_cursor = 0;
 }
 
 static void spasm_backend_synchronize(ggml_backend_t backend) {
@@ -6023,6 +6111,339 @@ static void spasm_backend_synchronize(ggml_backend_t backend) {
         }
         bctx->pending_dispatches = 0;
     }
+    spasm_backend_drain_dma(bctx);
+}
+
+static void spasm_backend_set_tensor_2d_async(
+    ggml_backend_t backend,
+    struct ggml_tensor * tensor,
+    const void * data,
+    size_t offset,
+    size_t size,
+    size_t n_copies,
+    size_t stride_tensor,
+    size_t stride_data
+) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    struct spasm_ggml_backend_ctx * bctx = (struct spasm_ggml_backend_ctx *)backend->context;
+    struct spasm_ggml_device_ctx  * dctx = bctx->dev_ctx;
+
+    if (!tensor->buffer || tensor->buffer->buft != &dctx->buft) {
+        spasm_backend_synchronize(backend);
+        for (size_t r = 0; r < n_copies; r++) {
+            ggml_backend_tensor_set(tensor, (const char *)data + r * stride_data,
+                                    offset + r * stride_tensor, size);
+        }
+        return;
+    }
+
+    const size_t total = size * n_copies;
+    bctx->q8_1_valid = false;
+    bctx->moe_tiles_valid = false;
+
+    /* Fast path when GPU is idle and upload is small: direct WC BAR write without SDMA overhead. */
+    if (bctx->pending_dispatches == 0 && !bctx->dma_pending && total <= 65536u) {
+        struct spasm_ggml_buffer_ctx * buf_ctx = (struct spasm_ggml_buffer_ctx *)tensor->buffer->context;
+        const size_t base_off = ((size_t)(uintptr_t)tensor->data - (size_t)buf_ctx->gpu_va) + offset;
+        if (n_copies == 1u || (size == stride_tensor && size == stride_data)) {
+            spasm_buffer_upload(buf_ctx->buf, base_off, data, total);
+        } else {
+            for (size_t r = 0; r < n_copies; r++) {
+                spasm_buffer_upload(buf_ctx->buf, base_off + r * stride_tensor,
+                                    (const char *)data + r * stride_data, size);
+            }
+        }
+        return;
+    }
+
+    if (total > SPASM_ASYNC_STAGING_BYTES || !ensure_async_dma_resources(bctx)) {
+        spasm_backend_synchronize(backend);
+        if (n_copies == 1u || (size == stride_tensor && size == stride_data)) {
+            spasm_buf_set_tensor(tensor->buffer, tensor, data, offset, total);
+        } else {
+            for (size_t r = 0; r < n_copies; r++) {
+                spasm_buf_set_tensor(tensor->buffer, tensor,
+                                     (const char *)data + r * stride_data,
+                                     offset + r * stride_tensor, size);
+            }
+        }
+        return;
+    }
+
+    const size_t alloc = (total + 63u) & ~(size_t)63u;
+    if (bctx->async_staging_cursor + alloc > SPASM_ASYNC_STAGING_BYTES) {
+        spasm_backend_drain_dma(bctx);
+    }
+    const size_t stg_off = bctx->async_staging_cursor;
+    if (n_copies == 1u || size == stride_data) {
+        memcpy(bctx->async_staging_ptr + stg_off, data, total);
+    } else {
+        for (size_t r = 0; r < n_copies; r++) {
+            memcpy(bctx->async_staging_ptr + stg_off + r * size,
+                   (const char *)data + r * stride_data, size);
+        }
+    }
+
+    spasm_event * wait_ev = NULL;
+    if (bctx->pending_dispatches > 0) {
+        if (spasm_queue_record_event(bctx->queue, bctx->ev_compute_done) == SPASM_OK) {
+            wait_ev = bctx->ev_compute_done;
+        } else {
+            spasm_backend_synchronize(backend);
+        }
+    }
+
+    const uint64_t dst_va = (uint64_t)(uintptr_t)tensor->data + (uint64_t)offset;
+    const uint64_t src_va = bctx->async_staging_va + (uint64_t)stg_off;
+    spasm_status st = SPASM_OK;
+    if (n_copies == 1u || size == stride_tensor) {
+        st = spasm_device_dma_copy_async(dctx->dev, dst_va, src_va, total, wait_ev, bctx->ev_dma_done);
+    } else {
+        for (size_t r = 0; r < n_copies; r++) {
+            spasm_event * w = (r == 0) ? wait_ev : NULL;
+            spasm_event * s = (r + 1u == n_copies) ? bctx->ev_dma_done : NULL;
+            st = spasm_device_dma_copy_async(
+                dctx->dev, dst_va + (uint64_t)(r * stride_tensor),
+                src_va + (uint64_t)(r * size), size, w, s);
+            if (st != SPASM_OK) {
+                break;
+            }
+        }
+    }
+
+    if (st != SPASM_OK) {
+        spasm_backend_synchronize(backend);
+        for (size_t r = 0; r < n_copies; r++) {
+            spasm_buf_set_tensor(tensor->buffer, tensor,
+                                 (const char *)data + r * stride_data,
+                                 offset + r * stride_tensor, size);
+        }
+        return;
+    }
+
+    bctx->async_staging_cursor += alloc;
+    bctx->dma_pending = true;
+    spasm_queue_wait_event(bctx->queue, bctx->ev_dma_done);
+    bctx->pending_dispatches++;
+}
+
+static void spasm_backend_set_tensor_async(
+    ggml_backend_t backend,
+    struct ggml_tensor * tensor,
+    const void * data,
+    size_t offset,
+    size_t size
+) {
+    spasm_backend_set_tensor_2d_async(backend, tensor, data, offset, size, 1u, size, size);
+}
+
+static void spasm_backend_get_tensor_2d_async(
+    ggml_backend_t backend,
+    const struct ggml_tensor * tensor,
+    void * data,
+    size_t offset,
+    size_t size,
+    size_t n_copies,
+    size_t stride_tensor,
+    size_t stride_data
+) {
+    if (size == 0 || n_copies == 0) {
+        return;
+    }
+    struct spasm_ggml_backend_ctx * bctx = (struct spasm_ggml_backend_ctx *)backend->context;
+    struct spasm_ggml_device_ctx  * dctx = bctx->dev_ctx;
+
+    if (!tensor->buffer || tensor->buffer->buft != &dctx->buft) {
+        spasm_backend_synchronize(backend);
+        for (size_t r = 0; r < n_copies; r++) {
+            ggml_backend_tensor_get(tensor, (char *)data + r * stride_data,
+                                    offset + r * stride_tensor, size);
+        }
+        return;
+    }
+
+    const size_t total = size * n_copies;
+    if (total > SPASM_ASYNC_STAGING_BYTES || !ensure_async_dma_resources(bctx)) {
+        spasm_backend_synchronize(backend);
+        if (n_copies == 1u || (size == stride_tensor && size == stride_data)) {
+            spasm_buf_get_tensor(tensor->buffer, tensor, data, offset, total);
+        } else {
+            for (size_t r = 0; r < n_copies; r++) {
+                spasm_buf_get_tensor(tensor->buffer, tensor,
+                                     (char *)data + r * stride_data,
+                                     offset + r * stride_tensor, size);
+            }
+        }
+        return;
+    }
+
+    const size_t alloc = (total + 63u) & ~(size_t)63u;
+    if (bctx->async_staging_cursor + alloc > SPASM_ASYNC_STAGING_BYTES ||
+        bctx->n_deferred_gets >= SPASM_DEFERRED_GET_MAX) {
+        spasm_backend_drain_dma(bctx);
+    }
+
+    spasm_event * wait_ev = NULL;
+    if (bctx->pending_dispatches > 0) {
+        if (spasm_queue_record_event(bctx->queue, bctx->ev_compute_done) == SPASM_OK) {
+            wait_ev = bctx->ev_compute_done;
+        } else {
+            spasm_backend_synchronize(backend);
+        }
+    }
+
+    const size_t stg_off = bctx->async_staging_cursor;
+    const uint64_t src_va = (uint64_t)(uintptr_t)tensor->data + (uint64_t)offset;
+    const uint64_t dst_va = bctx->async_staging_va + (uint64_t)stg_off;
+    spasm_status st = SPASM_OK;
+    if (n_copies == 1u || size == stride_tensor) {
+        st = spasm_device_dma_copy_async(dctx->dev, dst_va, src_va, total, wait_ev, bctx->ev_dma_done);
+    } else {
+        for (size_t r = 0; r < n_copies; r++) {
+            spasm_event * w = (r == 0) ? wait_ev : NULL;
+            spasm_event * s = (r + 1u == n_copies) ? bctx->ev_dma_done : NULL;
+            st = spasm_device_dma_copy_async(
+                dctx->dev, dst_va + (uint64_t)(r * size),
+                src_va + (uint64_t)(r * stride_tensor), size, w, s);
+            if (st != SPASM_OK) {
+                break;
+            }
+        }
+    }
+
+    if (st != SPASM_OK) {
+        spasm_backend_synchronize(backend);
+        for (size_t r = 0; r < n_copies; r++) {
+            spasm_buf_get_tensor(tensor->buffer, tensor,
+                                 (char *)data + r * stride_data,
+                                 offset + r * stride_tensor, size);
+        }
+        return;
+    }
+
+    struct spasm_deferred_get * g = &bctx->deferred_gets[bctx->n_deferred_gets++];
+    g->dst        = data;
+    g->src        = bctx->async_staging_ptr + stg_off;
+    g->size       = size;
+    g->n_copies   = n_copies;
+    g->stride_dst = stride_data;
+    g->stride_src = size;
+    bctx->async_staging_cursor += alloc;
+    bctx->dma_pending = true;
+    /* Prevent subsequent compute on this queue from overwriting VRAM before SDMA read finishes. */
+    spasm_queue_wait_event(bctx->queue, bctx->ev_dma_done);
+    bctx->pending_dispatches++;
+}
+
+static void spasm_backend_get_tensor_async(
+    ggml_backend_t backend,
+    const struct ggml_tensor * tensor,
+    void * data,
+    size_t offset,
+    size_t size
+) {
+    spasm_backend_get_tensor_2d_async(backend, tensor, data, offset, size, 1u, size, size);
+}
+
+static bool spasm_backend_cpy_tensor_async(
+    ggml_backend_t backend_src,
+    ggml_backend_t backend_dst,
+    const struct ggml_tensor * src,
+    struct ggml_tensor * dst
+) {
+    const size_t nbytes = ggml_nbytes(src);
+    if (nbytes == 0) {
+        return true;
+    }
+    if (!backend_dst || !src->buffer || !dst->buffer) {
+        return false;
+    }
+    struct spasm_ggml_backend_ctx * dst_bctx = (struct spasm_ggml_backend_ctx *)backend_dst->context;
+    struct spasm_ggml_device_ctx  * dctx     = dst_bctx->dev_ctx;
+
+    uint64_t dst_va = 0;
+    const bool dst_is_vram = (dst->buffer->buft == &dctx->buft);
+    if (dst_is_vram) {
+        dst_va = (uint64_t)(uintptr_t)dst->data;
+    } else if (dst->buffer->buft == &dctx->host_buft) {
+        struct spasm_ggml_host_buffer_ctx * hctx = (struct spasm_ggml_host_buffer_ctx *)dst->buffer->context;
+        if (!hctx || hctx->gpu_va == 0) {
+            return false;
+        }
+        dst_va = hctx->gpu_va + (uint64_t)((const char *)dst->data - (const char *)hctx->host_ptr);
+    } else {
+        return false;
+    }
+
+    uint64_t src_va = 0;
+    const bool src_is_vram = (src->buffer->buft == &dctx->buft);
+    if (src_is_vram) {
+        src_va = (uint64_t)(uintptr_t)src->data;
+    } else if (src->buffer->buft == &dctx->host_buft) {
+        struct spasm_ggml_host_buffer_ctx * hctx = (struct spasm_ggml_host_buffer_ctx *)src->buffer->context;
+        if (!hctx || hctx->gpu_va == 0) {
+            return false;
+        }
+        src_va = hctx->gpu_va + (uint64_t)((const char *)src->data - (const char *)hctx->host_ptr);
+    } else {
+        return false;
+    }
+
+    if (!ensure_async_dma_resources(dst_bctx)) {
+        return false;
+    }
+
+    /* Order against in-flight work on source and destination backends. */
+    spasm_event * wait_ev = NULL;
+    if (backend_src == backend_dst) {
+        if (dst_bctx->pending_dispatches > 0) {
+            if (spasm_queue_record_event(dst_bctx->queue, dst_bctx->ev_compute_done) != SPASM_OK) {
+                return false;
+            }
+            wait_ev = dst_bctx->ev_compute_done;
+        }
+    } else {
+        if (backend_src && backend_src->device == backend_dst->device) {
+            struct spasm_ggml_backend_ctx * src_bctx = (struct spasm_ggml_backend_ctx *)backend_src->context;
+            if (src_bctx->pending_dispatches > 0) {
+                if (spasm_queue_record_event(src_bctx->queue, dst_bctx->ev_compute_done) != SPASM_OK) {
+                    return false;
+                }
+                wait_ev = dst_bctx->ev_compute_done;
+            }
+        } else if (backend_src && backend_src->iface.synchronize != NULL) {
+            return false;
+        }
+        if (dst_bctx->pending_dispatches > 0) {
+            if (wait_ev != NULL) {
+                spasm_queue_wait_event(dst_bctx->queue, wait_ev);
+            }
+            if (spasm_queue_record_event(dst_bctx->queue, dst_bctx->ev_compute_done) != SPASM_OK) {
+                return false;
+            }
+            wait_ev = dst_bctx->ev_compute_done;
+        }
+    }
+
+    if (spasm_device_dma_copy_async(dctx->dev, dst_va, src_va, nbytes, wait_ev, dst_bctx->ev_dma_done) != SPASM_OK) {
+        return false;
+    }
+
+    dst_bctx->dma_pending = true;
+    if (dst_is_vram) {
+        dst_bctx->q8_1_valid = false;
+        dst_bctx->moe_tiles_valid = false;
+    }
+    spasm_queue_wait_event(dst_bctx->queue, dst_bctx->ev_dma_done);
+    dst_bctx->pending_dispatches++;
+    if (src_is_vram && backend_src != backend_dst && backend_src && backend_src->device == backend_dst->device) {
+        struct spasm_ggml_backend_ctx * src_bctx = (struct spasm_ggml_backend_ctx *)backend_src->context;
+        spasm_queue_wait_event(src_bctx->queue, dst_bctx->ev_dma_done);
+        src_bctx->pending_dispatches++;
+    }
+    return true;
 }
 
 #define SPASM_HAZARD_MAX 64
@@ -8524,17 +8945,19 @@ static void spasm_backend_event_wait(ggml_backend_t backend, ggml_backend_event_
     }
     if (spasm_queue_wait_event(wait_bctx->queue, ectx->ev) != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: event_wait failed: %s\n", spasm_last_error());
+    } else {
+        wait_bctx->pending_dispatches++;
     }
 }
 
 static const struct ggml_backend_i spasm_backend_i = {
     /* .get_name            = */ spasm_backend_get_name,
     /* .free                = */ spasm_backend_free,
-    /* .set_tensor_async    = */ NULL,
-    /* .get_tensor_async    = */ NULL,
-    /* .set_tensor_2d_async = */ NULL,
-    /* .get_tensor_2d_async = */ NULL,
-    /* .cpy_tensor_async    = */ NULL,
+    /* .set_tensor_async    = */ spasm_backend_set_tensor_async,
+    /* .get_tensor_async    = */ spasm_backend_get_tensor_async,
+    /* .set_tensor_2d_async = */ spasm_backend_set_tensor_2d_async,
+    /* .get_tensor_2d_async = */ spasm_backend_get_tensor_2d_async,
+    /* .cpy_tensor_async    = */ spasm_backend_cpy_tensor_async,
     /* .synchronize         = */ spasm_backend_synchronize,
     /* .graph_plan_create   = */ NULL,
     /* .graph_plan_free     = */ NULL,
