@@ -788,6 +788,8 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_f32;
     spasm_kernel * k_mul_mat_f32_vec4;
     spasm_kernel * k_mul_mat_f32_sk;
+    spasm_kernel * k_mul_mat_f32_tile;
+    spasm_kernel * k_mul_mat_f32_small_k;
     spasm_kernel * k_mul_mat_f16;
     spasm_kernel * k_mul_mat_f16_vec;
     spasm_kernel * k_mul_mat_f16_wmma;
@@ -1611,6 +1613,80 @@ static enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
+    /* Fast small-M, small-K F32 GEMM (scalar-loaded A, 64 N cols/WG) */
+    if (bias == NULL && can_3d && src0->type == GGML_TYPE_F32 &&
+        M <= 8 && M <= 65535 && N >= 16 && K <= 64 &&
+        (uint64_t)N * src1->nb[1] <= (uint64_t)UINT32_MAX &&
+        (uint64_t)N * dst->nb[1]  <= (uint64_t)UINT32_MAX) {
+        const uint32_t gx = align_up_u32((uint32_t)N, 64u);
+        for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
+            const int64_t i03 = i3 / r3;
+            struct ka_mul_mat ka = {
+                .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
+                .ptr_b    = base_b + (uint64_t)i3  * src1->nb[3],
+                .ptr_c    = base_c + (uint64_t)i3  * dst->nb[3],
+                .k        = (uint32_t)K,
+                .nb01     = (uint32_t)src0->nb[1],
+                .nb02     = (uint32_t)src0->nb[2],
+                .nb11     = (uint32_t)src1->nb[1],
+                .nb12     = (uint32_t)src1->nb[2],
+                .nb1      = (uint32_t)dst->nb[1],
+                .nb2      = (uint32_t)dst->nb[2],
+                .r2_shift = r2_recip,
+                .m        = (uint32_t)M,
+                .n        = (uint32_t)N,
+            };
+            enum ggml_status st = dispatch_async(
+                bctx, bctx->k_mul_mat_f32_small_k,
+                gx, (uint32_t)M, (uint32_t)src1->ne[2],
+                64u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    /* Fast 32x32x16 LDS register-tiled native FP32 GEMM (handles arbitrary K >= 1, M/N >= 8) */
+    if (bias == NULL && can_3d && src0->type == GGML_TYPE_F32 &&
+        M >= 8 && N >= 8 &&
+        src0->nb[1] <= (size_t)(UINT32_MAX / 32u) &&
+        src1->nb[1] <= (size_t)(UINT32_MAX / 32u) &&
+        dst->nb[1]  <= (size_t)(UINT32_MAX / 32u)) {
+        const uint32_t gx = (((uint32_t)M + 31u) / 32u) * 64u;
+        const uint32_t gy = ((uint32_t)N + 31u) / 32u;
+        for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
+            const int64_t i03 = i3 / r3;
+            struct ka_mul_mat ka = {
+                .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
+                .ptr_b    = base_b + (uint64_t)i3  * src1->nb[3],
+                .ptr_c    = base_c + (uint64_t)i3  * dst->nb[3],
+                .k        = (uint32_t)K,
+                .nb01     = (uint32_t)src0->nb[1],
+                .nb02     = (uint32_t)src0->nb[2],
+                .nb11     = (uint32_t)src1->nb[1],
+                .nb12     = (uint32_t)src1->nb[2],
+                .nb1      = (uint32_t)dst->nb[1],
+                .nb2      = (uint32_t)dst->nb[2],
+                .r2_shift = r2_recip,
+                .m        = (uint32_t)M,
+                .n        = (uint32_t)N,
+            };
+            enum ggml_status st = dispatch_async(
+                bctx, bctx->k_mul_mat_f32_tile,
+                gx, gy, (uint32_t)src1->ne[2],
+                64u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
     /* Fast 8-wave split-K F32 GEMV for small M (<= 64) or non-128-aligned K % 4 == 0 */
     if (can_3d && src0->type == GGML_TYPE_F32 &&
         N <= 4 && K >= 128 && (K % 4) == 0 &&
@@ -2198,10 +2274,23 @@ static enum ggml_status dispatch_cpy_like_3d(
         return GGML_STATUS_SUCCESS;
     }
 
+    const bool is_q8_blk =
+        (kern == bctx->k_cpy_f32_q8_0) ||
+        (kern == bctx->k_cpy_q8_0_f32) ||
+        (kern == bctx->k_cpy_q8_0_q8_0);
+
+    /* Collapse leading size-1 dimensions so WG lanes cover the first non-trivial axis */
+    while (!is_q8_blk && ne0 == 1 && (ne1 > 1 || ne2 > 1 || ne3 > 1)) {
+        ne0 = ne1; s_nb0 = s_nb1; d_nb0 = d_nb1;
+        ne1 = ne2; s_nb1 = s_nb2; d_nb1 = d_nb2;
+        ne2 = ne3; s_nb2 = s_nb3; d_nb2 = d_nb3;
+        ne3 = 1;
+    }
+
     /* Coalesced 32x32 LDS-tiled transpose fast-path (e.g. CONCAT/CONT of transposed F32/I32 views) */
     if (kern == bctx->k_cpy_f32_f32 &&
         s_nb0 != 4u && s_nb1 == 4u && d_nb0 == 4u &&
-        ne0 >= 8 && ne1 >= 8 &&
+        ne0 >= 2 && ne1 >= 8 &&
         ((ne1 + 31) / 32) <= 65535 &&
         s_nb0 <= (uint64_t)UINT32_MAX &&
         s_nb2 <= (uint64_t)UINT32_MAX &&
@@ -2237,10 +2326,6 @@ static enum ggml_status dispatch_cpy_like_3d(
         return GGML_STATUS_SUCCESS;
     }
 
-    const bool is_q8_blk =
-        (kern == bctx->k_cpy_f32_q8_0) ||
-        (kern == bctx->k_cpy_q8_0_f32) ||
-        (kern == bctx->k_cpy_q8_0_q8_0);
     const uint32_t grid_x = is_q8_blk
         ? ((((uint32_t)ne0 + 15u) / 16u) * 64u)
         : align_up_u32((uint32_t)ne0, 64u);
@@ -5297,6 +5382,8 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_f32);
         spasm_kernel_unload(bctx->k_mul_mat_f32_vec4);
         spasm_kernel_unload(bctx->k_mul_mat_f32_sk);
+        spasm_kernel_unload(bctx->k_mul_mat_f32_tile);
+        spasm_kernel_unload(bctx->k_mul_mat_f32_small_k);
         spasm_kernel_unload(bctx->k_mul_mat_f16);
         spasm_kernel_unload(bctx->k_mul_mat_f16_vec);
         spasm_kernel_unload(bctx->k_mul_mat_f16_vec4);
@@ -8075,6 +8162,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_f32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F32,      SPASM_KLEN_MUL_MAT_F32,      "mul_mat_f32");
     bctx->k_mul_mat_f32_vec4 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F32_VEC4, SPASM_KLEN_MUL_MAT_F32_VEC4, "mul_mat_f32_vec4");
     bctx->k_mul_mat_f32_sk   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F32_SK,   SPASM_KLEN_MUL_MAT_F32_SK,   "mul_mat_f32_sk");
+    bctx->k_mul_mat_f32_tile = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F32_TILE, SPASM_KLEN_MUL_MAT_F32_TILE, "mul_mat_f32_tile");
+    bctx->k_mul_mat_f32_small_k = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F32_SMALL_K, SPASM_KLEN_MUL_MAT_F32_SMALL_K, "mul_mat_f32_small_k");
     bctx->k_mul_mat_f16      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16,      SPASM_KLEN_MUL_MAT_F16,      "mul_mat_f16");
     bctx->k_mul_mat_f16_vec  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_VEC,  SPASM_KLEN_MUL_MAT_F16_VEC,  "mul_mat_f16_vec");
     bctx->k_mul_mat_f16_vec4 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_VEC4, SPASM_KLEN_MUL_MAT_F16_VEC4, "mul_mat_f16_vec4");
@@ -8260,7 +8349,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mrope_set_rows_f16          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MROPE_SET_ROWS_F16,          SPASM_KLEN_MROPE_SET_ROWS_F16,          "mrope_set_rows_f16");
     bctx->k_mrope_set_rows_q8_0         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MROPE_SET_ROWS_Q8_0,         SPASM_KLEN_MROPE_SET_ROWS_Q8_0,         "mrope_set_rows_q8_0");
 
-    if (!bctx->k_quantize_q8_1 || !bctx->k_mul_mat_f32 || !bctx->k_mul_mat_f32_vec4 || !bctx->k_mul_mat_f32_sk || !bctx->k_mul_mat_f16 || !bctx->k_mul_mat_f16_vec || !bctx->k_mul_mat_f16_vec4 || !bctx->k_mul_mat_f16_vec1 || !bctx->k_mul_mat_f16_wmma ||
+    if (!bctx->k_quantize_q8_1 || !bctx->k_mul_mat_f32 || !bctx->k_mul_mat_f32_vec4 || !bctx->k_mul_mat_f32_sk || !bctx->k_mul_mat_f32_tile || !bctx->k_mul_mat_f32_small_k || !bctx->k_mul_mat_f16 || !bctx->k_mul_mat_f16_vec || !bctx->k_mul_mat_f16_vec4 || !bctx->k_mul_mat_f16_vec1 || !bctx->k_mul_mat_f16_wmma ||
         !bctx->k_mul_mat_q8_0 || !bctx->k_mul_mat_q8_0_vec || !bctx->k_mul_mat_q8_0_vec4 || !bctx->k_mul_mat_q8_0_q8_1 || !bctx->k_mul_mat_q8_0_wmma || !bctx->k_mul_mat_q8_0_wmma_lg ||
         !bctx->k_mul_mat_q4_0 || !bctx->k_mul_mat_q4_0_vec4 || !bctx->k_mul_mat_q4_0_vec8 || !bctx->k_mul_mat_q4_0_q8_1_v1 || !bctx->k_mul_mat_q4_0_q8_1 || !bctx->k_mul_mat_q4_0_wmma || !bctx->k_mul_mat_q4_0_wmma_lg ||
         !bctx->k_mul_mat_q4_k_vec || !bctx->k_mul_mat_q4_k_vec2 || !bctx->k_mul_mat_q4_k_q8_1_v1 || !bctx->k_mul_mat_q4_k_q8_1 || !bctx->k_mul_mat_q4_k_wmma || !bctx->k_mul_mat_q4_k_wmma_lg ||
