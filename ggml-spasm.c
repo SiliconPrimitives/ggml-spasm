@@ -734,6 +734,7 @@ struct spasm_ggml_device_ctx {
     uint32_t       cu_count;
     spasm_arch     arch;
     uint64_t       vram_total;
+    int            op_offload_min_batch_size;
     char           name[32];
     char           host_name[40];
     char           description[128];
@@ -758,8 +759,8 @@ struct spasm_ggml_host_buffer_ctx {
 };
 
 struct spasm_ggml_event_ctx {
-    struct spasm_ggml_backend_ctx * bctx;
-    bool recorded;
+    spasm_event * ev;
+    struct spasm_ggml_backend_ctx * last_bctx;
 };
 
 struct spasm_ref_slot {
@@ -8502,28 +8503,28 @@ static enum ggml_status spasm_backend_graph_compute(
 static void spasm_backend_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     struct spasm_ggml_backend_ctx * bctx = (struct spasm_ggml_backend_ctx *)backend->context;
     struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
-    if (!bctx || !ectx) {
+    if (!bctx || !ectx || !ectx->ev) {
         return;
     }
-    spasm_queue_flush(bctx->queue);
-    ectx->bctx = bctx;
-    ectx->recorded = true;
+    if (spasm_queue_record_event(bctx->queue, ectx->ev) != SPASM_OK) {
+        fprintf(stderr, "ggml-spasm: event_record failed: %s\n", spasm_last_error());
+        return;
+    }
+    ectx->last_bctx = bctx;
 }
 
 static void spasm_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     struct spasm_ggml_backend_ctx * wait_bctx = (struct spasm_ggml_backend_ctx *)backend->context;
     struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
-    if (!ectx || !ectx->recorded || !ectx->bctx) {
+    if (!wait_bctx || !ectx || !ectx->ev) {
         return;
     }
-    if (ectx->bctx == wait_bctx) {
+    if (ectx->last_bctx == wait_bctx) {
         return;
     }
-    if (spasm_queue_sync(ectx->bctx->queue, SPASM_SYNC_TIMEOUT_MS) != SPASM_OK) {
-        fprintf(stderr, "ggml-spasm: event_wait sync failed: %s\n", spasm_last_error());
+    if (spasm_queue_wait_event(wait_bctx->queue, ectx->ev) != SPASM_OK) {
+        fprintf(stderr, "ggml-spasm: event_wait failed: %s\n", spasm_last_error());
     }
-    ectx->bctx->pending_dispatches = 0;
-    ectx->recorded = false;
 }
 
 static const struct ggml_backend_i spasm_backend_i = {
@@ -8593,7 +8594,7 @@ static void spasm_dev_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_
     props->caps.host_buffer           = true;
     props->caps.buffer_from_host_ptr  = false;
     props->caps.events                = true;
-    props->caps.mmap_support          = false;
+    props->caps.mmap_support          = true;
     props->caps.fast_async_host_input = false;
 }
 
@@ -9682,11 +9683,25 @@ static bool spasm_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_
     return buft == &dctx->buft;
 }
 
+static int64_t spasm_get_op_batch_size(const struct ggml_tensor * op) {
+    switch (op->op) {
+        case GGML_OP_GET_ROWS:
+            return 0;
+        case GGML_OP_MUL_MAT:
+            return op->ne[1];
+        case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_ROPE:
+            return op->ne[2];
+        default:
+            return ggml_nrows(op);
+    }
+}
+
 static bool spasm_dev_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    GGML_UNUSED(dev);
-    GGML_UNUSED(op);
-    /* Only offload host-resident weight ops when batch compute outweighs PCIe copy. */
-    return false;
+    struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)dev->context;
+    const int min_batch = dctx->op_offload_min_batch_size;
+    const int64_t batch = spasm_get_op_batch_size(op);
+    return batch > 0 && batch >= (int64_t)min_batch;
 }
 
 static ggml_backend_buffer_type_t spasm_dev_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -9695,9 +9710,19 @@ static ggml_backend_buffer_type_t spasm_dev_get_host_buffer_type(ggml_backend_de
 }
 
 static ggml_backend_event_t spasm_dev_event_new(ggml_backend_dev_t dev) {
+    struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)dev->context;
+    if (!ensure_device_open(dctx)) {
+        return NULL;
+    }
     struct ggml_backend_event * ev = (struct ggml_backend_event *)calloc(1, sizeof(*ev));
     struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)calloc(1, sizeof(*ectx));
     if (!ev || !ectx) {
+        free(ev);
+        free(ectx);
+        return NULL;
+    }
+    if (spasm_event_create(dctx->dev, &ectx->ev) != SPASM_OK) {
+        fprintf(stderr, "ggml-spasm: spasm_event_create failed: %s\n", spasm_last_error());
         free(ev);
         free(ectx);
         return NULL;
@@ -9712,7 +9737,11 @@ static void spasm_dev_event_free(ggml_backend_dev_t dev, ggml_backend_event_t ev
     if (!event) {
         return;
     }
-    free(event->context);
+    struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
+    if (ectx) {
+        spasm_event_destroy(ectx->ev);
+        free(ectx);
+    }
     free(event);
 }
 
@@ -9722,12 +9751,10 @@ static void spasm_dev_event_synchronize(ggml_backend_dev_t dev, ggml_backend_eve
         return;
     }
     struct spasm_ggml_event_ctx * ectx = (struct spasm_ggml_event_ctx *)event->context;
-    if (ectx->recorded && ectx->bctx) {
-        if (spasm_queue_sync(ectx->bctx->queue, SPASM_SYNC_TIMEOUT_MS) != SPASM_OK) {
+    if (ectx->ev) {
+        if (spasm_event_sync(ectx->ev, SPASM_SYNC_TIMEOUT_MS) != SPASM_OK) {
             fprintf(stderr, "ggml-spasm: event_synchronize failed: %s\n", spasm_last_error());
         }
-        ectx->bctx->pending_dispatches = 0;
-        ectx->recorded = false;
     }
 }
 
@@ -9802,6 +9829,8 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             return &g_spasm_reg;
         }
 
+        const char * offload_env = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+        const int min_batch = offload_env ? atoi(offload_env) : 32;
         const uint32_t total = spasm_ctx_device_count(g_reg_ctx.ctx);
         for (uint32_t i = 0; i < total && g_reg_ctx.n_devices < SPASM_MAX_DEVICES; i++) {
             spasm_arch arch = SPASM_ARCH_UNKNOWN;
@@ -9818,6 +9847,7 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             dctx->dev           = NULL;
             dctx->spasm_dev_idx = i;
             dctx->arch          = arch;
+            dctx->op_offload_min_batch_size = min_batch;
             spasm_ctx_device_cu_count(g_reg_ctx.ctx, i, &dctx->cu_count);
             spasm_ctx_device_vram_bytes(g_reg_ctx.ctx, i, &dctx->vram_total);
             spasm_ctx_device_pci_bus_id(g_reg_ctx.ctx, i, dctx->pci_bus_id, sizeof(dctx->pci_bus_id));
