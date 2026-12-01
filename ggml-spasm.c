@@ -2093,7 +2093,13 @@ static enum ggml_status op_mul_mat_ex(
         src1->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
         dst->nb[1]  <= (size_t)(UINT32_MAX / 64u)) {
         spasm_kernel * wmma_kern = NULL;
+        uint32_t wmma_bm = 64u;
+        uint32_t wmma_bn = 64u;
+        uint32_t wmma_wg = 128u;
         if (can_wmma_64x128) {
+            wmma_bm = 64u;
+            wmma_bn = 128u;
+            wmma_wg = 256u;
             switch (src0->type) {
                 case GGML_TYPE_Q8_0:   wmma_kern = bctx->k_mul_mat_q8_0_wmma_64x128;   break;
                 case GGML_TYPE_Q4_0:   wmma_kern = bctx->k_mul_mat_q4_0_wmma_64x128;   break;
@@ -2102,6 +2108,9 @@ static enum ggml_status op_mul_mat_ex(
                 default:               wmma_kern = bctx->k_mul_mat_iq4_xs_wmma_64x128; break;
             }
         } else if (can_wmma_128x64) {
+            wmma_bm = 128u;
+            wmma_bn = 64u;
+            wmma_wg = 256u;
             switch (src0->type) {
                 case GGML_TYPE_Q8_0:   wmma_kern = bctx->k_mul_mat_q8_0_wmma_128x64;   break;
                 case GGML_TYPE_Q4_0:   wmma_kern = bctx->k_mul_mat_q4_0_wmma_128x64;   break;
@@ -2110,6 +2119,9 @@ static enum ggml_status op_mul_mat_ex(
                 default:               wmma_kern = bctx->k_mul_mat_iq4_xs_wmma_128x64; break;
             }
         } else if (can_wmma_lg) {
+            wmma_bm = 128u;
+            wmma_bn = 128u;
+            wmma_wg = 256u;
             switch (src0->type) {
                 case GGML_TYPE_Q8_0:   wmma_kern = bctx->k_mul_mat_q8_0_wmma_lg;   break;
                 case GGML_TYPE_Q4_0:   wmma_kern = bctx->k_mul_mat_q4_0_wmma_lg;   break;
@@ -2142,18 +2154,13 @@ static enum ggml_status op_mul_mat_ex(
                 default:               wmma_kern = bctx->k_mul_mat_iq4_xs_wmma;    break;
             }
         }
-        const uint32_t wmma_wg  = (can_wmma_64x128 || can_wmma_128x64 || can_wmma_lg) ? 256u : 128u;
-        const uint32_t wmma_gx  = (can_wmma_128x64 || can_wmma_lg)
-            ? (((uint32_t)M + 127u) / 128u) * 256u
-            : (can_wmma_64x128 ? (((uint32_t)M + 63u) / 64u) * 256u : (((uint32_t)M + 63u) / 64u) * 128u);
+        const uint32_t wmma_gx  = (((uint32_t)M + wmma_bm - 1u) / wmma_bm) * wmma_wg;
         const int64_t n_step = 65472; /* 1023 * 64: aligned to 64-col WMMA tile and <= 65535 */
         for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
             const int64_t i03 = i3 / r3;
             for (int64_t n0 = 0; n0 < N; n0 += n_step) {
                 const int64_t chunk_n = (N - n0 > n_step) ? n_step : (N - n0);
-                const uint32_t wmma_gy = (can_wmma_64x128 || can_wmma_lg)
-                    ? ((uint32_t)chunk_n + 127u) / 128u
-                    : ((uint32_t)chunk_n + 63u) / 64u;
+                const uint32_t wmma_gy = ((uint32_t)chunk_n + wmma_bn - 1u) / wmma_bn;
                 struct ka_mul_mat ka = {
                     .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
                     .ptr_b    = base_b + (uint64_t)n0  * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
