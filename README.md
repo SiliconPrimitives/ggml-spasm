@@ -7,7 +7,7 @@ All compute kernels are written in RDNA4 assembly (`.spasm`), assembled at runti
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 217 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN, and elementwise ops).
+- `kernels/` - 287 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN, sorting, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 
@@ -57,17 +57,19 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
 ## Supported Features
 
 - **Matrix Multiplication (`MUL_MAT`)**:
-  - Data types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`.
-  - Decode GEMV (`vec` / `q8_1`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`).
+  - Weight types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `MXFP4`, `NVFP4`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`.
+  - Activation (`src1`) types: `F32`, `F16`, `BF16`.
+  - Decode GEMV (`vec` / `q8_1`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
 - **Mixture of Experts (`MUL_MAT_ID`)**:
-  - Data types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`.
-  - Decode GEMV (including direct-F32 small-K paths with optional fused expert scale), `grp8` multi-token kernels, and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for MXFP4) with cached tile grouping and optional fused `ADD_ID`.
+  - Same full weight and activation (`F32`/`F16`/`BF16`) type coverage as `MUL_MAT`.
+  - Decode GEMV (including direct-F32 small-K paths with optional fused expert scale), `grp8` multi-token kernels (including `Q2_K`/`Q3_K`), and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for MXFP4) with cached tile grouping and optional fused `ADD_ID`.
 - **FlashAttention (`FLASH_ATTN_EXT`)**:
-  - KV cache types: `F16`, `BF16`, `Q8_0`, `Q4_0` (including mixed K/V types) with matching `SET_ROWS` kernels.
-  - Head dimensions up to `DK <= 576, DV <= 512` (including DeepSeek MLA `576/512`).
-  - WMMA prefill (`128`, `256`, `512`, `576`), high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
+  - Query (`Q`) types: `F32`, `F16`.
+  - KV cache types: `F16`, `BF16`, `F32`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q1_0`, `Q2_0` (including all mixed K/V pairs), with `SET_ROWS` covering `F32`/`F16`/`BF16` inputs to `F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`.
+  - Fast WMMA prefill (`128`, `256`, `512`, `576`) and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
+  - Supports split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
 - **Graph Operations & Fusions**:
-  - Norms (`RMS_NORM`, `L2_NORM`), RoPE / M-RoPE, `SOFT_MAX`, `GET_ROWS`, `SET_ROWS`, `ARGSORT`, `SUM_ROWS`, `CONCAT`, `REPEAT`, `PAD`, `FILL`, `SCALE`, `CLAMP`, `CPY` / `CONT` / `DUP`, `GLU` (`SWIGLU`, `SWIGLU_OAI`, `GEGLU`), `SSM_CONV`, `GATED_DELTA_NET`, and elementwise binary/unary ops.
+  - Norms (`RMS_NORM`, `L2_NORM`), RoPE / M-RoPE, `SOFT_MAX`, `GET_ROWS` (all 28 types), `SET_ROWS`, `ARGSORT` (LDS bitonic for `ne[0] <= 4096`, multi-pass global bitonic for `ne[0] > 4096`), `SUM_ROWS`, `CONCAT`, `REPEAT`, `PAD`, `FILL`, `SCALE`, `CLAMP`, `CPY` / `CONT` / `DUP` (`F32`/`F16`/`BF16`/`I32`/`I16`/`I8`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, all same-type quant copies, and general 4D non-contiguous dst permutations), `GLU` (`SWIGLU`, `SWIGLU_OAI`, `GEGLU`), `SSM_CONV`, `GATED_DELTA_NET`, and elementwise ops (`ADD`/`SUB`/`MUL`/`DIV` for `F32`/`F16`/`BF16`/`I32` with mixed types and 4D modulo broadcast).
   - Decode graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `SSM_CONV + SILU`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
   - Wave-scheduling `graph_optimize` pass that groups independent compute chains for concurrent `SPASM_DISPATCH_NO_BARRIER` execution while keeping fusion chains intact.
 - **Backend Capabilities**:
