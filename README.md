@@ -67,15 +67,19 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
   - Head dimensions up to `DK <= 576, DV <= 512` (including DeepSeek MLA `576/512`).
   - WMMA prefill (`128`, `256`, `512`, `576`), high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
 - **Graph Operations & Fusions**:
-  - Norms (`RMS_NORM`, `L2_NORM`), RoPE / M-RoPE, `SOFT_MAX`, `GET_ROWS`, `SET_ROWS`, `ARGSORT`, `SUM_ROWS`, `CONCAT`, `REPEAT`, `PAD`, `FILL`, `SCALE`, `CLAMP`, `CPY` / `CONT` / `DUP`, `GLU` (`SWIGLU`, `SWIGLU_OAI`, `GEGLU`, `REGLU`), `SSM_CONV`, `GATED_DELTA_NET`, and elementwise binary/unary ops.
+  - Norms (`RMS_NORM`, `L2_NORM`), RoPE / M-RoPE, `SOFT_MAX`, `GET_ROWS`, `SET_ROWS`, `ARGSORT`, `SUM_ROWS`, `CONCAT`, `REPEAT`, `PAD`, `FILL`, `SCALE`, `CLAMP`, `CPY` / `CONT` / `DUP`, `GLU` (`SWIGLU`, `SWIGLU_OAI`, `GEGLU`), `SSM_CONV`, `GATED_DELTA_NET`, and elementwise binary/unary ops.
   - Decode graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `SSM_CONV + SILU`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
+  - Wave-scheduling `graph_optimize` pass that groups independent compute chains for concurrent `SPASM_DISPATCH_NO_BARRIER` execution while keeping fusion chains intact.
 - **Backend Capabilities**:
-  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback and single-hop hardware SDMA `cpy_tensor` transfers (VRAM <-> VRAM, VRAM <-> pinned host).
-  - Backend events (`event_new`, `event_free`, `event_record`, `event_wait`, `event_synchronize`) for multi-device and hybrid CPU+GPU execution.
+  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback, `mmap_support`, and dynamic batch-size `offload_op` (`GGML_OP_OFFLOAD_MIN_BATCH`).
+  - Async transfer hooks (`set_tensor_async`, `get_tensor_async`, `set_tensor_2d_async`, `get_tensor_2d_async`, `cpy_tensor_async`) backed by hardware SDMA 7.0 and a coherent GTT staging ring.
+  - GPU-side timeline events (`event_new`, `event_free`, `event_record`, `event_wait`, `event_synchronize`) using PM4 `RELEASE_MEM`/`WAIT_REG_MEM` and SDMA `POLL_REGMEM`/`FENCE` without host stalls.
 
 ## Environment Variables
 
 - `GGML_BACKEND_PATH` - Path to `libggml-spasm.so` (used by `llama.cpp` dynamic backend loader).
+- `GGML_OP_OFFLOAD_MIN_BATCH` - Minimum batch size for dynamic offloading of host-resident ops to GPU (default: `32`).
+- `SPASM_DISABLE_GRAPH_OPT=1` - Disable the `graph_optimize` node-reordering pass.
 - `SPASM_PROFILE=1` - Synchronous per-op timing breakdown on stderr.
 - `SPASM_PROFILE=2` - Low-overhead graph-level wall time and dispatch counters on stderr.
 - `SPASM_QUEUE=aql` - Fall back from the default native GFX12 PM4 compute queue to the HSA AQL compute queue (handled by `spasm-runtime`).
