@@ -1577,11 +1577,13 @@ static enum ggml_status op_mul_mat_ex(
              ((uint64_t)M * src0->nb[1] <= (uint64_t)UINT32_MAX) &&
              ((uint64_t)N * src1->nb[1] <= (uint64_t)UINT32_MAX) &&
              ((uint64_t)N * dst->nb[1]  <= (uint64_t)UINT32_MAX))));
+    const bool wmma_can_chunk_n =
+        (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     if (bias == NULL &&
         (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || is_new_quant_wmma) &&
         N >= 16 &&
         K >= 32 && (K % 32) == 0 &&
-        can_3d &&
+        (wmma_can_chunk_n ? can_3d_base : can_3d) &&
         src0->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
         src1->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
         dst->nb[1]  <= (size_t)(UINT32_MAX / 64u)) {
@@ -1635,34 +1637,38 @@ static enum ggml_status op_mul_mat_ex(
         const uint32_t wmma_gx  = (can_wmma_128x64 || can_wmma_lg)
             ? (((uint32_t)M + 127u) / 128u) * 256u
             : (can_wmma_64x128 ? (((uint32_t)M + 63u) / 64u) * 256u : (((uint32_t)M + 63u) / 64u) * 128u);
-        const uint32_t wmma_gy  = (can_wmma_64x128 || can_wmma_lg)
-            ? ((uint32_t)N + 127u) / 128u
-            : ((uint32_t)N + 63u) / 64u;
+        const int64_t n_step = 65472; /* 1023 * 64: aligned to 64-col WMMA tile and <= 65535 */
         for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
             const int64_t i03 = i3 / r3;
-            struct ka_mul_mat ka = {
-                .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
-                .ptr_b    = base_b + (uint64_t)i3  * src1->nb[3],
-                .ptr_c    = base_c + (uint64_t)i3  * dst->nb[3],
-                .k        = (uint32_t)(K / 32),
-                .nb01     = (uint32_t)src0->nb[1],
-                .nb02     = (uint32_t)src0->nb[2],
-                .nb11     = (uint32_t)src1->nb[1],
-                .nb12     = (uint32_t)src1->nb[2],
-                .nb1      = (uint32_t)dst->nb[1],
-                .nb2      = (uint32_t)dst->nb[2],
-                .r2_shift = r2_recip,
-                .m        = (uint32_t)M,
-                .n        = (uint32_t)N,
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, wmma_kern,
-                wmma_gx, wmma_gy, (uint32_t)src1->ne[2],
-                (uint16_t)wmma_wg, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t n0 = 0; n0 < N; n0 += n_step) {
+                const int64_t chunk_n = (N - n0 > n_step) ? n_step : (N - n0);
+                const uint32_t wmma_gy = (can_wmma_64x128 || can_wmma_lg)
+                    ? ((uint32_t)chunk_n + 127u) / 128u
+                    : ((uint32_t)chunk_n + 63u) / 64u;
+                struct ka_mul_mat ka = {
+                    .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
+                    .ptr_b    = base_b + (uint64_t)n0  * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
+                    .ptr_c    = base_c + (uint64_t)n0  * dst->nb[1]  + (uint64_t)i3 * dst->nb[3],
+                    .k        = (uint32_t)(K / 32),
+                    .nb01     = (uint32_t)src0->nb[1],
+                    .nb02     = (uint32_t)src0->nb[2],
+                    .nb11     = (uint32_t)src1->nb[1],
+                    .nb12     = (uint32_t)src1->nb[2],
+                    .nb1      = (uint32_t)dst->nb[1],
+                    .nb2      = (uint32_t)dst->nb[2],
+                    .r2_shift = r2_recip,
+                    .m        = (uint32_t)M,
+                    .n        = (uint32_t)chunk_n,
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, wmma_kern,
+                    wmma_gx, wmma_gy, (uint32_t)src1->ne[2],
+                    (uint16_t)wmma_wg, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
             }
         }
         return GGML_STATUS_SUCCESS;
@@ -1780,8 +1786,8 @@ static enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* Fast 4-row/wave (and 1-row/wave small-M) F16/BF16 GEMV for ANY K % 8 == 0 */
-    if (can_3d && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+    /* Fast 4-row/wave (and 1-row/wave small-M) F16/BF16 GEMV for ANY K % 8 == 0 (chunks N > 65535) */
+    if (can_3d_base && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
         K >= 8 && (K % 8) == 0) {
         const bool use_f16_vec1 = (src0->type == GGML_TYPE_F16 && M <= 512 && N <= 4);
         spasm_kernel * b16_kern = use_f16_vec1
@@ -1794,32 +1800,35 @@ static enum ggml_status op_mul_mat_ex(
             : ((((uint32_t)M + 3u) / 4u) * 32u);
         for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
             const int64_t i03 = i3 / r3;
-            struct ka_mul_mat ka = {
-                .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
-                .ptr_b    = base_b + (uint64_t)i3  * src1->nb[3],
-                .ptr_c    = base_c + (uint64_t)i3  * dst->nb[3],
-                .k        = (uint32_t)K,
-                .nb01     = (uint32_t)src0->nb[1],
-                .nb02     = (uint32_t)src0->nb[2],
-                .nb11     = (uint32_t)src1->nb[1],
-                .nb12     = (uint32_t)src1->nb[2],
-                .nb1      = (uint32_t)dst->nb[1],
-                .nb2      = (uint32_t)dst->nb[2],
-                .r2_shift = r2_recip,
-                .m        = (uint32_t)M,
-                .n        = (uint32_t)N,
-                .ptr_bias = (bias && src0->type == GGML_TYPE_F16) ? tensor_va(bias) : 0u,
-                .bias_nb1 = 0u,
-                .pad_bias = 0u,
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, b16_kern,
-                gx, (uint32_t)N, (uint32_t)src1->ne[2],
-                32u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t n0 = 0; n0 < N; n0 += 65535) {
+                const int64_t chunk_n = (N - n0 > 65535) ? 65535 : (N - n0);
+                struct ka_mul_mat ka = {
+                    .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
+                    .ptr_b    = base_b + (uint64_t)n0  * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
+                    .ptr_c    = base_c + (uint64_t)n0  * dst->nb[1]  + (uint64_t)i3 * dst->nb[3],
+                    .k        = (uint32_t)K,
+                    .nb01     = (uint32_t)src0->nb[1],
+                    .nb02     = (uint32_t)src0->nb[2],
+                    .nb11     = (uint32_t)src1->nb[1],
+                    .nb12     = (uint32_t)src1->nb[2],
+                    .nb1      = (uint32_t)dst->nb[1],
+                    .nb2      = (uint32_t)dst->nb[2],
+                    .r2_shift = r2_recip,
+                    .m        = (uint32_t)M,
+                    .n        = (uint32_t)chunk_n,
+                    .ptr_bias = (bias && src0->type == GGML_TYPE_F16) ? tensor_va(bias) : 0u,
+                    .bias_nb1 = 0u,
+                    .pad_bias = 0u,
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, b16_kern,
+                    gx, (uint32_t)chunk_n, (uint32_t)src1->ne[2],
+                    32u, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
             }
         }
         return GGML_STATUS_SUCCESS;
