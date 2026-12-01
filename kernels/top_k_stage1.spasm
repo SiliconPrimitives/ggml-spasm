@@ -1,0 +1,446 @@
+; RDNA4 (gfx1201) 3D-Batched Fast TOP_K Stage 1 (2048 elems/WG, k <= 32)
+; Launch: grid = (n_chunks * 256, ne1, ne2), wg = (256, 1, 1)
+.arch gfx1201
+.wg_dims 3
+.lds 64
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s4, ttmp7, 0xffff   ; i1
+    s_lshr_b32         s5, ttmp7, 16       ; i2
+
+    v_mov_b32          v1, s4
+    v_mul_lo_u32       v2, v1, s23
+    v_mul_hi_u32       v3, v1, s23
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+    v_mov_b32          v1, s5
+    v_mul_lo_u32       v2, v1, s24
+    v_mul_hi_u32       v3, v1, s24
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+    v_mov_b32          v1, s4
+    v_mul_lo_u32       v2, v1, s25
+    v_mul_hi_u32       v3, v1, s25
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+    v_mov_b32          v1, s5
+    v_mul_lo_u32       v2, v1, s26
+    v_mul_hi_u32       v3, v1, s26
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    ; If n_chunks (s22) > 1, ptr_dst += chunk_id (ttmp9) * k (s21) * 8
+    s_cmp_gt_u32       s22, 1
+    s_cbranch_scc0     dst_off_done
+    s_lshl_b32         s8, s21, 3          ; k * 8
+    v_mov_b32          v1, ttmp9
+    v_mul_lo_u32       v2, v1, s8
+    v_mul_hi_u32       v3, v1, s8
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+dst_off_done:
+    s_lshl_b32         s8, ttmp9, 11       ; chunk_base = chunk_id * 2048
+
+    v_mov_b32          v14, 0              ; invalid key
+    v_mov_b32          v15, 0xffffffff     ; invalid idx
+    v_lshrrev_b32      v10, 5, v0          ; wave_id (0..7)
+    v_and_b32          v11, 31, v0         ; lane (0..31)
+    v_lshlrev_b32      v12, 3, v10         ; wave_id * 8 (LDS store off)
+    s_mov_b32          s28, 0x76543210     ; permlanex16 lo
+    s_mov_b32          s29, 0xfedcba98     ; permlanex16 hi
+
+    v_add_nc_u32       v1, s8, v0
+    v_mov_b32          v16, 0
+    v_mov_b32          v24, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_0
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v16, v3, v4
+    v_mov_b32          v24, v1
+ld_skip_0:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 256, v1
+    v_mov_b32          v17, 0
+    v_mov_b32          v25, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_1
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v17, v3, v4
+    v_mov_b32          v25, v1
+ld_skip_1:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 512, v1
+    v_mov_b32          v18, 0
+    v_mov_b32          v26, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_2
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v18, v3, v4
+    v_mov_b32          v26, v1
+ld_skip_2:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 768, v1
+    v_mov_b32          v19, 0
+    v_mov_b32          v27, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_3
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v19, v3, v4
+    v_mov_b32          v27, v1
+ld_skip_3:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 1024, v1
+    v_mov_b32          v20, 0
+    v_mov_b32          v28, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_4
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v20, v3, v4
+    v_mov_b32          v28, v1
+ld_skip_4:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 1280, v1
+    v_mov_b32          v21, 0
+    v_mov_b32          v29, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_5
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v21, v3, v4
+    v_mov_b32          v29, v1
+ld_skip_5:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 1536, v1
+    v_mov_b32          v22, 0
+    v_mov_b32          v30, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_6
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v22, v3, v4
+    v_mov_b32          v30, v1
+ld_skip_6:
+    s_mov_b32          exec_lo, s9
+    v_add_nc_u32       v1, s8, v0
+    v_add_nc_u32       v1, 1792, v1
+    v_mov_b32          v23, 0
+    v_mov_b32          v31, 0xffffffff
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    ld_skip_7
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; normalize -0.0f -> +0.0f
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v23, v3, v4
+    v_mov_b32          v31, v1
+ld_skip_7:
+    s_mov_b32          exec_lo, s9
+
+    s_mov_b32          s10, 0              ; t = 0..k-1
+topk_loop:
+    v_mov_b32          v2, v16
+    v_mov_b32          v3, v24
+    v_cmp_gt_u32       vcc_lo, v17, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v17, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v25, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v17, vcc_lo
+    v_cndmask_b32      v3, v3, v25, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v18, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v18, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v26, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v18, vcc_lo
+    v_cndmask_b32      v3, v3, v26, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v19, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v19, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v27, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v19, vcc_lo
+    v_cndmask_b32      v3, v3, v27, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v20, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v20, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v28, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v20, vcc_lo
+    v_cndmask_b32      v3, v3, v28, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v21, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v21, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v29, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v21, vcc_lo
+    v_cndmask_b32      v3, v3, v29, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v22, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v22, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v30, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v22, vcc_lo
+    v_cndmask_b32      v3, v3, v30, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v23, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v23, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v31, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v23, vcc_lo
+    v_cndmask_b32      v3, v3, v31, vcc_lo
+    v_mov_b32_dpp      v4, v2 quad_perm:[1,0,3,2]
+    v_mov_b32_dpp      v5, v3 quad_perm:[1,0,3,2]
+    v_cmp_gt_u32       vcc_lo, v4, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v4, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v5, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v4, vcc_lo
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_mov_b32_dpp      v4, v2 quad_perm:[2,3,0,1]
+    v_mov_b32_dpp      v5, v3 quad_perm:[2,3,0,1]
+    v_cmp_gt_u32       vcc_lo, v4, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v4, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v5, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v4, vcc_lo
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_mov_b32_dpp      v4, v2 row_xmask:4
+    v_mov_b32_dpp      v5, v3 row_xmask:4
+    v_cmp_gt_u32       vcc_lo, v4, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v4, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v5, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v4, vcc_lo
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_mov_b32_dpp      v4, v2 row_xmask:8
+    v_mov_b32_dpp      v5, v3 row_xmask:8
+    v_cmp_gt_u32       vcc_lo, v4, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v4, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v5, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v4, vcc_lo
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_permlanex16_b32  v4, v2, s28, s29
+    v_permlanex16_b32  v5, v3, s28, s29
+    v_cmp_gt_u32       vcc_lo, v4, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v4, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v5, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v4, vcc_lo
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_cmp_eq_u32       vcc_lo, 0, v11      ; lane == 0
+    s_and_saveexec_b32 s9, vcc_lo
+    ds_store_b64       v12, v[2:3]
+    s_mov_b32          exec_lo, s9
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+    v_mov_b32          v1, 0
+    ds_load_b128       v[32:35], v1 offset:0
+    ds_load_b128       v[36:39], v1 offset:16
+    ds_load_b128       v[40:43], v1 offset:32
+    ds_load_b128       v[44:47], v1 offset:48
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+    v_mov_b32          v2, v32
+    v_mov_b32          v3, v33
+    v_cmp_gt_u32       vcc_lo, v34, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v34, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v35, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v34, vcc_lo
+    v_cndmask_b32      v3, v3, v35, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v36, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v36, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v37, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v36, vcc_lo
+    v_cndmask_b32      v3, v3, v37, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v38, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v38, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v39, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v38, vcc_lo
+    v_cndmask_b32      v3, v3, v39, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v40, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v40, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v41, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v40, vcc_lo
+    v_cndmask_b32      v3, v3, v41, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v42, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v42, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v43, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v42, vcc_lo
+    v_cndmask_b32      v3, v3, v43, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v44, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v44, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v45, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v44, vcc_lo
+    v_cndmask_b32      v3, v3, v45, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v46, v2
+    s_mov_b32          s6, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v46, v2
+    s_mov_b32          s7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v47, v3
+    s_and_b32          vcc_lo, s7, vcc_lo
+    s_or_b32           vcc_lo, s6, vcc_lo
+    v_cndmask_b32      v2, v2, v46, vcc_lo
+    v_cndmask_b32      v3, v3, v47, vcc_lo
+    v_readfirstlane_b32 s11, v3            ; win_i
+    v_cmp_eq_u32       vcc_lo, 0, v0       ; tid == 0
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    st_skip
+    s_cmp_gt_u32       s22, 1
+    s_cbranch_scc1     st_partial
+    s_lshl_b32         s12, s10, 2
+    v_mov_b32          v1, s12
+    global_store_b32   v1, v3, s[18:19] scope:SCOPE_CU
+    s_branch           st_skip
+st_partial:
+    s_lshl_b32         s12, s10, 3
+    v_mov_b32          v1, s12
+    global_store_b64   v1, v[2:3], s[18:19] scope:SCOPE_CU
+st_skip:
+    s_mov_b32          exec_lo, s9
+    v_cmp_eq_u32       vcc_lo, s11, v24
+    v_cndmask_b32      v16, v16, v14, vcc_lo
+    v_cndmask_b32      v24, v24, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v25
+    v_cndmask_b32      v17, v17, v14, vcc_lo
+    v_cndmask_b32      v25, v25, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v26
+    v_cndmask_b32      v18, v18, v14, vcc_lo
+    v_cndmask_b32      v26, v26, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v27
+    v_cndmask_b32      v19, v19, v14, vcc_lo
+    v_cndmask_b32      v27, v27, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v28
+    v_cndmask_b32      v20, v20, v14, vcc_lo
+    v_cndmask_b32      v28, v28, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v29
+    v_cndmask_b32      v21, v21, v14, vcc_lo
+    v_cndmask_b32      v29, v29, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v30
+    v_cndmask_b32      v22, v22, v14, vcc_lo
+    v_cndmask_b32      v30, v30, v15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s11, v31
+    v_cndmask_b32      v23, v23, v14, vcc_lo
+    v_cndmask_b32      v31, v31, v15, vcc_lo
+    s_add_co_u32       s10, s10, 1
+    s_cmp_lt_u32       s10, s21
+    s_cbranch_scc1     topk_loop
+    s_wait_storecnt    0
+    s_endpgm

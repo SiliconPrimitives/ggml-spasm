@@ -1,0 +1,29 @@
+; RDNA4 (gfx1201) 1D F32 ARANGE: dst[i] = start + step * (float)i
+; Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 32 bytes, ka_arange layout):
+;   [0x00] ptr_dst : u64 (s[16:17])
+;   [0x08] n       : u32 (s18)
+;   [0x0c] start   : f32 (s19)
+;   [0x10] step    : f32 (s20)
+;   [0x14..0x1f] pad[3]
+
+.arch gfx1201
+.wg_dims 1
+
+    s_load_b256        s[16:23], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; i = wg_x * 64 + tid
+    v_cmp_gt_u32       vcc_lo, s18, v1     ; i < n
+    s_and_saveexec_b32 s4, vcc_lo
+    s_cbranch_execz    done
+
+    v_cvt_f32_u32      v2, v1              ; (float)i
+    v_mul_f32          v2, s20, v2         ; step * i
+    v_add_f32          v2, s19, v2         ; start + step * i
+    v_lshlrev_b32      v3, 2, v1           ; byte offset = i * 4
+    global_store_b32   v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

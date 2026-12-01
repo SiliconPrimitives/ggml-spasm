@@ -708,6 +708,27 @@ struct ka_argsort_step {
     uint32_t pad;
 };
 
+struct ka_arange {
+    uint64_t ptr_dst;
+    uint32_t n;
+    float    start;
+    float    step;
+    uint32_t pad[3];
+};
+
+struct ka_top_k {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint32_t ne0;
+    uint32_t k;
+    uint32_t n_chunks;
+    uint32_t src_nb1;
+    uint32_t src_nb2;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    uint32_t pad[5];
+};
+
 struct ka_binop_4d {
     uint64_t ptr_a;
     uint64_t ptr_b;
@@ -1014,6 +1035,9 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_argsort_f32;
     spasm_kernel * k_argsort_bitonic_local4096;
     spasm_kernel * k_argsort_bitonic_step;
+    spasm_kernel * k_arange_f32;
+    spasm_kernel * k_top_k_stage1;
+    spasm_kernel * k_top_k_stage2;
     spasm_kernel * k_mul_mat_id_f32;
     spasm_kernel * k_mul_mat_id_f16;
     spasm_kernel * k_mul_mat_id_f16_vec;
@@ -5999,6 +6023,307 @@ static enum ggml_status op_argsort_f32(
     return GGML_STATUS_SUCCESS;
 }
 
+static enum ggml_status op_arange_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const int64_t n = ggml_nelements(dst);
+    if (n <= 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const float * fp = (const float *)dst->op_params;
+    const float start = fp[0];
+    const float step  = fp[2];
+    struct ka_arange ka = {
+        .ptr_dst = tensor_va(dst),
+        .n       = (uint32_t)n,
+        .start   = start,
+        .step    = step,
+        .pad     = {0u, 0u, 0u},
+    };
+    return dispatch_async(
+        bctx, bctx->k_arange_f32,
+        align_up_u32((uint32_t)n, 64u), 1u, 1u,
+        64u, 1u, 1u,
+        0u, &ka, sizeof(ka)
+    );
+}
+
+static enum ggml_status op_top_k_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    if (ggml_nelements(dst) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const uint32_t ne0 = (uint32_t)src0->ne[0];
+    const uint32_t k   = (uint32_t)dst->ne[0];
+    const uint32_t n_chunks = (ne0 + 2047u) / 2048u;
+    const uint64_t base_s = tensor_va(src0);
+    const uint64_t base_d = tensor_va(dst);
+
+    /* Fast 1- or 2-stage register/LDS GPU top-k for k <= 32 and <= 2048 stage-2 candidates */
+    if (k <= 32u && (uint64_t)n_chunks * (uint64_t)k <= 2048u &&
+        (uint64_t)n_chunks * 256u <= (uint64_t)UINT32_MAX) {
+        if (n_chunks == 1u) {
+            const bool can_3d =
+                dst->ne[1] <= 65535 && dst->ne[2] <= 65535 &&
+                src0->nb[1] <= (size_t)UINT32_MAX && src0->nb[2] <= (size_t)UINT32_MAX &&
+                dst->nb[1]  <= (size_t)UINT32_MAX && dst->nb[2]  <= (size_t)UINT32_MAX;
+            for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+                if (can_3d) {
+                    struct ka_top_k ka = {
+                        .ptr_src  = base_s + (uint64_t)i3 * src0->nb[3],
+                        .ptr_dst  = base_d + (uint64_t)i3 * dst->nb[3],
+                        .ne0      = ne0,
+                        .k        = k,
+                        .n_chunks = 1u,
+                        .src_nb1  = (uint32_t)src0->nb[1],
+                        .src_nb2  = (uint32_t)src0->nb[2],
+                        .dst_nb1  = (uint32_t)dst->nb[1],
+                        .dst_nb2  = (uint32_t)dst->nb[2],
+                        .pad      = {0u, 0u, 0u, 0u, 0u},
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, bctx->k_top_k_stage1,
+                        256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                        256u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                    continue;
+                }
+                for (int64_t i2 = 0; i2 < dst->ne[2]; i2++) {
+                    for (int64_t i1 = 0; i1 < dst->ne[1]; i1++) {
+                        struct ka_top_k ka = {
+                            .ptr_src  = base_s + (uint64_t)i1 * src0->nb[1] + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                            .ptr_dst  = base_d + (uint64_t)i1 * dst->nb[1]  + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3],
+                            .ne0      = ne0,
+                            .k        = k,
+                            .n_chunks = 1u,
+                            .src_nb1  = 0u, .src_nb2 = 0u,
+                            .dst_nb1  = 0u, .dst_nb2 = 0u,
+                            .pad      = {0u, 0u, 0u, 0u, 0u},
+                        };
+                        enum ggml_status st = dispatch_async(
+                            bctx, bctx->k_top_k_stage1,
+                            256u, 1u, 1u,
+                            256u, 1u, 1u,
+                            0u, &ka, sizeof(ka)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                    }
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+
+        const uint32_t n_cand = n_chunks * k;
+        const uint32_t part_row_bytes = n_cand * 8u;
+        const size_t full_slice_bytes = (size_t)dst->ne[1] * (size_t)dst->ne[2] * (size_t)part_row_bytes;
+        const bool can_3d_part =
+            dst->ne[1] <= 65535 && dst->ne[2] <= 65535 &&
+            src0->nb[1] <= (size_t)UINT32_MAX && src0->nb[2] <= (size_t)UINT32_MAX &&
+            dst->nb[1]  <= (size_t)UINT32_MAX && dst->nb[2]  <= (size_t)UINT32_MAX &&
+            (uint64_t)dst->ne[1] * (uint64_t)part_row_bytes <= (uint64_t)UINT32_MAX &&
+            full_slice_bytes <= (64u << 20);
+        const size_t need_bytes = can_3d_part ? full_slice_bytes : (size_t)part_row_bytes;
+        if (ensure_q8_1_scratch(bctx, need_bytes)) {
+            bctx->q8_1_valid = false;
+            bctx->moe_tiles_valid = false;
+            const uint64_t ptr_part = bctx->q8_1_scratch_va;
+            for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+                if (can_3d_part) {
+                    const uint32_t part_nb2 = (uint32_t)dst->ne[1] * part_row_bytes;
+                    struct ka_top_k ka1 = {
+                        .ptr_src  = base_s + (uint64_t)i3 * src0->nb[3],
+                        .ptr_dst  = ptr_part,
+                        .ne0      = ne0,
+                        .k        = k,
+                        .n_chunks = n_chunks,
+                        .src_nb1  = (uint32_t)src0->nb[1],
+                        .src_nb2  = (uint32_t)src0->nb[2],
+                        .dst_nb1  = part_row_bytes,
+                        .dst_nb2  = part_nb2,
+                        .pad      = {0u, 0u, 0u, 0u, 0u},
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, bctx->k_top_k_stage1,
+                        n_chunks * 256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                        256u, 1u, 1u,
+                        0u, &ka1, sizeof(ka1)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                    bctx->next_no_barrier = false;
+                    struct ka_top_k ka2 = {
+                        .ptr_src  = ptr_part,
+                        .ptr_dst  = base_d + (uint64_t)i3 * dst->nb[3],
+                        .ne0      = n_cand,
+                        .k        = k,
+                        .n_chunks = 1u,
+                        .src_nb1  = part_row_bytes,
+                        .src_nb2  = part_nb2,
+                        .dst_nb1  = (uint32_t)dst->nb[1],
+                        .dst_nb2  = (uint32_t)dst->nb[2],
+                        .pad      = {0u, 0u, 0u, 0u, 0u},
+                    };
+                    st = dispatch_async(
+                        bctx, bctx->k_top_k_stage2,
+                        256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                        256u, 1u, 1u,
+                        0u, &ka2, sizeof(ka2)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                    bctx->next_no_barrier = false;
+                    continue;
+                }
+                for (int64_t i2 = 0; i2 < dst->ne[2]; i2++) {
+                    for (int64_t i1 = 0; i1 < dst->ne[1]; i1++) {
+                        struct ka_top_k ka1 = {
+                            .ptr_src  = base_s + (uint64_t)i1 * src0->nb[1] + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                            .ptr_dst  = ptr_part,
+                            .ne0      = ne0,
+                            .k        = k,
+                            .n_chunks = n_chunks,
+                            .src_nb1  = 0u, .src_nb2 = 0u,
+                            .dst_nb1  = 0u, .dst_nb2 = 0u,
+                            .pad      = {0u, 0u, 0u, 0u, 0u},
+                        };
+                        enum ggml_status st = dispatch_async(
+                            bctx, bctx->k_top_k_stage1,
+                            n_chunks * 256u, 1u, 1u,
+                            256u, 1u, 1u,
+                            0u, &ka1, sizeof(ka1)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                        bctx->next_no_barrier = false;
+                        struct ka_top_k ka2 = {
+                            .ptr_src  = ptr_part,
+                            .ptr_dst  = base_d + (uint64_t)i1 * dst->nb[1] + (uint64_t)i2 * dst->nb[2] + (uint64_t)i3 * dst->nb[3],
+                            .ne0      = n_cand,
+                            .k        = k,
+                            .n_chunks = 1u,
+                            .src_nb1  = 0u, .src_nb2 = 0u,
+                            .dst_nb1  = 0u, .dst_nb2 = 0u,
+                            .pad      = {0u, 0u, 0u, 0u, 0u},
+                        };
+                        st = dispatch_async(
+                            bctx, bctx->k_top_k_stage2,
+                            256u, 1u, 1u,
+                            256u, 1u, 1u,
+                            0u, &ka2, sizeof(ka2)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                        bctx->next_no_barrier = false;
+                    }
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+    }
+
+    /* General fallback for k > 32 or huge ne0: descending argsort into src1_f32_scratch + slice k */
+    const size_t full_sort_bytes = (size_t)ne0 * (size_t)dst->ne[1] * (size_t)dst->ne[2] * sizeof(int32_t);
+    const bool batch_rows = (ne0 <= 4096u) && (full_sort_bytes <= (64u << 20));
+    const size_t need_sort_bytes = batch_rows ? full_sort_bytes : ((size_t)ne0 * sizeof(int32_t));
+    if (!ensure_src1_f32_scratch(bctx, need_sort_bytes)) {
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+    const uint64_t tmp_va = bctx->src1_f32_scratch_va;
+
+    if (batch_rows) {
+        const size_t t_nb1 = (size_t)ne0 * sizeof(int32_t);
+        const size_t t_nb2 = t_nb1 * (size_t)dst->ne[1];
+        for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+            struct ggml_tensor tmp_s = *src0;
+            tmp_s.data  = (void *)(uintptr_t)(base_s + (uint64_t)i3 * src0->nb[3]);
+            tmp_s.ne[3] = 1;
+            struct ggml_tensor tmp_d = *dst;
+            tmp_d.type  = GGML_TYPE_I32;
+            tmp_d.data  = (void *)(uintptr_t)tmp_va;
+            tmp_d.ne[0] = ne0;
+            tmp_d.ne[3] = 1;
+            tmp_d.nb[0] = sizeof(int32_t);
+            tmp_d.nb[1] = t_nb1;
+            tmp_d.nb[2] = t_nb2;
+            tmp_d.nb[3] = t_nb2 * (size_t)dst->ne[2];
+            tmp_d.src[0] = &tmp_s;
+            ((int32_t *)tmp_d.op_params)[0] = (int32_t)GGML_SORT_ORDER_DESC;
+            enum ggml_status st = op_argsort_f32(bctx, &tmp_d);
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+            bctx->next_no_barrier = false;
+            st = dispatch_cpy_like_3d(
+                bctx, bctx->k_cpy_f32_f32,
+                tmp_va, base_d + (uint64_t)i3 * dst->nb[3],
+                k, dst->ne[1], dst->ne[2], 1,
+                sizeof(int32_t), t_nb1, t_nb2, tmp_d.nb[3],
+                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
+            );
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+            bctx->next_no_barrier = false;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < dst->ne[2]; i2++) {
+            for (int64_t i1 = 0; i1 < dst->ne[1]; i1++) {
+                const uint64_t row_s = base_s + (uint64_t)i1 * src0->nb[1] + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3];
+                const uint64_t row_d = base_d + (uint64_t)i1 * dst->nb[1]  + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3];
+                struct ggml_tensor tmp_s = *src0;
+                tmp_s.data  = (void *)(uintptr_t)row_s;
+                tmp_s.ne[1] = 1; tmp_s.ne[2] = 1; tmp_s.ne[3] = 1;
+                tmp_s.nb[1] = (size_t)ne0 * sizeof(float);
+                tmp_s.nb[2] = tmp_s.nb[1]; tmp_s.nb[3] = tmp_s.nb[1];
+                struct ggml_tensor tmp_d = *dst;
+                tmp_d.type  = GGML_TYPE_I32;
+                tmp_d.data  = (void *)(uintptr_t)tmp_va;
+                tmp_d.ne[0] = ne0; tmp_d.ne[1] = 1; tmp_d.ne[2] = 1; tmp_d.ne[3] = 1;
+                tmp_d.nb[0] = sizeof(int32_t);
+                tmp_d.nb[1] = (size_t)ne0 * sizeof(int32_t);
+                tmp_d.nb[2] = tmp_d.nb[1]; tmp_d.nb[3] = tmp_d.nb[1];
+                tmp_d.src[0] = &tmp_s;
+                ((int32_t *)tmp_d.op_params)[0] = (int32_t)GGML_SORT_ORDER_DESC;
+                enum ggml_status st = op_argsort_f32(bctx, &tmp_d);
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+                bctx->next_no_barrier = false;
+                st = dispatch_cpy_like_3d(
+                    bctx, bctx->k_cpy_f32_f32,
+                    tmp_va, row_d,
+                    k, 1, 1, 1,
+                    sizeof(int32_t), (size_t)k * sizeof(int32_t), (size_t)k * sizeof(int32_t), (size_t)k * sizeof(int32_t),
+                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+                bctx->next_no_barrier = false;
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static spasm_kernel * select_mmid_wmma32_kernel(
     const struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_tensor * as,
@@ -6820,6 +7145,9 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_argsort_f32);
         spasm_kernel_unload(bctx->k_argsort_bitonic_local4096);
         spasm_kernel_unload(bctx->k_argsort_bitonic_step);
+        spasm_kernel_unload(bctx->k_arange_f32);
+        spasm_kernel_unload(bctx->k_top_k_stage1);
+        spasm_kernel_unload(bctx->k_top_k_stage2);
         spasm_kernel_unload(bctx->k_mul_mat_id_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16_vec);
@@ -9670,6 +9998,14 @@ static enum ggml_status spasm_backend_graph_compute(
                 }
                 break;
 
+            case GGML_OP_ARANGE:
+                st = op_arange_f32(bctx, node);
+                break;
+
+            case GGML_OP_TOP_K:
+                st = op_top_k_f32(bctx, node);
+                break;
+
             case GGML_OP_SCALE:
                 st = op_scale_f32(bctx, node);
                 break;
@@ -10558,6 +10894,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_argsort_f32  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ARGSORT_F32,  SPASM_KLEN_ARGSORT_F32,  "argsort_f32");
     bctx->k_argsort_bitonic_local4096 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ARGSORT_BITONIC_LOCAL4096, SPASM_KLEN_ARGSORT_BITONIC_LOCAL4096, "argsort_bitonic_local4096");
     bctx->k_argsort_bitonic_step      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ARGSORT_BITONIC_STEP,      SPASM_KLEN_ARGSORT_BITONIC_STEP,      "argsort_bitonic_step");
+    bctx->k_arange_f32                = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ARANGE_F32,                SPASM_KLEN_ARANGE_F32,                "arange_f32");
+    bctx->k_top_k_stage1              = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_STAGE1,              SPASM_KLEN_TOP_K_STAGE1,              "top_k_stage1");
+    bctx->k_top_k_stage2              = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_STAGE2,              SPASM_KLEN_TOP_K_STAGE2,              "top_k_stage2");
     bctx->k_mul_mat_id_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F32,       SPASM_KLEN_MUL_MAT_ID_F32,       "mul_mat_id_f32");
     bctx->k_mul_mat_id_f16       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16,       SPASM_KLEN_MUL_MAT_ID_F16,       "mul_mat_id_f16");
     bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16_VEC,   SPASM_KLEN_MUL_MAT_ID_F16_VEC,   "mul_mat_id_f16_vec");
@@ -10738,6 +11077,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_sub_f32 || !bctx->k_div_f32 || !bctx->k_binop_4d || !bctx->k_sqrt_f32 || !bctx->k_clamp_f32 ||
         !bctx->k_repeat_f32 || !bctx->k_repeat_b16 || !bctx->k_sum_rows_f32 || !bctx->k_add_id_f32 ||
         !bctx->k_argsort_f32 || !bctx->k_argsort_bitonic_local4096 || !bctx->k_argsort_bitonic_step ||
+        !bctx->k_arange_f32 || !bctx->k_top_k_stage1 || !bctx->k_top_k_stage2 ||
         !bctx->k_mul_mat_id_f32 || !bctx->k_mul_mat_id_f16 || !bctx->k_mul_mat_id_f16_vec ||
         !bctx->k_mul_mat_id_q8_0 || !bctx->k_mul_mat_id_q8_0_vec4 ||
         !bctx->k_mul_mat_id_q4_0 || !bctx->k_mul_mat_id_q4_0_vec8 || !bctx->k_mul_mat_id_q4_0_q8_1 ||
@@ -11179,6 +11519,26 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                    src0->ne[1] <= (int64_t)(UINT32_MAX / 256u) &&
                    src0->nb[1] <= (size_t)UINT32_MAX &&
                    op->nb[1]   <= (size_t)UINT32_MAX;
+        }
+
+        case GGML_OP_ARANGE:
+            return op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) &&
+                   ggml_nelements(op) <= (int64_t)(UINT32_MAX - 64u);
+
+        case GGML_OP_TOP_K: {
+            const struct ggml_tensor * src0 = op->src[0];
+            return src0 != NULL &&
+                   src0->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_I32 &&
+                   src0->nb[0] == sizeof(float) &&
+                   op->nb[0] == sizeof(int32_t) &&
+                   op->ne[0] >= 1 &&
+                   op->ne[0] <= src0->ne[0] &&
+                   src0->ne[0] <= (1LL << 26) &&
+                   src0->ne[1] == op->ne[1] &&
+                   src0->ne[2] == op->ne[2] &&
+                   src0->ne[3] == op->ne[3];
         }
 
         case GGML_OP_SCALE: {
