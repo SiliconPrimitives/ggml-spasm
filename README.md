@@ -1,0 +1,87 @@
+# ggml-spasm
+
+A dynamically loadable GGML GPU backend for AMD RDNA4 (`gfx1200` / `gfx1201`) built directly on [spasm](../spasm).
+
+All compute kernels are written in RDNA4 assembly (`.spasm`), assembled at runtime via `libspasm`, and dispatched directly to `/dev/kfd` user-mode queues (native GFX12 PM4 compute queues + SDMA 7.0 DMA engine). No ROCm, HIP, LLVM, or Vulkan runtime is required.
+
+## Repository Layout
+
+- `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
+- `kernels/` - 217 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN, and elementwise ops).
+- `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
+- `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
+
+## Requirements
+
+- Linux with `amdgpu` driver, AMD RDNA4 GPU (`gfx1200` / `gfx1201`), and read/write access to `/dev/kfd`.
+- Built `spasm` workspace (`cargo build --release` producing `libspasm.so` and `spasm`).
+- Built `llama.cpp` with dynamic backend loading enabled (`-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF` or similar, producing `libggml-base.so`).
+- C11 compiler (`gcc`) and Python 3.
+
+## Building
+
+Override `SPASM_ROOT`, `LLAMA_DIR`, and `LLAMA_BUILD_DIR` as needed for your layout:
+
+```sh
+make SPASM_ROOT=/path/to/spasm \
+     LLAMA_DIR=/path/to/llama.cpp \
+     LLAMA_BUILD_DIR=/path/to/llama.cpp/build
+```
+
+Output: `build/libggml-spasm.so`.
+
+To verify that every `.spasm` kernel assembles and lowers cleanly with the `spasm` CLI (no GPU required):
+
+```sh
+make check-kernels SPASM_ROOT=/path/to/spasm
+```
+
+## Usage with llama.cpp
+
+Point `GGML_BACKEND_PATH` to `build/libggml-spasm.so` (or its directory) and select a `SPASM<N>` device:
+
+```sh
+# Benchmark
+GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
+    llama-bench -m /path/to/model.gguf -dev SPASM0 -ngl 99 -fa 1
+
+# Completion / server
+GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
+    llama-server -m /path/to/model.gguf -dev SPASM0 -ngl 99 -fa 1
+
+# Backend operator test suite
+GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
+    test-backend-ops test -b SPASM0
+```
+
+## Supported Features
+
+- **Matrix Multiplication (`MUL_MAT`)**:
+  - Data types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`.
+  - Decode GEMV (`vec` / `q8_1`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`).
+- **Mixture of Experts (`MUL_MAT_ID`)**:
+  - Data types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`.
+  - Decode GEMV (including direct-F32 small-K paths with optional fused expert scale), `grp8` multi-token kernels, and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for MXFP4) with cached tile grouping and optional fused `ADD_ID`.
+- **FlashAttention (`FLASH_ATTN_EXT`)**:
+  - KV cache types: `F16`, `BF16`, `Q8_0`, `Q4_0` (including mixed K/V types) with matching `SET_ROWS` kernels.
+  - Head dimensions up to `DK <= 576, DV <= 512` (including DeepSeek MLA `576/512`).
+  - WMMA prefill (`128`, `256`, `512`, `576`), high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
+- **Graph Operations & Fusions**:
+  - Norms (`RMS_NORM`, `L2_NORM`), RoPE / M-RoPE, `SOFT_MAX`, `GET_ROWS`, `SET_ROWS`, `ARGSORT`, `SUM_ROWS`, `CONCAT`, `REPEAT`, `PAD`, `FILL`, `SCALE`, `CLAMP`, `CPY` / `CONT` / `DUP`, `GLU` (`SWIGLU`, `SWIGLU_OAI`, `GEGLU`, `REGLU`), `SSM_CONV`, `GATED_DELTA_NET`, and elementwise binary/unary ops.
+  - Decode graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `SSM_CONV + SILU`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
+- **Backend Capabilities**:
+  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback and single-hop hardware SDMA `cpy_tensor` transfers (VRAM <-> VRAM, VRAM <-> pinned host).
+  - Backend events (`event_new`, `event_free`, `event_record`, `event_wait`, `event_synchronize`) for multi-device and hybrid CPU+GPU execution.
+
+## Environment Variables
+
+- `GGML_BACKEND_PATH` - Path to `libggml-spasm.so` (used by `llama.cpp` dynamic backend loader).
+- `SPASM_PROFILE=1` - Synchronous per-op timing breakdown on stderr.
+- `SPASM_PROFILE=2` - Low-overhead graph-level wall time and dispatch counters on stderr.
+- `SPASM_QUEUE=aql` - Fall back from the default native GFX12 PM4 compute queue to the HSA AQL compute queue (handled by `spasm-runtime`).
+
+## License
+
+Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT license ([LICENSE-MIT](LICENSE-MIT)) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
