@@ -8950,6 +8950,437 @@ static void spasm_backend_event_wait(ggml_backend_t backend, ggml_backend_event_
     }
 }
 
+static inline bool opt_is_empty(const struct ggml_tensor * t) {
+    return t->op == GGML_OP_NONE ||
+           t->op == GGML_OP_RESHAPE ||
+           t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW ||
+           t->op == GGML_OP_PERMUTE;
+}
+
+static inline const struct ggml_tensor * opt_base(const struct ggml_tensor * t) {
+    while (t->view_src != NULL) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static bool opt_reads_base(const struct ggml_tensor * node, const struct ggml_tensor * src) {
+    const struct ggml_tensor * sb = opt_base(src);
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        if (node->src[s] != NULL && opt_base(node->src[s]) == sb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int opt_next_compute(struct ggml_tensor * const * nodes, int n, int idx) {
+    for (int k = idx + 1; k < n; k++) {
+        if (!opt_is_empty(nodes[k])) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static bool opt_depends_on(const struct ggml_tensor * dst, const struct ggml_tensor * src) {
+    const struct ggml_tensor * dst_base = opt_base(dst);
+    const struct ggml_tensor * src_base = opt_base(src);
+    if (dst_base == src_base) {
+        return true;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        if (dst->src[s] == src) {
+            return true;
+        }
+        if (opt_is_empty(dst) || opt_is_empty(src)) {
+            continue;
+        }
+        if (dst->src[s] != NULL && opt_base(dst->src[s]) == src_base) {
+            return true;
+        }
+        if (src->src[s] != NULL && dst_base == opt_base(src->src[s])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Detect the inclusive end index of any local fusion chain starting at `start`
+ * so graph reordering keeps fusible subgraphs intact (skipping empty views just
+ * like `next_compute_node_idx` in `spasm_backend_graph_compute`). */
+static int opt_detect_fusion_end(struct ggml_tensor * const * nodes, int n, int start) {
+    const struct ggml_tensor * a = nodes[start];
+    if (opt_is_empty(a) || start + 1 >= n) {
+        return start;
+    }
+
+    int n1 = opt_next_compute(nodes, n, start);
+    if (n1 < 0) {
+        return start;
+    }
+
+    /* TOPK_MOE pre-softmax: SOFT_MAX -> ARGSORT -> [VIEW] -> GET_ROWS [-> SUM_ROWS -> DIV] [-> SCALE] */
+    if (a->op == GGML_OP_SOFT_MAX &&
+        nodes[n1]->op == GGML_OP_ARGSORT &&
+        opt_reads_base(nodes[n1], a)) {
+        int n2 = opt_next_compute(nodes, n, n1);
+        if (n2 >= 0 && nodes[n2]->op == GGML_OP_GET_ROWS) {
+            int end = n2;
+            int n3 = opt_next_compute(nodes, n, end);
+            if (n3 >= 0 && nodes[n3]->op == GGML_OP_SUM_ROWS) {
+                int n4 = opt_next_compute(nodes, n, n3);
+                if (n4 >= 0 && nodes[n4]->op == GGML_OP_DIV) {
+                    end = n4;
+                }
+            }
+            int ns = opt_next_compute(nodes, n, end);
+            if (ns >= 0 && nodes[ns]->op == GGML_OP_SCALE && opt_reads_base(nodes[ns], nodes[end])) {
+                end = ns;
+            }
+            return end;
+        }
+    }
+
+    /* TOPK_MOE post-softmax: [ADD ->] ARGSORT -> [VIEW] -> GET_ROWS -> SOFT_MAX [-> SCALE] */
+    if (a->op == GGML_OP_ARGSORT || a->op == GGML_OP_ADD) {
+        int base = start;
+        if (a->op == GGML_OP_ADD) {
+            base = (nodes[n1]->op == GGML_OP_ARGSORT && opt_reads_base(nodes[n1], a)) ? n1 : -1;
+        }
+        if (base >= 0) {
+            int g = opt_next_compute(nodes, n, base);
+            if (g >= 0 && nodes[g]->op == GGML_OP_GET_ROWS) {
+                int sm = opt_next_compute(nodes, n, g);
+                if (sm >= 0 && nodes[sm]->op == GGML_OP_SOFT_MAX && opt_reads_base(nodes[sm], nodes[g])) {
+                    int end = sm;
+                    int sc = opt_next_compute(nodes, n, end);
+                    if (sc >= 0 && nodes[sc]->op == GGML_OP_SCALE && opt_reads_base(nodes[sc], nodes[end])) {
+                        end = sc;
+                    }
+                    return end;
+                }
+            }
+        }
+    }
+
+    /* ADD -> [MUL] -> RMS_NORM -> [SCALE] -> MUL, ADD -> SOFTPLUS -> MUL, or ADD chain */
+    if (a->op == GGML_OP_ADD) {
+        if (nodes[n1]->op == GGML_OP_MUL && opt_reads_base(nodes[n1], a)) {
+            int n2 = opt_next_compute(nodes, n, n1);
+            if (n2 >= 0 && nodes[n2]->op == GGML_OP_RMS_NORM && opt_reads_base(nodes[n2], nodes[n1])) {
+                int cur = n2;
+                int nx = opt_next_compute(nodes, n, cur);
+                if (nx >= 0 && nodes[nx]->op == GGML_OP_SCALE && opt_reads_base(nodes[nx], nodes[cur])) {
+                    cur = nx;
+                    nx = opt_next_compute(nodes, n, cur);
+                }
+                if (nx >= 0 && nodes[nx]->op == GGML_OP_MUL && opt_reads_base(nodes[nx], nodes[cur])) {
+                    cur = nx;
+                }
+                return cur;
+            }
+        }
+        if (nodes[n1]->op == GGML_OP_RMS_NORM && opt_reads_base(nodes[n1], a)) {
+            int cur = n1;
+            int nx = opt_next_compute(nodes, n, cur);
+            if (nx >= 0 && nodes[nx]->op == GGML_OP_SCALE && opt_reads_base(nodes[nx], nodes[cur])) {
+                cur = nx;
+                nx = opt_next_compute(nodes, n, cur);
+            }
+            if (nx >= 0 && nodes[nx]->op == GGML_OP_MUL && opt_reads_base(nodes[nx], nodes[cur])) {
+                cur = nx;
+            }
+            return cur;
+        }
+        if (nodes[n1]->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(nodes[n1]) == GGML_UNARY_OP_SOFTPLUS &&
+            opt_reads_base(nodes[n1], a)) {
+            int n2 = opt_next_compute(nodes, n, n1);
+            if (n2 >= 0 && nodes[n2]->op == GGML_OP_MUL && opt_reads_base(nodes[n2], nodes[n1])) {
+                return n2;
+            }
+        }
+        int end = start;
+        int nx = n1;
+        while (nx >= 0 && nodes[nx]->op == GGML_OP_ADD && opt_reads_base(nodes[nx], nodes[end])) {
+            end = nx;
+            nx = opt_next_compute(nodes, n, end);
+        }
+        if (end > start) {
+            return end;
+        }
+        return start;
+    }
+
+    /* RMS_NORM -> [SCALE|MUL] [-> ROPE -> VIEW -> SET_ROWS] */
+    if (a->op == GGML_OP_RMS_NORM) {
+        int cur = start;
+        int nx = n1;
+        if (nx >= 0 && nodes[nx]->op == GGML_OP_SCALE && opt_reads_base(nodes[nx], nodes[cur])) {
+            cur = nx;
+            nx = opt_next_compute(nodes, n, cur);
+        }
+        if (nx >= 0 && nodes[nx]->op == GGML_OP_MUL && opt_reads_base(nodes[nx], nodes[cur])) {
+            cur = nx;
+            nx = opt_next_compute(nodes, n, cur);
+        }
+        if (nx >= 0 && nodes[nx]->op == GGML_OP_ROPE && opt_reads_base(nodes[nx], nodes[cur])) {
+            cur = nx;
+            nx = opt_next_compute(nodes, n, cur);
+            if (nx >= 0 && nodes[nx]->op == GGML_OP_SET_ROWS && opt_reads_base(nodes[nx], nodes[cur])) {
+                cur = nx;
+            }
+        }
+        return cur;
+    }
+
+    /* ROPE -> [VIEW] -> SET_ROWS */
+    if (a->op == GGML_OP_ROPE &&
+        nodes[n1]->op == GGML_OP_SET_ROWS &&
+        opt_reads_base(nodes[n1], a)) {
+        return n1;
+    }
+
+    /* SSM_CONV -> UNARY(SILU) */
+    if (a->op == GGML_OP_SSM_CONV &&
+        nodes[n1]->op == GGML_OP_UNARY &&
+        opt_reads_base(nodes[n1], a)) {
+        return n1;
+    }
+
+    /* UNARY -> MUL [-> ADD] */
+    if (a->op == GGML_OP_UNARY &&
+        nodes[n1]->op == GGML_OP_MUL &&
+        opt_reads_base(nodes[n1], a)) {
+        int end = n1;
+        int n2 = opt_next_compute(nodes, n, end);
+        if (n2 >= 0 && nodes[n2]->op == GGML_OP_ADD && opt_reads_base(nodes[n2], nodes[end])) {
+            end = n2;
+        }
+        return end;
+    }
+
+    /* MUL -> [VIEW...] -> ADD -> ... chain (weighted_sum_f32) */
+    if (a->op == GGML_OP_MUL &&
+        nodes[n1]->op == GGML_OP_ADD &&
+        opt_reads_base(nodes[n1], a)) {
+        int end = n1;
+        int nx = opt_next_compute(nodes, n, end);
+        while (nx >= 0 && nodes[nx]->op == GGML_OP_ADD &&
+               (opt_reads_base(nodes[nx], nodes[end]) || opt_reads_base(nodes[nx], a))) {
+            end = nx;
+            nx = opt_next_compute(nodes, n, end);
+        }
+        return end;
+    }
+
+    /* MUL_MAT -> ADD */
+    if (a->op == GGML_OP_MUL_MAT &&
+        nodes[n1]->op == GGML_OP_ADD &&
+        opt_reads_base(nodes[n1], a)) {
+        return n1;
+    }
+
+    /* MUL_MAT_ID -> ADD_ID or MUL */
+    if (a->op == GGML_OP_MUL_MAT_ID &&
+        (nodes[n1]->op == GGML_OP_ADD_ID || nodes[n1]->op == GGML_OP_MUL) &&
+        opt_reads_base(nodes[n1], a)) {
+        return n1;
+    }
+
+    return start;
+}
+
+static void spasm_backend_graph_optimize(
+    ggml_backend_t backend,
+    struct ggml_cgraph * graph,
+    struct ggml_backend_graph_optimize_params * params
+) {
+    GGML_UNUSED(backend);
+    static int disabled = -1;
+    if (disabled < 0) {
+        const char * e = getenv("SPASM_DISABLE_GRAPH_OPT");
+        disabled = (e && e[0] != '0' && e[0] != '\0') ? 1 : 0;
+    }
+    if (disabled || !graph) {
+        return;
+    }
+    const int n = ggml_graph_n_nodes(graph);
+    if (n <= 2) {
+        return;
+    }
+    struct ggml_tensor ** nodes = ggml_graph_nodes(graph);
+
+    struct ggml_tensor ** new_order = (struct ggml_tensor **)malloc((size_t)n * sizeof(*new_order));
+    uint8_t * used        = (uint8_t *)calloc((size_t)n, 1);
+    int     * chain_start = (int *)malloc((size_t)n * sizeof(int));
+    int     * chain_end   = (int *)malloc((size_t)n * sizeof(int));
+    int     * batch       = (int *)malloc((size_t)n * sizeof(int));
+    if (!new_order || !used || !chain_start || !chain_end || !batch) {
+        free(new_order);
+        free(used);
+        free(chain_start);
+        free(chain_end);
+        free(batch);
+        return;
+    }
+
+    for (int i = 0; i < n; i++) {
+        chain_start[i] = i;
+        chain_end[i]   = i;
+    }
+    for (int i = 0; i < n; i++) {
+        if (chain_start[i] != i) {
+            continue;
+        }
+        int end = opt_detect_fusion_end(nodes, n, i);
+        if (end > i) {
+            for (int k = i; k <= end; k++) {
+                chain_start[k] = i;
+                chain_end[k]   = end;
+            }
+            /* Keep external inputs alive across multi-node fusions for gallocr. */
+            if (params && params->add_alloc_dep &&
+                (nodes[i]->op == GGML_OP_SOFT_MAX ||
+                 nodes[i]->op == GGML_OP_ARGSORT ||
+                 (nodes[i]->op == GGML_OP_ADD && i + 1 <= end && nodes[i + 1]->op == GGML_OP_ARGSORT))) {
+                for (int k = i; k <= end; k++) {
+                    struct ggml_tensor * node = nodes[k];
+                    for (int s = 0; s < GGML_MAX_SRC; s++) {
+                        struct ggml_tensor * src = node->src[s];
+                        if (!src) {
+                            continue;
+                        }
+                        bool internal = false;
+                        for (int m = i; m < k; m++) {
+                            if (nodes[m] == src) {
+                                internal = true;
+                                break;
+                            }
+                        }
+                        if (!internal) {
+                            params->add_alloc_dep(params->user_data, src, nodes[end]);
+                        }
+                    }
+                }
+            }
+            i = end;
+        }
+    }
+
+    const int WINDOW = 24;
+    int out_n = 0;
+    int first_unused = 0;
+
+    while (first_unused < n) {
+        if (used[first_unused]) {
+            first_unused++;
+            continue;
+        }
+
+        /* Emit ready non-chain empty nodes within the window so independent compute chains
+         * reading them can be grouped into the same concurrent wave. */
+        if (opt_is_empty(nodes[first_unused]) && chain_end[first_unused] == first_unused) {
+            new_order[out_n++] = nodes[first_unused];
+            used[first_unused] = 1;
+            first_unused++;
+            continue;
+        }
+
+        const int u0 = first_unused;
+        const int u1 = chain_end[u0];
+        const int limit = (u0 + WINDOW < n) ? (u0 + WINDOW) : n;
+
+        /* Pre-emit any ready non-chain empty nodes inside (u1, limit) whose inputs are already done. */
+        for (int j = u1 + 1; j < limit; j++) {
+            if (used[j] || !opt_is_empty(nodes[j]) || chain_start[j] != j || chain_end[j] != j) {
+                continue;
+            }
+            bool ok = true;
+            for (int c = first_unused; c < j; c++) {
+                if (!used[c] && opt_depends_on(nodes[j], nodes[c])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                new_order[out_n++] = nodes[j];
+                used[j] = 1;
+            }
+        }
+
+        int batch_n = 0;
+        for (int k = u0; k <= u1; k++) {
+            batch[batch_n++] = k;
+        }
+
+        /* Pull independent compute units in (u1, limit) into this wave for concurrent dispatch. */
+        for (int j = u1 + 1; j < limit; j++) {
+            if (used[j] || opt_is_empty(nodes[j]) || chain_start[j] != j) {
+                continue;
+            }
+            const int v0 = j;
+            const int v1 = chain_end[j];
+            /* For decode F16/BF16/F32 MUL_MAT (no q8_1 cache to share), do not jump past
+             * small latency-bound ops like ROPE/SET_ROWS/RMS_NORM that hide cleanly behind K/V. */
+            if (nodes[v0]->op == GGML_OP_MUL_MAT && nodes[v0]->ne[1] < 8 &&
+                nodes[v0]->src[0] && !ggml_is_quantized(nodes[v0]->src[0]->type)) {
+                bool jumping_compute = false;
+                for (int c = u1 + 1; c < v0; c++) {
+                    if (!used[c] && !opt_is_empty(nodes[c])) {
+                        jumping_compute = true;
+                        break;
+                    }
+                }
+                if (jumping_compute) {
+                    j = v1;
+                    continue;
+                }
+            }
+            bool ok = true;
+            for (int v = v0; v <= v1 && ok; v++) {
+                if (used[v]) {
+                    ok = false;
+                    break;
+                }
+                for (int c = first_unused; c < v0; c++) {
+                    if (!used[c] && opt_depends_on(nodes[v], nodes[c])) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                for (int v = v0; v <= v1; v++) {
+                    batch[batch_n++] = v;
+                }
+            }
+            j = v1;
+        }
+
+        for (int b = 0; b < batch_n; b++) {
+            int idx = batch[b];
+            new_order[out_n++] = nodes[idx];
+            used[idx] = 1;
+        }
+        while (first_unused < n && used[first_unused]) {
+            first_unused++;
+        }
+    }
+
+    if (out_n == n) {
+        memcpy(nodes, new_order, (size_t)n * sizeof(*new_order));
+    }
+
+    free(new_order);
+    free(used);
+    free(chain_start);
+    free(chain_end);
+    free(batch);
+}
+
 static const struct ggml_backend_i spasm_backend_i = {
     /* .get_name            = */ spasm_backend_get_name,
     /* .free                = */ spasm_backend_free,
@@ -8966,7 +9397,7 @@ static const struct ggml_backend_i spasm_backend_i = {
     /* .graph_compute       = */ spasm_backend_graph_compute,
     /* .event_record        = */ spasm_backend_event_record,
     /* .event_wait          = */ spasm_backend_event_wait,
-    /* .graph_optimize      = */ NULL,
+    /* .graph_optimize      = */ spasm_backend_graph_optimize,
 };
 
 static ggml_guid_t spasm_backend_guid(void) {
