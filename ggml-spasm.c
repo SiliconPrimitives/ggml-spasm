@@ -3772,7 +3772,6 @@ static enum ggml_status op_flash_attn_ext(
     };
 
     const bool can_wmma =
-        !has_bias &&
         (dk <= 512u && dv <= 512u) &&
         nq >= 16u &&
         (dk % 16u == 0u) && (dv % 16u == 0u) &&
@@ -3782,7 +3781,9 @@ static enum ggml_status op_flash_attn_ext(
         (v->nb[1] <= (size_t)(UINT32_MAX / 32u)) &&
         ((uint64_t)nq * q->nb[1] <= (uint64_t)UINT32_MAX) &&
         ((uint64_t)nq * dst->nb[2] <= (uint64_t)UINT32_MAX) &&
-        (!mask || ((uint64_t)nq * mask->nb[1] <= (uint64_t)UINT32_MAX));
+        (!mask || ((uint64_t)nq * mask->nb[1] <= (uint64_t)UINT32_MAX)) &&
+        (!has_bias || ((uint64_t)16u * bias_table->nb[2] + (uint64_t)bias_table->nb[1] <= (uint64_t)UINT32_MAX &&
+                       (uint64_t)16u * bias_indices->nb[1] + (uint64_t)nkv * 4u <= (uint64_t)UINT32_MAX));
 
     if (can_wmma) {
         spasm_kernel * kern;
