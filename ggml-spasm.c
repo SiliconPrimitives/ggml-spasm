@@ -906,6 +906,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_get_rows_mxfp4;
     spasm_kernel * k_mul_mat_bf16;
     spasm_kernel * k_mul_mat_bf16_vec;
+    spasm_kernel * k_mul_mat_bf16_wmma;
     spasm_kernel * k_mul_mat_q5_k_q8_1;
     spasm_kernel * k_mul_mat_iq4_xs_q8_1;
     spasm_kernel * k_mul_mat_mxfp4_q8_1;
@@ -1577,7 +1578,7 @@ static enum ggml_status op_mul_mat_ex(
              ((uint64_t)N * src1->nb[1] <= (uint64_t)UINT32_MAX) &&
              ((uint64_t)N * dst->nb[1]  <= (uint64_t)UINT32_MAX))));
     if (bias == NULL &&
-        (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F16 || is_new_quant_wmma) &&
+        (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || is_new_quant_wmma) &&
         N >= 16 &&
         K >= 32 && (K % 32) == 0 &&
         can_3d &&
@@ -1618,6 +1619,7 @@ static enum ggml_status op_mul_mat_ex(
             switch (src0->type) {
                 case GGML_TYPE_Q8_0:   wmma_kern = bctx->k_mul_mat_q8_0_wmma;      break;
                 case GGML_TYPE_F16:    wmma_kern = bctx->k_mul_mat_f16_wmma;       break;
+                case GGML_TYPE_BF16:   wmma_kern = bctx->k_mul_mat_bf16_wmma;      break;
                 case GGML_TYPE_Q4_0:   wmma_kern = bctx->k_mul_mat_q4_0_wmma;      break;
                 case GGML_TYPE_Q4_K:   wmma_kern = bctx->k_mul_mat_q4_k_wmma;      break;
                 case GGML_TYPE_Q6_K:   wmma_kern = bctx->k_mul_mat_q6_k_wmma;      break;
@@ -5656,6 +5658,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_bf16);
         spasm_kernel_unload(bctx->k_mul_mat_bf16_vec);
         spasm_kernel_unload(bctx->k_mul_mat_bf16_vec4);
+        spasm_kernel_unload(bctx->k_mul_mat_bf16_wmma);
         spasm_kernel_unload(bctx->k_mul_mat_q5_k_q8_1);
         spasm_kernel_unload(bctx->k_mul_mat_iq4_xs_q8_1);
         spasm_kernel_unload(bctx->k_mul_mat_mxfp4_q8_1);
@@ -8450,6 +8453,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_bf16        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16,        SPASM_KLEN_MUL_MAT_BF16,        "mul_mat_bf16");
     bctx->k_mul_mat_bf16_vec    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_VEC,    SPASM_KLEN_MUL_MAT_BF16_VEC,    "mul_mat_bf16_vec");
     bctx->k_mul_mat_bf16_vec4   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_VEC4,   SPASM_KLEN_MUL_MAT_BF16_VEC4,   "mul_mat_bf16_vec4");
+    bctx->k_mul_mat_bf16_wmma   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_WMMA,   SPASM_KLEN_MUL_MAT_BF16_WMMA,   "mul_mat_bf16_wmma");
     bctx->k_mul_mat_q5_k_q8_1   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_Q8_1,   SPASM_KLEN_MUL_MAT_Q5_K_Q8_1,   "mul_mat_q5_k_q8_1");
     bctx->k_mul_mat_iq4_xs_q8_1 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_Q8_1, SPASM_KLEN_MUL_MAT_IQ4_XS_Q8_1, "mul_mat_iq4_xs_q8_1");
     bctx->k_mul_mat_mxfp4_q8_1  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_MXFP4_Q8_1,  SPASM_KLEN_MUL_MAT_MXFP4_Q8_1,  "mul_mat_mxfp4_q8_1");
@@ -8554,7 +8558,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_q4_k_vec || !bctx->k_mul_mat_id_q4_k_q8_1 ||
         !bctx->k_mul_mat_id_q6_k_vec || !bctx->k_mul_mat_id_q6_k_q8_1 ||
         !bctx->k_get_rows_bf16 || !bctx->k_get_rows_q5_k || !bctx->k_get_rows_iq4_xs || !bctx->k_get_rows_mxfp4 ||
-        !bctx->k_mul_mat_bf16 || !bctx->k_mul_mat_bf16_vec || !bctx->k_mul_mat_bf16_vec4 ||
+        !bctx->k_mul_mat_bf16 || !bctx->k_mul_mat_bf16_vec || !bctx->k_mul_mat_bf16_vec4 || !bctx->k_mul_mat_bf16_wmma ||
         !bctx->k_mul_mat_q5_k_q8_1 || !bctx->k_mul_mat_iq4_xs_q8_1 || !bctx->k_mul_mat_mxfp4_q8_1 ||
         !bctx->k_mul_mat_id_bf16 || !bctx->k_mul_mat_id_bf16_vec ||
         !bctx->k_mul_mat_id_q5_k_q8_1 || !bctx->k_mul_mat_id_q5_k_q8_1_k512 || !bctx->k_mul_mat_id_q6_k_q8_1_k512 || !bctx->k_mul_mat_id_iq4_xs_q8_1 || !bctx->k_mul_mat_id_mxfp4_q8_1 ||

@@ -1,49 +1,13 @@
-; RDNA4 (gfx1201) 4-Wave/WG (16 rows/WG) Shared-512B-LUT Pipelined-LDS v_dot4 MUL_MAT_ID MXFP4 x Q8_1 -> F32
+; RDNA4 (gfx1201) 4-Wave/WG (16 rows/WG) Zero-LDS v_perm_b32+v_bfi_b32 v_dot4 MUL_MAT_ID MXFP4 x Q8_1 -> F32
 ; 1 lane/block (32 blocks = 1024 elems/iter + masked tail), handles ANY K % 32 == 0.
-; Optional fused ADD_ID bias via ka[0x50] ptr_bias (0 = none), ka[0x58] bias_nb1.
+; Zero LDS, zero barriers, optional fused ADD_ID bias via ka[0x50] ptr_bias (0 = none), ka[0x58] bias_nb1.
 ; Launch: grid = (((M + 15) / 16) * 128, n_used, n_tok), wg = (128, 1, 1)
 .arch gfx1201
 .wg_dims 3
-.lds 528
 
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_load_b128        s[40:43], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
-
-    ; Build shared 512B dual-nibble LUT in LDS[0..511] across all 128 threads (2 entries/thread)
-    v_cmp_eq_u32       vcc_lo, 0, v0
-    s_and_saveexec_b32 s14, vcc_lo
-    v_mov_b32          v16, 512
-    v_mov_b32          v20, 0x03020100
-    v_mov_b32          v21, 0x0c080604
-    v_mov_b32          v22, 0xfdfeff00
-    v_mov_b32          v23, 0xf4f8fafc
-    ds_store_b128      v16, v[20:23]
-    s_mov_b32          exec_lo, s14
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-
-    ; Entry 0: byte_val = tid (0..127); Entry 1: byte_val = tid + 128 (128..255)
-    v_and_b32          v17, 15, v0
-    v_add_nc_u32       v17, 512, v17
-    v_lshrrev_b32      v18, 4, v0
-    v_add_nc_u32       v18, 512, v18
-    v_add_nc_u32       v16, 128, v0
-    v_lshrrev_b32      v22, 4, v16
-    v_add_nc_u32       v22, 512, v22
-    ds_load_u8         v19, v17
-    ds_load_u8         v20, v18
-    ds_load_u8         v23, v22
-    s_wait_dscnt       0
-    v_lshl_or_b32      v24, v20, 8, v19
-    v_lshl_or_b32      v25, v23, 8, v19
-    v_lshlrev_b32      v21, 1, v0
-    ds_store_b16       v21, v24
-    ds_store_b16       v21, v25 offset:256
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
 
     ; Extract wave_id (0..3) and lane (0..31)
     v_lshrrev_b32      v1, 5, v0
@@ -157,10 +121,13 @@ q8_col_done:
     v_lshlrev_b32      v4, 3, v0           ; ds_x_off = lane * 8
     v_mov_b32          v5, 0x00200000      ; e8m0 denorm base
 
-    s_mov_b32          s37, 0x000001fe
-    s_mov_b32          s38, 0x05010400
-    s_mov_b32          s39, 0x05040100
-    s_mov_b32          s48, 0x07060302
+    s_mov_b32          s37, 0x07070707
+    s_mov_b32          s38, 0x08080808
+    v_mov_b32          v45, 0x03020100     ; pos_lo: {0, 1, 2, 3}
+    v_mov_b32          v46, 0x0c080604     ; pos_hi: {4, 6, 8, 12}
+    v_mov_b32          v47, 0xfdfeff00     ; neg_lo: {0, -1, -2, -3}
+    v_mov_b32          v48, 0xf4f8fafc     ; neg_hi: {-4, -6, -8, -12}
+    v_mov_b32          v49, 0x00008000     ; sign80 (sel=0 -> 0x00, sel=8 -> bit15 sign = 0xff)
 
     s_lshr_b32         s32, s24, 5         ; n_blks = K / 32
     s_lshr_b32         s33, s32, 5         ; n_full = n_blks / 32
@@ -189,82 +156,66 @@ k_loop:
     global_load_u8     v23,      v1, s[46:47] offset:0  scope:SCOPE_CU
     global_load_b128   v[36:39], v2, s[46:47] offset:0  scope:SCOPE_CU
     s_wait_loadcnt     6
-    v_lshlrev_b32      v41, 1, v24
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v24
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v24
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v24
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    v_lshlrev_b32      v41, 1, v25
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v25
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v25
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v25
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
-    v_lshlrev_b32      v41, 1, v26
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v26
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v26
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v26
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
-    v_lshlrev_b32      v41, 1, v27
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v27
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v27
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v27
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
-    s_wait_dscnt       0
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v13, v40
-    v_dot4_i32_i8      v40, v44, v17, v40
+    v_and_b32          v41, s37, v24
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v24
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v10, 0
+    v_lshrrev_b32      v44, 4, v24
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v14, v40
+    v_and_b32          v41, s37, v25
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v25
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v11, v40
+    v_lshrrev_b32      v44, 4, v25
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v15, v40
+    v_and_b32          v41, s37, v26
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v26
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v12, v40
+    v_lshrrev_b32      v44, 4, v26
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v16, v40
+    v_and_b32          v41, s37, v27
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v27
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v13, v40
+    v_lshrrev_b32      v44, 4, v27
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v17, v40
     v_cmp_gt_u32       vcc_lo, 2, v20
     v_lshlrev_b32      v41, v20, v5
     v_add_nc_u32       v42, -1, v20
@@ -274,82 +225,66 @@ k_loop:
     v_mul_f32          v41, v41, v18
     v_fma_f32          v6, v40, v41, v6
     s_wait_loadcnt     4
-    v_lshlrev_b32      v41, 1, v28
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v28
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v28
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v28
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    v_lshlrev_b32      v41, 1, v29
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v29
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v29
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v29
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
-    v_lshlrev_b32      v41, 1, v30
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v30
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v30
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v30
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
-    v_lshlrev_b32      v41, 1, v31
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v31
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v31
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v31
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
-    s_wait_dscnt       0
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v13, v40
-    v_dot4_i32_i8      v40, v44, v17, v40
+    v_and_b32          v41, s37, v28
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v28
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v10, 0
+    v_lshrrev_b32      v44, 4, v28
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v14, v40
+    v_and_b32          v41, s37, v29
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v29
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v11, v40
+    v_lshrrev_b32      v44, 4, v29
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v15, v40
+    v_and_b32          v41, s37, v30
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v30
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v12, v40
+    v_lshrrev_b32      v44, 4, v30
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v16, v40
+    v_and_b32          v41, s37, v31
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v31
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v13, v40
+    v_lshrrev_b32      v44, 4, v31
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v17, v40
     v_cmp_gt_u32       vcc_lo, 2, v21
     v_lshlrev_b32      v41, v21, v5
     v_add_nc_u32       v42, -1, v21
@@ -359,82 +294,66 @@ k_loop:
     v_mul_f32          v41, v41, v18
     v_fma_f32          v7, v40, v41, v7
     s_wait_loadcnt     2
-    v_lshlrev_b32      v41, 1, v32
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v32
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v32
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v32
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    v_lshlrev_b32      v41, 1, v33
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v33
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v33
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v33
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
-    v_lshlrev_b32      v41, 1, v34
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v34
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v34
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v34
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
-    v_lshlrev_b32      v41, 1, v35
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v35
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v35
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v35
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
-    s_wait_dscnt       0
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v13, v40
-    v_dot4_i32_i8      v40, v44, v17, v40
+    v_and_b32          v41, s37, v32
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v32
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v10, 0
+    v_lshrrev_b32      v44, 4, v32
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v14, v40
+    v_and_b32          v41, s37, v33
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v33
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v11, v40
+    v_lshrrev_b32      v44, 4, v33
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v15, v40
+    v_and_b32          v41, s37, v34
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v34
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v12, v40
+    v_lshrrev_b32      v44, 4, v34
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v16, v40
+    v_and_b32          v41, s37, v35
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v35
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v13, v40
+    v_lshrrev_b32      v44, 4, v35
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v17, v40
     v_cmp_gt_u32       vcc_lo, 2, v22
     v_lshlrev_b32      v41, v22, v5
     v_add_nc_u32       v42, -1, v22
@@ -444,82 +363,66 @@ k_loop:
     v_mul_f32          v41, v41, v18
     v_fma_f32          v8, v40, v41, v8
     s_wait_loadcnt     0
-    v_lshlrev_b32      v41, 1, v36
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v36
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v36
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v36
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    v_lshlrev_b32      v41, 1, v37
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v37
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v37
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v37
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v10, 0
-    v_dot4_i32_i8      v40, v44, v14, v40
-    v_lshlrev_b32      v41, 1, v38
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v38
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v38
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v38
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v45, v41
-    ds_load_u16        v46, v42
-    ds_load_u16        v47, v43
-    ds_load_u16        v48, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v11, v40
-    v_dot4_i32_i8      v40, v44, v15, v40
-    v_lshlrev_b32      v41, 1, v39
-    v_and_b32          v41, s37, v41
-    v_lshrrev_b32      v42, 7, v39
-    v_and_b32          v42, s37, v42
-    v_lshrrev_b32      v43, 15, v39
-    v_and_b32          v43, s37, v43
-    v_lshrrev_b32      v44, 23, v39
-    v_and_b32          v44, s37, v44
-    ds_load_u16        v49, v41
-    ds_load_u16        v50, v42
-    ds_load_u16        v51, v43
-    ds_load_u16        v52, v44
-    s_wait_dscnt       4
-    v_perm_b32         v41, v46, v45, s38
-    v_perm_b32         v42, v48, v47, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v12, v40
-    v_dot4_i32_i8      v40, v44, v16, v40
-    s_wait_dscnt       0
-    v_perm_b32         v41, v50, v49, s38
-    v_perm_b32         v42, v52, v51, s38
-    v_perm_b32         v43, v42, v41, s39
-    v_perm_b32         v44, v42, v41, s48
-    v_dot4_i32_i8      v40, v43, v13, v40
-    v_dot4_i32_i8      v40, v44, v17, v40
+    v_and_b32          v41, s37, v36
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v36
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v10, 0
+    v_lshrrev_b32      v44, 4, v36
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v14, v40
+    v_and_b32          v41, s37, v37
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v37
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v11, v40
+    v_lshrrev_b32      v44, 4, v37
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v15, v40
+    v_and_b32          v41, s37, v38
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v38
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v12, v40
+    v_lshrrev_b32      v44, 4, v38
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v16, v40
+    v_and_b32          v41, s37, v39
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v39
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v13, v40
+    v_lshrrev_b32      v44, 4, v39
+    v_and_b32          v41, s37, v44
+    v_perm_b32         v42, v46, v45, v41
+    v_perm_b32         v43, v48, v47, v41
+    v_and_b32          v41, s38, v44
+    v_perm_b32         v41, 0, v49, v41
+    v_bfi_b32          v42, v41, v43, v42
+    v_dot4_i32_i8      v40, v42, v17, v40
     v_cmp_gt_u32       vcc_lo, 2, v23
     v_lshlrev_b32      v41, v23, v5
     v_add_nc_u32       v42, -1, v23
@@ -528,7 +431,6 @@ k_loop:
     v_cvt_f32_i32      v40, v40
     v_mul_f32          v41, v41, v18
     v_fma_f32          v9, v40, v41, v9
-
     s_add_co_u32       s16, s16, 544
     s_add_co_ci_u32    s17, s17, 0
     s_add_co_u32       s6,  s6,  544
