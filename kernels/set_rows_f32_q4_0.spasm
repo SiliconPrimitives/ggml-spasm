@@ -1,19 +1,5 @@
-; RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> Q4_0
-; 16 lanes per 32-element Q4_0 block (each lane handles (j, j+16) -> 1 packed nibble byte).
-; 1 wave32 processes 2 Q4_0 blocks (64 floats) per iteration; requires ne00 % 32 == 0.
+; RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> Q4_0 (16 lanes/blk, 2 blks/iter)
 ; Launch: grid = (ne01 * 32, ne02, 1), wg = (32, 1, 1)
-; Kernarg (s[0:1], 64 bytes):
-;   [0x00] ptr_src  : u64
-;   [0x08] ptr_idx  : u64
-;   [0x10] ptr_dst  : u64
-;   [0x18] ne00     : u32
-;   [0x1c] src_nb1  : u32
-;   [0x20] dst_nb1  : u32
-;   [0x24] idx_nb0  : u32
-;   [0x28] src_nb2  : u32
-;   [0x2c] dst_nb2  : u32
-;   [0x30] idx_nb1  : u32 (0 if idx broadcasts across ne02)
-
 .arch gfx1201
 .wg_dims 2
 
@@ -66,15 +52,13 @@
     s_add_co_ci_u32    s9, s9, s21
 
     s_lshr_b32         s22, s10, 5         ; n_blks = ne00 / 32
-    s_mov_b32          s24, 0xbe000000     ; -0.125f (-1/8)
-    s_mov_b32          s25, 0x41080000     ; 8.5f
-    s_mov_b32          s26, 0x41700000     ; 15.0f
-
-    v_lshrrev_b32      v1, 4, v0           ; local_blk = lane >> 4 (0..1)
-    v_and_b32          v2, 15, v0          ; sub = lane & 15 (0..15)
-    v_lshlrev_b32      v23, 2, v2          ; sub * 4 (src byte off)
-    v_add_nc_u32       v24, 2, v2          ; 2 + sub (dst qs byte off)
-
+    v_lshrrev_b32      v1, 4, v0           ; local_blk (0..1)
+    v_and_b32          v2, 15, v0          ; sub (0..15)
+    v_lshlrev_b32      v23, 2, v2          ; sub * 4
+    v_add_nc_u32       v24, 2, v2   ; qs_off + sub
+    s_mov_b32          s24, 0xbe000000
+    s_mov_b32          s25, 0x41080000
+    s_mov_b32          s26, 0x41700000
     s_mov_b32          s17, 0              ; blk_base
 blk_loop:
     v_add_nc_u32       v3, s17, v1         ; blk = blk_base + local_blk
@@ -82,93 +66,98 @@ blk_loop:
     s_and_saveexec_b32 s18, vcc_lo
     s_cbranch_execz    blk_skip
 
-    ; Load pair (x0 = src[blk*32 + sub], x1 = src[blk*32 + 16 + sub])
     v_lshlrev_b32      v4, 7, v3           ; blk * 128
     v_add_nc_u32       v4, v4, v23         ; blk * 128 + sub * 4
     global_load_b32    v8, v4, s[4:5] offset:0  scope:SCOPE_CU
     global_load_b32    v9, v4, s[4:5] offset:64 scope:SCOPE_CU
     s_wait_loadcnt     0
-
-    ; Local argmax(|v|) with deterministic tie-break (pick larger signed on equal |v|)
-    v_and_b32          v10, 0x7fffffff, v8 ; |x0|
-    v_and_b32          v11, 0x7fffffff, v9 ; |x1|
-    v_cmp_eq_f32       vcc_lo, v10, v11
-    s_mov_b32          s23, vcc_lo
-    v_max_num_f32      v14, v8, v9
+    ; Smallest-index argmax(|v|) matching CPU quantize_row_q*_ref
+    v_and_b32          v10, 0x7fffffff, v8
+    v_and_b32          v11, 0x7fffffff, v9
+    v_add_nc_u32       v15, 16, v2
     v_cmp_lt_f32       vcc_lo, v10, v11
     v_cndmask_b32      v12, v8, v9, vcc_lo
     v_cndmask_b32      v10, v10, v11, vcc_lo
-    s_mov_b32          vcc_lo, s23
-    v_cndmask_b32      v12, v12, v14, vcc_lo
-
-    ; 16-lane half-wave DPP reduction (4 steps)
+    v_cndmask_b32      v14, v2, v15, vcc_lo
     v_mov_b32_dpp      v11, v10 quad_perm:[1,0,3,2]
     v_mov_b32_dpp      v13, v12 quad_perm:[1,0,3,2]
-    v_cmp_eq_f32       vcc_lo, v10, v11
-    s_mov_b32          s23, vcc_lo
-    v_max_num_f32      v14, v12, v13
+    v_mov_b32_dpp      v15, v14 quad_perm:[1,0,3,2]
     v_cmp_lt_f32       vcc_lo, v10, v11
-    v_cndmask_b32      v12, v12, v13, vcc_lo
+    s_mov_b32          s23, vcc_lo
+    v_cmp_eq_f32       vcc_lo, v10, v11
+    s_mov_b32          s27, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v15, v14
+    s_and_b32          s27, s27, vcc_lo
+    s_or_b32           vcc_lo, s23, s27
     v_cndmask_b32      v10, v10, v11, vcc_lo
-    s_mov_b32          vcc_lo, s23
-    v_cndmask_b32      v12, v12, v14, vcc_lo
-
+    v_cndmask_b32      v12, v12, v13, vcc_lo
+    v_cndmask_b32      v14, v14, v15, vcc_lo
     v_mov_b32_dpp      v11, v10 quad_perm:[2,3,0,1]
     v_mov_b32_dpp      v13, v12 quad_perm:[2,3,0,1]
-    v_cmp_eq_f32       vcc_lo, v10, v11
-    s_mov_b32          s23, vcc_lo
-    v_max_num_f32      v14, v12, v13
+    v_mov_b32_dpp      v15, v14 quad_perm:[2,3,0,1]
     v_cmp_lt_f32       vcc_lo, v10, v11
-    v_cndmask_b32      v12, v12, v13, vcc_lo
+    s_mov_b32          s23, vcc_lo
+    v_cmp_eq_f32       vcc_lo, v10, v11
+    s_mov_b32          s27, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v15, v14
+    s_and_b32          s27, s27, vcc_lo
+    s_or_b32           vcc_lo, s23, s27
     v_cndmask_b32      v10, v10, v11, vcc_lo
-    s_mov_b32          vcc_lo, s23
-    v_cndmask_b32      v12, v12, v14, vcc_lo
-
+    v_cndmask_b32      v12, v12, v13, vcc_lo
+    v_cndmask_b32      v14, v14, v15, vcc_lo
     v_mov_b32_dpp      v11, v10 row_xmask:4
     v_mov_b32_dpp      v13, v12 row_xmask:4
-    v_cmp_eq_f32       vcc_lo, v10, v11
-    s_mov_b32          s23, vcc_lo
-    v_max_num_f32      v14, v12, v13
+    v_mov_b32_dpp      v15, v14 row_xmask:4
     v_cmp_lt_f32       vcc_lo, v10, v11
-    v_cndmask_b32      v12, v12, v13, vcc_lo
+    s_mov_b32          s23, vcc_lo
+    v_cmp_eq_f32       vcc_lo, v10, v11
+    s_mov_b32          s27, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v15, v14
+    s_and_b32          s27, s27, vcc_lo
+    s_or_b32           vcc_lo, s23, s27
     v_cndmask_b32      v10, v10, v11, vcc_lo
-    s_mov_b32          vcc_lo, s23
-    v_cndmask_b32      v12, v12, v14, vcc_lo
-
+    v_cndmask_b32      v12, v12, v13, vcc_lo
+    v_cndmask_b32      v14, v14, v15, vcc_lo
     v_mov_b32_dpp      v11, v10 row_xmask:8
     v_mov_b32_dpp      v13, v12 row_xmask:8
-    v_cmp_eq_f32       vcc_lo, v10, v11
-    s_mov_b32          s23, vcc_lo
-    v_max_num_f32      v14, v12, v13
+    v_mov_b32_dpp      v15, v14 row_xmask:8
     v_cmp_lt_f32       vcc_lo, v10, v11
-    v_cndmask_b32      v12, v12, v13, vcc_lo
+    s_mov_b32          s23, vcc_lo
+    v_cmp_eq_f32       vcc_lo, v10, v11
+    s_mov_b32          s27, vcc_lo
+    v_cmp_lt_u32       vcc_lo, v15, v14
+    s_and_b32          s27, s27, vcc_lo
+    s_or_b32           vcc_lo, s23, s27
     v_cndmask_b32      v10, v10, v11, vcc_lo
-    s_mov_b32          vcc_lo, s23
-    v_cndmask_b32      v12, v12, v14, vcc_lo
-
-    ; d = max_val / -8.0f, id = d ? 1.0f / d : 0.0f
-    v_mul_f32          v15, s24, v12       ; d
+    v_cndmask_b32      v12, v12, v13, vcc_lo
+    v_cndmask_b32      v14, v14, v15, vcc_lo
+    v_mul_f32          v15, s24, v12       ; d = max / -8 or -16
     v_cvt_f16_f32      v20, v15            ; d_f16
-    v_rcp_f32          v16, v15            ; id = 1.0f / d
-    v_cmp_lt_f32       vcc_lo, 0, v10
-    v_cndmask_b32      v16, 0, v16, vcc_lo
-
-    ; Quantize x0, x1 -> u4 in [0, 15]
-    v_fma_f32          v8, v8, v16, s25    ; x0 * id + 8.5f
-    v_fma_f32          v9, v9, v16, s25    ; x1 * id + 8.5f
-    v_med3_num_f32     v8, v8, 0, s26
-    v_med3_num_f32     v9, v9, 0, s26
+    v_rcp_f32          v16, v15
+    v_fma_f32          v17, -v15, v16, 1.0
+    v_fma_f32          v16, v16, v17, v16  ; IEEE 1/d
+    v_mov_b32          v17, 0
+    v_cmp_lg_f32       vcc_lo, 0, v15
+    v_cndmask_b32      v16, v17, v16, vcc_lo
+    v_mul_f32          v8, v8, v16
+    v_mul_f32          v9, v9, v16
+    v_add_f32          v8, s25, v8
+    v_add_f32          v9, s25, v9
+    v_max_num_f32      v8, 0, v8
+    v_min_num_f32      v8, s26, v8
+    v_max_num_f32      v9, 0, v9
+    v_min_num_f32      v9, s26, v9
     v_cvt_u32_f32      v8, v8
     v_cvt_u32_f32      v9, v9
-    v_lshl_or_b32      v8, v9, 4, v8       ; q0 | (q1 << 4)
-
-    ; Store dst[blk * 18 + 2 + sub] (byte) and dst[blk * 18] (f16 scale)
-    v_mul_lo_u32       v17, v3, 18         ; blk * 18
-    v_add_nc_u32       v18, v17, v24       ; blk * 18 + 2 + sub
-    global_store_b8    v18, v8, s[8:9] scope:SCOPE_CU
-    v_cmp_eq_u32       vcc_lo, 0, v2       ; sub == 0
+    v_mul_lo_u32       v17, v3, 18
+    v_add_nc_u32       v18, v17, v24
+    v_and_b32          v19, 15, v8
+    v_and_b32          v25, 15, v9
+    v_lshl_or_b32      v19, v25, 4, v19
+    global_store_b8    v18, v19, s[8:9] scope:SCOPE_CU
+    v_cmp_eq_u32       vcc_lo, 0, v2
     s_and_saveexec_b32 s23, vcc_lo
-    global_store_b16   v17, v20, s[8:9] scope:SCOPE_CU
+    global_store_b16   v17, v20, s[8:9] offset:0 scope:SCOPE_CU
     s_mov_b32          exec_lo, s23
 
 blk_skip:

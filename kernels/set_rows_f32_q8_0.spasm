@@ -1,19 +1,5 @@
-; RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> Q8_0
-; 4 lanes per 32-element Q8_0 block (8 floats/lane -> 2 x global_load_b128, 1 x global_store_b64 + sub0 b16 scale).
-; 1 wave32 processes 8 Q8_0 blocks (256 floats) per iteration; requires ne00 % 32 == 0.
+; RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> Q8_0 (4 lanes/blk, 8 blks/iter, IEEE exact)
 ; Launch: grid = (ne01 * 32, ne02, 1), wg = (32, 1, 1)
-; Kernarg (s[0:1], 64 bytes):
-;   [0x00] ptr_src  : u64
-;   [0x08] ptr_idx  : u64
-;   [0x10] ptr_dst  : u64
-;   [0x18] ne00     : u32
-;   [0x1c] src_nb1  : u32
-;   [0x20] dst_nb1  : u32
-;   [0x24] idx_nb0  : u32
-;   [0x28] src_nb2  : u32
-;   [0x2c] dst_nb2  : u32
-;   [0x30] idx_nb1  : u32 (0 if idx broadcasts across ne02)
-
 .arch gfx1201
 .wg_dims 2
 
@@ -70,28 +56,28 @@
     s_mov_b32          s24, 0x42fe0000     ; 127.0f
     s_mov_b32          s25, 0x00000400     ; perm lo2
     s_mov_b32          s26, 0x05040100     ; perm pack4
+    s_mov_b32          s28, 0x80000000     ; sign bit
+    v_mov_b32          v25, 0x3effffff     ; nextafterf(0.5f, 0.0f)
 
-    v_lshrrev_b32      v1, 2, v0           ; local_blk = lane >> 2 (0..7)
-    v_and_b32          v2, 3, v0           ; sub = lane & 3 (0..3)
-    v_lshlrev_b32      v23, 5, v2          ; sub * 32 (src byte off within block)
+    v_lshrrev_b32      v1, 2, v0           ; local_blk (0..7)
+    v_and_b32          v2, 3, v0           ; sub (0..3)
+    v_lshlrev_b32      v23, 5, v2          ; sub * 32
     v_lshlrev_b32      v24, 3, v2
-    v_add_nc_u32       v24, 2, v24         ; 2 + sub * 8 (dst qs byte off within block)
+    v_add_nc_u32       v24, 2, v24         ; 2 + sub * 8
 
-    s_mov_b32          s17, 0              ; blk_base
+    s_mov_b32          s17, 0
 blk_loop:
-    v_add_nc_u32       v3, s17, v1         ; blk = blk_base + local_blk
-    v_cmp_gt_u32       vcc_lo, s22, v3     ; blk < n_blks
+    v_add_nc_u32       v3, s17, v1
+    v_cmp_gt_u32       vcc_lo, s22, v3
     s_and_saveexec_b32 s18, vcc_lo
     s_cbranch_execz    blk_skip
 
-    ; Load 8 floats per lane (32 floats per 4-lane block)
-    v_lshlrev_b32      v4, 7, v3           ; blk * 128
-    v_add_nc_u32       v4, v4, v23         ; blk * 128 + sub * 32
+    v_lshlrev_b32      v4, 7, v3
+    v_add_nc_u32       v4, v4, v23
     global_load_b128   v[8:11],  v4, s[4:5] offset:0  scope:SCOPE_CU
     global_load_b128   v[12:15], v4, s[4:5] offset:16 scope:SCOPE_CU
     s_wait_loadcnt     0
 
-    ; 4-lane block amax
     v_max3_num_f32     v4, |v8|,  |v9|,  |v10|
     v_max3_num_f32     v5, |v11|, |v12|, |v13|
     v_max3_num_f32     v4, v4,    |v14|, |v15|
@@ -99,10 +85,13 @@ blk_loop:
     v_max_num_f32_dpp  v4, v4, v4 quad_perm:[1,0,3,2]
     v_max_num_f32_dpp  v4, v4, v4 quad_perm:[2,3,0,1]
 
-    v_mul_f32          v20, s23, v4        ; d = amax / 127.0f
-    v_cvt_f16_f32      v20, v20            ; d_f16
-    v_rcp_f32          v6, v4
-    v_mul_f32          v6, s24, v6         ; inv_d = 127.0f / amax
+    v_mul_f32          v20, s23, v4
+    v_fma_f32          v6, -s24, v20, v4
+    v_fma_f32          v20, v6, s23, v20   ; d = amax / 127.0f
+    v_rcp_f32          v6, v20
+    v_fma_f32          v7, -v20, v6, 1.0
+    v_fma_f32          v6, v6, v7, v6      ; id = 1.0f / d
+    v_cvt_f16_f32      v20, v20
     v_cmp_lt_f32       vcc_lo, 0, v4
     v_cndmask_b32      v6, 0, v6
     v_mov_b32          v7, v6
@@ -111,41 +100,47 @@ blk_loop:
     v_dual_mul_f32     v10, v10, v6 :: v_dual_mul_f32 v11, v11, v7
     v_dual_mul_f32     v12, v12, v6 :: v_dual_mul_f32 v13, v13, v7
     v_dual_mul_f32     v14, v14, v6 :: v_dual_mul_f32 v15, v15, v7
-    v_med3_num_f32     v8,  v8,  -s24, s24
-    v_med3_num_f32     v9,  v9,  -s24, s24
+    v_med3_num_f32     v8, v8, -s24, s24
+    v_med3_num_f32     v9, v9, -s24, s24
     v_med3_num_f32     v10, v10, -s24, s24
     v_med3_num_f32     v11, v11, -s24, s24
     v_med3_num_f32     v12, v12, -s24, s24
     v_med3_num_f32     v13, v13, -s24, s24
     v_med3_num_f32     v14, v14, -s24, s24
     v_med3_num_f32     v15, v15, -s24, s24
-    v_rndne_f32        v8,  v8
-    v_rndne_f32        v9,  v9
-    v_rndne_f32        v10, v10
-    v_rndne_f32        v11, v11
-    v_rndne_f32        v12, v12
-    v_rndne_f32        v13, v13
-    v_rndne_f32        v14, v14
-    v_rndne_f32        v15, v15
-    v_cvt_i32_f32      v8,  v8
-    v_cvt_i32_f32      v9,  v9
+    v_and_or_b32       v4, v8, s28, v25
+    v_add_f32          v8, v8, v4
+    v_cvt_i32_f32      v8, v8
+    v_and_or_b32       v4, v9, s28, v25
+    v_add_f32          v9, v9, v4
+    v_cvt_i32_f32      v9, v9
+    v_and_or_b32       v4, v10, s28, v25
+    v_add_f32          v10, v10, v4
     v_cvt_i32_f32      v10, v10
+    v_and_or_b32       v4, v11, s28, v25
+    v_add_f32          v11, v11, v4
     v_cvt_i32_f32      v11, v11
+    v_and_or_b32       v4, v12, s28, v25
+    v_add_f32          v12, v12, v4
     v_cvt_i32_f32      v12, v12
+    v_and_or_b32       v4, v13, s28, v25
+    v_add_f32          v13, v13, v4
     v_cvt_i32_f32      v13, v13
+    v_and_or_b32       v4, v14, s28, v25
+    v_add_f32          v14, v14, v4
     v_cvt_i32_f32      v14, v14
+    v_and_or_b32       v4, v15, s28, v25
+    v_add_f32          v15, v15, v4
     v_cvt_i32_f32      v15, v15
-
     v_perm_b32         v4, v9,  v8,  s25
     v_perm_b32         v5, v11, v10, s25
-    v_perm_b32         v16, v5, v4,  s26   ; qs[0..3]
+    v_perm_b32         v16, v5, v4,  s26
     v_perm_b32         v4, v13, v12, s25
     v_perm_b32         v5, v15, v14, s25
-    v_perm_b32         v17, v5, v4,  s26   ; qs[4..7]
+    v_perm_b32         v17, v5, v4,  s26
 
-    ; Store block_q8_0: dst_blk_off = blk * 34
     v_mul_lo_u32       v4, v3, 34
-    v_add_nc_u32       v5, v4, v24         ; blk * 34 + 2 + sub * 8
+    v_add_nc_u32       v5, v4, v24
     global_store_b64   v5, v[16:17], s[8:9] scope:SCOPE_CU
 
     v_cmp_eq_u32       vcc_lo, 0, v2
