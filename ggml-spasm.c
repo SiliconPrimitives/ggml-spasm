@@ -1172,19 +1172,27 @@ static void spasm_buf_set_tensor(
     }
 }
 
-static bool ensure_dma_ready(struct spasm_ggml_device_ctx * dctx) {
-    if (dctx->k_dma_copy != NULL) {
+static bool ensure_dma_staging(struct spasm_ggml_device_ctx * dctx) {
+    if (dctx->dma_staging != NULL) {
         return true;
     }
     if (!ensure_device_open(dctx)) {
         return false;
     }
-    if (spasm_queue_create(dctx->dev, &dctx->dma_queue) != SPASM_OK) {
+    if (spasm_buffer_alloc_ex(dctx->dev, SPASM_DMA_STAGING_BYTES, SPASM_MEM_HOST_COHERENT, &dctx->dma_staging) != SPASM_OK) {
         return false;
     }
-    if (spasm_buffer_alloc_ex(dctx->dev, SPASM_DMA_STAGING_BYTES, SPASM_MEM_HOST_COHERENT, &dctx->dma_staging) != SPASM_OK) {
-        spasm_queue_destroy(dctx->dma_queue);
-        dctx->dma_queue = NULL;
+    return true;
+}
+
+static bool ensure_dma_ready(struct spasm_ggml_device_ctx * dctx) {
+    if (dctx->k_dma_copy != NULL) {
+        return true;
+    }
+    if (!ensure_dma_staging(dctx)) {
+        return false;
+    }
+    if (spasm_queue_create(dctx->dev, &dctx->dma_queue) != SPASM_OK) {
         return false;
     }
     dctx->k_dma_copy = load_embedded_kernel(
@@ -1192,9 +1200,7 @@ static bool ensure_dma_ready(struct spasm_ggml_device_ctx * dctx) {
         SPASM_KSRC_DMA_COPY_U32, SPASM_KLEN_DMA_COPY_U32, "dma_copy_u32"
     );
     if (!dctx->k_dma_copy) {
-        spasm_buffer_free(dctx->dma_staging);
         spasm_queue_destroy(dctx->dma_queue);
-        dctx->dma_staging = NULL;
         dctx->dma_queue = NULL;
         return false;
     }
@@ -1213,7 +1219,36 @@ static void spasm_buf_get_tensor(
     const int pmode = spasm_profile_mode();
     double pt0 = (pmode == 1) ? now_us() : 0.0;
 
-    /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM by copying VRAM -> coherent GTT via GPU DMA. */
+    /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM by copying VRAM -> coherent GTT via hardware SDMA. */
+    if (size >= 256u && ensure_dma_staging(bctx->dev_ctx)) {
+        struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
+        const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
+        const void * staging_host = spasm_buffer_host_ptr(dctx->dma_staging);
+        size_t done = 0;
+        bool ok = true;
+        while (done < size) {
+            size_t chunk = size - done;
+            if (chunk > SPASM_DMA_STAGING_BYTES) {
+                chunk = SPASM_DMA_STAGING_BYTES;
+            }
+            if (spasm_device_dma_copy(
+                    dctx->dev, staging_va, bctx->gpu_va + (uint64_t)(buf_off + done),
+                    chunk, SPASM_SYNC_TIMEOUT_MS) != SPASM_OK) {
+                ok = false;
+                break;
+            }
+            memcpy((char *)data + done, staging_host, chunk);
+            done += chunk;
+        }
+        if (ok) {
+            if (pmode == 1) {
+                fprintf(stderr, "  SDMA get_tensor %s size=%zu time=%.1f us\n", tensor->name, size, now_us() - pt0);
+            }
+            return;
+        }
+    }
+
+    /* Fallback to compute-queue DMA copy if SDMA is unavailable. */
     if (size >= 256u && ((buf_off & 3u) == 0u) && ensure_dma_ready(bctx->dev_ctx)) {
         struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
         const size_t aligned = size & ~(size_t)3u;
