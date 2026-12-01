@@ -1,0 +1,235 @@
+; RDNA4 (gfx1201) Local 4096-element Bitonic Sort / Merge for ARGSORT > 4096
+; Launch: grid = ((n_pad / 4096) * 256, 1, 1), wg = (256, 1, 1)
+; Kernarg (64 bytes):
+;   [0x00] ptr_src   : u64 (s[16:17])
+;   [0x08] ptr_keys  : u64 (s[18:19])
+;   [0x10] ptr_idxs  : u64 (s[20:21])
+;   [0x18] ptr_dst   : u64 (s[22:23])
+;   [0x20] ne0       : u32 (s24)
+;   [0x24] order_xor : u32 (s25)
+;   [0x28] k_global  : u32 (s26)
+;   [0x2c] flags     : u32 (s27: bit0=merge_mode, bit1=final_write)
+.arch gfx1201
+.lds 32768
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_lshl_b32         s28, ttmp9, 12      ; blk_base = blk * 4096
+    s_mov_b32          s29, 16384          ; lds idx_base = 4096 * 4
+
+    ; Phase 1: Load 4096 (key, idx) into LDS
+    s_and_b32          s4, s27, 1
+    s_cmp_eq_u32       s4, 0
+    s_cbranch_scc0     load_merge
+
+    ; Mode 0: load from ptr_src -> sortable u32 keys
+    s_mov_b32          s30, 0
+load_init_loop:
+    v_add_nc_u32       v1, s30, v0         ; local i (0..4095)
+    v_add_nc_u32       v2, s28, v1         ; g_idx = blk_base + i
+    v_mov_b32          v3, 0xffffffff      ; padding sentinel
+    v_cmp_gt_u32       vcc_lo, s24, v2     ; g_idx < ne0
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz    load_init_pad
+    v_lshlrev_b32      v4, 2, v2
+    global_load_b32    v3, v4, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v3, 0, v3           ; -0.0 -> +0.0
+    v_ashrrev_i32      v5, 31, v3
+    v_or_b32           v5, 0x80000000, v5
+    v_xor_b32          v3, v3, v5
+    v_xor_b32          v3, s25, v3         ; apply order_xor
+load_init_pad:
+    s_mov_b32          exec_lo, s8
+    v_lshlrev_b32      v4, 2, v1
+    v_add_nc_u32       v5, s29, v4
+    ds_store_b32       v4, v3
+    ds_store_b32       v5, v2
+    s_add_co_u32       s30, s30, 256
+    s_cmp_lt_u32       s30, 4096
+    s_cbranch_scc1     load_init_loop
+    s_branch           load_done
+
+load_merge:
+    s_mov_b32          s30, 0
+load_merge_loop:
+    v_add_nc_u32       v1, s30, v0
+    v_add_nc_u32       v2, s28, v1         ; g_idx
+    v_lshlrev_b32      v4, 2, v2           ; g_off
+    global_load_b32    v3, v4, s[18:19] scope:SCOPE_CU
+    global_load_b32    v6, v4, s[20:21] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_lshlrev_b32      v4, 2, v1
+    v_add_nc_u32       v5, s29, v4
+    ds_store_b32       v4, v3
+    ds_store_b32       v5, v6
+    s_add_co_u32       s30, s30, 256
+    s_cmp_lt_u32       s30, 4096
+    s_cbranch_scc1     load_merge_loop
+
+load_done:
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Phase 2: Bitonic sort (Mode 0) or merge (Mode 1)
+    s_and_b32          s4, s27, 1
+    s_cmp_eq_u32       s4, 0
+    s_cbranch_scc0     sort_merge
+
+    ; Mode 0: k = 2, 4, ..., 4096; j = k/2 .. 1
+    s_mov_b32          s30, 2              ; k
+m0_k_loop:
+    s_lshr_b32         s31, s30, 1         ; j = k / 2
+m0_j_loop:
+    s_sub_co_u32       s32, s31, 1         ; j_mask
+    s_not_b32          s33, s32            ; ~j_mask
+    s_mov_b32          s13, 0              ; p_base
+m0_p_loop:
+    v_add_nc_u32       v1, s13, v0         ; p (0..2047)
+    v_and_b32          v2, s33, v1
+    v_lshlrev_b32      v2, 1, v2
+    v_and_b32          v3, s32, v1
+    v_or_b32           v2, v2, v3          ; lo
+    v_or_b32           v3, s31, v2         ; hi = lo | j
+    v_lshlrev_b32      v4, 2, v2
+    v_lshlrev_b32      v5, 2, v3
+    v_add_nc_u32       v6, s29, v4
+    v_add_nc_u32       v7, s29, v5
+    ds_load_b32        v8,  v4
+    ds_load_b32        v9,  v5
+    ds_load_b32        v10, v6
+    ds_load_b32        v11, v7
+    s_wait_dscnt       0
+    v_cmp_gt_u32       vcc_lo, v8, v9
+    s_mov_b32          s15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v8, v9
+    s_mov_b32          s10, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v10, v11
+    s_and_b32          s10, s10, vcc_lo
+    s_or_b32           s15, s15, s10       ; gt
+    v_or_b32           v12, s28, v2        ; global_lo = blk_base | lo
+    v_and_b32          v12, s30, v12
+    v_cmp_ne_u32       vcc_lo, 0, v12      ; dir_desc
+    s_xor_b32          s15, s15, vcc_lo
+    s_and_saveexec_b32 s10, s15
+    s_cbranch_execz    m0_no_swap
+    ds_store_b32       v4, v9
+    ds_store_b32       v5, v8
+    ds_store_b32       v6, v11
+    ds_store_b32       v7, v10
+m0_no_swap:
+    s_mov_b32          exec_lo, s10
+    s_add_co_u32       s13, s13, 256
+    s_cmp_lt_u32       s13, 2048
+    s_cbranch_scc1     m0_p_loop
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+    s_lshr_b32         s31, s31, 1
+    s_cmp_gt_u32       s31, 0
+    s_cbranch_scc1     m0_j_loop
+    s_lshl_b32         s30, s30, 1
+    s_cmp_le_u32       s30, 4096
+    s_cbranch_scc1     m0_k_loop
+    s_branch           store_phase
+
+sort_merge:
+    ; Mode 1: j = 2048, 1024, ..., 1 with uniform dir_desc = ((blk_base & k_global) != 0)
+    s_and_b32          s34, s28, s26
+    s_cmp_lg_u32       s34, 0
+    s_cselect_b32      s34, 0xffffffff, 0  ; dir_desc mask (all lanes)
+    s_mov_b32          s31, 2048           ; j
+m1_j_loop:
+    s_sub_co_u32       s32, s31, 1
+    s_not_b32          s33, s32
+    s_mov_b32          s13, 0
+m1_p_loop:
+    v_add_nc_u32       v1, s13, v0
+    v_and_b32          v2, s33, v1
+    v_lshlrev_b32      v2, 1, v2
+    v_and_b32          v3, s32, v1
+    v_or_b32           v2, v2, v3          ; lo
+    v_or_b32           v3, s31, v2         ; hi
+    v_lshlrev_b32      v4, 2, v2
+    v_lshlrev_b32      v5, 2, v3
+    v_add_nc_u32       v6, s29, v4
+    v_add_nc_u32       v7, s29, v5
+    ds_load_b32        v8,  v4
+    ds_load_b32        v9,  v5
+    ds_load_b32        v10, v6
+    ds_load_b32        v11, v7
+    s_wait_dscnt       0
+    v_cmp_gt_u32       vcc_lo, v8, v9
+    s_mov_b32          s15, vcc_lo
+    v_cmp_eq_u32       vcc_lo, v8, v9
+    s_mov_b32          s10, vcc_lo
+    v_cmp_gt_u32       vcc_lo, v10, v11
+    s_and_b32          s10, s10, vcc_lo
+    s_or_b32           s15, s15, s10       ; gt
+    s_xor_b32          s15, s15, s34       ; gt ^ dir_desc
+    s_and_saveexec_b32 s10, s15
+    s_cbranch_execz    m1_no_swap
+    ds_store_b32       v4, v9
+    ds_store_b32       v5, v8
+    ds_store_b32       v6, v11
+    ds_store_b32       v7, v10
+m1_no_swap:
+    s_mov_b32          exec_lo, s10
+    s_add_co_u32       s13, s13, 256
+    s_cmp_lt_u32       s13, 2048
+    s_cbranch_scc1     m1_p_loop
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+    s_lshr_b32         s31, s31, 1
+    s_cmp_gt_u32       s31, 0
+    s_cbranch_scc1     m1_j_loop
+
+store_phase:
+    s_and_b32          s4, s27, 2          ; final_write?
+    s_cmp_eq_u32       s4, 0
+    s_cbranch_scc0     store_final
+
+    ; Write back (keys, idxs) to global scratch
+    s_mov_b32          s30, 0
+store_scratch_loop:
+    v_add_nc_u32       v1, s30, v0
+    v_lshlrev_b32      v4, 2, v1
+    v_add_nc_u32       v5, s29, v4
+    ds_load_b32        v8, v4
+    ds_load_b32        v9, v5
+    s_wait_dscnt       0
+    v_add_nc_u32       v2, s28, v1
+    v_lshlrev_b32      v6, 2, v2
+    global_store_b32   v6, v8, s[18:19] scope:SCOPE_CU
+    global_store_b32   v6, v9, s[20:21] scope:SCOPE_CU
+    s_add_co_u32       s30, s30, 256
+    s_cmp_lt_u32       s30, 4096
+    s_cbranch_scc1     store_scratch_loop
+    s_branch           done
+
+store_final:
+    s_mov_b32          s30, 0
+store_final_loop:
+    v_add_nc_u32       v1, s30, v0
+    v_add_nc_u32       v2, s28, v1
+    v_cmp_gt_u32       vcc_lo, s24, v2     ; g_idx < ne0
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz    store_final_tail
+    v_lshlrev_b32      v4, 2, v1
+    v_add_nc_u32       v5, s29, v4
+    ds_load_b32        v9, v5
+    s_wait_dscnt       0
+    v_lshlrev_b32      v6, 2, v2
+    global_store_b32   v6, v9, s[22:23] scope:SCOPE_CU
+store_final_tail:
+    s_mov_b32          exec_lo, s8
+    s_add_co_u32       s30, s30, 256
+    s_cmp_lt_u32       s30, 4096
+    s_cbranch_scc1     store_final_loop
+
+done:
+    s_wait_storecnt    0
+    s_endpgm
