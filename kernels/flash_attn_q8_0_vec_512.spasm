@@ -1,4 +1,4 @@
-; RDNA4 (gfx1201) FlashAttention-2 Q8_0/Mixed KV General/Decode Kernel (DK <= 512, DV <= 512)
+; RDNA4 (gfx1201) FlashAttention-2 Q8_0/Mixed KV General/Decode Kernel (DK <= 576, DV <= 512)
 ; Supports (K, V) in {Q8_0, F16} x {Q8_0, F16}, Split-KV, sinks, softcap, mask, ALiBi, and indexed bias.
 ; 4 Wave32s per workgroup (wg_x = 128), split across NKV (ik = wid, wid+4, ...),
 ; reduced across the 4 waves in LDS (8256 bytes, stride 2064B/wave).
@@ -366,6 +366,8 @@ bias_off_done:
     v_mov_b32          v15, 0
     v_mov_b32          v16, 0
     v_mov_b32          v17, 0
+    v_mov_b32          v62, 0
+    v_mov_b32          v63, 0
     v_lshlrev_b32      v60, 2, v1          ; lane * 4
     v_cmp_gt_u32       vcc_lo, s16, v1
     s_and_saveexec_b32 s58, vcc_lo
@@ -476,6 +478,20 @@ bias_off_done:
     s_and_saveexec_b32 s58, vcc_lo
     global_load_b32    v17, v60, s[4:5] offset:1920 scope:SCOPE_CU
     s_mov_b32          exec_lo, s58
+    s_cmp_ge_u32       512, s16
+    s_cbranch_scc1     q_loads_wait
+    v_add_nc_u32       v61, 512, v1
+    v_cmp_gt_u32       vcc_lo, s16, v61
+    s_and_saveexec_b32 s58, vcc_lo
+    global_load_b32    v62, v60, s[4:5] offset:2048 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s58
+    s_cmp_ge_u32       544, s16
+    s_cbranch_scc1     q_loads_wait
+    v_add_nc_u32       v61, 544, v1
+    v_cmp_gt_u32       vcc_lo, s16, v61
+    s_and_saveexec_b32 s58, vcc_lo
+    global_load_b32    v63, v60, s[4:5] offset:2176 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s58
 q_loads_wait:
     s_wait_loadcnt     0
     v_mul_f32          v2, s28, v2
@@ -494,6 +510,8 @@ q_loads_wait:
     v_mul_f32          v15, s28, v15
     v_mul_f32          v16, s28, v16
     v_mul_f32          v17, s28, v17
+    v_mul_f32          v62, s28, v62
+    v_mul_f32          v63, s28, v63
 
     ; Init online softmax state and O[0..15] in v[20:35]
     v_mov_b32          v20, 0
@@ -720,6 +738,27 @@ k_q8_h1_wait:
     v_cvt_f32_f16      v59, v59
     v_mul_f32          v51, v51, v59
     v_fma_f32          v40, v17, v51, v40
+    s_cmp_ge_u32       512, s16
+    s_cbranch_scc1     dot_reduce
+    ; K is Q8_0: Extra chunks 16..17 (512..575)
+    global_load_u16    v52, v37, s[6:7] offset:544 scope:SCOPE_CU
+    global_load_i8     v44, v38, s[6:7] offset:544 scope:SCOPE_CU
+    s_cmp_ge_u32       544, s16
+    s_cbranch_scc1     k_q8_h2_wait
+    global_load_u16    v53, v37, s[6:7] offset:578 scope:SCOPE_CU
+    global_load_i8     v45, v38, s[6:7] offset:578 scope:SCOPE_CU
+k_q8_h2_wait:
+    s_wait_loadcnt     0
+    v_cvt_f32_i32      v44, v44
+    v_cvt_f32_f16      v52, v52
+    v_mul_f32          v44, v44, v52
+    v_fma_f32          v40, v62, v44, v40
+    s_cmp_ge_u32       544, s16
+    s_cbranch_scc1     dot_reduce
+    v_cvt_f32_i32      v45, v45
+    v_cvt_f32_f16      v53, v53
+    v_mul_f32          v45, v45, v53
+    v_fma_f32          v40, v63, v45, v40
     s_branch           dot_reduce
 
 k_dot_f16:
@@ -914,6 +953,31 @@ k_f16_h1_wait:
     s_cbranch_scc1     dot_reduce
     v_cvt_f32_f16      v51, v51
     v_fma_f32          v40, v17, v51, v40
+    s_cmp_ge_u32       512, s16
+    s_cbranch_scc1     dot_reduce
+    ; K is F16: Extra chunks 16..17 (512..575)
+    v_mov_b32          v44, 0
+    v_mov_b32          v45, 0
+    v_add_nc_u32       v61, 512, v1
+    v_cmp_gt_u32       vcc_lo, s16, v61
+    s_and_saveexec_b32 s58, vcc_lo
+    global_load_u16    v44, v36, s[6:7] offset:1024 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s58
+    s_cmp_ge_u32       544, s16
+    s_cbranch_scc1     k_f16_h2_wait
+    v_add_nc_u32       v61, 544, v1
+    v_cmp_gt_u32       vcc_lo, s16, v61
+    s_and_saveexec_b32 s58, vcc_lo
+    global_load_u16    v45, v36, s[6:7] offset:1088 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s58
+k_f16_h2_wait:
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v44, v44
+    v_fma_f32          v40, v62, v44, v40
+    s_cmp_ge_u32       544, s16
+    s_cbranch_scc1     dot_reduce
+    v_cvt_f32_f16      v45, v45
+    v_fma_f32          v40, v63, v45, v40
 
 dot_reduce:
     v_add_f32_dpp      v40, v40, v40 quad_perm:[1,0,3,2]

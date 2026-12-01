@@ -874,6 +874,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_flash_attn_f16_wmma_128;
     spasm_kernel * k_flash_attn_f16_wmma_256;
     spasm_kernel * k_flash_attn_f16_wmma_512;
+    spasm_kernel * k_flash_attn_f16_wmma_576;
     spasm_kernel * k_flash_attn_q8_0_vec;
     spasm_kernel * k_flash_attn_q8_0_wmma_128;
     spasm_kernel * k_flash_attn_q8_0_wmma_256;
@@ -3709,6 +3710,7 @@ static enum ggml_status op_flash_attn_ext(
     const bool v_q8     = (v->type == GGML_TYPE_Q8_0);
     const bool any_q8   = k_q8 || v_q8;
     const bool has_bias = (bias_table != NULL && bias_indices != NULL);
+    const bool need_576 = (dk > 512u);
     const bool need_512 = (dk > 256u || dv > 256u);
 
     uint32_t flags = 0u;
@@ -3772,7 +3774,8 @@ static enum ggml_status op_flash_attn_ext(
     };
 
     const bool can_wmma =
-        (dk <= 512u && dv <= 512u) &&
+        (dk <= 576u && dv <= 512u) &&
+        (!need_576 || !any_q8) &&
         nq >= 16u &&
         (dk % 16u == 0u) && (dv % 16u == 0u) &&
         (!k_q8 || (dk % 32u == 0u)) &&
@@ -3796,7 +3799,9 @@ static enum ggml_status op_flash_attn_ext(
                 kern = bctx->k_flash_attn_q8_0_wmma_256;
             }
         } else {
-            if (need_512) {
+            if (need_576) {
+                kern = bctx->k_flash_attn_f16_wmma_576;
+            } else if (need_512) {
                 kern = bctx->k_flash_attn_f16_wmma_512;
             } else if (dk <= 128u && dv <= 128u) {
                 kern = bctx->k_flash_attn_f16_wmma_128;
@@ -5635,6 +5640,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_flash_attn_f16_wmma_128);
         spasm_kernel_unload(bctx->k_flash_attn_f16_wmma_256);
         spasm_kernel_unload(bctx->k_flash_attn_f16_wmma_512);
+        spasm_kernel_unload(bctx->k_flash_attn_f16_wmma_576);
         spasm_kernel_unload(bctx->k_flash_attn_q8_0_vec);
         spasm_kernel_unload(bctx->k_flash_attn_q8_0_wmma_128);
         spasm_kernel_unload(bctx->k_flash_attn_q8_0_wmma_256);
@@ -8430,6 +8436,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_flash_attn_f16_wmma_128  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_128,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_128,  "flash_attn_f16_wmma_128");
     bctx->k_flash_attn_f16_wmma_256  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_256,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_256,  "flash_attn_f16_wmma_256");
     bctx->k_flash_attn_f16_wmma_512  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_512,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_512,  "flash_attn_f16_wmma_512");
+    bctx->k_flash_attn_f16_wmma_576  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_576,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_576,  "flash_attn_f16_wmma_576");
     bctx->k_flash_attn_q8_0_vec      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_VEC,      SPASM_KLEN_FLASH_ATTN_Q8_0_VEC,      "flash_attn_q8_0_vec");
     bctx->k_flash_attn_q8_0_wmma_128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_128, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_128, "flash_attn_q8_0_wmma_128");
     bctx->k_flash_attn_q8_0_wmma_256 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_256, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_256, "flash_attn_q8_0_wmma_256");
@@ -8557,7 +8564,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_set_rows_f32_f16 || !bctx->k_set_rows_f32_f32 || !bctx->k_set_rows_f32_q8_0 ||
         !bctx->k_swiglu_f32 || !bctx->k_fill_f32 || !bctx->k_fill_f16 || !bctx->k_rope_f32 ||
         !bctx->k_mrope_f32 || !bctx->k_ssm_conv_f32 || !bctx->k_ssm_conv_f32_tiled || !bctx->k_gdn_128_f32 || !bctx->k_gdn_128_prefill_f32 || !bctx->k_gdn_gen_f32 ||
-        !bctx->k_flash_attn_f16_vec || !bctx->k_flash_attn_f16_wmma_128 || !bctx->k_flash_attn_f16_wmma_256 || !bctx->k_flash_attn_f16_wmma_512 ||
+        !bctx->k_flash_attn_f16_vec || !bctx->k_flash_attn_f16_wmma_128 || !bctx->k_flash_attn_f16_wmma_256 || !bctx->k_flash_attn_f16_wmma_512 || !bctx->k_flash_attn_f16_wmma_576 ||
         !bctx->k_flash_attn_q8_0_vec || !bctx->k_flash_attn_q8_0_wmma_128 || !bctx->k_flash_attn_q8_0_wmma_256 || !bctx->k_flash_attn_q8_0_wmma_512 ||
         !bctx->k_flash_attn_split_reduce ||
         !bctx->k_sub_f32 || !bctx->k_div_f32 || !bctx->k_sqrt_f32 || !bctx->k_clamp_f32 ||
@@ -9342,7 +9349,7 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                 v->nb[0] != ggml_type_size(v->type) || !ggml_is_contiguous(op)) {
                 return false;
             }
-            if (k->ne[0] <= 0 || k->ne[0] > 512 || v->ne[0] <= 0 || v->ne[0] > 512 ||
+            if (k->ne[0] <= 0 || k->ne[0] > 576 || v->ne[0] <= 0 || v->ne[0] > 512 ||
                 q->ne[0] != k->ne[0] || k->ne[1] <= 0 || q->ne[1] <= 0 ||
                 q->ne[2] <= 0 || q->ne[2] > 65535 || q->ne[3] <= 0 || q->ne[3] > 65535) {
                 return false;
