@@ -1,0 +1,151 @@
+; RDNA4 (gfx1201) 3D-Batched Lower-Triangular Linear Solver (GGML_OP_SOLVE_TRI) F32
+; Solves A * X = B where A is [n, n, B1, B2] lower-triangular, B & X are [k, n, B1, B2].
+; 1 thread per RHS column (col = 0..k-1) per batch (b1, b2).
+; Launch: grid = (align_up(k, 64), B1, B2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 80 bytes):
+;   [0x00] ptr_A  : u64
+;   [0x08] ptr_B  : u64
+;   [0x10] ptr_X  : u64
+;   [0x18] n      : u32
+;   [0x1c] k      : u32
+;   [0x20] A_nb1  : u32
+;   [0x24] A_nb2  : u32
+;   [0x28] A_nb3  : u32
+;   [0x2c] B_nb1  : u32
+;   [0x30] B_nb2  : u32
+;   [0x34] B_nb3  : u32
+;   [0x38] X_nb1  : u32
+;   [0x3c] X_nb2  : u32
+;   [0x40] X_nb3  : u32
+;   [0x44] pad[3]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_A, ptr_B
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_X, n, k
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; A_nb1, A_nb2, A_nb3, B_nb1
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; B_nb2, B_nb3, X_nb1, X_nb2
+    s_load_b32         s20,      s[0:1], 0x40 scope:SCOPE_CU ; X_nb3
+    s_wait_kmcnt       0
+
+    ; b1 = ttmp7 & 0xffff, b2 = ttmp7 >> 16
+    s_and_b32          s22, ttmp7, 0xffff
+    s_lshr_b32         s23, ttmp7, 16
+    v_mov_b32          v8, s22
+    v_mov_b32          v9, s23
+
+    ; ptr_A += b1 * A_nb2 (s13) + b2 * A_nb3 (s14)
+    v_mul_lo_u32       v10, v8, s13
+    v_mul_hi_u32       v11, v8, s13
+    v_readfirstlane_b32 s24, v10
+    v_readfirstlane_b32 s25, v11
+    s_add_co_u32       s4, s4, s24
+    s_add_co_ci_u32    s5, s5, s25
+    v_mul_lo_u32       v10, v9, s14
+    v_mul_hi_u32       v11, v9, s14
+    v_readfirstlane_b32 s24, v10
+    v_readfirstlane_b32 s25, v11
+    s_add_co_u32       s4, s4, s24
+    s_add_co_ci_u32    s5, s5, s25
+
+    ; ptr_B += b1 * B_nb2 (s16) + b2 * B_nb3 (s17)
+    v_mul_lo_u32       v10, v8, s16
+    v_mul_hi_u32       v11, v8, s16
+    v_readfirstlane_b32 s24, v10
+    v_readfirstlane_b32 s25, v11
+    s_add_co_u32       s6, s6, s24
+    s_add_co_ci_u32    s7, s7, s25
+    v_mul_lo_u32       v10, v9, s17
+    v_mul_hi_u32       v11, v9, s17
+    v_readfirstlane_b32 s24, v10
+    v_readfirstlane_b32 s25, v11
+    s_add_co_u32       s6, s6, s24
+    s_add_co_ci_u32    s7, s7, s25
+
+    ; ptr_X += b1 * X_nb2 (s19) + b2 * X_nb3 (s20)
+    v_mul_lo_u32       v10, v8, s19
+    v_mul_hi_u32       v11, v8, s19
+    v_readfirstlane_b32 s24, v10
+    v_readfirstlane_b32 s25, v11
+    s_add_co_u32       s8, s8, s24
+    s_add_co_ci_u32    s9, s9, s25
+    v_mul_lo_u32       v10, v9, s20
+    v_mul_hi_u32       v11, v9, s20
+    v_readfirstlane_b32 s24, v10
+    v_readfirstlane_b32 s25, v11
+    s_add_co_u32       s8, s8, s24
+    s_add_co_ci_u32    s9, s9, s25
+
+    ; col = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s11, v1
+    s_and_saveexec_b32 s26, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1           ; col * 4
+
+    ; Forward substitution: row = 0 .. n-1 (s27)
+    s_mov_b32          s27, 0
+    s_mov_b32          s28, s4             ; A_row_lo
+    s_mov_b32          s29, s5             ; A_row_hi
+    s_mov_b32          s30, s6             ; B_row_lo
+    s_mov_b32          s31, s7             ; B_row_hi
+    s_mov_b32          s32, s8             ; X_row_lo
+    s_mov_b32          s33, s9             ; X_row_hi
+
+row_loop:
+    s_cmp_lt_u32       s27, s10
+    s_cbranch_scc0     done
+
+    v_mov_b32          v3, 0               ; sum = 0.0f
+    s_mov_b32          s34, 0              ; t = 0
+    s_mov_b32          s36, s8             ; X_t_lo = ptr_X
+    s_mov_b32          s37, s9             ; X_t_hi
+
+t_loop:
+    s_cmp_lt_u32       s34, s27
+    s_cbranch_scc0     t_done
+    s_lshl_b32         s35, s34, 2         ; t * 4
+    v_mov_b32          v4, s35
+    global_load_b32    v5, v4, s[28:29] scope:SCOPE_CU ; A[row, t]
+    global_load_b32    v6, v2, s[36:37] scope:SCOPE_CU ; X[t, col]
+    s_wait_loadcnt     0
+    v_fma_f32          v3, v5, v6, v3
+    s_add_co_u32       s36, s36, s18       ; X_t += X_nb1
+    s_add_co_ci_u32    s37, s37, 0
+    s_add_co_u32       s34, s34, 1
+    s_branch           t_loop
+
+t_done:
+    ; Load B[row, col] and A[row, row]
+    s_lshl_b32         s35, s27, 2         ; row * 4
+    v_mov_b32          v4, s35
+    global_load_b32    v5, v4, s[28:29] scope:SCOPE_CU ; diag = A[row, row]
+    global_load_b32    v6, v2, s[30:31] scope:SCOPE_CU ; b = B[row, col]
+    s_wait_loadcnt     0
+
+    v_sub_f32          v6, v6, v3          ; num = b - sum
+    ; Accurate FP32 reciprocal with 1 Newton-Raphson refinement
+    v_rcp_f32          v7, v5
+    v_mov_b32          v12, 2.0
+    v_xor_b32          v13, 0x80000000, v5 ; -diag
+    v_fma_f32          v12, v13, v7, v12   ; 2.0 - diag * r
+    v_mul_f32          v7, v7, v12         ; refined 1/diag
+    v_mul_f32          v6, v6, v7          ; x = (b - sum) / diag
+
+    global_store_b32   v2, v6, s[32:33] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+    ; Advance row pointers
+    s_add_co_u32       s28, s28, s12       ; A_row += A_nb1
+    s_add_co_ci_u32    s29, s29, 0
+    s_add_co_u32       s30, s30, s15       ; B_row += B_nb1
+    s_add_co_ci_u32    s31, s31, 0
+    s_add_co_u32       s32, s32, s18       ; X_row += X_nb1
+    s_add_co_ci_u32    s33, s33, 0
+    s_add_co_u32       s27, s27, 1
+    s_branch           row_loop
+
+done:
+    s_endpgm

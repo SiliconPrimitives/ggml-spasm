@@ -870,6 +870,89 @@ struct ka_ssm_scan {
     uint32_t pad[3];
 };
 
+struct ka_tri {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint32_t ne0;
+    uint32_t ttype;
+    uint32_t is_b16;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t i1_base;
+    uint32_t pad[2];
+};
+
+struct ka_cumsum {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint32_t ne0;
+    uint32_t src_nb1;
+    uint32_t dst_nb1;
+    uint32_t src_nb2;
+    uint32_t dst_nb2;
+    uint32_t pad[3];
+};
+
+struct ka_solve_tri {
+    uint64_t ptr_A;
+    uint64_t ptr_B;
+    uint64_t ptr_X;
+    uint32_t n;
+    uint32_t k;
+    uint32_t A_nb1;
+    uint32_t A_nb2;
+    uint32_t A_nb3;
+    uint32_t B_nb1;
+    uint32_t B_nb2;
+    uint32_t B_nb3;
+    uint32_t X_nb1;
+    uint32_t X_nb2;
+    uint32_t X_nb3;
+    uint32_t pad[3];
+};
+
+struct ka_gdn_ext {
+    uint64_t ptr_q;
+    uint64_t ptr_k;
+    uint64_t ptr_v;
+    uint64_t ptr_g;
+    uint64_t ptr_beta;
+    uint64_t ptr_state_in;
+    uint64_t ptr_attn_out;
+    uint64_t ptr_state_out;
+    uint64_t ptr_pk;
+    uint64_t ptr_pv;
+    uint64_t ptr_pgb;
+    uint64_t ptr_n_rep;
+    uint64_t snap_stride;
+    uint32_t n_tokens;
+    uint32_t H;
+    uint32_t H_q;
+    uint32_t H_k;
+    uint32_t nbq1;
+    uint32_t nbq2;
+    uint32_t nbk1;
+    uint32_t nbk2;
+    uint32_t nbv1;
+    uint32_t nbv2;
+    uint32_t nbg1;
+    uint32_t nbg2;
+    uint32_t nbb1;
+    uint32_t nbb2;
+    uint32_t flags_sv;
+    float    scale;
+    uint32_t K;
+    uint32_t n_pend;
+    uint32_t keep;
+    uint32_t pk_nb1;
+    uint32_t pk_nb2;
+    uint32_t pv_nb1;
+    uint32_t pv_nb2;
+    uint32_t pgb_nb1;
+    uint32_t pgb_nb2;
+    uint32_t pad;
+};
+
 struct ka_add_id {
     uint64_t ptr_src0;
     uint64_t ptr_src1;
@@ -1260,6 +1343,10 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_roll_f32;
     spasm_kernel * k_out_prod;
     spasm_kernel * k_ssm_scan_f32;
+    spasm_kernel * k_tri;
+    spasm_kernel * k_cumsum_f32;
+    spasm_kernel * k_solve_tri_f32;
+    spasm_kernel * k_gdn_ext_f32;
     spasm_kernel * k_mul_mat_id_f32;
     spasm_kernel * k_mul_mat_id_f16;
     spasm_kernel * k_mul_mat_id_f16_vec;
@@ -5008,6 +5095,10 @@ static enum ggml_status op_gated_delta_net(
     const struct ggml_tensor * src_g     = dst->src[3];
     const struct ggml_tensor * src_beta  = dst->src[4];
     const struct ggml_tensor * src_state = dst->src[5];
+    const struct ggml_tensor * src_pk    = dst->src[6];
+    const struct ggml_tensor * src_pv    = dst->src[7];
+    const struct ggml_tensor * src_pgb   = dst->src[8];
+    const struct ggml_tensor * src_n_rep = dst->src[9];
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
@@ -5016,6 +5107,10 @@ static enum ggml_status op_gated_delta_net(
     if (S_v == 0 || H == 0 || n_tokens == 0 || n_seqs == 0) {
         return GGML_STATUS_SUCCESS;
     }
+
+    const int32_t K      = ((const int32_t *)dst->op_params)[0];
+    const int32_t n_pend = src_pk ? ((const int32_t *)dst->op_params)[1] : 0;
+    const int32_t keep   = (src_pk && ((const int32_t *)dst->op_params)[2] != 0) ? 1 : 0;
 
     const int64_t rq3 = n_seqs / src_q->ne[3];
     const int64_t rk3 = n_seqs / src_k->ne[3];
@@ -5030,6 +5125,69 @@ static enum ggml_status op_gated_delta_net(
     const uint64_t base_s = tensor_va(src_state);
     const uint64_t base_d = tensor_va(dst);
     const uint64_t state_out_base = base_d + (uint64_t)(S_v * H * n_tokens * n_seqs) * sizeof(float);
+
+    if (K > 1 || S_v > 128 || src_pk != NULL) {
+        const uint64_t snap_stride = (uint64_t)(S_v * S_v * H * n_seqs) * sizeof(float);
+        const uint64_t base_pk   = src_pk    ? tensor_va(src_pk)    : 0u;
+        const uint64_t base_pv   = src_pv    ? tensor_va(src_pv)    : 0u;
+        const uint64_t base_pgb  = src_pgb   ? tensor_va(src_pgb)   : 0u;
+        const uint64_t base_nrep = src_n_rep ? tensor_va(src_n_rep) : 0u;
+        for (int64_t seq = 0; seq < n_seqs; seq++) {
+            const int64_t iq3 = seq / rq3;
+            const int64_t ik3 = seq / rk3;
+            struct ka_gdn_ext ka = {
+                .ptr_q         = base_q + (uint64_t)iq3 * src_q->nb[3],
+                .ptr_k         = base_k + (uint64_t)ik3 * src_k->nb[3],
+                .ptr_v         = base_v + (uint64_t)seq * src_v->nb[3],
+                .ptr_g         = base_g + (uint64_t)seq * src_g->nb[3],
+                .ptr_beta      = base_b + (uint64_t)seq * src_beta->nb[3],
+                .ptr_state_in  = base_s + (uint64_t)seq * src_state->nb[3],
+                .ptr_attn_out  = base_d + (uint64_t)(seq * n_tokens * H * S_v) * sizeof(float),
+                .ptr_state_out = state_out_base + (uint64_t)(seq * H * S_v * S_v) * sizeof(float),
+                .ptr_pk        = src_pk    ? (base_pk   + (uint64_t)seq * src_pk->nb[3])    : 0u,
+                .ptr_pv        = src_pv    ? (base_pv   + (uint64_t)seq * src_pv->nb[3])    : 0u,
+                .ptr_pgb       = src_pgb   ? (base_pgb  + (uint64_t)seq * src_pgb->nb[3])   : 0u,
+                .ptr_n_rep     = src_n_rep ? (base_nrep + (uint64_t)seq * src_n_rep->nb[0]) : 0u,
+                .snap_stride   = snap_stride,
+                .n_tokens      = (uint32_t)n_tokens,
+                .H             = (uint32_t)H,
+                .H_q           = (uint32_t)src_q->ne[1],
+                .H_k           = (uint32_t)src_k->ne[1],
+                .nbq1          = (uint32_t)src_q->nb[1],
+                .nbq2          = (uint32_t)src_q->nb[2],
+                .nbk1          = (uint32_t)src_k->nb[1],
+                .nbk2          = (uint32_t)src_k->nb[2],
+                .nbv1          = (uint32_t)src_v->nb[1],
+                .nbv2          = (uint32_t)src_v->nb[2],
+                .nbg1          = (uint32_t)src_g->nb[1],
+                .nbg2          = (uint32_t)src_g->nb[2],
+                .nbb1          = (uint32_t)src_beta->nb[1],
+                .nbb2          = (uint32_t)src_beta->nb[2],
+                .flags_sv      = ((uint32_t)S_v << 16) | (kda ? 1u : 0u),
+                .scale         = scale,
+                .K             = (uint32_t)K,
+                .n_pend        = (uint32_t)n_pend,
+                .keep          = (uint32_t)keep,
+                .pk_nb1        = src_pk  ? (uint32_t)src_pk->nb[1]  : 0u,
+                .pk_nb2        = src_pk  ? (uint32_t)src_pk->nb[2]  : 0u,
+                .pv_nb1        = src_pv  ? (uint32_t)src_pv->nb[1]  : 0u,
+                .pv_nb2        = src_pv  ? (uint32_t)src_pv->nb[2]  : 0u,
+                .pgb_nb1       = src_pgb ? (uint32_t)src_pgb->nb[1] : 0u,
+                .pgb_nb2       = src_pgb ? (uint32_t)src_pgb->nb[2] : 0u,
+                .pad           = 0u,
+            };
+            enum ggml_status st = dispatch_async(
+                bctx, bctx->k_gdn_ext_f32,
+                (uint32_t)S_v * 32u, (uint32_t)H, 1u,
+                32u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
 
     const bool use_prefill = (S_v == 128 && !kda && n_tokens >= 16);
     spasm_kernel * kern = use_prefill ? bctx->k_gdn_128_prefill_f32
@@ -6875,6 +7033,127 @@ static enum ggml_status op_ssm_scan_f32(
     );
 }
 
+static enum ggml_status op_tri(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    if (ggml_nelements(dst) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const uint32_t ttype   = (uint32_t)((const int32_t *)dst->op_params)[0];
+    const uint32_t is_b16  = (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) ? 1u : 0u;
+    const uint64_t base_s  = tensor_va(src0);
+    const uint64_t base_d  = tensor_va(dst);
+    const uint32_t gx      = align_up_u32((uint32_t)dst->ne[0], 64u);
+    const bool can_batch_2 = dst->nb[2] <= (size_t)UINT32_MAX;
+
+    for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < dst->ne[2]; i2 += can_batch_2 ? 65535 : 1) {
+            const uint32_t c2 = can_batch_2 ? (uint32_t)((dst->ne[2] - i2 > 65535) ? 65535 : (dst->ne[2] - i2)) : 1u;
+            for (int64_t i1 = 0; i1 < dst->ne[1]; i1 += 65535) {
+                const uint32_t c1 = (uint32_t)((dst->ne[1] - i1 > 65535) ? 65535 : (dst->ne[1] - i1));
+                struct ka_tri ka = {
+                    .ptr_src = base_s + (uint64_t)i1 * src0->nb[1] + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                    .ptr_dst = base_d + (uint64_t)i1 * dst->nb[1]  + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3],
+                    .ne0     = (uint32_t)dst->ne[0],
+                    .ttype   = ttype,
+                    .is_b16  = is_b16,
+                    .nb1     = (uint32_t)dst->nb[1],
+                    .nb2     = can_batch_2 ? (uint32_t)dst->nb[2] : 0u,
+                    .i1_base = (uint32_t)i1,
+                    .pad     = {0u, 0u},
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, bctx->k_tri,
+                    gx, c1, c2,
+                    64u, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status op_cumsum_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    if (ggml_nelements(dst) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const uint64_t base_s = tensor_va(src0);
+    const uint64_t base_d = tensor_va(dst);
+    const uint32_t gx     = (uint32_t)dst->ne[1] * 256u;
+    const bool can_2d =
+        src0->nb[2] <= (size_t)UINT32_MAX && dst->nb[2] <= (size_t)UINT32_MAX;
+
+    for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < dst->ne[2]; i2 += can_2d ? 65535 : 1) {
+            const uint32_t c2 = can_2d ? (uint32_t)((dst->ne[2] - i2 > 65535) ? 65535 : (dst->ne[2] - i2)) : 1u;
+            struct ka_cumsum ka = {
+                .ptr_src = base_s + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                .ptr_dst = base_d + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3],
+                .ne0     = (uint32_t)dst->ne[0],
+                .src_nb1 = (uint32_t)src0->nb[1],
+                .dst_nb1 = (uint32_t)dst->nb[1],
+                .src_nb2 = can_2d ? (uint32_t)src0->nb[2] : 0u,
+                .dst_nb2 = can_2d ? (uint32_t)dst->nb[2]  : 0u,
+                .pad     = {0u, 0u, 0u},
+            };
+            enum ggml_status st = dispatch_async(
+                bctx, bctx->k_cumsum_f32,
+                gx, c2, 1u,
+                256u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status op_solve_tri_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src0 = dst->src[0]; /* A [n, n, B1, B2] */
+    const struct ggml_tensor * src1 = dst->src[1]; /* B [k, n, B1, B2] */
+    if (ggml_nelements(dst) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    struct ka_solve_tri ka = {
+        .ptr_A = tensor_va(src0),
+        .ptr_B = tensor_va(src1),
+        .ptr_X = tensor_va(dst),
+        .n     = (uint32_t)src0->ne[0],
+        .k     = (uint32_t)src1->ne[0],
+        .A_nb1 = (uint32_t)src0->nb[1],
+        .A_nb2 = (uint32_t)src0->nb[2],
+        .A_nb3 = (uint32_t)src0->nb[3],
+        .B_nb1 = (uint32_t)src1->nb[1],
+        .B_nb2 = (uint32_t)src1->nb[2],
+        .B_nb3 = (uint32_t)src1->nb[3],
+        .X_nb1 = (uint32_t)dst->nb[1],
+        .X_nb2 = (uint32_t)dst->nb[2],
+        .X_nb3 = (uint32_t)dst->nb[3],
+        .pad   = {0u, 0u, 0u},
+    };
+    return dispatch_async(
+        bctx, bctx->k_solve_tri_f32,
+        align_up_u32((uint32_t)src1->ne[0], 64u), (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
+        64u, 1u, 1u,
+        0u, &ka, sizeof(ka)
+    );
+}
+
 static enum ggml_status op_add_id_f32(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -8228,6 +8507,10 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_roll_f32);
         spasm_kernel_unload(bctx->k_out_prod);
         spasm_kernel_unload(bctx->k_ssm_scan_f32);
+        spasm_kernel_unload(bctx->k_tri);
+        spasm_kernel_unload(bctx->k_cumsum_f32);
+        spasm_kernel_unload(bctx->k_solve_tri_f32);
+        spasm_kernel_unload(bctx->k_gdn_ext_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16_vec);
@@ -11308,6 +11591,18 @@ static enum ggml_status spasm_backend_graph_compute(
                 st = op_ssm_scan_f32(bctx, node);
                 break;
 
+            case GGML_OP_TRI:
+                st = op_tri(bctx, node);
+                break;
+
+            case GGML_OP_CUMSUM:
+                st = op_cumsum_f32(bctx, node);
+                break;
+
+            case GGML_OP_SOLVE_TRI:
+                st = op_solve_tri_f32(bctx, node);
+                break;
+
             case GGML_OP_GATED_DELTA_NET:
                 st = op_gated_delta_net(bctx, node);
                 break;
@@ -12090,6 +12385,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_roll_f32                  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ROLL_F32,                  SPASM_KLEN_ROLL_F32,                  "roll_f32");
     bctx->k_out_prod                  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_OUT_PROD,                  SPASM_KLEN_OUT_PROD,                  "out_prod");
     bctx->k_ssm_scan_f32              = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SSM_SCAN_F32,              SPASM_KLEN_SSM_SCAN_F32,              "ssm_scan_f32");
+    bctx->k_tri                       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TRI,                       SPASM_KLEN_TRI,                       "tri");
+    bctx->k_cumsum_f32                = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CUMSUM_F32,                SPASM_KLEN_CUMSUM_F32,                "cumsum_f32");
+    bctx->k_solve_tri_f32             = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SOLVE_TRI_F32,             SPASM_KLEN_SOLVE_TRI_F32,             "solve_tri_f32");
+    bctx->k_gdn_ext_f32               = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_EXT_F32,   SPASM_KLEN_GATED_DELTA_NET_EXT_F32,   "gated_delta_net_ext_f32");
     bctx->k_mul_mat_id_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F32,       SPASM_KLEN_MUL_MAT_ID_F32,       "mul_mat_id_f32");
     bctx->k_mul_mat_id_f16       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16,       SPASM_KLEN_MUL_MAT_ID_F16,       "mul_mat_id_f16");
     bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16_VEC,   SPASM_KLEN_MUL_MAT_ID_F16_VEC,   "mul_mat_id_f16_vec");
@@ -12273,6 +12572,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_arange_f32 || !bctx->k_top_k_stage1 || !bctx->k_top_k_stage2 ||
         !bctx->k_sum_all || !bctx->k_argmax_f32 || !bctx->k_count_equal_i32 || !bctx->k_top_k_mask ||
         !bctx->k_diag || !bctx->k_roll_f32 || !bctx->k_out_prod || !bctx->k_ssm_scan_f32 ||
+        !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 ||
         !bctx->k_mul_mat_id_f32 || !bctx->k_mul_mat_id_f16 || !bctx->k_mul_mat_id_f16_vec ||
         !bctx->k_mul_mat_id_q8_0 || !bctx->k_mul_mat_id_q8_0_vec4 ||
         !bctx->k_mul_mat_id_q4_0 || !bctx->k_mul_mat_id_q4_0_vec8 || !bctx->k_mul_mat_id_q4_0_q8_1 ||
@@ -13319,6 +13619,53 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                    (uint64_t)src0->ne[1] * (uint64_t)src1->ne[1] * (uint64_t)src1->ne[2] * sizeof(float) <= (uint64_t)UINT32_MAX;
         }
 
+        case GGML_OP_TRI: {
+            const struct ggml_tensor * src0 = op->src[0];
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16) &&
+                   src0->type == op->type &&
+                   ggml_are_same_shape(src0, op) &&
+                   ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(op) &&
+                   op->ne[0] <= (int64_t)UINT32_MAX &&
+                   op->nb[1] <= (size_t)UINT32_MAX;
+        }
+
+        case GGML_OP_CUMSUM: {
+            const struct ggml_tensor * src0 = op->src[0];
+            return src0->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_are_same_shape(src0, op) &&
+                   src0->nb[0] == sizeof(float) &&
+                   op->nb[0]   == sizeof(float) &&
+                   op->ne[0] <= (int64_t)UINT32_MAX &&
+                   op->ne[1] <= (int64_t)(UINT32_MAX / 256u) &&
+                   src0->nb[1] <= (size_t)UINT32_MAX &&
+                   op->nb[1]   <= (size_t)UINT32_MAX;
+        }
+
+        case GGML_OP_SOLVE_TRI: {
+            const struct ggml_tensor * src0 = op->src[0];
+            const struct ggml_tensor * src1 = op->src[1];
+            return src0->type == GGML_TYPE_F32 &&
+                   src1->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   src0->nb[0] == sizeof(float) &&
+                   src1->nb[0] == sizeof(float) &&
+                   op->nb[0]   == sizeof(float) &&
+                   src0->ne[0] == src0->ne[1] &&
+                   src1->ne[1] == src0->ne[0] &&
+                   op->ne[0] == src1->ne[0] &&
+                   op->ne[1] == src1->ne[1] &&
+                   src0->ne[2] == src1->ne[2] && src1->ne[2] == op->ne[2] &&
+                   src0->ne[3] == src1->ne[3] && src1->ne[3] == op->ne[3] &&
+                   op->ne[0] <= (int64_t)UINT32_MAX &&
+                   op->ne[2] <= 65535 &&
+                   op->ne[3] <= 65535 &&
+                   src0->nb[3] <= (size_t)UINT32_MAX &&
+                   src1->nb[3] <= (size_t)UINT32_MAX &&
+                   op->nb[3]   <= (size_t)UINT32_MAX;
+        }
+
         case GGML_OP_GATED_DELTA_NET: {
             const struct ggml_tensor * src_q     = op->src[0];
             const struct ggml_tensor * src_k     = op->src[1];
@@ -13326,12 +13673,23 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             const struct ggml_tensor * src_g     = op->src[3];
             const struct ggml_tensor * src_beta  = op->src[4];
             const struct ggml_tensor * src_state = op->src[5];
+            const struct ggml_tensor * src_pk    = op->src[6];
+            const struct ggml_tensor * src_pv    = op->src[7];
+            const struct ggml_tensor * src_pgb   = op->src[8];
+            const struct ggml_tensor * src_n_rep = op->src[9];
             const int32_t K = ((const int32_t *)op->op_params)[0];
-            if (K != 1 || op->src[6] != NULL) {
+            if (K < 1) {
                 return false;
             }
             if (!src_q || !src_k || !src_v || !src_g || !src_beta || !src_state) {
                 return false;
+            }
+            if (src_pk != NULL) {
+                if (!src_pv || !src_pgb || !src_n_rep ||
+                    src_pk->type != GGML_TYPE_F32 || src_pv->type != GGML_TYPE_F32 ||
+                    src_pgb->type != GGML_TYPE_F32 || src_n_rep->type != GGML_TYPE_I32) {
+                    return false;
+                }
             }
             if (src_q->type != GGML_TYPE_F32 || src_k->type != GGML_TYPE_F32 ||
                 src_v->type != GGML_TYPE_F32 || src_g->type != GGML_TYPE_F32 ||
@@ -13340,7 +13698,7 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
                 return false;
             }
             const int64_t S_v = src_v->ne[0];
-            if (S_v <= 0 || S_v > 128 || src_q->ne[0] != S_v || src_k->ne[0] != S_v) {
+            if (S_v <= 0 || S_v > 256 || src_q->ne[0] != S_v || src_k->ne[0] != S_v) {
                 return false;
             }
             if ((src_g->ne[0] != 1 && src_g->ne[0] != S_v) || src_beta->ne[0] != 1) {

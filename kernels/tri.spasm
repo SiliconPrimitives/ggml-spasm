@@ -1,0 +1,104 @@
+; RDNA4 (gfx1201) 3D-Batched GGML_OP_TRI (F32 / F16 / BF16)
+; ttype: 0=UPPER_DIAG (i0>=i1), 1=UPPER (i0>i1), 2=LOWER_DIAG (i0<=i1), 3=LOWER (i0<i1)
+; Discarded entries are written as plain 0 (never multiplies NaN/Inf by 0).
+; Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 48 bytes):
+;   [0x00] ptr_src : u64
+;   [0x08] ptr_dst : u64
+;   [0x10] ne0     : u32
+;   [0x14] ttype   : u32
+;   [0x18] is_b16  : u32  (0=32-bit F32, 1=16-bit F16/BF16)
+;   [0x1c] nb1     : u32
+;   [0x20] nb2     : u32
+;   [0x24] i1_base : u32
+;   [0x28] pad[2]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s16, ttmp7, 0xffff  ; i1_rel
+    s_lshr_b32         s17, ttmp7, 16      ; i2
+    s_add_co_u32       s18, s16, s13       ; i1 = i1_rel + i1_base
+
+    ; row_off = i1_rel * nb1 (s11) + i2 * nb2 (s12)
+    v_mov_b32          v8, s16
+    v_mul_lo_u32       v9, v8, s11
+    v_mul_hi_u32       v10, v8, s11
+    v_readfirstlane_b32 s20, v9
+    v_readfirstlane_b32 s21, v10
+    s_add_co_u32       s4, s4, s20
+    s_add_co_ci_u32    s5, s5, s21
+    s_add_co_u32       s6, s6, s20
+    s_add_co_ci_u32    s7, s7, s21
+
+    v_mov_b32          v8, s17
+    v_mul_lo_u32       v9, v8, s12
+    v_mul_hi_u32       v10, v8, s12
+    v_readfirstlane_b32 s20, v9
+    v_readfirstlane_b32 s21, v10
+    s_add_co_u32       s4, s4, s20
+    s_add_co_ci_u32    s5, s5, s21
+    s_add_co_u32       s6, s6, s20
+    s_add_co_ci_u32    s7, s7, s21
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; i0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s22, vcc_lo
+    s_cbranch_execz    done
+
+    ; Compute keep mask in vcc_lo based on ttype (s9) vs i1 (s18) and i0 (v1)
+    s_cmp_eq_u32       s9, 0
+    s_cbranch_scc1     t_upper_diag
+    s_cmp_eq_u32       s9, 1
+    s_cbranch_scc1     t_upper
+    s_cmp_eq_u32       s9, 2
+    s_cbranch_scc1     t_lower_diag
+    ; ttype == 3: LOWER (i0 < i1 <=> i1 > i0)
+    v_cmp_gt_u32       vcc_lo, s18, v1
+    s_branch           do_copy
+t_upper_diag:
+    ; i0 >= i1 <=> i1 <= i0
+    v_cmp_le_u32       vcc_lo, s18, v1
+    s_branch           do_copy
+t_upper:
+    ; i0 > i1 <=> i1 < i0
+    v_cmp_lt_u32       vcc_lo, s18, v1
+    s_branch           do_copy
+t_lower_diag:
+    ; i0 <= i1 <=> i1 >= i0
+    v_cmp_ge_u32       vcc_lo, s18, v1
+
+do_copy:
+    v_mov_b32          v4, 0
+    s_cmp_eq_u32       s10, 0
+    s_cbranch_scc0     path_b16
+
+    v_lshlrev_b32      v2, 2, v1
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz    st_f32
+    global_load_b32    v4, v2, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+st_f32:
+    s_mov_b32          exec_lo, s23
+    global_store_b32   v2, v4, s[6:7] scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_branch           done
+
+path_b16:
+    v_lshlrev_b32      v2, 1, v1
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz    st_b16
+    global_load_u16    v4, v2, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+st_b16:
+    s_mov_b32          exec_lo, s23
+    global_store_b16   v2, v4, s[6:7] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

@@ -1,0 +1,227 @@
+; RDNA4 (gfx1201) 2D-Batched Row-wise Inclusive Prefix Sum (GGML_OP_CUMSUM) F32
+; 256 threads per row, double-buffered 2048B LDS Hillis-Steele block scan + running prefix.
+; Safe for in-place (ptr_src == ptr_dst) and arbitrarily long ne0.
+; Launch: grid = (ne1 * 256, chunk_ne2, 1), wg = (256, 1, 1)
+; Kernarg (s[0:1], 48 bytes):
+;   [0x00] ptr_src : u64
+;   [0x08] ptr_dst : u64
+;   [0x10] ne0     : u32
+;   [0x14] src_nb1 : u32
+;   [0x18] dst_nb1 : u32
+;   [0x1c] src_nb2 : u32
+;   [0x20] dst_nb2 : u32
+;   [0x24] pad[3]
+
+.arch gfx1201
+.wg_dims 2
+.lds 2048
+
+    s_load_b128        s[4:7],  s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b32         s12,     s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s18, ttmp7, 0xffff  ; i2
+
+    ; ptr_src += ttmp9 * src_nb1 (s9) + i2 * src_nb2 (s11)
+    v_mov_b32          v8, ttmp9
+    v_mul_lo_u32       v9, v8, s9
+    v_mul_hi_u32       v10, v8, s9
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s4, s4, s16
+    s_add_co_ci_u32    s5, s5, s17
+
+    v_mov_b32          v11, s18
+    v_mul_lo_u32       v9, v11, s11
+    v_mul_hi_u32       v10, v11, s11
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s4, s4, s16
+    s_add_co_ci_u32    s5, s5, s17
+
+    ; ptr_dst += ttmp9 * dst_nb1 (s10) + i2 * dst_nb2 (s12)
+    v_mul_lo_u32       v9, v8, s10
+    v_mul_hi_u32       v10, v8, s10
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s6, s6, s16
+    s_add_co_ci_u32    s7, s7, s17
+
+    v_mul_lo_u32       v9, v11, s12
+    v_mul_hi_u32       v10, v11, s12
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+    s_add_co_u32       s6, s6, s16
+    s_add_co_ci_u32    s7, s7, s17
+
+    v_lshlrev_b32      v10, 2, v0          ; tid * 4 (buf0 offset)
+    v_add_nc_u32       v11, 1024, v10      ; 1024 + tid * 4 (buf1 offset)
+    v_mov_b32          v15, 0              ; running block_prefix = 0.0f
+    s_mov_b32          s19, 0              ; base = 0
+
+block_loop:
+    ; Load 256 elements (0 for OOB)
+    v_mov_b32          v1, 0
+    v_add_nc_u32       v2, s19, v0
+    v_cmp_gt_u32       vcc_lo, s8, v2
+    s_and_saveexec_b32 s20, vcc_lo
+    s_cbranch_execz    ld_skip
+    v_lshlrev_b32      v3, 2, v2
+    global_load_b32    v1, v3, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+ld_skip:
+    s_mov_b32          exec_lo, s20
+
+    ds_store_b32       v10, v1             ; buf0[tid] = val
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; 8-step Hillis-Steele inclusive scan (alternating buf0 <-> buf1)
+    ; d = 1: buf0 -> buf1
+    ds_load_b32        v4, v10
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 1, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -4, v10
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v11, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 2: buf1 -> buf0
+    ds_load_b32        v4, v11
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 2, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -8, v11
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v10, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 4: buf0 -> buf1
+    ds_load_b32        v4, v10
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 4, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -16, v10
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v11, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 8: buf1 -> buf0
+    ds_load_b32        v4, v11
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 8, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -32, v11
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v10, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 16: buf0 -> buf1
+    ds_load_b32        v4, v10
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 16, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -64, v10
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v11, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 32: buf1 -> buf0
+    ds_load_b32        v4, v11
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 32, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -128, v11
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v10, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 64: buf0 -> buf1
+    ds_load_b32        v4, v10
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 64, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -256, v10
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v11, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; d = 128: buf1 -> buf0
+    ds_load_b32        v4, v11
+    v_mov_b32          v5, 0
+    v_cmp_le_u32       vcc_lo, 128, v0
+    s_and_saveexec_b32 s20, vcc_lo
+    v_add_nc_u32       v6, -512, v11
+    ds_load_b32        v5, v6
+    s_mov_b32          exec_lo, s20
+    s_wait_dscnt       0
+    v_add_f32          v4, v4, v5
+    ds_store_b32       v10, v4
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Write out = v4 + block_prefix
+    v_add_f32          v4, v4, v15
+    v_cmp_gt_u32       vcc_lo, s8, v2
+    s_and_saveexec_b32 s20, vcc_lo
+    s_cbranch_execz    st_skip
+    v_lshlrev_b32      v3, 2, v2
+    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
+st_skip:
+    s_mov_b32          exec_lo, s20
+
+    ; Update block_prefix += buf0[255]
+    v_mov_b32          v6, 1020
+    ds_load_b32        v7, v6
+    s_wait_dscnt       0
+    v_add_f32          v15, v15, v7
+
+    ; Post-read barrier before next block overwrites buf0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    s_add_co_u32       s19, s19, 256
+    s_cmp_lt_u32       s19, s8
+    s_cbranch_scc1     block_loop
+
+    s_wait_storecnt    0
+    s_endpgm
