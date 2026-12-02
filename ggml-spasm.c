@@ -1315,6 +1315,36 @@ struct ka_timestep_embedding {
     uint32_t pad[4];
 };
 
+struct ka_rope_ext {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint64_t ptr_pos;
+    uint64_t ptr_ff;
+    uint32_t ne0;
+    uint32_t n_dims;
+    uint32_t n_offs;
+    uint32_t mode_id;
+    uint32_t elem_type;
+    uint32_t flags;
+    uint32_t src_nb1;
+    uint32_t dst_nb1;
+    uint32_t src_nb2;
+    uint32_t dst_nb2;
+    uint32_t pos_nb0;
+    uint32_t pos_plane_bytes;
+    uint32_t sec0;
+    uint32_t sec1;
+    uint32_t sec2;
+    uint32_t sect_dims;
+    float    freq_scale;
+    float    log2_th_scale;
+    float    ext_factor;
+    float    corr_low;
+    float    inv_corr_span;
+    float    mscale_eff;
+    uint32_t pad[2];
+};
+
 struct ka_add_id {
     uint64_t ptr_src0;
     uint64_t ptr_src1;
@@ -1726,6 +1756,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_upscale_f32;
     spasm_kernel * k_pad_reflect_1d_f32;
     spasm_kernel * k_timestep_embedding_f32;
+    spasm_kernel * k_rope_ext;
     spasm_kernel * k_mul_mat_id_f32;
     spasm_kernel * k_mul_mat_id_f16;
     spasm_kernel * k_mul_mat_id_f16_vec;
@@ -6170,6 +6201,126 @@ static enum ggml_status op_ssm_conv(
     return op_ssm_conv_ex(bctx, dst, dst, false);
 }
 
+static enum ggml_status op_rope_ext(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst,
+    bool is_back
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * src2 = dst->src[2];
+    if (ggml_nelements(dst) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const int32_t * ip = (const int32_t *)dst->op_params;
+    const int32_t n_dims     = ip[1];
+    const int32_t mode       = ip[2];
+    const bool    truncate   = (ip[3] == 0);
+    const int32_t n_ctx_orig = ip[4];
+    const int32_t n_offs     = ip[15];
+
+    float freq_base   = 10000.0f;
+    float freq_scale  = 1.0f;
+    float ext_factor  = 0.0f;
+    float attn_factor = 1.0f;
+    float beta_fast   = 32.0f;
+    float beta_slow   = 1.0f;
+    memcpy(&freq_base,   ip + 5,  sizeof(float));
+    memcpy(&freq_scale,  ip + 6,  sizeof(float));
+    memcpy(&ext_factor,  ip + 7,  sizeof(float));
+    memcpy(&attn_factor, ip + 8,  sizeof(float));
+    memcpy(&beta_fast,   ip + 9,  sizeof(float));
+    memcpy(&beta_slow,   ip + 10, sizeof(float));
+
+    uint32_t mode_id = 0u;
+    if (mode == GGML_ROPE_TYPE_NEOX)        mode_id = 1u;
+    else if (mode == GGML_ROPE_TYPE_MROPE)  mode_id = 2u;
+    else if (mode == GGML_ROPE_TYPE_IMROPE) mode_id = 3u;
+    else if (mode == GGML_ROPE_TYPE_VISION) mode_id = 4u;
+
+    uint32_t elem_type = 0u;
+    if (src0->type == GGML_TYPE_F16)  elem_type = 1u;
+    if (src0->type == GGML_TYPE_BF16) elem_type = 2u;
+
+    uint32_t flags = 0u;
+    if (src2 != NULL) flags |= 1u;
+    if (is_back)      flags |= 4u;
+
+    float corr_low      = 0.0f;
+    float inv_corr_span = 1.0f;
+    float mscale_eff    = attn_factor;
+    if (ext_factor != 0.0f) {
+        flags |= 2u;
+        const float inv_denom = 1.0f / (2.0f * logf(freq_base));
+        const float two_pi    = 6.28318530717958647692f;
+        float c_start = (float)n_dims * logf((float)n_ctx_orig / (beta_fast * two_pi)) * inv_denom;
+        float c_end   = (float)n_dims * logf((float)n_ctx_orig / (beta_slow * two_pi)) * inv_denom;
+        if (truncate) {
+            c_start = floorf(c_start);
+            c_end   = ceilf(c_end);
+        }
+        corr_low = fmaxf(0.0f, c_start);
+        const float corr_high = fminf((float)(n_dims - 1), c_end);
+        inv_corr_span = 1.0f / fmaxf(0.001f, corr_high - corr_low);
+        mscale_eff *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+
+    const float log2_th_scale = (n_dims > 0 && freq_base > 0.0f)
+        ? (float)((-2.0 / (double)n_dims) * log2((double)freq_base))
+        : 0.0f;
+    const uint32_t sec0 = (uint32_t)ip[11];
+    const uint32_t sec1 = (uint32_t)ip[12];
+    const uint32_t sec2 = (uint32_t)ip[13];
+    const uint32_t sec3 = (uint32_t)ip[14];
+    const uint32_t sect_dims = sec0 + sec1 + sec2 + sec3;
+    const uint32_t pos_plane_bytes = (uint32_t)((uint64_t)src0->ne[2] * src1->nb[0]);
+
+    const uint64_t base_s = tensor_va(src0);
+    const uint64_t base_d = tensor_va(dst);
+    const uint64_t base_p = tensor_va(src1);
+    const uint64_t base_f = src2 ? tensor_va(src2) : 0u;
+    const uint32_t n_head = (uint32_t)src0->ne[1];
+
+    for (int64_t i3 = 0; i3 < src0->ne[3]; i3++) {
+        for (int64_t i20 = 0; i20 < src0->ne[2]; i20 += 65535) {
+            int64_t chunk = src0->ne[2] - i20;
+            if (chunk > 65535) chunk = 65535;
+            struct ka_rope_ext ka = {
+                .ptr_src         = base_s + (uint64_t)i3 * src0->nb[3] + (uint64_t)i20 * src0->nb[2],
+                .ptr_dst         = base_d + (uint64_t)i3 * dst->nb[3]  + (uint64_t)i20 * dst->nb[2],
+                .ptr_pos         = base_p + (uint64_t)i20 * src1->nb[0],
+                .ptr_ff          = base_f,
+                .ne0             = (uint32_t)src0->ne[0],
+                .n_dims          = (uint32_t)n_dims,
+                .n_offs          = (uint32_t)n_offs,
+                .mode_id         = mode_id,
+                .elem_type       = elem_type,
+                .flags           = flags,
+                .src_nb1         = (uint32_t)src0->nb[1],
+                .dst_nb1         = (uint32_t)dst->nb[1],
+                .src_nb2         = (uint32_t)src0->nb[2],
+                .dst_nb2         = (uint32_t)dst->nb[2],
+                .pos_nb0         = (uint32_t)src1->nb[0],
+                .pos_plane_bytes = pos_plane_bytes,
+                .sec0            = sec0,
+                .sec1            = sec1,
+                .sec2            = sec2,
+                .sect_dims       = sect_dims,
+                .freq_scale      = freq_scale,
+                .log2_th_scale   = log2_th_scale,
+                .ext_factor      = ext_factor,
+                .corr_low        = corr_low,
+                .inv_corr_span   = inv_corr_span,
+                .mscale_eff      = mscale_eff,
+            };
+            enum ggml_status st = dispatch_async(bctx, bctx->k_rope_ext, n_head * 32u, (uint32_t)chunk, 1u, 32u, 1u, 1u, 0u, &ka, sizeof(ka));
+            if (st != GGML_STATUS_SUCCESS) return st;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static enum ggml_status op_rope(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -6185,6 +6336,17 @@ static enum ggml_status op_rope(
     const int32_t n_dims = ip[1];
     const int32_t mode   = ip[2];
     const int32_t n_offs = ip[15];
+
+    float ext_chk  = 0.0f;
+    float attn_chk = 1.0f;
+    memcpy(&ext_chk,  ip + 7, sizeof(float));
+    memcpy(&attn_chk, ip + 8, sizeof(float));
+    if (src0->type != GGML_TYPE_F32 ||
+        mode == GGML_ROPE_TYPE_VISION ||
+        ((mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) &&
+         (ext_chk != 0.0f || attn_chk != 1.0f))) {
+        return op_rope_ext(bctx, dst, false);
+    }
 
     float freq_base  = 10000.0f;
     float freq_scale = 1.0f;
@@ -10062,6 +10224,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_upscale_f32);
         spasm_kernel_unload(bctx->k_pad_reflect_1d_f32);
         spasm_kernel_unload(bctx->k_timestep_embedding_f32);
+        spasm_kernel_unload(bctx->k_rope_ext);
         spasm_kernel_unload(bctx->k_mul_mat_id_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16_vec);
@@ -12295,8 +12458,12 @@ static bool is_valid_fused_rope(
         return false;
     }
     if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+        float ext_factor = 0.0f, attn_factor = 1.0f;
+        memcpy(&ext_factor,  ip + 7, sizeof(float));
+        memcpy(&attn_factor, ip + 8, sizeof(float));
         const uint32_t sect_dims = (uint32_t)ip[11] + (uint32_t)ip[12] + (uint32_t)ip[13] + (uint32_t)ip[14];
-        if (sect_dims == 0u ||
+        if (ext_factor != 0.0f || attn_factor != 1.0f ||
+            sect_dims == 0u ||
             (uint64_t)rope_node->ne[2] * pos->nb[0] > (uint64_t)UINT32_MAX) {
             return false;
         }
@@ -14041,6 +14208,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_upscale_f32               = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_UPSCALE_F32,               SPASM_KLEN_UPSCALE_F32,               "upscale_f32");
     bctx->k_pad_reflect_1d_f32        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_PAD_REFLECT_1D_F32,        SPASM_KLEN_PAD_REFLECT_1D_F32,        "pad_reflect_1d_f32");
     bctx->k_timestep_embedding_f32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TIMESTEP_EMBEDDING_F32,    SPASM_KLEN_TIMESTEP_EMBEDDING_F32,    "timestep_embedding_f32");
+    bctx->k_rope_ext                  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ROPE_EXT,                  SPASM_KLEN_ROPE_EXT,                  "rope_ext");
     bctx->k_mul_mat_id_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F32,       SPASM_KLEN_MUL_MAT_ID_F32,       "mul_mat_id_f32");
     bctx->k_mul_mat_id_f16       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16,       SPASM_KLEN_MUL_MAT_ID_F16,       "mul_mat_id_f16");
     bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16_VEC,   SPASM_KLEN_MUL_MAT_ID_F16_VEC,   "mul_mat_id_f16_vec");
@@ -14228,7 +14396,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_rwkv_wkv6_f32 || !bctx->k_gla_f32 || !bctx->k_rwkv_wkv7_f32 ||
         !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer ||
         !bctx->k_im2col || !bctx->k_col2im_1d || !bctx->k_conv_nd || !bctx->k_conv_2d_dw || !bctx->k_conv_transpose_nd ||
-        !bctx->k_pool_nd || !bctx->k_group_norm_f32 || !bctx->k_upscale_f32 || !bctx->k_pad_reflect_1d_f32 || !bctx->k_timestep_embedding_f32 ||
+        !bctx->k_pool_nd || !bctx->k_group_norm_f32 || !bctx->k_upscale_f32 || !bctx->k_pad_reflect_1d_f32 || !bctx->k_timestep_embedding_f32 || !bctx->k_rope_ext ||
         !bctx->k_mul_mat_id_f32 || !bctx->k_mul_mat_id_f16 || !bctx->k_mul_mat_id_f16_vec ||
         !bctx->k_mul_mat_id_q8_0 || !bctx->k_mul_mat_id_q8_0_vec4 ||
         !bctx->k_mul_mat_id_q4_0 || !bctx->k_mul_mat_id_q4_0_vec8 || !bctx->k_mul_mat_id_q4_0_q8_1 ||
@@ -15172,14 +15340,15 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             const struct ggml_tensor * src0 = op->src[0];
             const struct ggml_tensor * src1 = op->src[1];
             const struct ggml_tensor * src2 = op->src[2];
-            if (src0->type != GGML_TYPE_F32 ||
-                op->type != GGML_TYPE_F32 ||
+            if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) ||
+                op->type != src0->type ||
                 src1->type != GGML_TYPE_I32) {
                 return false;
             }
+            const size_t elem_sz = ggml_type_size(src0->type);
             if (!ggml_are_same_shape(src0, op) ||
-                src0->nb[0] != sizeof(float) ||
-                op->nb[0] != sizeof(float)) {
+                src0->nb[0] != elem_sz ||
+                op->nb[0] != elem_sz) {
                 return false;
             }
             const int32_t * ip = (const int32_t *)op->op_params;
@@ -15187,36 +15356,41 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             const int32_t mode   = ip[2];
             const int32_t n_offs = ip[15];
             float ext_factor = 0.0f;
-            float attn_factor = 1.0f;
             memcpy(&ext_factor,  ip + 7, sizeof(float));
-            memcpy(&attn_factor, ip + 8, sizeof(float));
             if (mode != GGML_ROPE_TYPE_NORMAL &&
                 mode != GGML_ROPE_TYPE_NEOX &&
                 mode != GGML_ROPE_TYPE_MROPE &&
-                mode != GGML_ROPE_TYPE_IMROPE) {
+                mode != GGML_ROPE_TYPE_IMROPE &&
+                mode != GGML_ROPE_TYPE_VISION) {
                 return false;
             }
-            if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+            if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE || mode == GGML_ROPE_TYPE_VISION) {
                 const int64_t sect_dims = (int64_t)ip[11] + ip[12] + ip[13] + ip[14];
-                if (ext_factor != 0.0f || attn_factor != 1.0f ||
-                    ip[11] < 0 || ip[12] < 0 || ip[13] < 0 || ip[14] < 0 ||
+                if (ip[11] < 0 || ip[12] < 0 || ip[13] < 0 || ip[14] < 0 ||
                     sect_dims <= 0 || sect_dims > src0->ne[0] ||
                     (uint64_t)src0->ne[2] * src1->nb[0] > (uint64_t)UINT32_MAX) {
                     return false;
                 }
-            } else if (ext_factor != 0.0f) {
+            }
+            if (ext_factor != 0.0f) {
                 float freq_scale = 1.0f;
                 memcpy(&freq_scale, ip + 6, sizeof(float));
-                if (ip[4] <= 0 || freq_scale <= 0.0f) {
+                if (ip[4] < 0 || freq_scale <= 0.0f) {
                     return false;
                 }
             }
-            if (n_dims < 0 || (n_dims % 2) != 0 || n_offs < 0 || (n_offs % 2) != 0 ||
-                n_offs + n_dims > src0->ne[0]) {
-                return false;
-            }
-            if (n_dims == 0 && (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE)) {
-                return false;
+            if (mode == GGML_ROPE_TYPE_VISION) {
+                if (n_dims != src0->ne[0] / 2 || n_offs != 0 || (src0->ne[0] % 2) != 0) {
+                    return false;
+                }
+            } else {
+                if (n_dims < 0 || (n_dims % 2) != 0 || n_offs < 0 || (n_offs % 2) != 0 ||
+                    n_offs + n_dims > src0->ne[0]) {
+                    return false;
+                }
+                if (n_dims == 0 && (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE)) {
+                    return false;
+                }
             }
             if (src2 != NULL) {
                 if (src2->type != GGML_TYPE_F32 || !ggml_is_contiguous(src2)) {
