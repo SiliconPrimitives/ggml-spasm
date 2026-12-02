@@ -1,0 +1,95 @@
+; RDNA4 (gfx1201) GGML_OP_SILU_BACK (F32 / F16)
+; dx = dy * s * (1 + x * (1 - s)), s = 1 / (1 + exp(-x))
+; Launch: grid = (align_up(nc, 64), nr_chunk, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_grad : u64  (src0 = dy)
+;   [0x08] ptr_x    : u64  (src1 = x)
+;   [0x10] ptr_dst  : u64  (dst  = dx)
+;   [0x18] nc       : u32
+;   [0x1c] is_f16   : u32
+;   [0x20] nb_grad1 : u32
+;   [0x24] nb_x1    : u32
+;   [0x28] nb_dst1  : u32
+;   [0x2c] pad[5]
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_grad, ptr_x
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_dst, nc, is_f16
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; nb_grad1, nb_x1, nb_dst1, pad
+    s_wait_kmcnt       0
+
+    s_and_b32          s16, ttmp7, 0xffff  ; ir
+    v_mov_b32          v8, s16
+
+    ; ptr_grad += ir * nb_grad1
+    v_mul_lo_u32       v9, v8, s12
+    v_mul_hi_u32       v10, v8, s12
+    v_readfirstlane_b32 s18, v9
+    v_readfirstlane_b32 s19, v10
+    s_add_co_u32       s4, s4, s18
+    s_add_co_ci_u32    s5, s5, s19
+
+    ; ptr_x += ir * nb_x1
+    v_mul_lo_u32       v9, v8, s13
+    v_mul_hi_u32       v10, v8, s13
+    v_readfirstlane_b32 s18, v9
+    v_readfirstlane_b32 s19, v10
+    s_add_co_u32       s6, s6, s18
+    s_add_co_ci_u32    s7, s7, s19
+
+    ; ptr_dst += ir * nb_dst1
+    v_mul_lo_u32       v9, v8, s14
+    v_mul_hi_u32       v10, v8, s14
+    v_readfirstlane_b32 s18, v9
+    v_readfirstlane_b32 s19, v10
+    s_add_co_u32       s8, s8, s18
+    s_add_co_ci_u32    s9, s9, s19
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s20, vcc_lo
+    s_cbranch_execz    done
+
+    s_cmp_lg_u32       s11, 0
+    s_cbranch_scc1     ld_f16
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_CU ; dy
+    global_load_b32    v4, v2, s[6:7] scope:SCOPE_CU ; x
+    s_wait_loadcnt     0
+    s_branch           compute
+
+ld_f16:
+    v_lshlrev_b32      v2, 1, v1
+    global_load_u16    v3, v2, s[4:5] scope:SCOPE_CU ; dy
+    global_load_u16    v4, v2, s[6:7] scope:SCOPE_CU ; x
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v3, v3
+    v_cvt_f32_f16      v4, v4
+
+compute:
+    ; s = 1 / (1 + exp(-x))
+    v_mul_f32          v5, 0xbfb8aa3b, v4  ; -x * log2(e)
+    v_exp_f32          v5, v5              ; exp(-x)
+    v_add_f32          v5, 1.0, v5         ; 1 + exp(-x)
+    v_rcp_f32          v6, v5
+    v_fma_f32          v7, -v5, v6, 1.0
+    v_fma_f32          v6, v7, v6, v6      ; s = sigmoid(x)
+    v_sub_f32          v7, 1.0, v6         ; 1 - s
+    v_fma_f32          v7, v4, v7, 1.0     ; 1 + x * (1 - s)
+    v_mul_f32          v7, v6, v7          ; s * (1 + x * (1 - s))
+    v_mul_f32          v7, v3, v7          ; dy * ...
+
+    s_cmp_lg_u32       s11, 0
+    s_cbranch_scc1     st_f16
+    global_store_b32   v2, v7, s[8:9] scope:SCOPE_CU
+    s_branch           done
+
+st_f16:
+    v_cvt_f16_f32      v7, v7
+    global_store_b16   v2, v7, s[8:9] scope:SCOPE_CU
+
+done:
+    s_endpgm

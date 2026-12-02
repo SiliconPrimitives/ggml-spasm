@@ -1,0 +1,85 @@
+; RDNA4 (gfx1201) GGML_OP_GET_ROWS_BACK (F32 / F16 grad -> F32 dst)
+; Deterministic gather: dst[j, r] = sum_{i: ids[i] == r} src0[j, i]
+; Launch: grid = (align_up(nc, 64), r_chunk, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_src0 : u64  (grad rows: [nc, nr])
+;   [0x08] ptr_ids  : u64  (i32 indices: [nr])
+;   [0x10] ptr_dst  : u64  ([nc, dst_ne1], offset by r_base * nbd1)
+;   [0x18] nc       : u32
+;   [0x1c] nr       : u32
+;   [0x20] r_base   : u32
+;   [0x24] src_f16  : u32
+;   [0x28] nbs1     : u32
+;   [0x2c] nbd1     : u32
+;   [0x30] pad[4]
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src0, ptr_ids
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_dst, nc, nr
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; r_base, src_f16, nbs1, nbd1
+    s_wait_kmcnt       0
+
+    ; r_rel = ttmp7 & 0xffff, r = r_base + r_rel
+    s_and_b32          s16, ttmp7, 0xffff  ; r_rel
+    s_add_co_u32       s17, s16, s12       ; r
+
+    ; ptr_dst += r_rel * nbd1 (s15)
+    v_mov_b32          v8, s16
+    v_mul_lo_u32       v9, v8, s15
+    v_mul_hi_u32       v10, v8, s15
+    v_readfirstlane_b32 s18, v9
+    v_readfirstlane_b32 s19, v10
+    s_add_co_u32       s8, s8, s18
+    s_add_co_ci_u32    s9, s9, s19
+
+    ; j = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s20, vcc_lo
+    s_cbranch_execz    done
+
+    v_mov_b32          v10, 0              ; sum = 0.0f
+    v_lshlrev_b32      v2, 2, v1           ; j * 4
+    v_lshlrev_b32      v3, 1, v1           ; j * 2
+
+    s_mov_b32          s22, 0              ; i = 0
+    s_mov_b64          s[24:25], s[4:5]    ; cur_src0 = ptr_src0
+loop_i:
+    s_cmp_lt_u32       s22, s11
+    s_cbranch_scc0     end_i
+
+    ; Load id = ptr_ids[i] -> s23 (coherent via global_load + readfirstlane)
+    s_lshl_b32         s26, s22, 2
+    v_mov_b32          v8, s26
+    global_load_b32    v9, v8, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_readfirstlane_b32 s23, v9
+
+    s_cmp_eq_u32       s23, s17            ; id == r?
+    s_cbranch_scc0     next_i
+
+    s_cmp_lg_u32       s13, 0
+    s_cbranch_scc1     ld_f16
+    global_load_b32    v11, v2, s[24:25] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    s_branch           acc_v
+ld_f16:
+    global_load_u16    v11, v3, s[24:25] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v11, v11
+acc_v:
+    v_add_f32          v10, v10, v11
+
+next_i:
+    s_add_co_u32       s24, s24, s14       ; cur_src0 += nbs1
+    s_add_co_ci_u32    s25, s25, 0
+    s_add_co_u32       s22, s22, 1
+    s_branch           loop_i
+
+end_i:
+    global_store_b32   v2, v10, s[8:9] scope:SCOPE_CU
+
+done:
+    s_endpgm

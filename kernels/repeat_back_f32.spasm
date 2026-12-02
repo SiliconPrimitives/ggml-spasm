@@ -1,0 +1,131 @@
+; RDNA4 (gfx1201) GGML_OP_REPEAT_BACK F32
+; Gather: dst[k0, k1, k2, k3] = sum_{i3,i2,i1,i0} src0[i0*ne0+k0, i1*ne1+k1, i2*ne2+k2, i3*ne3+k3]
+; Launch per k3: grid = (align_up(ne0, 64), ne1_chunk, ne2_chunk), wg = (64, 1, 1)
+; Kernarg (s[0:1], 96 bytes):
+;   [0x00] ptr_src : u64  (offset by k3*nb03 + k2_base*nb02 + k1_base*nb01)
+;   [0x08] ptr_dst : u64  (offset by k3*nbd3 + k2_base*nbd2 + k1_base*nbd1)
+;   [0x10] ne0     : u32
+;   [0x14] nr0     : u32
+;   [0x18] nr1     : u32
+;   [0x1c] nr2     : u32
+;   [0x20] nr3     : u32
+;   [0x24] step0   : u32  (ne0 * 4)
+;   [0x28] step1   : u32  (ne1 * nb01)
+;   [0x2c] step2   : u32  (ne2 * nb02)
+;   [0x30] step3   : u32  (ne3 * nb03)
+;   [0x34] nb01    : u32
+;   [0x38] nb02    : u32
+;   [0x3c] nbd1    : u32
+;   [0x40] nbd2    : u32
+;   [0x44] pad[7]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ne0, nr0, nr1, nr2
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; nr3, step0, step1, step2
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; step3, nb01, nb02, nbd1
+    s_load_b32         s20,      s[0:1], 0x40 scope:SCOPE_CU ; nbd2
+    s_wait_kmcnt       0
+
+    s_and_b32          s22, ttmp7, 0xffff  ; k1_rel
+    s_lshr_b32         s23, ttmp7, 16      ; k2_rel
+
+    ; ptr_src += k1_rel*nb01 + k2_rel*nb02
+    v_mov_b32          v8, s22
+    v_mul_lo_u32       v9, v8, s17
+    v_mul_hi_u32       v10, v8, s17
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s4, s4, s24
+    s_add_co_ci_u32    s5, s5, s25
+    v_mov_b32          v8, s23
+    v_mul_lo_u32       v9, v8, s18
+    v_mul_hi_u32       v10, v8, s18
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s4, s4, s24
+    s_add_co_ci_u32    s5, s5, s25
+
+    ; ptr_dst += k1_rel*nbd1 + k2_rel*nbd2
+    v_mov_b32          v8, s22
+    v_mul_lo_u32       v9, v8, s19
+    v_mul_hi_u32       v10, v8, s19
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s6, s6, s24
+    s_add_co_ci_u32    s7, s7, s25
+    v_mov_b32          v8, s23
+    v_mul_lo_u32       v9, v8, s20
+    v_mul_hi_u32       v10, v8, s20
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s6, s6, s24
+    s_add_co_ci_u32    s7, s7, s25
+
+    ; k0 = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s26, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1           ; k0 * 4
+    v_mov_b32          v10, 0              ; sum
+
+    s_mov_b32          s28, 0              ; i3
+    s_mov_b64          s[32:33], s[4:5]    ; p3
+loop_i3:
+    s_cmp_lt_u32       s28, s12
+    s_cbranch_scc0     end_i3
+
+    s_mov_b32          s29, 0              ; i2
+    s_mov_b64          s[34:35], s[32:33]  ; p2
+loop_i2:
+    s_cmp_lt_u32       s29, s11
+    s_cbranch_scc0     next_i3
+
+    s_mov_b32          s30, 0              ; i1
+    s_mov_b64          s[36:37], s[34:35]  ; p1
+loop_i1:
+    s_cmp_lt_u32       s30, s10
+    s_cbranch_scc0     next_i2
+
+    s_mov_b32          s31, 0              ; i0
+    s_mov_b64          s[38:39], s[36:37]  ; p0
+loop_i0:
+    s_cmp_lt_u32       s31, s9
+    s_cbranch_scc0     next_i1
+
+    global_load_b32    v11, v2, s[38:39] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_add_f32          v10, v10, v11
+
+    s_add_co_u32       s38, s38, s13       ; p0 += step0
+    s_add_co_ci_u32    s39, s39, 0
+    s_add_co_u32       s31, s31, 1
+    s_branch           loop_i0
+
+next_i1:
+    s_add_co_u32       s36, s36, s14       ; p1 += step1
+    s_add_co_ci_u32    s37, s37, 0
+    s_add_co_u32       s30, s30, 1
+    s_branch           loop_i1
+
+next_i2:
+    s_add_co_u32       s34, s34, s15       ; p2 += step2
+    s_add_co_ci_u32    s35, s35, 0
+    s_add_co_u32       s29, s29, 1
+    s_branch           loop_i2
+
+next_i3:
+    s_add_co_u32       s32, s32, s16       ; p3 += step3
+    s_add_co_ci_u32    s33, s33, 0
+    s_add_co_u32       s28, s28, 1
+    s_branch           loop_i3
+
+end_i3:
+    global_store_b32   v2, v10, s[6:7] scope:SCOPE_CU
+
+done:
+    s_endpgm
