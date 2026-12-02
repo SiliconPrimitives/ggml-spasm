@@ -1,0 +1,183 @@
+; RDNA4 (gfx1201) GGML_OP_CROSS_ENTROPY_LOSS_BACK F32
+; ds0[j] = (softmax(s0)[j] - s1[j]) * (grad[0] / nr)
+; 1 WG (256 threads, 8 waves, 32B LDS) per row.
+; Launch: grid = (nr_chunk * 256, 1, 1), wg = (256, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_grad : u64  (scalar f32)
+;   [0x08] ptr_s0   : u64  (logits)
+;   [0x10] ptr_s1   : u64  (targets)
+;   [0x18] ptr_ds0  : u64  (dst)
+;   [0x20] nc       : u32
+;   [0x24] inv_nr   : f32  (1.0f / nr)
+;   [0x28] nb_row   : u32  (nc * 4)
+;   [0x2c] pad[5]
+
+.arch gfx1201
+.wg_dims 1
+.lds 32
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_grad, ptr_s0
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_s1, ptr_ds0
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; nc, inv_nr, nb_row, pad
+    s_wait_kmcnt       0
+
+    ; Load scalar grad[0] -> d_by_nr = grad[0] * inv_nr -> s26
+    v_mov_b32          v8, 0
+    global_load_b32    v9, v8, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v9, s13, v9
+    v_readfirstlane_b32 s26, v9            ; d_by_nr
+
+    s_mov_b32          s16, ttmp9          ; ir
+    v_mov_b32          v8, s16
+    v_mul_lo_u32       v9, v8, s14
+    v_mul_hi_u32       v10, v8, s14
+    v_readfirstlane_b32 s17, v9
+    v_readfirstlane_b32 s18, v10
+    s_add_co_u32       s6,  s6,  s17
+    s_add_co_ci_u32    s7,  s7,  s18
+    s_add_co_u32       s8,  s8,  s17
+    s_add_co_ci_u32    s9,  s9,  s18
+    s_add_co_u32       s10, s10, s17
+    s_add_co_ci_u32    s11, s11, s18
+
+    v_lshrrev_b32      v20, 5, v0          ; wave_id
+    v_and_b32          v21, 31, v0         ; lane_id
+    s_mov_b32          s19, exec_lo
+    s_mov_b32          s20, 0
+    s_mov_b32          s21, 0
+
+    ; ================= PASS 1: ROW MAX =================
+    v_mov_b32          v2, 0xff800000      ; -INFINITY
+    v_mov_b32          v1, v0
+p1_loop:
+    v_cmp_gt_u32       s22, s12, v1
+    s_and_b32          exec_lo, s19, s22
+    s_cbranch_execz    p1_end
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_max_num_f32      v2, v2, v5
+    v_add_nc_u32       v1, 256, v1
+    s_branch           p1_loop
+
+p1_end:
+    s_mov_b32          exec_lo, s19
+    v_max_num_f32_dpp  v2, v2, v2 quad_perm:[1,0,3,2]
+    v_max_num_f32_dpp  v2, v2, v2 quad_perm:[2,3,0,1]
+    v_max_num_f32_dpp  v2, v2, v2 row_xmask:4
+    v_max_num_f32_dpp  v2, v2, v2 row_xmask:8
+    v_permlanex16_b32  v7, v2, s20, s21
+    v_max_num_f32      v2, v2, v7
+
+    v_lshlrev_b32      v15, 2, v20
+    v_cmp_eq_u32       vcc_lo, 0, v21
+    s_and_saveexec_b32 s23, vcc_lo
+    ds_store_b32       v15, v2 offset:0
+    s_mov_b32          exec_lo, s23
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    v_mov_b32          v15, 0
+    ds_load_b32        v10, v15 offset:0
+    ds_load_b32        v11, v15 offset:4
+    ds_load_b32        v12, v15 offset:8
+    ds_load_b32        v13, v15 offset:12
+    s_wait_dscnt       0
+    v_max_num_f32      v10, v10, v11
+    v_max_num_f32      v12, v12, v13
+    v_max_num_f32      v10, v10, v12
+    ds_load_b32        v11, v15 offset:16
+    ds_load_b32        v12, v15 offset:20
+    ds_load_b32        v13, v15 offset:24
+    ds_load_b32        v14, v15 offset:28
+    s_wait_dscnt       0
+    v_max_num_f32      v11, v11, v12
+    v_max_num_f32      v13, v13, v14
+    v_max_num_f32      v11, v11, v13
+    v_max_num_f32      v10, v10, v11
+    v_readfirstlane_b32 s24, v10           ; row_max
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; ================= PASS 2: SUM EXP =================
+    v_mov_b32          v2, 0
+    v_mov_b32          v1, v0
+p2_loop:
+    v_cmp_gt_u32       s22, s12, v1
+    s_and_b32          exec_lo, s19, s22
+    s_cbranch_execz    p2_end
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_subrev_f32       v5, s24, v5
+    v_mul_f32          v5, 0x3fb8aa3b, v5
+    v_exp_f32          v5, v5
+    v_add_f32          v2, v2, v5
+    v_add_nc_u32       v1, 256, v1
+    s_branch           p2_loop
+
+p2_end:
+    s_mov_b32          exec_lo, s19
+    v_add_f32_dpp      v2, v2, v2 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v2, v2, v2 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v2, v2, v2 row_xmask:4
+    v_add_f32_dpp      v2, v2, v2 row_xmask:8
+    v_permlanex16_b32  v7, v2, s20, s21
+    v_add_f32          v2, v2, v7
+
+    v_lshlrev_b32      v15, 2, v20
+    v_cmp_eq_u32       vcc_lo, 0, v21
+    s_and_saveexec_b32 s23, vcc_lo
+    ds_store_b32       v15, v2 offset:0
+    s_mov_b32          exec_lo, s23
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    v_mov_b32          v15, 0
+    ds_load_b32        v10, v15 offset:0
+    ds_load_b32        v11, v15 offset:4
+    ds_load_b32        v12, v15 offset:8
+    ds_load_b32        v13, v15 offset:12
+    s_wait_dscnt       0
+    v_add_f32          v10, v10, v11
+    v_add_f32          v12, v12, v13
+    v_add_f32          v10, v10, v12
+    ds_load_b32        v11, v15 offset:16
+    ds_load_b32        v12, v15 offset:20
+    ds_load_b32        v13, v15 offset:24
+    ds_load_b32        v14, v15 offset:28
+    s_wait_dscnt       0
+    v_add_f32          v11, v11, v12
+    v_add_f32          v13, v13, v14
+    v_add_f32          v11, v11, v13
+    v_add_f32          v10, v10, v11       ; sum_exp
+    v_rcp_f32          v11, v10
+    v_fma_f32          v12, -v10, v11, 1.0
+    v_fma_f32          v11, v12, v11, v11  ; inv_sum_exp
+    v_readfirstlane_b32 s25, v11
+
+    ; ================= PASS 3: GRADIENT =================
+    v_mov_b32          v1, v0
+p3_loop:
+    v_cmp_gt_u32       s22, s12, v1
+    s_and_b32          exec_lo, s19, s22
+    s_cbranch_execz    done
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[6:7] scope:SCOPE_CU ; s0
+    global_load_b32    v6, v4, s[8:9] scope:SCOPE_CU ; s1
+    s_wait_loadcnt     0
+    v_subrev_f32       v5, s24, v5
+    v_mul_f32          v5, 0x3fb8aa3b, v5
+    v_exp_f32          v5, v5
+    v_mul_f32          v5, s25, v5         ; softmax(s0)
+    v_sub_f32          v5, v5, v6          ; softmax(s0) - s1
+    v_mul_f32          v5, s26, v5         ; * d_by_nr
+    global_store_b32   v4, v5, s[10:11] scope:SCOPE_CU
+    v_add_nc_u32       v1, 256, v1
+    s_branch           p3_loop
+
+done:
+    s_endpgm

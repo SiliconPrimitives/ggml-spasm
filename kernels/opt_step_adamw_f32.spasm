@@ -1,0 +1,112 @@
+; RDNA4 (gfx1201) GGML_OP_OPT_STEP_ADAMW F32 (in-place update of w, m, v)
+; Launch per i3: grid = (align_up(ne0, 64), ne1_chunk, ne2_chunk), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_w      : u64  (src0, offset by i3*nb03 + i2_base*nb02 + i1_base*nb01)
+;   [0x08] ptr_g      : u64  (src1, same offset)
+;   [0x10] ptr_m      : u64  (src2, same offset)
+;   [0x18] ptr_v      : u64  (src3, same offset)
+;   [0x20] ptr_params : u64  (src4: 7 floats: alpha, beta1, beta2, eps, wd, beta1h, beta2h)
+;   [0x28] ne0        : u32
+;   [0x2c] nb01       : u32
+;   [0x30] nb02       : u32
+;   [0x34] pad[3]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_w, ptr_g
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_m, ptr_v
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; ptr_params, ne0, nb01
+    s_load_b32         s16,      s[0:1], 0x30 scope:SCOPE_CU ; nb02
+    s_wait_kmcnt       0
+
+    s_and_b32          s18, ttmp7, 0xffff  ; i1_rel
+    s_lshr_b32         s19, ttmp7, 16      ; i2_rel
+
+    ; byte_off = i1_rel * nb01 + i2_rel * nb02 (64-bit)
+    v_mov_b32          v8, s18
+    v_mul_lo_u32       v9, v8, s15
+    v_mul_hi_u32       v10, v8, s15
+    v_mov_b32          v11, s19
+    v_mul_lo_u32       v12, v11, s16
+    v_mul_hi_u32       v13, v11, s16
+    v_add_co_u32       v9, vcc_lo, v9, v12
+    v_add_co_ci_u32    v10, vcc_lo, v10, v13, vcc_lo
+    v_readfirstlane_b32 s20, v9
+    v_readfirstlane_b32 s21, v10
+
+    s_add_co_u32       s4,  s4,  s20
+    s_add_co_ci_u32    s5,  s5,  s21
+    s_add_co_u32       s6,  s6,  s20
+    s_add_co_ci_u32    s7,  s7,  s21
+    s_add_co_u32       s8,  s8,  s20
+    s_add_co_ci_u32    s9,  s9,  s21
+    s_add_co_u32       s10, s10, s20
+    s_add_co_ci_u32    s11, s11, s21
+
+    ; Load 7 floats from ptr_params via global_load + readfirstlane
+    v_mov_b32          v8, 0
+    global_load_b128   v[12:15], v8, s[12:13] scope:SCOPE_CU ; alpha, beta1, beta2, eps
+    v_mov_b32          v9, 16
+    global_load_b96    v[16:18], v9, s[12:13] scope:SCOPE_CU ; wd, beta1h, beta2h
+    s_wait_loadcnt     0
+    v_readfirstlane_b32 s24, v12           ; alpha
+    v_readfirstlane_b32 s25, v13           ; beta1
+    v_readfirstlane_b32 s26, v14           ; beta2
+    v_readfirstlane_b32 s27, v15           ; eps
+    v_readfirstlane_b32 s28, v16           ; wd
+    v_readfirstlane_b32 s29, v17           ; beta1h
+    v_readfirstlane_b32 s30, v18           ; beta2h
+
+    ; Derived constants: s31 = 1 - beta1, s32 = 1 - beta2, s33 = 1 - alpha*wd
+    v_sub_f32          v19, 1.0, v13
+    v_readfirstlane_b32 s31, v19           ; 1 - beta1
+    v_sub_f32          v19, 1.0, v14
+    v_readfirstlane_b32 s32, v19           ; 1 - beta2
+    v_fma_f32          v19, -v12, v16, 1.0
+    v_readfirstlane_b32 s33, v19           ; keep = 1 - alpha * wd
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s14, v1
+    s_and_saveexec_b32 s34, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[4:5]   scope:SCOPE_CU ; w
+    global_load_b32    v4, v2, s[6:7]   scope:SCOPE_CU ; g
+    global_load_b32    v5, v2, s[8:9]   scope:SCOPE_CU ; m
+    global_load_b32    v6, v2, s[10:11] scope:SCOPE_CU ; v
+    s_wait_loadcnt     0
+
+    ; m = m*beta1 + g*(1 - beta1)
+    v_mul_f32          v5, s25, v5
+    v_fma_f32          v5, s31, v4, v5
+
+    ; v = v*beta2 + g*g*(1 - beta2)
+    v_mul_f32          v7, v4, v4
+    v_mul_f32          v6, s26, v6
+    v_fma_f32          v6, s32, v7, v6
+
+    ; mh = m * beta1h; vh = sqrt(v * beta2h) + eps
+    v_mul_f32          v7, s29, v5         ; mh
+    v_mul_f32          v8, s30, v6         ; v * beta2h
+    v_sqrt_f32         v8, v8
+    v_add_f32          v8, s27, v8         ; vh
+
+    ; w = w * keep - alpha * (mh / vh)  (IEEE-exact div)
+    v_rcp_f32          v9, v8
+    v_fma_f32          v10, -v8, v9, 1.0
+    v_fma_f32          v9, v10, v9, v9
+    v_mul_f32          v10, v7, v9
+    v_fma_f32          v11, -v8, v10, v7
+    v_fma_f32          v10, v11, v9, v10   ; mh / vh
+
+    v_mul_f32          v3, s33, v3         ; w * keep
+    v_fma_f32          v3, -s24, v10, v3   ; w * keep - alpha * (mh / vh)
+
+    global_store_b32   v2, v3, s[4:5]   scope:SCOPE_CU
+    global_store_b32   v2, v5, s[8:9]   scope:SCOPE_CU
+    global_store_b32   v2, v6, s[10:11] scope:SCOPE_CU
+
+done:
+    s_endpgm

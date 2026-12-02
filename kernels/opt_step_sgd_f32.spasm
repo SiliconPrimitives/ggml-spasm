@@ -1,0 +1,62 @@
+; RDNA4 (gfx1201) GGML_OP_OPT_STEP_SGD F32 (in-place update of w)
+; w = w * (1 - alpha * wd) - alpha * g
+; Launch per i3: grid = (align_up(ne0, 64), ne1_chunk, ne2_chunk), wg = (64, 1, 1)
+; Kernarg (s[0:1], 48 bytes):
+;   [0x00] ptr_w      : u64  (src0, offset by i3*nb03 + i2_base*nb02 + i1_base*nb01)
+;   [0x08] ptr_g      : u64  (src1, same offset)
+;   [0x10] ptr_params : u64  (src2: 2 floats: alpha, wd)
+;   [0x18] ne0        : u32
+;   [0x1c] nb01       : u32
+;   [0x20] nb02       : u32
+;   [0x24] pad[3]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_w, ptr_g
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_params, ne0, nb01
+    s_load_b32         s12,      s[0:1], 0x20 scope:SCOPE_CU ; nb02
+    s_wait_kmcnt       0
+
+    s_and_b32          s14, ttmp7, 0xffff  ; i1_rel
+    s_lshr_b32         s15, ttmp7, 16      ; i2_rel
+
+    v_mov_b32          v8, s14
+    v_mul_lo_u32       v9, v8, s11
+    v_mul_hi_u32       v10, v8, s11
+    v_mov_b32          v11, s15
+    v_mul_lo_u32       v12, v11, s12
+    v_mul_hi_u32       v13, v11, s12
+    v_add_co_u32       v9, vcc_lo, v9, v12
+    v_add_co_ci_u32    v10, vcc_lo, v10, v13, vcc_lo
+    v_readfirstlane_b32 s16, v9
+    v_readfirstlane_b32 s17, v10
+
+    s_add_co_u32       s4, s4, s16
+    s_add_co_ci_u32    s5, s5, s17
+    s_add_co_u32       s6, s6, s16
+    s_add_co_ci_u32    s7, s7, s17
+
+    v_mov_b32          v8, 0
+    global_load_b64    v[12:13], v8, s[8:9] scope:SCOPE_CU ; alpha, wd
+    s_wait_loadcnt     0
+    v_readfirstlane_b32 s20, v12           ; alpha
+    v_fma_f32          v14, -v12, v13, 1.0 ; keep = 1 - alpha * wd
+    v_readfirstlane_b32 s21, v14           ; keep
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s22, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_CU ; w
+    global_load_b32    v4, v2, s[6:7] scope:SCOPE_CU ; g
+    s_wait_loadcnt     0
+
+    v_mul_f32          v3, s21, v3         ; w * keep
+    v_fma_f32          v3, -s20, v4, v3    ; w * keep - alpha * g
+    global_store_b32   v2, v3, s[4:5] scope:SCOPE_CU
+
+done:
+    s_endpgm
