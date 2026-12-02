@@ -1,0 +1,266 @@
+; RDNA4 (gfx1201) unified GGML_OP_CONV_TRANSPOSE_1D & GGML_OP_CONV_TRANSPOSE_2D (gather)
+; Supports F32/F16 kernel weights, F32 src1/dst, zero atomics.
+; Launch per batch: grid = (align_up(Dw, 64), Dh, oc_chunk), wg = (64, 1, 1)
+; Kernarg (s[0:1], 112 bytes):
+;   [0x00] ptr_knl : u64  (src0: [Kw, Kh, Cout, Cin] or [Kw, Cout, Cin, 1])
+;   [0x08] ptr_src : u64  (src1: [Sw, Sh, Cin, N] offset by batch*nb13)
+;   [0x10] ptr_dst : u64  (dst:  [Dw, Dh, Cout, N] offset by batch*nbd3)
+;   [0x18] Dw      : u32
+;   [0x1c] oc_base : u32
+;   [0x20] Sw      : u32
+;   [0x24] Sh      : u32
+;   [0x28] Kw      : u32
+;   [0x2c] Kh      : u32
+;   [0x30] Cin     : u32
+;   [0x34] stride  : u32
+;   [0x38] inv_str : f32
+;   [0x3c] knl_f16 : u32
+;   [0x40] nb00    : u32  (Kw stride)
+;   [0x44] nb01    : u32  (Kh stride; 0 for 1D)
+;   [0x48] nb02    : u32  (Cout stride)
+;   [0x4c] nb03    : u32  (Cin stride)
+;   [0x50] nb11    : u32  (Sh stride; 0 for 1D)
+;   [0x54] nb12    : u32  (Cin stride)
+;   [0x58] nbd1    : u32  (Dh stride; 0 for 1D)
+;   [0x5c] nbd2    : u32  (Cout stride)
+;   [0x60] pad[4]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_knl, ptr_src
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_dst, Dw, oc_base
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; Sw, Sh, Kw, Kh
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; Cin, stride, inv_str, knl_f16
+    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; nb00, nb01, nb02, nb03
+    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; nb11, nb12, nbd1, nbd2
+    s_wait_kmcnt       0
+
+    ; dy = ttmp7 & 0xffff, ioc = oc_base + (ttmp7 >> 16)
+    s_and_b32          s28, ttmp7, 0xffff  ; dy
+    s_lshr_b32         s29, ttmp7, 16
+    s_add_co_u32       s29, s29, s11       ; ioc
+
+    ; ptr_knl += ioc * nb02 (s22)
+    v_mov_b32          v8, s29
+    v_mul_lo_u32       v9, v8, s22
+    v_mul_hi_u32       v10, v8, s22
+    v_readfirstlane_b32 s30, v9
+    v_readfirstlane_b32 s31, v10
+    s_add_co_u32       s4, s4, s30
+    s_add_co_ci_u32    s5, s5, s31
+
+    ; ptr_dst += dy * nbd1 (s26) + ioc * nbd2 (s27)
+    v_mov_b32          v8, s28
+    v_mul_lo_u32       v9, v8, s26
+    v_mul_hi_u32       v10, v8, s26
+    v_readfirstlane_b32 s30, v9
+    v_readfirstlane_b32 s31, v10
+    s_add_co_u32       s8, s8, s30
+    s_add_co_ci_u32    s9, s9, s31
+    v_mov_b32          v8, s29
+    v_mul_lo_u32       v9, v8, s27
+    v_mul_hi_u32       v10, v8, s27
+    v_readfirstlane_b32 s30, v9
+    v_readfirstlane_b32 s31, v10
+    s_add_co_u32       s8, s8, s30
+    s_add_co_ci_u32    s9, s9, s31
+
+    ; dx = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s32, vcc_lo
+    s_cbranch_execz    done
+
+    ; Compute ix_min (v2) and ix_max (v3) for each lane dx
+    s_cmp_eq_u32       s17, 1
+    s_cbranch_scc0     div_ix
+    s_sub_co_i32       s34, s12, 1         ; Sw - 1
+    v_min_i32          v3, s34, v1         ; ix_max = min(dx, Sw - 1)
+    s_sub_co_i32       s35, 1, s14         ; 1 - Kw
+    v_add_nc_u32       v2, s35, v1
+    v_max_i32          v2, 0, v2           ; ix_min = max(0, dx - Kw + 1)
+    s_branch           calc_iy
+
+div_ix:
+    ; ix_max = min(dx / stride, Sw - 1)
+    v_cvt_f32_u32      v3, v1
+    v_mul_f32          v3, s18, v3
+    v_cvt_u32_f32      v3, v3
+    v_mul_lo_u32       v4, v3, s17
+    v_cmp_gt_u32       vcc_lo, v4, v1
+    v_subrev_nc_u32    v5, 1, v3
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_subrev_nc_u32    v5, s17, v4
+    v_cndmask_b32      v4, v4, v5, vcc_lo
+    v_sub_nc_u32       v6, v1, v4
+    v_cmp_le_u32       vcc_lo, s17, v6
+    v_add_nc_u32       v5, 1, v3
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    s_sub_co_i32       s34, s12, 1
+    v_min_i32          v3, s34, v3
+
+    ; num = dx - Kw + 1; if num <= 0 -> 0 else (num + stride - 1) / stride
+    s_sub_co_i32       s35, 1, s14
+    v_add_nc_u32       v4, s35, v1
+    s_sub_co_u32       s36, s17, 1
+    v_add_nc_u32       v5, s36, v4
+    v_max_i32          v5, 0, v5
+    v_cvt_f32_u32      v2, v5
+    v_mul_f32          v2, s18, v2
+    v_cvt_u32_f32      v2, v2
+    v_mul_lo_u32       v6, v2, s17
+    v_cmp_gt_u32       vcc_lo, v6, v5
+    v_subrev_nc_u32    v7, 1, v2
+    v_cndmask_b32      v2, v2, v7, vcc_lo
+    v_subrev_nc_u32    v7, s17, v6
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_sub_nc_u32       v7, v5, v6
+    v_cmp_le_u32       vcc_lo, s17, v7
+    v_add_nc_u32       v8, 1, v2
+    v_cndmask_b32      v2, v2, v8, vcc_lo
+    v_cmp_lt_i32       vcc_lo, 0, v4
+    v_cndmask_b32      v2, 0, v2, vcc_lo
+
+calc_iy:
+    ; Uniform scalar iy_min (s38), iy_max (s39) from dy (s28)
+    v_mov_b32          v8, s28
+    v_cvt_f32_u32      v9, v8
+    v_mul_f32          v9, s18, v9
+    v_cvt_u32_f32      v9, v9
+    v_mul_lo_u32       v10, v9, s17
+    v_cmp_gt_u32       vcc_lo, v10, v8
+    v_subrev_nc_u32    v11, 1, v9
+    v_cndmask_b32      v9, v9, v11, vcc_lo
+    v_subrev_nc_u32    v11, s17, v10
+    v_cndmask_b32      v10, v10, v11, vcc_lo
+    v_sub_nc_u32       v11, v8, v10
+    v_cmp_le_u32       vcc_lo, s17, v11
+    v_add_nc_u32       v12, 1, v9
+    v_cndmask_b32      v9, v9, v12, vcc_lo
+    v_readfirstlane_b32 s39, v9            ; dy / stride
+    s_sub_co_i32       s40, s13, 1         ; Sh - 1
+    s_min_i32          s39, s39, s40       ; iy_max
+
+    s_sub_co_i32       s40, s28, s15       ; dy - Kh
+    s_add_co_i32       s40, s40, 1         ; num_y = dy - Kh + 1
+    s_cmp_le_i32       s40, 0
+    s_cbranch_scc1     iy_min_zero
+    s_add_co_i32       s41, s40, s17
+    s_sub_co_i32       s41, s41, 1         ; num_y + stride - 1
+    v_mov_b32          v8, s41
+    v_cvt_f32_u32      v9, v8
+    v_mul_f32          v9, s18, v9
+    v_cvt_u32_f32      v9, v9
+    v_mul_lo_u32       v10, v9, s17
+    v_cmp_gt_u32       vcc_lo, v10, v8
+    v_subrev_nc_u32    v11, 1, v9
+    v_cndmask_b32      v9, v9, v11, vcc_lo
+    v_subrev_nc_u32    v11, s17, v10
+    v_cndmask_b32      v10, v10, v11, vcc_lo
+    v_sub_nc_u32       v11, v8, v10
+    v_cmp_le_u32       vcc_lo, s17, v11
+    v_add_nc_u32       v12, 1, v9
+    v_cndmask_b32      v9, v9, v12, vcc_lo
+    v_readfirstlane_b32 s38, v9
+    s_branch           start_acc
+iy_min_zero:
+    s_mov_b32          s38, 0
+
+start_acc:
+    v_mov_b32          v16, 0              ; sum = 0.0f
+    s_mov_b32          s42, exec_lo        ; saved wave exec
+
+    ; Loop iy = iy_min..iy_max (s43)
+    s_mov_b32          s43, s38
+loop_iy:
+    s_cmp_le_i32       s43, s39
+    s_cbranch_scc0     end_iy
+
+    ; ky = dy - iy * stride; verify 0 <= ky < Kh
+    s_mul_i32          s44, s43, s17
+    s_sub_co_i32       s44, s28, s44       ; ky
+    s_cmp_lt_u32       s44, s15
+    s_cbranch_scc0     next_iy
+
+    ; src_y (s[46:47]) = ptr_src + iy * nb11 (s24)
+    v_mov_b32          v8, s43
+    v_mul_lo_u32       v9, v8, s24
+    v_mul_hi_u32       v10, v8, s24
+    v_readfirstlane_b32 s46, v9
+    v_readfirstlane_b32 s47, v10
+    s_add_co_u32       s46, s6, s46
+    s_add_co_ci_u32    s47, s7, s47
+
+    ; knl_y (s[48:49]) = ptr_knl + ky * nb01 (s21)
+    v_mov_b32          v8, s44
+    v_mul_lo_u32       v9, v8, s21
+    v_mul_hi_u32       v10, v8, s21
+    v_readfirstlane_b32 s48, v9
+    v_readfirstlane_b32 s49, v10
+    s_add_co_u32       s48, s4, s48
+    s_add_co_ci_u32    s49, s5, s49
+
+    ; Loop ix = ix_min..ix_max (v14)
+    v_mov_b32          v14, v2
+loop_ix:
+    v_cmp_le_i32       s50, v14, v3
+    s_and_b32          exec_lo, s42, s50
+    s_cbranch_execz    end_ix
+
+    ; kx = dx - ix * stride; guard 0 <= kx < Kw
+    v_mul_lo_u32       v15, v14, s17
+    v_sub_nc_u32       v15, v1, v15        ; kx
+    v_cmp_gt_u32       s51, s14, v15
+    s_and_saveexec_b32 s52, s51
+    s_cbranch_execz    next_ix
+
+    v_lshlrev_b32      v17, 2, v14         ; ix * 4 (src1 nb10 == 4)
+    v_mul_lo_u32       v18, v15, s20       ; kx * nb00
+
+    ; Loop ic = 0..Cin-1 (s53)
+    s_mov_b32          s53, 0
+    s_mov_b64          s[54:55], s[46:47]  ; src_ic = src_y
+    s_mov_b64          s[56:57], s[48:49]  ; knl_ic = knl_y
+loop_ic:
+    s_cmp_lt_u32       s53, s16
+    s_cbranch_scc0     next_ix
+
+    global_load_b32    v19, v17, s[54:55] scope:SCOPE_CU
+    s_cmp_lg_u32       s19, 0
+    s_cbranch_scc1     ld_k_f16
+    global_load_b32    v20, v18, s[56:57] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    s_branch           do_fma
+ld_k_f16:
+    global_load_u16    v20, v18, s[56:57] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v20, v20
+do_fma:
+    v_fma_f32          v16, v19, v20, v16
+
+    s_add_co_u32       s54, s54, s25       ; src_ic += nb12
+    s_add_co_ci_u32    s55, s55, 0
+    s_add_co_u32       s56, s56, s23       ; knl_ic += nb03
+    s_add_co_ci_u32    s57, s57, 0
+    s_add_co_u32       s53, s53, 1
+    s_branch           loop_ic
+
+next_ix:
+    s_mov_b32          exec_lo, s52
+    v_add_nc_u32       v14, 1, v14
+    s_branch           loop_ix
+
+end_ix:
+    s_mov_b32          exec_lo, s42
+next_iy:
+    s_add_co_u32       s43, s43, 1
+    s_branch           loop_iy
+
+end_iy:
+    ; Store dst[dx] at ptr_dst + dx * 4
+    v_lshlrev_b32      v17, 2, v1
+    global_store_b32   v17, v16, s[8:9] scope:SCOPE_CU
+
+done:
+    s_endpgm
