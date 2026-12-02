@@ -1,0 +1,87 @@
+; RDNA4 (gfx1201) 3D-Batched GGML_OP_DIAG (F32 / F16 / BF16)
+; dst[i0, i1, i2] = (i0 == i1) ? src[i0, 0, i2] : 0
+; Launch: grid = (align_up(N, 64), chunk_i1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 48 bytes):
+;   [0x00] ptr_src : u64
+;   [0x08] ptr_dst : u64
+;   [0x10] N       : u32
+;   [0x14] i1_base : u32
+;   [0x18] is_b16  : u32  (0=32-bit F32, 1=16-bit F16/BF16)
+;   [0x1c] src_nb2 : u32
+;   [0x20] dst_nb1 : u32
+;   [0x24] dst_nb2 : u32
+;   [0x28] pad[2]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU
+    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    ; i1_rel = ttmp7 & 0xffff, i2 = ttmp7 >> 16
+    s_and_b32          s16, ttmp7, 0xffff
+    s_lshr_b32         s17, ttmp7, 16
+    s_add_co_u32       s18, s16, s9        ; i1 = i1_rel + i1_base
+
+    ; ptr_src += i2 * src_nb2 (s11)
+    v_mov_b32          v8, s17
+    v_mul_lo_u32       v9, v8, s11
+    v_mul_hi_u32       v10, v8, s11
+    v_readfirstlane_b32 s20, v9
+    v_readfirstlane_b32 s21, v10
+    s_add_co_u32       s4, s4, s20
+    s_add_co_ci_u32    s5, s5, s21
+
+    ; ptr_dst += i1_rel * dst_nb1 (s12) + i2 * dst_nb2 (s13)
+    v_mov_b32          v11, s16
+    v_mul_lo_u32       v9, v11, s12
+    v_mul_hi_u32       v10, v11, s12
+    v_readfirstlane_b32 s20, v9
+    v_readfirstlane_b32 s21, v10
+    s_add_co_u32       s6, s6, s20
+    s_add_co_ci_u32    s7, s7, s21
+
+    v_mul_lo_u32       v9, v8, s13
+    v_mul_hi_u32       v10, v8, s13
+    v_readfirstlane_b32 s20, v9
+    v_readfirstlane_b32 s21, v10
+    s_add_co_u32       s6, s6, s20
+    s_add_co_ci_u32    s7, s7, s21
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; i0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s22, vcc_lo
+    s_cbranch_execz    done
+
+    v_mov_b32          v4, 0
+    v_cmp_eq_u32       vcc_lo, s18, v1     ; i0 == i1 ?
+
+    s_cmp_eq_u32       s10, 0
+    s_cbranch_scc0     path_b16
+
+    v_lshlrev_b32      v2, 2, v1
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz    st_f32
+    global_load_b32    v4, v2, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+st_f32:
+    s_mov_b32          exec_lo, s23
+    global_store_b32   v2, v4, s[6:7] scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_branch           done
+
+path_b16:
+    v_lshlrev_b32      v2, 1, v1
+    s_and_saveexec_b32 s23, vcc_lo
+    s_cbranch_execz    st_b16
+    global_load_u16    v4, v2, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+st_b16:
+    s_mov_b32          exec_lo, s23
+    global_store_b16   v2, v4, s[6:7] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm
