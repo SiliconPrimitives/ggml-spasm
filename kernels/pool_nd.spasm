@@ -1,0 +1,172 @@
+; RDNA4 (gfx1201) unified GGML_OP_POOL_1D & GGML_OP_POOL_2D (MAX & AVG, F32/F16 src -> F32 dst)
+; Launch:
+;   POOL_1D: grid = (align_up(OW, 64), 1, nr_chunk), wg = (64, 1, 1); k1=1, s1=1, p1=0, IH=1, div_by_count=1
+;   POOL_2D: grid = (align_up(OW, 64), OH, nplanes_chunk), wg = (64, 1, 1); div_by_count=0
+; Kernarg (s[0:1], 96 bytes):
+;   [0x00] ptr_src      : u64
+;   [0x08] ptr_dst      : u64
+;   [0x10] OW           : u32
+;   [0x14] IW           : u32
+;   [0x18] IH           : u32
+;   [0x1c] k0           : u32
+;   [0x20] k1           : u32
+;   [0x24] s0           : i32
+;   [0x28] s1           : i32
+;   [0x2c] p0           : i32
+;   [0x30] p1           : i32
+;   [0x34] op_mode      : u32  (0=MAX, 1=AVG)
+;   [0x38] src_f16      : u32
+;   [0x3c] div_by_count : u32  (1=POOL_1D divide by valid count, 0=POOL_2D multiply by inv_ka)
+;   [0x40] inv_ka       : f32  (1.0f / (k0 * k1))
+;   [0x44] nbs1         : u32  (row stride in src; 0 for POOL_1D)
+;   [0x48] nbs_plane    : u32  (src->nb[1] for POOL_1D, src->nb[2] for POOL_2D)
+;   [0x4c] nbd1         : u32  (row stride in dst; 0 for POOL_1D)
+;   [0x50] nbd_plane    : u32  (dst->nb[1] for POOL_1D, OW*OH*4 for POOL_2D)
+;   [0x54] pad[3]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; OW, IW, IH, k0
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; k1, s0, s1, p0
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; p1, op_mode, src_f16, div_by_count
+    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; inv_ka, nbs1, nbs_plane, nbd1
+    s_load_b32         s24,      s[0:1], 0x50 scope:SCOPE_CU ; nbd_plane
+    s_wait_kmcnt       0
+
+    ; oy = ttmp7 & 0xffff, plane = ttmp7 >> 16
+    s_and_b32          s26, ttmp7, 0xffff  ; oy
+    s_lshr_b32         s27, ttmp7, 16      ; plane
+
+    ; ptr_src += plane * nbs_plane (s22)
+    v_mov_b32          v8, s27
+    v_mul_lo_u32       v9, v8, s22
+    v_mul_hi_u32       v10, v8, s22
+    v_readfirstlane_b32 s28, v9
+    v_readfirstlane_b32 s29, v10
+    s_add_co_u32       s4, s4, s28
+    s_add_co_ci_u32    s5, s5, s29
+
+    ; ptr_dst += plane * nbd_plane (s24) + oy * nbd1 (s23)
+    v_mul_lo_u32       v9, v8, s24
+    v_mul_hi_u32       v10, v8, s24
+    v_readfirstlane_b32 s28, v9
+    v_readfirstlane_b32 s29, v10
+    s_add_co_u32       s6, s6, s28
+    s_add_co_ci_u32    s7, s7, s29
+    v_mov_b32          v8, s26
+    v_mul_lo_u32       v9, v8, s23
+    v_mul_hi_u32       v10, v8, s23
+    v_readfirstlane_b32 s28, v9
+    v_readfirstlane_b32 s29, v10
+    s_add_co_u32       s6, s6, s28
+    s_add_co_ci_u32    s7, s7, s29
+
+    ; ox = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s30, vcc_lo
+    s_cbranch_execz    done
+
+    ; ix_base (v2) = ox * s0 - p0
+    v_mul_lo_u32       v2, v1, s13
+    v_subrev_nc_u32    v2, s15, v2
+
+    ; iy_base (s31) = oy * s1 - p1
+    s_mul_i32          s31, s26, s14
+    s_sub_co_i32       s31, s31, s16
+
+    ; Init acc: MAX -> -FLT_MAX (0xff7fffff), AVG -> 0.0f
+    s_cmp_eq_u32       s17, 0
+    s_cselect_b32      s32, 0xff7fffff, 0
+    v_mov_b32          v10, s32            ; acc
+    v_mov_b32          v11, 0              ; valid count (u32)
+
+    s_mov_b32          s33, 0              ; ky
+loop_ky:
+    s_cmp_lt_u32       s33, s12
+    s_cbranch_scc0     end_ky
+
+    s_add_co_i32       s34, s31, s33       ; iy = iy_base + ky
+    s_cmp_lt_u32       s34, s10            ; unsigned iy < IH
+    s_cbranch_scc0     next_ky
+
+    ; src_y (s[36:37]) = ptr_src + iy * nbs1 (s21)
+    v_mov_b32          v8, s34
+    v_mul_lo_u32       v9, v8, s21
+    v_mul_hi_u32       v12, v8, s21
+    v_readfirstlane_b32 s36, v9
+    v_readfirstlane_b32 s37, v12
+    s_add_co_u32       s36, s4, s36
+    s_add_co_ci_u32    s37, s5, s37
+
+    s_mov_b32          s38, 0              ; kx
+loop_kx:
+    s_cmp_lt_u32       s38, s11
+    s_cbranch_scc0     next_ky
+
+    v_add_nc_u32       v12, s38, v2        ; j = ix_base + kx
+    v_cmp_gt_u32       s39, s9, v12        ; unsigned j < IW
+    s_and_saveexec_b32 s40, s39
+    s_cbranch_execz    after_kx
+
+    s_cmp_lg_u32       s18, 0
+    s_cbranch_scc1     ld_f16
+    v_lshlrev_b32      v13, 2, v12
+    global_load_b32    v14, v13, s[36:37] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    s_branch           do_acc
+ld_f16:
+    v_lshlrev_b32      v13, 1, v12
+    global_load_u16    v14, v13, s[36:37] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v14, v14
+
+do_acc:
+    s_cmp_eq_u32       s17, 0
+    s_cbranch_scc1     do_max
+    v_add_f32          v10, v10, v14
+    v_add_nc_u32       v11, 1, v11
+    s_branch           after_kx
+do_max:
+    v_max_num_f32      v10, v10, v14
+
+after_kx:
+    s_mov_b32          exec_lo, s40
+    s_add_co_u32       s38, s38, 1
+    s_branch           loop_kx
+
+next_ky:
+    s_add_co_u32       s33, s33, 1
+    s_branch           loop_ky
+
+end_ky:
+    s_cmp_eq_u32       s17, 0
+    s_cbranch_scc1     store_out           ; MAX: done
+
+    ; AVG finalization
+    s_cmp_lg_u32       s19, 0
+    s_cbranch_scc1     div_count
+    ; POOL_2D: res /= k0*k1
+    v_mul_f32          v10, s20, v10
+    s_branch           store_out
+
+div_count:
+    ; POOL_1D: res = (count > 0) ? (res / (float)count) : 0.0f (IEEE-exact div)
+    v_cvt_f32_u32      v12, v11
+    v_rcp_f32          v13, v12
+    v_fma_f32          v14, -v12, v13, 1.0
+    v_fma_f32          v13, v14, v13, v13
+    v_mul_f32          v14, v10, v13
+    v_fma_f32          v15, -v12, v14, v10
+    v_fma_f32          v14, v15, v13, v14
+    v_cmp_lt_u32       vcc_lo, 0, v11
+    v_cndmask_b32      v10, 0, v14, vcc_lo
+
+store_out:
+    v_lshlrev_b32      v12, 2, v1
+    global_store_b32   v12, v10, s[6:7] scope:SCOPE_CU
+
+done:
+    s_endpgm
