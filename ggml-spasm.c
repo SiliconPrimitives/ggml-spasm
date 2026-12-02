@@ -1089,6 +1089,52 @@ struct ka_lightning_indexer {
     uint32_t pad[3];
 };
 
+struct ka_im2col {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint32_t col_size;
+    uint32_t OW;
+    uint32_t iow_base;
+    uint32_t flags;
+    uint32_t KW;
+    uint32_t KH;
+    uint32_t KD;
+    uint32_t IW;
+    uint32_t IH;
+    uint32_t ID;
+    float    inv_KW;
+    float    inv_KH;
+    float    inv_KD;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  p0;
+    int32_t  p1;
+    int32_t  d0;
+    int32_t  d1;
+    int32_t  d2;
+    int32_t  iod_s2_m_p2;
+    uint32_t nb_w;
+    uint32_t nb_h;
+    uint32_t nb_d;
+    uint32_t nb_ic;
+    uint32_t pad[3];
+};
+
+struct ka_col2im_1d {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint32_t T_out;
+    uint32_t T_in;
+    uint32_t K;
+    uint32_t K_OC;
+    uint32_t s0;
+    int32_t  p0;
+    float    inv_s0;
+    uint32_t elem_type;
+    uint32_t oc_base;
+    uint32_t pad[3];
+};
+
 struct ka_add_id {
     uint64_t ptr_src0;
     uint64_t ptr_src1;
@@ -1490,6 +1536,8 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_dsv4_hc_pre_f32;
     spasm_kernel * k_dsv4_hc_post_f32;
     spasm_kernel * k_lightning_indexer;
+    spasm_kernel * k_im2col;
+    spasm_kernel * k_col2im_1d;
     spasm_kernel * k_mul_mat_id_f32;
     spasm_kernel * k_mul_mat_id_f16;
     spasm_kernel * k_mul_mat_id_f16_vec;
@@ -7649,6 +7697,210 @@ static enum ggml_status op_lightning_indexer(
     return GGML_STATUS_SUCCESS;
 }
 
+static enum ggml_status op_im2col(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const int32_t s0    = dst->op_params[0];
+    const int32_t s1    = dst->op_params[1];
+    const int32_t p0    = dst->op_params[2];
+    const int32_t p1    = dst->op_params[3];
+    const int32_t d0    = dst->op_params[4];
+    const int32_t d1    = dst->op_params[5];
+    const bool    is_2D = dst->op_params[6] == 1;
+
+    const int64_t N  = is_2D ? src1->ne[3] : src1->ne[2];
+    const int64_t IC = is_2D ? src1->ne[2] : src1->ne[1];
+    const int64_t IH = is_2D ? src1->ne[1] : 1;
+    const int64_t IW = src1->ne[0];
+    const int64_t KH = is_2D ? src0->ne[1] : 1;
+    const int64_t KW = src0->ne[0];
+    const int64_t OH = is_2D ? dst->ne[2]  : 1;
+    const int64_t OW = dst->ne[1];
+    const int64_t col_size = IC * KH * KW;
+    if (N == 0 || OH == 0 || OW == 0 || col_size == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const size_t nb_n  = is_2D ? src1->nb[3] : src1->nb[2];
+    const size_t nb_ic = is_2D ? src1->nb[2] : src1->nb[1];
+    const size_t nb_w  = src1->nb[0];
+    const size_t nb_h  = is_2D ? (size_t)IW * nb_w : 0;
+    const uint32_t src_f16 = (src1->type == GGML_TYPE_F16) ? 1u : 0u;
+    const uint32_t dst_f16 = (dst->type  == GGML_TYPE_F16) ? 1u : 0u;
+    const size_t dst_eb = dst_f16 ? 2u : 4u;
+    const uint64_t base_s = tensor_va(src1);
+    const uint64_t base_d = tensor_va(dst);
+    const uint32_t gx = (uint32_t)(((col_size + 63) / 64) * 64);
+
+    for (int64_t in = 0; in < N; in++) {
+        const uint64_t p_src = base_s + (uint64_t)in * nb_n;
+        const uint64_t p_dst = base_d + (uint64_t)(in * OH * OW * col_size) * dst_eb;
+        for (int64_t ow0 = 0; ow0 < OW; ow0 += 65535) {
+            int64_t ow_chunk = OW - ow0;
+            if (ow_chunk > 65535) ow_chunk = 65535;
+            struct ka_im2col ka = {
+                .ptr_src     = p_src,
+                .ptr_dst     = p_dst,
+                .col_size    = (uint32_t)col_size,
+                .OW          = (uint32_t)OW,
+                .iow_base    = (uint32_t)ow0,
+                .flags       = src_f16 | (dst_f16 << 1),
+                .KW          = (uint32_t)KW,
+                .KH          = (uint32_t)KH,
+                .KD          = 1u,
+                .IW          = (uint32_t)IW,
+                .IH          = (uint32_t)IH,
+                .ID          = 1u,
+                .inv_KW      = (float)(1.0 / (double)KW),
+                .inv_KH      = (float)(1.0 / (double)KH),
+                .inv_KD      = 1.0f,
+                .s0          = s0,
+                .s1          = s1,
+                .p0          = p0,
+                .p1          = p1,
+                .d0          = d0,
+                .d1          = d1,
+                .d2          = 1,
+                .iod_s2_m_p2 = 0,
+                .nb_w        = (uint32_t)nb_w,
+                .nb_h        = (uint32_t)nb_h,
+                .nb_d        = 0u,
+                .nb_ic       = (uint32_t)nb_ic,
+            };
+            enum ggml_status st = dispatch_async(bctx, bctx->k_im2col, gx, (uint32_t)ow_chunk, (uint32_t)OH, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+            if (st != GGML_STATUS_SUCCESS) return st;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status op_im2col_3d(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const int32_t s0 = dst->op_params[0];
+    const int32_t s1 = dst->op_params[1];
+    const int32_t s2 = dst->op_params[2];
+    const int32_t p0 = dst->op_params[3];
+    const int32_t p1 = dst->op_params[4];
+    const int32_t p2 = dst->op_params[5];
+    const int32_t d0 = dst->op_params[6];
+    const int32_t d1 = dst->op_params[7];
+    const int32_t d2 = dst->op_params[8];
+    const int64_t IC = dst->op_params[9];
+
+    const int64_t N  = src1->ne[3] / IC;
+    const int64_t ID = src1->ne[2];
+    const int64_t IH = src1->ne[1];
+    const int64_t IW = src1->ne[0];
+    const int64_t KD = src0->ne[2];
+    const int64_t KH = src0->ne[1];
+    const int64_t KW = src0->ne[0];
+    const int64_t OD = dst->ne[3] / N;
+    const int64_t OH = dst->ne[2];
+    const int64_t OW = dst->ne[1];
+    const int64_t col_size = IC * KD * KH * KW;
+    if (N == 0 || OD == 0 || OH == 0 || OW == 0 || col_size == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const uint32_t src_f16 = (src1->type == GGML_TYPE_F16) ? 1u : 0u;
+    const uint32_t dst_f16 = (dst->type  == GGML_TYPE_F16) ? 1u : 0u;
+    const size_t dst_eb = dst_f16 ? 2u : 4u;
+    const uint64_t base_s = tensor_va(src1);
+    const uint64_t base_d = tensor_va(dst);
+    const uint32_t gx = (uint32_t)(((col_size + 63) / 64) * 64);
+
+    for (int64_t in = 0; in < N; in++) {
+        const uint64_t p_src = base_s + (uint64_t)(in * IC) * src1->nb[3];
+        for (int64_t iod = 0; iod < OD; iod++) {
+            const uint64_t p_dst = base_d + (uint64_t)((in * OD + iod) * OH * OW * col_size) * dst_eb;
+            for (int64_t ow0 = 0; ow0 < OW; ow0 += 65535) {
+                int64_t ow_chunk = OW - ow0;
+                if (ow_chunk > 65535) ow_chunk = 65535;
+                struct ka_im2col ka = {
+                    .ptr_src     = p_src,
+                    .ptr_dst     = p_dst,
+                    .col_size    = (uint32_t)col_size,
+                    .OW          = (uint32_t)OW,
+                    .iow_base    = (uint32_t)ow0,
+                    .flags       = src_f16 | (dst_f16 << 1),
+                    .KW          = (uint32_t)KW,
+                    .KH          = (uint32_t)KH,
+                    .KD          = (uint32_t)KD,
+                    .IW          = (uint32_t)IW,
+                    .IH          = (uint32_t)IH,
+                    .ID          = (uint32_t)ID,
+                    .inv_KW      = (float)(1.0 / (double)KW),
+                    .inv_KH      = (float)(1.0 / (double)KH),
+                    .inv_KD      = (float)(1.0 / (double)KD),
+                    .s0          = s0,
+                    .s1          = s1,
+                    .p0          = p0,
+                    .p1          = p1,
+                    .d0          = d0,
+                    .d1          = d1,
+                    .d2          = d2,
+                    .iod_s2_m_p2 = (int32_t)(iod * s2 - p2),
+                    .nb_w        = (uint32_t)src1->nb[0],
+                    .nb_h        = (uint32_t)src1->nb[1],
+                    .nb_d        = (uint32_t)src1->nb[2],
+                    .nb_ic       = (uint32_t)src1->nb[3],
+                };
+                enum ggml_status st = dispatch_async(bctx, bctx->k_im2col, gx, (uint32_t)ow_chunk, (uint32_t)OH, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status op_col2im_1d(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * src = dst->src[0];
+    const int32_t s0 = dst->op_params[0];
+    const int64_t OC = dst->op_params[1];
+    const int32_t p0 = dst->op_params[2];
+    const int64_t K_OC  = src->ne[0];
+    const int64_t T_in  = src->ne[1];
+    const int64_t K     = K_OC / OC;
+    const int64_t T_out = dst->ne[0];
+    if (OC == 0 || T_out == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    uint32_t elem_type = 0u;
+    if (src->type == GGML_TYPE_F16)  elem_type = 1u;
+    if (src->type == GGML_TYPE_BF16) elem_type = 2u;
+    const uint32_t gx = (uint32_t)(((T_out + 63) / 64) * 64);
+    for (int64_t oc0 = 0; oc0 < OC; oc0 += 65535) {
+        int64_t oc_chunk = OC - oc0;
+        if (oc_chunk > 65535) oc_chunk = 65535;
+        struct ka_col2im_1d ka = {
+            .ptr_src   = tensor_va(src),
+            .ptr_dst   = tensor_va(dst),
+            .T_out     = (uint32_t)T_out,
+            .T_in      = (uint32_t)T_in,
+            .K         = (uint32_t)K,
+            .K_OC      = (uint32_t)K_OC,
+            .s0        = (uint32_t)s0,
+            .p0        = p0,
+            .inv_s0    = (float)(1.0 / (double)s0),
+            .elem_type = elem_type,
+            .oc_base   = (uint32_t)oc0,
+        };
+        enum ggml_status st = dispatch_async(bctx, bctx->k_col2im_1d, gx, (uint32_t)oc_chunk, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+        if (st != GGML_STATUS_SUCCESS) return st;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static enum ggml_status op_add_id_f32(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -9013,6 +9265,8 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_dsv4_hc_pre_f32);
         spasm_kernel_unload(bctx->k_dsv4_hc_post_f32);
         spasm_kernel_unload(bctx->k_lightning_indexer);
+        spasm_kernel_unload(bctx->k_im2col);
+        spasm_kernel_unload(bctx->k_col2im_1d);
         spasm_kernel_unload(bctx->k_mul_mat_id_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16_vec);
@@ -12133,6 +12387,18 @@ static enum ggml_status spasm_backend_graph_compute(
                 st = op_lightning_indexer(bctx, node);
                 break;
 
+            case GGML_OP_IM2COL:
+                st = op_im2col(bctx, node);
+                break;
+
+            case GGML_OP_IM2COL_3D:
+                st = op_im2col_3d(bctx, node);
+                break;
+
+            case GGML_OP_COL2IM_1D:
+                st = op_col2im_1d(bctx, node);
+                break;
+
             case GGML_OP_GATED_DELTA_NET:
                 st = op_gated_delta_net(bctx, node);
                 break;
@@ -12926,6 +13192,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_dsv4_hc_pre_f32           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_PRE_F32,           SPASM_KLEN_DSV4_HC_PRE_F32,           "dsv4_hc_pre_f32");
     bctx->k_dsv4_hc_post_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_POST_F32,          SPASM_KLEN_DSV4_HC_POST_F32,          "dsv4_hc_post_f32");
     bctx->k_lightning_indexer         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER,         SPASM_KLEN_LIGHTNING_INDEXER,         "lightning_indexer");
+    bctx->k_im2col                    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL,                    SPASM_KLEN_IM2COL,                    "im2col");
+    bctx->k_col2im_1d                 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_COL2IM_1D,                 SPASM_KLEN_COL2IM_1D,                 "col2im_1d");
     bctx->k_mul_mat_id_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F32,       SPASM_KLEN_MUL_MAT_ID_F32,       "mul_mat_id_f32");
     bctx->k_mul_mat_id_f16       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16,       SPASM_KLEN_MUL_MAT_ID_F16,       "mul_mat_id_f16");
     bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16_VEC,   SPASM_KLEN_MUL_MAT_ID_F16_VEC,   "mul_mat_id_f16_vec");
@@ -13112,6 +13380,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 ||
         !bctx->k_rwkv_wkv6_f32 || !bctx->k_gla_f32 || !bctx->k_rwkv_wkv7_f32 ||
         !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer ||
+        !bctx->k_im2col || !bctx->k_col2im_1d ||
         !bctx->k_mul_mat_id_f32 || !bctx->k_mul_mat_id_f16 || !bctx->k_mul_mat_id_f16_vec ||
         !bctx->k_mul_mat_id_q8_0 || !bctx->k_mul_mat_id_q8_0_vec4 ||
         !bctx->k_mul_mat_id_q4_0 || !bctx->k_mul_mat_id_q4_0_vec8 || !bctx->k_mul_mat_id_q4_0_q8_1 ||
@@ -14318,6 +14587,46 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             return n_embd > 0 && n_embd <= 512 &&
                    n_kv * 32 <= (int64_t)UINT32_MAX &&
                    n_stream <= 65535;
+        }
+
+        case GGML_OP_IM2COL: {
+            const struct ggml_tensor * src0 = op->src[0];
+            const struct ggml_tensor * src1 = op->src[1];
+            if (!src0 || !src1) return false;
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) return false;
+            if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) return false;
+            if (src1->type == GGML_TYPE_F16 && op->type != GGML_TYPE_F16) return false;
+            if (src1->nb[0] != ggml_type_size(src1->type) || !ggml_is_contiguous(op)) return false;
+            const bool is_2D = op->op_params[6] == 1;
+            const int64_t OH = is_2D ? op->ne[2] : 1;
+            const int64_t IC = is_2D ? src1->ne[2] : src1->ne[1];
+            const int64_t KH = is_2D ? src0->ne[1] : 1;
+            const int64_t KW = src0->ne[0];
+            return OH <= 65535 && IC * KH * KW < (1 << 24);
+        }
+
+        case GGML_OP_IM2COL_3D: {
+            const struct ggml_tensor * src0 = op->src[0];
+            const struct ggml_tensor * src1 = op->src[1];
+            if (!src0 || !src1) return false;
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) return false;
+            if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) return false;
+            if (src1->nb[0] != ggml_type_size(src1->type) || !ggml_is_contiguous(op)) return false;
+            const int64_t IC = op->op_params[9];
+            if (IC <= 0) return false;
+            const int64_t col_size = IC * src0->ne[2] * src0->ne[1] * src0->ne[0];
+            return op->ne[2] <= 65535 && col_size < (1 << 24);
+        }
+
+        case GGML_OP_COL2IM_1D: {
+            const struct ggml_tensor * src = op->src[0];
+            if (!src || src->type != op->type) return false;
+            if (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16) return false;
+            if (!ggml_is_contiguous(src) || !ggml_is_contiguous(op)) return false;
+            const int32_t s0 = op->op_params[0];
+            const int64_t OC = op->op_params[1];
+            return s0 > 0 && OC > 0 && (src->ne[0] % OC) == 0 &&
+                   (s0 == 1 ? op->ne[0] <= (int64_t)(UINT32_MAX - 64u) : op->ne[0] < (1 << 24));
         }
 
         case GGML_OP_GATED_DELTA_NET: {

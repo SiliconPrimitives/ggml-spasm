@@ -1,0 +1,211 @@
+; RDNA4 (gfx1201) unified GGML_OP_IM2COL (1D/2D) and GGML_OP_IM2COL_3D
+; Supports src1 in F32/F16 and dst in F32/F16, arbitrary src1 strides (including 4D views).
+; Launch per (in, iod): grid = (align_up(col_size, 64), OW_chunk, OH), wg = (64, 1, 1)
+; Kernarg (s[0:1], 128 bytes):
+;   [0x00] ptr_src     : u64  (already offset by in * nb_n)
+;   [0x08] ptr_dst     : u64  (already offset by (in*OD + iod) * OH * OW * col_size * dst_eb)
+;   [0x10] col_size    : u32  (IC * KD * KH * KW)
+;   [0x14] OW          : u32
+;   [0x18] iow_base    : u32
+;   [0x1c] flags       : u32  (bit0 = src_f16, bit1 = dst_f16)
+;   [0x20] KW          : u32
+;   [0x24] KH          : u32
+;   [0x28] KD          : u32
+;   [0x2c] IW          : u32
+;   [0x30] IH          : u32
+;   [0x34] ID          : u32
+;   [0x38] inv_KW      : f32
+;   [0x3c] inv_KH      : f32
+;   [0x40] inv_KD      : f32
+;   [0x44] s0          : i32
+;   [0x48] s1          : i32
+;   [0x4c] p0          : i32
+;   [0x50] p1          : i32
+;   [0x54] d0          : i32
+;   [0x58] d1          : i32
+;   [0x5c] d2          : i32
+;   [0x60] iod_s2_m_p2 : i32  (iod * s2 - p2)
+;   [0x64] nb_w        : u32
+;   [0x68] nb_h        : u32
+;   [0x6c] nb_d        : u32
+;   [0x70] nb_ic       : u32
+;   [0x74] pad[3]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; col_size, OW, iow_base, flags
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; KW, KH, KD, IW
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; IH, ID, inv_KW, inv_KH
+    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; inv_KD, s0, s1, p0
+    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; p1, d0, d1, d2
+    s_load_b128        s[28:31], s[0:1], 0x60 scope:SCOPE_CU ; iod_s2_m_p2, nb_w, nb_h, nb_d
+    s_load_b32         s32,      s[0:1], 0x70 scope:SCOPE_CU ; nb_ic
+    s_wait_kmcnt       0
+
+    ; iow = iow_base + (ttmp7 & 0xffff), ioh = ttmp7 >> 16
+    s_and_b32          s34, ttmp7, 0xffff
+    s_add_co_u32       s34, s34, s10       ; iow
+    s_lshr_b32         s35, ttmp7, 16      ; ioh
+
+    ; row_idx = ioh * OW + iow
+    s_mul_i32          s36, s35, s9
+    s_add_co_u32       s36, s36, s34       ; row_idx
+
+    ; dst_row_bytes = col_size * (dst_f16 ? 2 : 4)
+    s_and_b32          s37, s11, 2
+    s_cmp_lg_u32       s37, 0
+    s_cselect_b32      s38, 1, 2           ; dst_shift (1 for f16, 2 for f32)
+    s_lshl_b32         s39, s8, s38        ; col_size * dst_eb
+    v_mov_b32          v8, s36
+    v_mul_lo_u32       v9, v8, s39
+    v_mul_hi_u32       v10, v8, s39
+    v_readfirstlane_b32 s40, v9
+    v_readfirstlane_b32 s41, v10
+    s_add_co_u32       s6, s6, s40
+    s_add_co_ci_u32    s7, s7, s41         ; ptr_dst += row_idx * col_size * dst_eb
+
+    ; col_idx = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s42, vcc_lo
+    s_cbranch_execz    done
+
+    ; --- Decompose col_idx (v1) -> (iic=v5, ikd=v4, ikh=v3, ikw=v2) ---
+    ; q1 = v1 / KW (s12, inv s18), ikw (v2) = v1 % KW
+    v_cvt_f32_u32      v10, v1
+    v_mul_f32          v10, s18, v10
+    v_cvt_u32_f32      v10, v10
+    v_mul_lo_u32       v11, v10, s12
+    v_cmp_gt_u32       vcc_lo, v11, v1
+    v_subrev_nc_u32    v12, 1, v10
+    v_cndmask_b32      v10, v10, v12, vcc_lo
+    v_subrev_nc_u32    v12, s12, v11
+    v_cndmask_b32      v11, v11, v12, vcc_lo
+    v_sub_nc_u32       v2, v1, v11
+    v_cmp_le_u32       vcc_lo, s12, v2
+    v_add_nc_u32       v12, 1, v10
+    v_cndmask_b32      v10, v10, v12, vcc_lo
+    v_subrev_nc_u32    v12, s12, v2
+    v_cndmask_b32      v2, v2, v12, vcc_lo ; ikw = v2, q1 = v10
+
+    ; q2 = v10 / KH (s13, inv s19), ikh (v3) = v10 % KH
+    v_cvt_f32_u32      v13, v10
+    v_mul_f32          v13, s19, v13
+    v_cvt_u32_f32      v13, v13
+    v_mul_lo_u32       v11, v13, s13
+    v_cmp_gt_u32       vcc_lo, v11, v10
+    v_subrev_nc_u32    v12, 1, v13
+    v_cndmask_b32      v13, v13, v12, vcc_lo
+    v_subrev_nc_u32    v12, s13, v11
+    v_cndmask_b32      v11, v11, v12, vcc_lo
+    v_sub_nc_u32       v3, v10, v11
+    v_cmp_le_u32       vcc_lo, s13, v3
+    v_add_nc_u32       v12, 1, v13
+    v_cndmask_b32      v13, v13, v12, vcc_lo
+    v_subrev_nc_u32    v12, s13, v3
+    v_cndmask_b32      v3, v3, v12, vcc_lo ; ikh = v3, q2 = v13
+
+    ; iic (v5) = v13 / KD (s14, inv s20), ikd (v4) = v13 % KD
+    v_cvt_f32_u32      v5, v13
+    v_mul_f32          v5, s20, v5
+    v_cvt_u32_f32      v5, v5
+    v_mul_lo_u32       v11, v5, s14
+    v_cmp_gt_u32       vcc_lo, v11, v13
+    v_subrev_nc_u32    v12, 1, v5
+    v_cndmask_b32      v5, v5, v12, vcc_lo
+    v_subrev_nc_u32    v12, s14, v11
+    v_cndmask_b32      v11, v11, v12, vcc_lo
+    v_sub_nc_u32       v4, v13, v11
+    v_cmp_le_u32       vcc_lo, s14, v4
+    v_add_nc_u32       v12, 1, v5
+    v_cndmask_b32      v5, v5, v12, vcc_lo
+    v_subrev_nc_u32    v12, s14, v4
+    v_cndmask_b32      v4, v4, v12, vcc_lo ; ikd = v4, iic = v5
+
+    ; Compute input coords:
+    ; iiw (v6) = iow*s0 - p0 + ikw*d0
+    s_mul_i32          s44, s34, s21
+    s_sub_co_i32       s44, s44, s23
+    v_mul_lo_u32       v6, v2, s25
+    v_add_nc_u32       v6, s44, v6
+
+    ; iih (v7) = ioh*s1 - p1 + ikh*d1
+    s_mul_i32          s45, s35, s22
+    s_sub_co_i32       s45, s45, s24
+    v_mul_lo_u32       v7, v3, s26
+    v_add_nc_u32       v7, s45, v7
+
+    ; iid (v8) = iod_s2_m_p2 + ikd*d2
+    v_mul_lo_u32       v8, v4, s27
+    v_add_nc_u32       v8, s28, v8
+
+    ; Bounds check: (u32)iiw < IW && (u32)iih < IH && (u32)iid < ID
+    v_cmp_gt_u32       s46, s15, v6
+    v_cmp_gt_u32       s47, s16, v7
+    s_and_b32          s46, s46, s47
+    v_cmp_gt_u32       s47, s17, v8
+    s_and_b32          s46, s46, s47
+
+    v_mov_b32          v9, 0               ; default out-of-bounds = 0.0f / 0x0000
+    s_and_saveexec_b32 s48, s46
+    s_cbranch_execz    after_load
+
+    ; 64-bit byte address: ptr_src + iic*nb_ic + iid*nb_d + iih*nb_h + iiw*nb_w
+    v_mul_lo_u32       v10, v5, s32
+    v_mul_hi_u32       v11, v5, s32
+    v_mul_lo_u32       v12, v8, s31
+    v_mul_hi_u32       v13, v8, s31
+    v_add_co_u32       v10, vcc_lo, v10, v12
+    v_add_co_ci_u32    v11, vcc_lo, v11, v13, vcc_lo
+    v_mul_lo_u32       v12, v7, s30
+    v_mul_hi_u32       v13, v7, s30
+    v_add_co_u32       v10, vcc_lo, v10, v12
+    v_add_co_ci_u32    v11, vcc_lo, v11, v13, vcc_lo
+    v_mul_lo_u32       v12, v6, s29
+    v_add_co_u32       v10, vcc_lo, v10, v12
+    v_add_co_ci_u32    v11, vcc_lo, 0, v11, vcc_lo
+    v_add_co_u32       v10, vcc_lo, s4, v10
+    v_add_co_ci_u32    v11, vcc_lo, s5, v11, vcc_lo
+
+    s_and_b32          s49, s11, 1
+    s_cmp_lg_u32       s49, 0
+    s_cbranch_scc1     load_f16
+
+    global_load_b32    v9, v[10:11], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+    s_branch           after_load
+
+load_f16:
+    global_load_u16    v9, v[10:11], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+    ; If dst is F32 (dst_f16 == 0), convert F16 -> F32 now
+    s_cmp_eq_u32       s37, 0
+    s_cbranch_scc0     after_load
+    v_cvt_f32_f16      v9, v9
+
+after_load:
+    s_mov_b32          exec_lo, s48
+
+    ; Store to ptr_dst + col_idx * dst_eb
+    s_cmp_lg_u32       s37, 0
+    s_cbranch_scc1     store_f16
+
+    ; dst is F32 (v9 is already F32)
+    v_lshlrev_b32      v14, 2, v1
+    global_store_b32   v14, v9, s[6:7] scope:SCOPE_CU
+    s_branch           done
+
+store_f16:
+    ; If src was F32 (src_f16 == 0), convert F32 -> F16
+    s_and_b32          s49, s11, 1
+    s_cmp_eq_u32       s49, 0
+    s_cbranch_scc0     do_store_f16
+    v_cvt_f16_f32      v9, v9
+do_store_f16:
+    v_lshlrev_b32      v14, 1, v1
+    global_store_b16   v14, v9, s[6:7] scope:SCOPE_CU
+
+done:
+    s_endpgm

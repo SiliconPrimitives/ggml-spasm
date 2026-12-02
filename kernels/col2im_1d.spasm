@@ -1,0 +1,204 @@
+; RDNA4 (gfx1201) GGML_OP_COL2IM_1D (F32 / F16 / BF16)
+; Gather: dst[t_out, oc] = sum_{t_in} src[oc*K + (t_out + p0 - t_in*s0), t_in]
+; Launch: grid = (align_up(T_out, 64), OC_chunk, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_src   : u64
+;   [0x08] ptr_dst   : u64
+;   [0x10] T_out     : u32
+;   [0x14] T_in      : u32
+;   [0x18] K         : u32
+;   [0x1c] K_OC      : u32
+;   [0x20] s0        : u32
+;   [0x24] p0        : i32
+;   [0x28] inv_s0    : f32
+;   [0x2c] elem_type : u32  (0=F32, 1=F16, 2=BF16)
+;   [0x30] oc_base   : u32
+;   [0x34] pad[3]
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; T_out, T_in, K, K_OC
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; s0, p0, inv_s0, elem_type
+    s_load_b32         s16,      s[0:1], 0x30 scope:SCOPE_CU ; oc_base
+    s_wait_kmcnt       0
+
+    ; oc = oc_base + (ttmp7 & 0xffff)
+    s_and_b32          s17, ttmp7, 0xffff
+    s_add_co_u32       s17, s17, s16       ; oc
+    s_mul_i32          s18, s17, s10       ; oc * K
+    s_mul_i32          s19, s17, s8        ; oc * T_out
+    s_cmp_eq_u32       s15, 0
+    s_cselect_b32      s20, 2, 1           ; elem_shift (2 for F32, 1 for F16/BF16)
+
+    ; t_out = ttmp9 * 64 + v0
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s8, v1
+    s_and_saveexec_b32 s22, vcc_lo
+    s_cbranch_execz    done
+
+    ; t_abs (v2) = (i32)t_out + p0
+    v_add_nc_u32       v2, s13, v1
+    v_mov_b32          v10, 0              ; sum = 0.0f
+
+    ; Only lanes with t_abs >= 0 can have valid t_in >= 0
+    v_cmp_le_i32       s24, 0, v2
+    s_and_saveexec_b32 s25, s24
+    s_cbranch_execz    after_loop
+
+    ; Fast path when s0 == 1 (exact for full 32-bit T_out, e.g. > 2^24)
+    s_cmp_eq_u32       s12, 1
+    s_cbranch_scc0     div_s0
+    s_sub_co_i32       s26, s9, 1          ; T_in - 1
+    v_min_i32          v3, s26, v2         ; t_in_max = min(t_abs, T_in - 1)
+    s_sub_co_i32       s27, 1, s10         ; 1 - K
+    v_add_nc_u32       v6, s27, v2         ; t_abs - K + 1
+    v_max_i32          v6, 0, v6           ; t_in_min = max(0, t_abs - K + 1)
+    s_branch           init_loop
+
+div_s0:
+    ; t_in_max (v3) = min(t_abs / s0, T_in - 1)
+    v_cvt_f32_u32      v3, v2
+    v_mul_f32          v3, s14, v3
+    v_cvt_u32_f32      v3, v3
+    v_mul_lo_u32       v4, v3, s12
+    v_cmp_gt_u32       vcc_lo, v4, v2
+    v_subrev_nc_u32    v5, 1, v3
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    v_subrev_nc_u32    v5, s12, v4
+    v_cndmask_b32      v4, v4, v5, vcc_lo
+    v_sub_nc_u32       v6, v2, v4
+    v_cmp_le_u32       vcc_lo, s12, v6
+    v_add_nc_u32       v5, 1, v3
+    v_cndmask_b32      v3, v3, v5, vcc_lo
+    s_sub_co_i32       s26, s9, 1          ; T_in - 1
+    v_min_i32          v3, s26, v3         ; t_in_max
+
+    ; num = t_abs - K + 1; if num <= 0 -> t_in_min = 0 else (num + s0 - 1) / s0
+    s_sub_co_i32       s27, 1, s10         ; 1 - K
+    v_add_nc_u32       v4, s27, v2         ; num = t_abs - K + 1 (signed)
+    s_sub_co_u32       s28, s12, 1         ; s0 - 1
+    v_add_nc_u32       v5, s28, v4         ; num_up = num + s0 - 1
+    v_max_i32          v5, 0, v5           ; clamp >= 0 for unsigned div
+    v_cvt_f32_u32      v6, v5
+    v_mul_f32          v6, s14, v6
+    v_cvt_u32_f32      v6, v6
+    v_mul_lo_u32       v7, v6, s12
+    v_cmp_gt_u32       vcc_lo, v7, v5
+    v_subrev_nc_u32    v8, 1, v6
+    v_cndmask_b32      v6, v6, v8, vcc_lo
+    v_subrev_nc_u32    v8, s12, v7
+    v_cndmask_b32      v7, v7, v8, vcc_lo
+    v_sub_nc_u32       v8, v5, v7
+    v_cmp_le_u32       vcc_lo, s12, v8
+    v_add_nc_u32       v9, 1, v6
+    v_cndmask_b32      v6, v6, v9, vcc_lo
+    ; if num <= 0, t_in_min = 0
+    v_cmp_lt_i32       vcc_lo, 0, v4
+    v_cndmask_b32      v6, 0, v6, vcc_lo   ; t_in = t_in_min
+
+init_loop:
+    s_mov_b32          s29, exec_lo
+loop_t:
+    v_cmp_le_i32       s30, v6, v3         ; t_in <= t_in_max
+    s_and_b32          exec_lo, s29, s30
+    s_cbranch_execz    end_loop
+
+    ; k = t_abs - t_in * s0
+    v_mul_lo_u32       v7, v6, s12
+    v_sub_nc_u32       v7, v2, v7          ; k
+
+    ; Guard 0 <= k < K (unsigned k < K)
+    v_cmp_gt_u32       s31, s10, v7
+    s_and_saveexec_b32 s32, s31
+    s_cbranch_execz    next_t
+
+    ; idx = (oc * K + k) + t_in * K_OC
+    v_add_nc_u32       v8, s18, v7
+    v_mul_lo_u32       v9, v6, s11
+    v_add_nc_u32       v8, v8, v9
+    ; 64-bit byte address = ptr_src + idx << elem_shift
+    v_lshlrev_b32      v11, s20, v8
+    v_lshrrev_b32      v12, 30, v8         ; upper bits if shift=2
+    s_cmp_eq_u32       s20, 1
+    s_cbranch_scc0     addr_add
+    v_lshrrev_b32      v12, 31, v8
+addr_add:
+    v_add_co_u32       v11, vcc_lo, s4, v11
+    v_add_co_ci_u32    v12, vcc_lo, s5, v12, vcc_lo
+
+    s_cmp_eq_u32       s15, 0
+    s_cbranch_scc1     ld_f32
+    s_cmp_eq_u32       s15, 1
+    s_cbranch_scc1     ld_f16
+
+    ; BF16
+    global_load_u16    v13, v[11:12], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_lshlrev_b32      v13, 16, v13
+    s_branch           acc_sum
+
+ld_f16:
+    global_load_u16    v13, v[11:12], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cvt_f32_f16      v13, v13
+    s_branch           acc_sum
+
+ld_f32:
+    global_load_b32    v13, v[11:12], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+acc_sum:
+    v_add_f32          v10, v10, v13
+
+next_t:
+    s_mov_b32          exec_lo, s32
+    v_add_nc_u32       v6, 1, v6
+    s_branch           loop_t
+
+end_loop:
+    s_mov_b32          exec_lo, s29
+
+after_loop:
+    s_mov_b32          exec_lo, s25
+
+    ; Store to ptr_dst + (oc * T_out + t_out) << elem_shift
+    v_add_nc_u32       v14, s19, v1
+    v_lshlrev_b32      v15, s20, v14
+    v_lshrrev_b32      v16, 30, v14
+    s_cmp_eq_u32       s20, 1
+    s_cbranch_scc0     dst_add
+    v_lshrrev_b32      v16, 31, v14
+dst_add:
+    v_add_co_u32       v15, vcc_lo, s6, v15
+    v_add_co_ci_u32    v16, vcc_lo, s7, v16, vcc_lo
+
+    s_cmp_eq_u32       s15, 0
+    s_cbranch_scc1     st_f32
+    s_cmp_eq_u32       s15, 1
+    s_cbranch_scc1     st_f16
+
+    ; BF16 RNE (NaN-preserving)
+    v_lshrrev_b32      v17, 16, v10
+    v_and_b32          v18, 1, v17
+    v_add_nc_u32       v18, 0x7fff, v18
+    v_add_nc_u32       v18, v10, v18
+    v_lshrrev_b32      v18, 16, v18
+    v_and_b32          v19, 0x7fffffff, v10
+    v_cmp_lt_u32       vcc_lo, 0x7f800000, v19
+    v_or_b32           v17, 0x0040, v17
+    v_cndmask_b32      v18, v18, v17, vcc_lo
+    global_store_b16   v[15:16], v18, off scope:SCOPE_CU
+    s_branch           done
+
+st_f16:
+    v_cvt_f16_f32      v18, v10
+    global_store_b16   v[15:16], v18, off scope:SCOPE_CU
+    s_branch           done
+
+st_f32:
+    global_store_b32   v[15:16], v10, off scope:SCOPE_CU
+
+done:
+    s_endpgm
