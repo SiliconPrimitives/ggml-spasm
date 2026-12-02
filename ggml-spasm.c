@@ -1004,6 +1004,91 @@ struct ka_rwkv_wkv7 {
     uint32_t pad;
 };
 
+struct ka_dsv4_hc_comb {
+    uint64_t ptr_mixes;
+    uint64_t ptr_scale;
+    uint64_t ptr_base;
+    uint64_t ptr_dst;
+    uint32_t n_tokens;
+    uint32_t n_iter;
+    float    eps;
+    uint32_t nbm0;
+    uint32_t nbm1;
+    uint32_t nbs0;
+    uint32_t nbb0;
+    uint32_t nbd0;
+    uint32_t nbd1;
+    uint32_t nbd2;
+    uint32_t pad[2];
+};
+
+struct ka_dsv4_hc_pre {
+    uint64_t ptr_x;
+    uint64_t ptr_w;
+    uint64_t ptr_dst;
+    uint32_t n_embd;
+    uint32_t hc;
+    float    scale;
+    uint32_t gated;
+    uint32_t nbx0;
+    uint32_t nbx1;
+    uint32_t nbx2;
+    uint32_t nbw0;
+    uint32_t nbw1;
+    uint32_t nbw2;
+    uint32_t nbd0;
+    uint32_t nbd1;
+    uint32_t pad[2];
+};
+
+struct ka_dsv4_hc_post {
+    uint64_t ptr_x;
+    uint64_t ptr_res;
+    uint64_t ptr_post;
+    uint64_t ptr_comb;
+    uint64_t ptr_dst;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t nbx0;
+    uint32_t nbx1;
+    uint32_t nbr0;
+    uint32_t nbr1;
+    uint32_t nbr2;
+    uint32_t nbp0;
+    uint32_t nbp1;
+    uint32_t nbc0;
+    uint32_t nbc1;
+    uint32_t nbc2;
+    uint32_t nbd0;
+    uint32_t nbd1;
+    uint32_t nbd2;
+    uint32_t pad[3];
+};
+
+struct ka_lightning_indexer {
+    uint64_t ptr_q;
+    uint64_t ptr_k;
+    uint64_t ptr_w;
+    uint64_t ptr_m;
+    uint64_t ptr_dst;
+    uint32_t n_embd;
+    uint32_t n_head;
+    uint32_t k_type;
+    uint32_t m_s_mod;
+    uint32_t nbq1;
+    uint32_t nbq2;
+    uint32_t nbq3;
+    uint32_t nbk2;
+    uint32_t nbk3;
+    uint32_t nbw1;
+    uint32_t nbw3;
+    uint32_t nbm1;
+    uint32_t nbm3;
+    uint32_t nbd1;
+    uint32_t nbd3;
+    uint32_t pad[3];
+};
+
 struct ka_add_id {
     uint64_t ptr_src0;
     uint64_t ptr_src1;
@@ -1401,6 +1486,10 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_rwkv_wkv6_f32;
     spasm_kernel * k_gla_f32;
     spasm_kernel * k_rwkv_wkv7_f32;
+    spasm_kernel * k_dsv4_hc_comb_f32;
+    spasm_kernel * k_dsv4_hc_pre_f32;
+    spasm_kernel * k_dsv4_hc_post_f32;
+    spasm_kernel * k_lightning_indexer;
     spasm_kernel * k_mul_mat_id_f32;
     spasm_kernel * k_mul_mat_id_f16;
     spasm_kernel * k_mul_mat_id_f16_vec;
@@ -7324,6 +7413,242 @@ static enum ggml_status op_rwkv_wkv7_f32(
     );
 }
 
+static enum ggml_status op_dsv4_hc_comb_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * mixes = dst->src[0];
+    const struct ggml_tensor * scale = dst->src[1];
+    const struct ggml_tensor * base  = dst->src[2];
+    const int64_t n_tokens = mixes->ne[1];
+    if (n_tokens == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, &dst->op_params[0], sizeof(eps));
+    const int32_t n_iter = dst->op_params[1];
+    struct ka_dsv4_hc_comb ka = {
+        .ptr_mixes = tensor_va(mixes),
+        .ptr_scale = tensor_va(scale),
+        .ptr_base  = tensor_va(base),
+        .ptr_dst   = tensor_va(dst),
+        .n_tokens  = (uint32_t)n_tokens,
+        .n_iter    = (uint32_t)n_iter,
+        .eps       = eps,
+        .nbm0      = (uint32_t)mixes->nb[0],
+        .nbm1      = (uint32_t)mixes->nb[1],
+        .nbs0      = (uint32_t)scale->nb[0],
+        .nbb0      = (uint32_t)base->nb[0],
+        .nbd0      = (uint32_t)dst->nb[0],
+        .nbd1      = (uint32_t)dst->nb[1],
+        .nbd2      = (uint32_t)dst->nb[2],
+    };
+    uint32_t gx = (uint32_t)(((n_tokens + 63) / 64) * 64);
+    return dispatch_async(bctx, bctx->k_dsv4_hc_comb_f32, gx, 1u, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+}
+
+static enum ggml_status op_dsv4_hc_pre_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * x = dst->src[0];
+    const struct ggml_tensor * w = dst->src[1];
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+    if (n_embd == 0 || hc == 0 || n_tokens == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    float scale = 0.0f;
+    memcpy(&scale, &dst->op_params[0], sizeof(scale));
+    const uint32_t gated = dst->op_params[1] != 0 ? 1u : 0u;
+    const uint32_t gx = (uint32_t)(((n_embd + 63) / 64) * 64);
+    const uint64_t base_x = tensor_va(x);
+    const uint64_t base_w = tensor_va(w);
+    const uint64_t base_d = tensor_va(dst);
+    const size_t w_tok_stride = gated ? w->nb[2] : w->nb[1];
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535) {
+        int64_t chunk = n_tokens - t0;
+        if (chunk > 65535) chunk = 65535;
+        struct ka_dsv4_hc_pre ka = {
+            .ptr_x   = base_x + (uint64_t)t0 * x->nb[2],
+            .ptr_w   = base_w + (uint64_t)t0 * w_tok_stride,
+            .ptr_dst = base_d + (uint64_t)t0 * dst->nb[1],
+            .n_embd  = (uint32_t)n_embd,
+            .hc      = (uint32_t)hc,
+            .scale   = scale,
+            .gated   = gated,
+            .nbx0    = (uint32_t)x->nb[0],
+            .nbx1    = (uint32_t)x->nb[1],
+            .nbx2    = (uint32_t)x->nb[2],
+            .nbw0    = (uint32_t)w->nb[0],
+            .nbw1    = (uint32_t)w->nb[1],
+            .nbw2    = (uint32_t)w->nb[2],
+            .nbd0    = (uint32_t)dst->nb[0],
+            .nbd1    = (uint32_t)dst->nb[1],
+        };
+        enum ggml_status st = dispatch_async(bctx, bctx->k_dsv4_hc_pre_f32, gx, (uint32_t)chunk, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+        if (st != GGML_STATUS_SUCCESS) return st;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status op_dsv4_hc_post_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * x    = dst->src[0];
+    const struct ggml_tensor * res  = dst->src[1];
+    const struct ggml_tensor * post = dst->src[2];
+    const struct ggml_tensor * comb = dst->src[3];
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = res->ne[1];
+    const int64_t n_tokens = x->ne[1];
+    if (n_embd == 0 || hc == 0 || n_tokens == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const uint32_t gx = (uint32_t)(((n_embd + 63) / 64) * 64);
+    const uint64_t base_x = tensor_va(x);
+    const uint64_t base_r = tensor_va(res);
+    const uint64_t base_p = tensor_va(post);
+    const uint64_t base_c = comb ? tensor_va(comb) : 0u;
+    const uint64_t base_d = tensor_va(dst);
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535) {
+        int64_t chunk = n_tokens - t0;
+        if (chunk > 65535) chunk = 65535;
+        struct ka_dsv4_hc_post ka = {
+            .ptr_x    = base_x + (uint64_t)t0 * x->nb[1],
+            .ptr_res  = base_r + (uint64_t)t0 * res->nb[2],
+            .ptr_post = base_p + (uint64_t)t0 * post->nb[1],
+            .ptr_comb = comb ? (base_c + (uint64_t)t0 * comb->nb[2]) : 0u,
+            .ptr_dst  = base_d + (uint64_t)t0 * dst->nb[2],
+            .n_embd   = (uint32_t)n_embd,
+            .hc       = (uint32_t)hc,
+            .nbx0     = (uint32_t)x->nb[0],
+            .nbx1     = (uint32_t)x->nb[1],
+            .nbr0     = (uint32_t)res->nb[0],
+            .nbr1     = (uint32_t)res->nb[1],
+            .nbr2     = (uint32_t)res->nb[2],
+            .nbp0     = (uint32_t)post->nb[0],
+            .nbp1     = (uint32_t)post->nb[1],
+            .nbc0     = comb ? (uint32_t)comb->nb[0] : 0u,
+            .nbc1     = comb ? (uint32_t)comb->nb[1] : 0u,
+            .nbc2     = comb ? (uint32_t)comb->nb[2] : 0u,
+            .nbd0     = (uint32_t)dst->nb[0],
+            .nbd1     = (uint32_t)dst->nb[1],
+            .nbd2     = (uint32_t)dst->nb[2],
+        };
+        enum ggml_status st = dispatch_async(bctx, bctx->k_dsv4_hc_post_f32, gx, (uint32_t)hc, (uint32_t)chunk, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+        if (st != GGML_STATUS_SUCCESS) return st;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static int lightning_indexer_k_type(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F32:    return 0;
+        case GGML_TYPE_F16:    return 1;
+        case GGML_TYPE_BF16:   return 2;
+        case GGML_TYPE_Q8_0:   return 3;
+        case GGML_TYPE_Q4_0:   return 4;
+        case GGML_TYPE_Q4_1:   return 5;
+        case GGML_TYPE_Q5_0:   return 6;
+        case GGML_TYPE_Q5_1:   return 7;
+        case GGML_TYPE_IQ4_NL: return 8;
+        default:               return -1;
+    }
+}
+
+static enum ggml_status op_lightning_indexer(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst
+) {
+    const struct ggml_tensor * q = dst->src[0];
+    const struct ggml_tensor * k = dst->src[1];
+    const struct ggml_tensor * w = dst->src[2];
+    const struct ggml_tensor * m = dst->src[3];
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_kv     = k->ne[2];
+    if (n_embd == 0 || n_head == 0 || n_tokens == 0 || n_stream == 0 || n_kv == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const int kt = lightning_indexer_k_type(k->type);
+    const uint64_t base_q = tensor_va(q);
+    const uint64_t base_k = tensor_va(k);
+    const uint64_t base_w = tensor_va(w);
+    const uint64_t base_m = tensor_va(m);
+    const uint64_t base_d = tensor_va(dst);
+
+    if (m->ne[3] == 1 || m->ne[3] >= n_stream) {
+        const uint32_t m_s_mod = (m->ne[3] == 1) ? 1u : 0u;
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535) {
+            int64_t chunk = n_tokens - t0;
+            if (chunk > 65535) chunk = 65535;
+            struct ka_lightning_indexer ka = {
+                .ptr_q   = base_q + (uint64_t)t0 * q->nb[2],
+                .ptr_k   = base_k,
+                .ptr_w   = base_w + (uint64_t)t0 * w->nb[1],
+                .ptr_m   = base_m + (uint64_t)t0 * m->nb[1],
+                .ptr_dst = base_d + (uint64_t)t0 * dst->nb[1],
+                .n_embd  = (uint32_t)n_embd,
+                .n_head  = (uint32_t)n_head,
+                .k_type  = (uint32_t)kt,
+                .m_s_mod = m_s_mod,
+                .nbq1    = (uint32_t)q->nb[1],
+                .nbq2    = (uint32_t)q->nb[2],
+                .nbq3    = (uint32_t)q->nb[3],
+                .nbk2    = (uint32_t)k->nb[2],
+                .nbk3    = (uint32_t)k->nb[3],
+                .nbw1    = (uint32_t)w->nb[1],
+                .nbw3    = (uint32_t)w->nb[3],
+                .nbm1    = (uint32_t)m->nb[1],
+                .nbm3    = (uint32_t)m->nb[3],
+                .nbd1    = (uint32_t)dst->nb[1],
+                .nbd3    = (uint32_t)dst->nb[3],
+            };
+            enum ggml_status st = dispatch_async(bctx, bctx->k_lightning_indexer, (uint32_t)n_kv * 32u, (uint32_t)chunk, (uint32_t)n_stream, 32u, 1u, 1u, 2064u, &ka, sizeof(ka));
+            if (st != GGML_STATUS_SUCCESS) return st;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    for (int64_t s = 0; s < n_stream; s++) {
+        int64_t sm = s % m->ne[3];
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535) {
+            int64_t chunk = n_tokens - t0;
+            if (chunk > 65535) chunk = 65535;
+            struct ka_lightning_indexer ka = {
+                .ptr_q   = base_q + (uint64_t)t0 * q->nb[2] + (uint64_t)s  * q->nb[3],
+                .ptr_k   = base_k +                           (uint64_t)s  * k->nb[3],
+                .ptr_w   = base_w + (uint64_t)t0 * w->nb[1] + (uint64_t)s  * w->nb[3],
+                .ptr_m   = base_m + (uint64_t)t0 * m->nb[1] + (uint64_t)sm * m->nb[3],
+                .ptr_dst = base_d + (uint64_t)t0 * dst->nb[1] + (uint64_t)s * dst->nb[3],
+                .n_embd  = (uint32_t)n_embd,
+                .n_head  = (uint32_t)n_head,
+                .k_type  = (uint32_t)kt,
+                .m_s_mod = 0u,
+                .nbq1    = (uint32_t)q->nb[1],
+                .nbq2    = (uint32_t)q->nb[2],
+                .nbq3    = (uint32_t)q->nb[3],
+                .nbk2    = (uint32_t)k->nb[2],
+                .nbk3    = (uint32_t)k->nb[3],
+                .nbw1    = (uint32_t)w->nb[1],
+                .nbw3    = (uint32_t)w->nb[3],
+                .nbm1    = (uint32_t)m->nb[1],
+                .nbm3    = (uint32_t)m->nb[3],
+                .nbd1    = (uint32_t)dst->nb[1],
+                .nbd3    = (uint32_t)dst->nb[3],
+            };
+            enum ggml_status st = dispatch_async(bctx, bctx->k_lightning_indexer, (uint32_t)n_kv * 32u, (uint32_t)chunk, 1u, 32u, 1u, 1u, 2064u, &ka, sizeof(ka));
+            if (st != GGML_STATUS_SUCCESS) return st;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static enum ggml_status op_add_id_f32(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -8684,6 +9009,10 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_rwkv_wkv6_f32);
         spasm_kernel_unload(bctx->k_gla_f32);
         spasm_kernel_unload(bctx->k_rwkv_wkv7_f32);
+        spasm_kernel_unload(bctx->k_dsv4_hc_comb_f32);
+        spasm_kernel_unload(bctx->k_dsv4_hc_pre_f32);
+        spasm_kernel_unload(bctx->k_dsv4_hc_post_f32);
+        spasm_kernel_unload(bctx->k_lightning_indexer);
         spasm_kernel_unload(bctx->k_mul_mat_id_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16);
         spasm_kernel_unload(bctx->k_mul_mat_id_f16_vec);
@@ -11788,6 +12117,22 @@ static enum ggml_status spasm_backend_graph_compute(
                 st = op_rwkv_wkv7_f32(bctx, node);
                 break;
 
+            case GGML_OP_DSV4_HC_COMB:
+                st = op_dsv4_hc_comb_f32(bctx, node);
+                break;
+
+            case GGML_OP_DSV4_HC_PRE:
+                st = op_dsv4_hc_pre_f32(bctx, node);
+                break;
+
+            case GGML_OP_DSV4_HC_POST:
+                st = op_dsv4_hc_post_f32(bctx, node);
+                break;
+
+            case GGML_OP_LIGHTNING_INDEXER:
+                st = op_lightning_indexer(bctx, node);
+                break;
+
             case GGML_OP_GATED_DELTA_NET:
                 st = op_gated_delta_net(bctx, node);
                 break;
@@ -12577,6 +12922,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_rwkv_wkv6_f32             = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RWKV_WKV6_F32,             SPASM_KLEN_RWKV_WKV6_F32,             "rwkv_wkv6_f32");
     bctx->k_gla_f32                   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GLA_F32,                   SPASM_KLEN_GLA_F32,                   "gla_f32");
     bctx->k_rwkv_wkv7_f32             = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RWKV_WKV7_F32,             SPASM_KLEN_RWKV_WKV7_F32,             "rwkv_wkv7_f32");
+    bctx->k_dsv4_hc_comb_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_COMB_F32,          SPASM_KLEN_DSV4_HC_COMB_F32,          "dsv4_hc_comb_f32");
+    bctx->k_dsv4_hc_pre_f32           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_PRE_F32,           SPASM_KLEN_DSV4_HC_PRE_F32,           "dsv4_hc_pre_f32");
+    bctx->k_dsv4_hc_post_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_POST_F32,          SPASM_KLEN_DSV4_HC_POST_F32,          "dsv4_hc_post_f32");
+    bctx->k_lightning_indexer         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER,         SPASM_KLEN_LIGHTNING_INDEXER,         "lightning_indexer");
     bctx->k_mul_mat_id_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F32,       SPASM_KLEN_MUL_MAT_ID_F32,       "mul_mat_id_f32");
     bctx->k_mul_mat_id_f16       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16,       SPASM_KLEN_MUL_MAT_ID_F16,       "mul_mat_id_f16");
     bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_F16_VEC,   SPASM_KLEN_MUL_MAT_ID_F16_VEC,   "mul_mat_id_f16_vec");
@@ -12762,6 +13111,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_diag || !bctx->k_roll_f32 || !bctx->k_out_prod || !bctx->k_ssm_scan_f32 ||
         !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 ||
         !bctx->k_rwkv_wkv6_f32 || !bctx->k_gla_f32 || !bctx->k_rwkv_wkv7_f32 ||
+        !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer ||
         !bctx->k_mul_mat_id_f32 || !bctx->k_mul_mat_id_f16 || !bctx->k_mul_mat_id_f16_vec ||
         !bctx->k_mul_mat_id_q8_0 || !bctx->k_mul_mat_id_q8_0_vec4 ||
         !bctx->k_mul_mat_id_q4_0 || !bctx->k_mul_mat_id_q4_0_vec8 || !bctx->k_mul_mat_id_q4_0_q8_1 ||
@@ -13910,6 +14260,64 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             return S > 0 && S <= 256 && HEADS <= 65535 && n_seqs <= 65535 &&
                    (uint64_t)(T / n_seqs) * (uint64_t)C * sizeof(float) <= (uint64_t)UINT32_MAX &&
                    (uint64_t)S * (uint64_t)C * sizeof(float) <= (uint64_t)UINT32_MAX;
+        }
+
+        case GGML_OP_DSV4_HC_COMB: {
+            const struct ggml_tensor * mixes = op->src[0];
+            const struct ggml_tensor * scale = op->src[1];
+            const struct ggml_tensor * base  = op->src[2];
+            const int32_t n_iter = op->op_params[1];
+            return op->type == GGML_TYPE_F32 &&
+                   mixes && mixes->type == GGML_TYPE_F32 &&
+                   scale && scale->type == GGML_TYPE_F32 &&
+                   base  && base->type  == GGML_TYPE_F32 &&
+                   n_iter > 0 && mixes->ne[0] == 24 && op->ne[0] == 4 && op->ne[1] == 4;
+        }
+
+        case GGML_OP_DSV4_HC_PRE: {
+            const struct ggml_tensor * x = op->src[0];
+            const struct ggml_tensor * w = op->src[1];
+            return op->type == GGML_TYPE_F32 &&
+                   x && x->type == GGML_TYPE_F32 &&
+                   w && w->type == GGML_TYPE_F32;
+        }
+
+        case GGML_OP_DSV4_HC_POST: {
+            const struct ggml_tensor * x    = op->src[0];
+            const struct ggml_tensor * res  = op->src[1];
+            const struct ggml_tensor * post = op->src[2];
+            const struct ggml_tensor * comb = op->src[3];
+            return op->type == GGML_TYPE_F32 &&
+                   x    && x->type    == GGML_TYPE_F32 &&
+                   res  && res->type  == GGML_TYPE_F32 &&
+                   post && post->type == GGML_TYPE_F32 &&
+                   (!comb || comb->type == GGML_TYPE_F32) &&
+                   res->ne[1] <= 65535;
+        }
+
+        case GGML_OP_LIGHTNING_INDEXER: {
+            const struct ggml_tensor * q = op->src[0];
+            const struct ggml_tensor * k = op->src[1];
+            const struct ggml_tensor * w = op->src[2];
+            const struct ggml_tensor * m = op->src[3];
+            if (op->type != GGML_TYPE_F32 ||
+                !q || q->type != GGML_TYPE_F32 ||
+                !k || lightning_indexer_k_type(k->type) < 0 ||
+                !w || w->type != GGML_TYPE_F32 ||
+                !m || m->type != GGML_TYPE_F16) {
+                return false;
+            }
+            if (op->nb[0] != sizeof(float) || q->nb[0] != sizeof(float) ||
+                w->nb[0] != sizeof(float) || m->nb[0] != sizeof(uint16_t) ||
+                k->nb[0] != ggml_type_size(k->type)) {
+                return false;
+            }
+            const int64_t n_embd = q->ne[0];
+            const int64_t n_kv   = k->ne[2];
+            const int64_t n_stream = q->ne[3];
+            return n_embd > 0 && n_embd <= 512 &&
+                   n_kv * 32 <= (int64_t)UINT32_MAX &&
+                   n_stream <= 65535;
         }
 
         case GGML_OP_GATED_DELTA_NET: {

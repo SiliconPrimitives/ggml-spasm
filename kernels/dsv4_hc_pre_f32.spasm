@@ -1,0 +1,113 @@
+; RDNA4 (gfx1201) GGML_OP_DSV4_HC_PRE F32
+; dst[i0, it] = scale * sum_{ih=0..hc-1} x[i0, ih, it] * (gated ? sigmoid(w[i0, ih, it]) : w[ih, it])
+; Launch: grid = (align_up(n_embd, 64), chunk_tokens, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 80 bytes):
+;   [0x00] ptr_x   : u64
+;   [0x08] ptr_w   : u64
+;   [0x10] ptr_dst : u64
+;   [0x18] n_embd  : u32
+;   [0x1c] hc      : u32
+;   [0x20] scale   : f32
+;   [0x24] gated   : u32
+;   [0x28] nbx0    : u32
+;   [0x2c] nbx1    : u32
+;   [0x30] nbx2    : u32
+;   [0x34] nbw0    : u32
+;   [0x38] nbw1    : u32
+;   [0x3c] nbw2    : u32
+;   [0x40] nbd0    : u32
+;   [0x44] nbd1    : u32
+;   [0x48] pad[2]
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_x, ptr_w
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_dst, n_embd, hc
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; scale, gated, nbx0, nbx1
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; nbx2, nbw0, nbw1, nbw2
+    s_load_b64         s[20:21], s[0:1], 0x40 scope:SCOPE_CU ; nbd0, nbd1
+    s_wait_kmcnt       0
+
+    s_and_b32          s22, ttmp7, 0xffff  ; it
+    v_mov_b32          v8, s22
+
+    ; ptr_x += it * nbx2 (s16)
+    v_mul_lo_u32       v9, v8, s16
+    v_mul_hi_u32       v10, v8, s16
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s4, s4, s24
+    s_add_co_ci_u32    s5, s5, s25
+
+    ; ptr_dst += it * nbd1 (s21)
+    v_mul_lo_u32       v9, v8, s21
+    v_mul_hi_u32       v10, v8, s21
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s8, s8, s24
+    s_add_co_ci_u32    s9, s9, s25
+
+    ; ptr_w += it * (gated ? nbw2 (s19) : nbw1 (s18))
+    s_cmp_eq_u32       s13, 0
+    s_cselect_b32      s23, s18, s19
+    v_mul_lo_u32       v9, v8, s23
+    v_mul_hi_u32       v10, v8, s23
+    v_readfirstlane_b32 s24, v9
+    v_readfirstlane_b32 s25, v10
+    s_add_co_u32       s6, s6, s24
+    s_add_co_ci_u32    s7, s7, s25
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; i0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s26, vcc_lo
+    s_cbranch_execz    done
+
+    v_mul_lo_u32       v2, v1, s14         ; i0 * nbx0
+    v_mul_lo_u32       v3, v1, s17         ; i0 * nbw0 (used if gated)
+    v_mul_lo_u32       v11, v1, s20        ; i0 * nbd0
+    v_mov_b32          v4, 0               ; sum = 0.0f
+    s_mov_b32          s27, 0              ; ih = 0
+
+hc_loop:
+    s_cmp_lt_u32       s27, s11
+    s_cbranch_scc0     hc_done
+
+    global_load_b32    v5, v2, s[4:5] scope:SCOPE_CU
+    s_cmp_eq_u32       s13, 0
+    s_cbranch_scc0     load_gated
+
+    ; Un-gated: w[ih, it] at ptr_w (advances by nbw0 each iter)
+    v_mov_b32          v7, 0
+    global_load_b32    v6, v7, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_fma_f32          v4, v5, v6, v4
+    s_add_co_u32       s6, s6, s17         ; ptr_w += nbw0
+    s_add_co_ci_u32    s7, s7, 0
+    s_branch           hc_next
+
+load_gated:
+    ; Gated: sigmoid(w[i0, ih, it])
+    global_load_b32    v6, v3, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v6, 0xbfb8aa3b, v6
+    v_exp_f32          v6, v6
+    v_add_f32          v6, 1.0, v6
+    v_rcp_f32          v6, v6
+    v_fma_f32          v4, v5, v6, v4
+    s_add_co_u32       s6, s6, s18         ; ptr_w += nbw1
+    s_add_co_ci_u32    s7, s7, 0
+
+hc_next:
+    s_add_co_u32       s4, s4, s15         ; ptr_x += nbx1
+    s_add_co_ci_u32    s5, s5, 0
+    s_add_co_u32       s27, s27, 1
+    s_branch           hc_loop
+
+hc_done:
+    v_mul_f32          v4, s12, v4         ; * scale
+    global_store_b32   v11, v4, s[8:9] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm
