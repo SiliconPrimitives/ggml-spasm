@@ -4,6 +4,77 @@ A dynamically loadable GGML GPU backend for AMD RDNA4 (`gfx1200` / `gfx1201`) bu
 
 All compute kernels are written in RDNA4 assembly (`.spasm`), assembled at runtime via `libspasm`, and dispatched directly to `/dev/kfd` user-mode queues (native GFX12 PM4 compute queues + SDMA 7.0 DMA engine). No ROCm, HIP, LLVM, or Vulkan runtime is required.
 
+## Benchmarks
+
+Measured on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM) against `llama.cpp` commit `ee4671584` (ROCm/HIP and Vulkan RADV built from the same commit). All runs use `-ngl 99 -fa on -b 2048 -ub 1024`. Throughput is reported in tokens/sec (`t/s`); the fastest backend in each row is bolded.
+
+Models:
+- `Qwen3.8-27B`: `Qwen3.8-27B-UD-Q4_K_XL.gguf` (built-in MTP head)
+- `Inkling-2-Mini`: `Inkling-2-Mini-UD-Q4_K_M.gguf` + `Inkling-2-Mini-DFlash2-Q8_0.gguf`
+- `Gemma-4-31B`: `gemma-4-31B-it-Q4_K_M.gguf` + `mtp-gemma-4-31B-it.gguf`
+
+### Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`, 3 reps)
+
+| Model | KV | Depth | SPASM pp | ROCm pp | Vulkan pp | SPASM tg | ROCm tg | Vulkan tg |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | `f16` | 0 | **1231.4** | 1199.5 | 1036.6 | **31.52** | 28.70 | 29.61 |
+| Qwen3.8-27B | `f16` | 8K | **1136.3** | 1104.6 | 975.9 | **29.79** | 27.90 | 28.72 |
+| Qwen3.8-27B | `f16` | 32K | **929.3** | 875.5 | 811.2 | 26.38 | 25.99 | **26.72** |
+| Qwen3.8-27B | `f16` | 64K | **750.7** | 696.1 | 602.1 | 23.03 | 23.71 | **24.46** |
+| Qwen3.8-27B | `q8_0` | 0 | 1133.4 | **1164.8** | 1022.0 | **30.95** | 28.26 | 29.40 |
+| Qwen3.8-27B | `q8_0` | 8K | 1032.6 | **1082.6** | 944.8 | **29.08** | 27.12 | 28.70 |
+| Qwen3.8-27B | `q8_0` | 32K | 823.9 | **862.8** | 783.2 | 25.38 | 24.82 | **27.33** |
+| Qwen3.8-27B | `q8_0` | 64K | 635.0 | **675.2** | 632.3 | 21.61 | 21.92 | **25.69** |
+| Inkling-2-Mini | `f16` | 0 | **1771.8** | 1753.7 | 1510.6 | **69.98** | 59.89 | 49.17 |
+| Inkling-2-Mini | `f16` | 8K | **1601.5** | 1397.5 | 1399.3 | **62.01** | 56.84 | 47.45 |
+| Inkling-2-Mini | `f16` | 32K | **1276.9** | 943.4 | 1154.0 | **51.89** | 48.34 | 44.48 |
+| Inkling-2-Mini | `f16` | 64K | **1000.2** | 655.7 | 898.1 | 41.64 | **48.53** | 41.03 |
+| Inkling-2-Mini | `q8_0` | 0 | **1739.4** | 1704.2 | 1479.5 | **65.87** | 57.84 | 47.96 |
+| Inkling-2-Mini | `q8_0` | 8K | **1564.4** | 1362.2 | 1369.9 | **59.24** | 56.01 | 46.37 |
+| Inkling-2-Mini | `q8_0` | 32K | **1230.2** | 924.9 | 1130.8 | 50.09 | **51.06** | 44.53 |
+| Inkling-2-Mini | `q8_0` | 64K | **945.9** | 642.9 | 896.3 | 40.52 | **48.54** | 42.23 |
+| Gemma-4-31B | `f16` | 0 | **1123.7** | 897.7 | 869.3 | **29.48** | 27.37 | 28.42 |
+| Gemma-4-31B | `f16` | 8K | **947.2** | 600.9 | 776.8 | **26.56** | 25.45 | 26.40 |
+| Gemma-4-31B | `f16` | 32K | **657.6** | 345.6 | 594.7 | 23.16 | 23.32 | **24.30** |
+| Gemma-4-31B | `f16` | 64K | 445.6 | 206.7 | **451.5** | 19.70 | 21.30 | **21.99** |
+| Gemma-4-31B | `q8_0` | 0 | 804.0 | **883.9** | 844.4 | 27.69 | 26.69 | **27.73** |
+| Gemma-4-31B | `q8_0` | 8K | 681.4 | 596.9 | **747.2** | 24.89 | 24.36 | **26.07** |
+| Gemma-4-31B | `q8_0` | 32K | 487.7 | 334.8 | **568.4** | 21.59 | 20.05 | **24.41** |
+| Gemma-4-31B | `q8_0` | 64K | 343.1 | 210.2 | **427.0** | 18.25 | 16.40 | **22.51** |
+
+### Plain vs. Speculative Decoding (`llama-server`, `-c 65536`, `--temp 0`, `n=256`, 2 reps)
+
+| Model | KV | Mode | Prompt | SPASM tg | ROCm tg | Vulkan tg | Accept (S / R / V) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Qwen3.8-27B | `f16` | plain | 354 | **31.12** | 28.33 | 29.33 | - |
+| Qwen3.8-27B | `f16` | plain | 11,809 | **28.97** | 27.30 | 28.24 | - |
+| Qwen3.8-27B | `f16` | MTP (n=6) | 354 | 31.77 | **61.79** | 55.35 | 54.7% / 54.0% / 54.2% |
+| Qwen3.8-27B | `f16` | MTP (n=6) | 11,809 | 20.95 | 38.54 | **43.40** | 40.4% / 30.3% / 34.3% |
+| Qwen3.8-27B | `q8_0` | plain | 354 | **30.71** | 28.19 | 29.18 | - |
+| Qwen3.8-27B | `q8_0` | plain | 11,809 | 28.36 | 26.81 | **28.38** | - |
+| Qwen3.8-27B | `q8_0` | MTP (n=6) | 354 | 31.62 | **64.01** | 61.30 | 54.8% / 57.3% / 54.3% |
+| Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | 17.37 | 37.64 | **42.67** | 31.1% / 29.9% / 35.0% |
+| Inkling-2-Mini | `f16` | plain | 358 | **67.64** | 58.39 | 48.37 | - |
+| Inkling-2-Mini | `f16` | plain | 12,765 | **58.12** | 54.93 | 46.08 | - |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | 31.10 | **92.11** | 62.80 | 0.0% / 73.8% / 59.7% |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | 24.74 | **81.95** | 64.57 | 0.0% / 68.4% / 67.6% |
+| Inkling-2-Mini | `q8_0` | plain | 358 | **63.95** | 56.74 | 47.09 | - |
+| Inkling-2-Mini | `q8_0` | plain | 12,765 | **55.76** | 53.54 | 45.42 | - |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | 30.48 | **86.37** | 65.82 | 0.2% / 72.6% / 67.9% |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | 24.29 | **76.27** | 64.38 | 0.0% / 69.8% / 68.4% |
+| Gemma-4-31B | `f16` | plain | 345 | **28.65** | 26.72 | 27.73 | - |
+| Gemma-4-31B | `f16` | plain | 13,777 | 24.99 | 24.30 | **25.65** | - |
+| Gemma-4-31B | `f16` | MTP (n=6) | 345 | 36.62 | **79.78** | 76.44 | 60.8% / 63.7% / 60.3% |
+| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | 22.62 | 56.02 | **64.83** | 51.3% / 55.4% / 54.5% |
+| Gemma-4-31B | `q8_0` | plain | 345 | 26.97 | 26.36 | **27.19** | - |
+| Gemma-4-31B | `q8_0` | plain | 13,777 | 23.47 | 22.69 | **25.31** | - |
+| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | 35.78 | **75.85** | 74.92 | 60.8% / 63.7% / 60.3% |
+| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | 19.64 | 57.66 | **60.37** | 44.6% / 63.2% / 53.9% |
+
+Notes on speculative decoding gaps identified above:
+- **MTP verify batch (`n=7`)**: On both `Qwen3.8-27B` and `Gemma-4-31B`, SPASM matches ROCm/Vulkan on acceptance rate (~54-61%) and greedy output, but small-batch verify dispatch (`nq=7`) is currently much slower than `nq=1` decode.
+- **Inkling-2-Mini `DFlash2`**: SPASM currently gets ~0% draft acceptance on the `DFlash2` draft graph (needs investigation; plain Inkling-2-Mini decode and prefill lead both ROCm and Vulkan).
+
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
