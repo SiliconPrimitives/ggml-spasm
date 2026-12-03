@@ -1777,6 +1777,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_cpy_f16_f32;
     spasm_kernel * k_cpy_f32_q8_0;
     spasm_kernel * k_cpy_q8_0_f32;
+    spasm_kernel * k_cpy_q8_0_f16;
     spasm_kernel * k_cpy_q8_0_q8_0;
     spasm_kernel * k_cpy_b16_b16;
     spasm_kernel * k_cpy_b8_b8;
@@ -1943,6 +1944,8 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_flash_attn_gqa8_vec_128;
     spasm_kernel * k_flash_attn_gqa8_vec;
     spasm_kernel * k_flash_attn_gqa8_vec_512;
+    spasm_kernel * k_flash_attn_gqa_wmma_256;
+    spasm_kernel * k_flash_attn_gqa_wmma_512;
     spasm_kernel * k_get_rows_q4_1;
     spasm_kernel * k_get_rows_q5_0;
     spasm_kernel * k_get_rows_q5_1;
@@ -3116,9 +3119,9 @@ static enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* Fast 32x32x16 LDS register-tiled native FP32 GEMM (handles arbitrary K >= 1, M/N >= 8) */
-    if (bias == NULL && can_3d && src0->type == GGML_TYPE_F32 &&
-        M >= 8 && N >= 8 &&
+    /* Fast 32x32x16 LDS register-tiled native FP32 GEMM (handles arbitrary K >= 1, M/N >= 8, N <= 2097120) */
+    if (bias == NULL && can_3d_base && src0->type == GGML_TYPE_F32 &&
+        M >= 8 && N >= 8 && ((N + 31) / 32) <= 65535 &&
         src0->nb[1] <= (size_t)(UINT32_MAX / 32u) &&
         src1->nb[1] <= (size_t)(UINT32_MAX / 32u) &&
         dst->nb[1]  <= (size_t)(UINT32_MAX / 32u)) {
@@ -3392,24 +3395,26 @@ static enum ggml_status op_mul_mat_ex(
                     .n        = (uint32_t)N,
                     .ptr_lut  = iq_lut_va_for_type(bctx->dev_ctx, src0->type),
                 };
-                const bool is_mc_w32_2row = (
+                const bool is_wmma_i8_16x16 = (
                     q8_1_kern == bctx->k_mul_mat_q5_k_q8_1_mc ||
                     q8_1_kern == bctx->k_mul_mat_iq4_xs_q8_1_mc
                 );
                 const bool is_wg128_2row = (q8_1_kern == bctx->k_mul_mat_iq4_xs_q8_1);
-                const bool is_v1_layout = !is_mc_w32_2row && (
+                const bool is_v1_layout = !is_wmma_i8_16x16 && (
                     is_m3_q8_1 ||
                     q8_1_kern == bctx->k_mul_mat_q4_k_q8_1_v1 ||
                     q8_1_kern == bctx->k_mul_mat_q6_k_q8_1_v1 ||
                     q8_1_kern == bctx->k_mul_mat_q4_0_q8_1_v1
                 );
-                const uint32_t mm_gx_k = is_mc_w32_2row
-                    ? ((((uint32_t)M + 1u) / 2u) * 32u)
+                const uint32_t mm_gx_k = is_wmma_i8_16x16
+                    ? ((((uint32_t)M + 15u) / 16u) * 128u)
                     : (is_wg128_2row
                         ? ((((uint32_t)M + 7u) / 8u) * 128u)
                         : (is_v1_layout ? ((((uint32_t)M + 3u) / 4u) * 32u) : ((((uint32_t)M + 15u) / 16u) * 256u)));
-                const uint32_t mm_wg_k = is_mc_w32_2row ? 32u : (is_wg128_2row ? 128u : (is_v1_layout ? 32u : 256u));
-                const uint32_t mm_gy   = is_v1_layout ? (uint32_t)N : (((uint32_t)N + 7u) / 8u);
+                const uint32_t mm_wg_k = is_wmma_i8_16x16 ? 128u : (is_wg128_2row ? 128u : (is_v1_layout ? 32u : 256u));
+                const uint32_t mm_gy   = is_wmma_i8_16x16
+                    ? (((uint32_t)N + 15u) / 16u)
+                    : (is_v1_layout ? (uint32_t)N : (((uint32_t)N + 7u) / 8u));
                 enum ggml_status st = dispatch_async(
                     bctx, q8_1_kern,
                     mm_gx_k, mm_gy, (uint32_t)src1->ne[2],
@@ -6095,9 +6100,112 @@ static enum ggml_status op_flash_attn_ext(
         );
     }
 
-    /* High-GQA multi-Q-head decode / small-verify path: up to 8 Q heads share 1 KV head via LDS */
+    /* High-GQA + query-token-folded WMMA split-KV path (nq=1..15, F16/Q8_0 KV, optional has_bias) */
     const uint32_t rk2 = ka.rk2;
     const uint32_t rv2 = ka.rv2;
+    const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
+    const uint32_t total_gqa_rows = nq * rk2;
+    const uint32_t tiles_per_kv   = (total_gqa_rows + 15u) / 16u;
+    const uint32_t n_wmma_y_groups = hkv * tiles_per_kv;
+    const bool can_gqa_wmma =
+        !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
+        nq >= 1u && nq <= 15u &&
+        rk2 == rv2 && rk2 >= 1u && (rk2 >= 2u || nq >= 2u) &&
+        n_wmma_y_groups > 0u && n_wmma_y_groups <= 65535u && b <= 65535u &&
+        dk <= 512u && dv <= 512u &&
+        (dk % 16u == 0u) && (dv % 16u == 0u) &&
+        (!k_q8 || (dk % 32u == 0u)) &&
+        (!v_q8 || (dv % 32u == 0u)) &&
+        (k->nb[1] <= (size_t)(UINT32_MAX / 128u)) &&
+        (v->nb[1] <= (size_t)(UINT32_MAX / 128u)) &&
+        ((uint64_t)nq * q->nb[1] + (uint64_t)hq * q->nb[2] <= (uint64_t)UINT32_MAX) &&
+        ((uint64_t)hq * dst->nb[1] + (uint64_t)nq * dst->nb[2] <= (uint64_t)UINT32_MAX) &&
+        (!mask || ((uint64_t)nq * mask->nb[1] + (uint64_t)mask->ne[2] * mask->nb[2] <= (uint64_t)UINT32_MAX)) &&
+        (!has_bias || ((uint64_t)nq * bias_table->nb[2] + (uint64_t)hq * bias_table->nb[1] <= (uint64_t)UINT32_MAX &&
+                       (uint64_t)nq * bias_indices->nb[1] <= (uint64_t)UINT32_MAX));
+
+    if (can_gqa_wmma) {
+        spasm_kernel * gqa_w_kern = need_512 ? bctx->k_flash_attn_gqa_wmma_512 : bctx->k_flash_attn_gqa_wmma_256;
+        const uint32_t wg_x = need_512 ? 64u : 128u;
+        const uint32_t kv_align = need_512 ? 32u : 128u;
+        const uint32_t min_kv_split = need_512 ? 64u : 128u;
+        const uint64_t base_wgs = (uint64_t)n_wmma_y_groups * (uint64_t)b;
+
+        struct ka_flash_attn ka_gqa = ka;
+        if (mask && mask->ne[1] == 1) {
+            ka_gqa.m_nb1 = 0u;
+        }
+
+        uint32_t n_splits = 1u;
+        if (nkv >= min_kv_split * 2u && base_wgs < 256u) {
+            const uint32_t target_wgs = need_512
+                ? ((nkv >= 2048u) ? 256u : 128u)
+                : ((nkv >= 8192u && base_wgs <= 8u) ? 256u : 128u);
+            uint32_t max_by_kv = nkv / min_kv_split;
+            const uint32_t max_splits = need_512
+                ? ((hq * nq <= 32u) ? 128u : 64u)
+                : ((hq * nq >= 64u) ? 32u : 64u);
+            if (max_by_kv > max_splits) max_by_kv = max_splits;
+            n_splits = (uint32_t)((target_wgs + base_wgs - 1u) / base_wgs);
+            if (n_splits > max_by_kv) n_splits = max_by_kv;
+            if (n_splits < 2u) n_splits = 1u;
+        }
+        if (n_splits > 1u && (uint64_t)n_splits * (uint64_t)wg_x <= (uint64_t)UINT32_MAX) {
+            const uint32_t split_kv = (((nkv + n_splits - 1u) / n_splits) + (kv_align - 1u)) & ~(kv_align - 1u);
+            n_splits = (nkv + split_kv - 1u) / split_kv;
+            const uint32_t partial_bytes = need_512 ? 2064u : 1040u;
+            const size_t need_bytes = (size_t)((uint64_t)nq * (uint64_t)hq * (uint64_t)b) * (size_t)n_splits * (size_t)partial_bytes;
+            if (n_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                ka_gqa.ptr_dst       = bctx->q8_1_scratch_va;
+                ka_gqa.flags        |= 64u;
+                ka_gqa.n_splits      = n_splits;
+                ka_gqa.split_kv      = split_kv;
+                ka_gqa.partial_bytes = partial_bytes;
+
+                enum ggml_status st = dispatch_async(
+                    bctx, gqa_w_kern,
+                    n_splits * wg_x, n_wmma_y_groups, b,
+                    wg_x, 1u, 1u,
+                    0u, &ka_gqa, sizeof(ka_gqa)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+
+                struct ka_flash_attn_reduce ka_red = {
+                    .ptr_partials  = bctx->q8_1_scratch_va,
+                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
+                    .ptr_dst       = tensor_va(dst),
+                    .dv            = dv,
+                    .nq            = nq,
+                    .hq            = hq,
+                    .n_splits      = n_splits,
+                    .partial_bytes = partial_bytes,
+                    .flags         = flags,
+                    .dst_nb1       = (uint32_t)dst->nb[1],
+                    .dst_nb2       = (uint32_t)dst->nb[2],
+                    .dst_nb3       = (uint32_t)dst->nb[3],
+                    .pad           = 0u,
+                };
+                return dispatch_async(
+                    bctx, bctx->k_flash_attn_split_reduce,
+                    nq * 32u, hq, b,
+                    32u, 1u, 1u,
+                    0u, &ka_red, sizeof(ka_red)
+                );
+            }
+        }
+        return dispatch_async(
+            bctx, gqa_w_kern,
+            wg_x, n_wmma_y_groups, b,
+            wg_x, 1u, 1u,
+            0u, &ka_gqa, sizeof(ka_gqa)
+        );
+    }
+
+    /* High-GQA multi-Q-head decode / small-verify fallback (non-16-aligned dk/dv) */
     const uint32_t g_per_kv = (rk2 + 7u) / 8u;
     const uint32_t n_q_groups = (rk2 > 0u) ? ((hq / rk2) * g_per_kv) : 0u;
     const bool can_gqa8 =
@@ -6111,9 +6219,15 @@ static enum ggml_status op_flash_attn_ext(
         (!k_q8 || (dk % 32u == 0u)) &&
         (!v_q8 || (dv % 32u == 0u));
 
+    const bool can_dequant_q8_kv =
+        nq >= 64u && (k_q8 || v_q8) &&
+        !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
+        (!k_q8 || (dk % 32u == 0u && k->ne[2] <= 65535 && k->nb[1] <= (size_t)UINT32_MAX && k->nb[2] <= (size_t)UINT32_MAX)) &&
+        (!v_q8 || (dv % 32u == 0u && v->ne[2] <= 65535 && v->nb[1] <= (size_t)UINT32_MAX && v->nb[2] <= (size_t)UINT32_MAX));
+
     const bool can_wmma =
         (dk <= 576u && dv <= 512u) &&
-        (!need_576 || !any_ext) &&
+        (!need_576 || !any_ext || can_dequant_q8_kv) &&
         (nq >= 16u || (nq >= 2u && !can_gqa8 && (hq * b >= 16u || nq >= 4u))) &&
         (dk % 16u == 0u) && (dv % 16u == 0u) &&
         ((!k_q8 && !k_q4) || (dk % 32u == 0u)) &&
@@ -6127,9 +6241,115 @@ static enum ggml_status op_flash_attn_ext(
                        (uint64_t)16u * bias_indices->nb[1] + (uint64_t)nkv * 4u <= (uint64_t)UINT32_MAX));
 
     if (can_wmma) {
+        bool use_f16_wmma = !any_ext;
+        if (can_dequant_q8_kv) {
+            const bool k_eq_v = k_q8 && v_q8 &&
+                tensor_va(k) == tensor_va(v) &&
+                dk == dv &&
+                k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3] &&
+                k->nb[1] == v->nb[1] && k->nb[2] == v->nb[2] && k->nb[3] == v->nb[3];
+            const uint64_t k_f16_nb2 = (uint64_t)dk * (uint64_t)nkv * 2u;
+            const uint64_t k_f16_nb3 = k_f16_nb2 * (uint64_t)k->ne[2];
+            const uint64_t v_f16_nb2 = (uint64_t)dv * (uint64_t)nkv * 2u;
+            const uint64_t v_f16_nb3 = v_f16_nb2 * (uint64_t)v->ne[2];
+            const uint64_t k_bytes   = k_q8 ? (k_f16_nb3 * (uint64_t)k->ne[3]) : 0u;
+            const uint64_t v_off     = (k_bytes + 255u) & ~(uint64_t)255u;
+            const uint64_t v_bytes   = (v_q8 && !k_eq_v) ? (v_f16_nb3 * (uint64_t)v->ne[3]) : 0u;
+            const uint64_t need_bytes = v_off + v_bytes;
+            if (need_bytes > 0u && need_bytes <= (640u << 20) &&
+                (!k_q8 || (k_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
+                (!v_q8 || (v_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
+                ensure_q8_1_scratch(bctx, (size_t)need_bytes)) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                const bool saved_nb = bctx->next_no_barrier;
+                bool dispatched_any = false;
+                if (k_q8) {
+                    const uint32_t k_blks = dk / 32u;
+                    const uint32_t k_gy   = (k_blks + 15u) / 16u;
+                    const uint64_t dst_k  = bctx->q8_1_scratch_va;
+                    for (int64_t i3 = 0; i3 < k->ne[3]; i3++) {
+                        struct ka_cpy cka = {
+                            .ptr_src = tensor_va(k) + (uint64_t)i3 * (uint64_t)k->nb[3],
+                            .ptr_dst = dst_k + (uint64_t)i3 * k_f16_nb3,
+                            .n       = k_blks,
+                            .src_nb0 = 0u,
+                            .dst_nb0 = 0u,
+                            .src_nb1 = (uint32_t)k->nb[1],
+                            .dst_nb1 = dk * 2u,
+                            .src_nb2 = (uint32_t)k->nb[2],
+                            .dst_nb2 = (uint32_t)k_f16_nb2,
+                            .pad     = {0u, 0u, 0u, 0u, 0u},
+                        };
+                        bctx->next_no_barrier = dispatched_any ? true : saved_nb;
+                        enum ggml_status st = dispatch_async(
+                            bctx, bctx->k_cpy_q8_0_f16,
+                            nkv * 64u, k_gy, (uint32_t)k->ne[2],
+                            64u, 1u, 1u,
+                            0u, &cka, sizeof(cka)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                        dispatched_any = true;
+                    }
+                    ka.ptr_k  = dst_k;
+                    ka.k_nb1  = dk * 2u;
+                    ka.k_nb2  = (uint32_t)k_f16_nb2;
+                    ka.k_nb3  = (uint32_t)k_f16_nb3;
+                    ka.flags &= ~16u;
+                }
+                if (k_eq_v) {
+                    ka.ptr_v  = ka.ptr_k;
+                    ka.v_nb1  = ka.k_nb1;
+                    ka.v_nb2  = ka.k_nb2;
+                    ka.v_nb3  = ka.k_nb3;
+                    ka.flags &= ~32u;
+                } else if (v_q8) {
+                    const uint32_t v_blks = dv / 32u;
+                    const uint32_t v_gy   = (v_blks + 15u) / 16u;
+                    const uint64_t dst_v  = bctx->q8_1_scratch_va + v_off;
+                    for (int64_t i3 = 0; i3 < v->ne[3]; i3++) {
+                        struct ka_cpy cka = {
+                            .ptr_src = tensor_va(v) + (uint64_t)i3 * (uint64_t)v->nb[3],
+                            .ptr_dst = dst_v + (uint64_t)i3 * v_f16_nb3,
+                            .n       = v_blks,
+                            .src_nb0 = 0u,
+                            .dst_nb0 = 0u,
+                            .src_nb1 = (uint32_t)v->nb[1],
+                            .dst_nb1 = dv * 2u,
+                            .src_nb2 = (uint32_t)v->nb[2],
+                            .dst_nb2 = (uint32_t)v_f16_nb2,
+                            .pad     = {0u, 0u, 0u, 0u, 0u},
+                        };
+                        bctx->next_no_barrier = dispatched_any ? true : saved_nb;
+                        enum ggml_status st = dispatch_async(
+                            bctx, bctx->k_cpy_q8_0_f16,
+                            nkv * 64u, v_gy, (uint32_t)v->ne[2],
+                            64u, 1u, 1u,
+                            0u, &cka, sizeof(cka)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                        dispatched_any = true;
+                    }
+                    ka.ptr_v  = dst_v;
+                    ka.v_nb1  = dv * 2u;
+                    ka.v_nb2  = (uint32_t)v_f16_nb2;
+                    ka.v_nb3  = (uint32_t)v_f16_nb3;
+                    ka.flags &= ~32u;
+                }
+                bctx->next_no_barrier = false;
+                use_f16_wmma = true;
+            }
+        }
         spasm_kernel * kern;
-        if (any_ext) {
-            if (need_512) {
+        if (!use_f16_wmma) {
+            if (need_576) {
+                /* Fallback if scratch alloc failed for dk>512 Q8_0 KV */
+                kern = NULL;
+            } else if (need_512) {
                 kern = bctx->k_flash_attn_q8_0_wmma_512;
             } else if (dk <= 128u && dv <= 128u) {
                 kern = bctx->k_flash_attn_q8_0_wmma_128;
@@ -6147,13 +6367,15 @@ static enum ggml_status op_flash_attn_ext(
                 kern = bctx->k_flash_attn_f16_wmma_256;
             }
         }
-        const uint32_t q_tiles = need_512 ? ((nq + 31u) / 32u) : ((nq + 63u) / 64u);
-        return dispatch_async(
-            bctx, kern,
-            q_tiles * 128u, hq, b,
-            128u, 1u, 1u,
-            0u, &ka, sizeof(ka)
-        );
+        if (kern != NULL) {
+            const uint32_t q_tiles = need_512 ? ((nq + 31u) / 32u) : ((nq + 63u) / 64u);
+            return dispatch_async(
+                bctx, kern,
+                q_tiles * 128u, hq, b,
+                128u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+        }
     }
 
     if (can_gqa8) {
@@ -10408,7 +10630,7 @@ static enum ggml_status op_mul_mat_id_ex(
     if (n_tok <= 65535 && max_tiles <= 65535) {
         const uint64_t ids_span = (uint64_t)(n_tok - 1) * (uint64_t)ids->nb[1] +
                                   (uint64_t)(n_used - 1) * (uint64_t)ids->nb[0] + 4u;
-        if ((n_tok >= 8 || (n_tok >= 4 && total_pairs * 2 >= n_mats)) &&
+        if ((n_tok >= 2 && (n_tok >= 4 || total_pairs >= 8)) &&
             n_mats >= 1 && n_mats <= 512 &&
             n_used >= 1 && n_used <= 64 &&
             total_pairs <= 524288 &&
@@ -10819,6 +11041,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_cpy_f16_f32);
         spasm_kernel_unload(bctx->k_cpy_f32_q8_0);
         spasm_kernel_unload(bctx->k_cpy_q8_0_f32);
+        spasm_kernel_unload(bctx->k_cpy_q8_0_f16);
         spasm_kernel_unload(bctx->k_cpy_q8_0_q8_0);
         spasm_kernel_unload(bctx->k_cpy_b16_b16);
         spasm_kernel_unload(bctx->k_cpy_b8_b8);
@@ -10986,6 +11209,8 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec_128);
         spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec);
         spasm_kernel_unload(bctx->k_flash_attn_gqa8_vec_512);
+        spasm_kernel_unload(bctx->k_flash_attn_gqa_wmma_256);
+        spasm_kernel_unload(bctx->k_flash_attn_gqa_wmma_512);
         spasm_kernel_unload(bctx->k_get_rows_q4_1);
         spasm_kernel_unload(bctx->k_get_rows_q5_0);
         spasm_kernel_unload(bctx->k_get_rows_q5_1);
@@ -14869,6 +15094,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_cpy_f16_f32   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_F16_F32,   SPASM_KLEN_CPY_F16_F32,   "cpy_f16_f32");
     bctx->k_cpy_f32_q8_0  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_F32_Q8_0,  SPASM_KLEN_CPY_F32_Q8_0,  "cpy_f32_q8_0");
     bctx->k_cpy_q8_0_f32  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_Q8_0_F32,  SPASM_KLEN_CPY_Q8_0_F32,  "cpy_q8_0_f32");
+    bctx->k_cpy_q8_0_f16  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_Q8_0_F16,  SPASM_KLEN_CPY_Q8_0_F16,  "cpy_q8_0_f16");
     bctx->k_cpy_q8_0_q8_0 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_Q8_0_Q8_0, SPASM_KLEN_CPY_Q8_0_Q8_0, "cpy_q8_0_q8_0");
     bctx->k_cpy_b16_b16   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_B16_B16,   SPASM_KLEN_CPY_B16_B16,   "cpy_b16_b16");
     bctx->k_cpy_b8_b8     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_B8_B8,     SPASM_KLEN_CPY_B8_B8,     "cpy_b8_b8");
@@ -15036,6 +15262,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_flash_attn_gqa8_vec_128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_128, SPASM_KLEN_FLASH_ATTN_GQA8_VEC_128, "flash_attn_gqa8_vec_128");
     bctx->k_flash_attn_gqa8_vec     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC,     SPASM_KLEN_FLASH_ATTN_GQA8_VEC,     "flash_attn_gqa8_vec");
     bctx->k_flash_attn_gqa8_vec_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_512, SPASM_KLEN_FLASH_ATTN_GQA8_VEC_512, "flash_attn_gqa8_vec_512");
+    bctx->k_flash_attn_gqa_wmma_256 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA_WMMA_256, SPASM_KLEN_FLASH_ATTN_GQA_WMMA_256, "flash_attn_gqa_wmma_256");
+    bctx->k_flash_attn_gqa_wmma_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA_WMMA_512, SPASM_KLEN_FLASH_ATTN_GQA_WMMA_512, "flash_attn_gqa_wmma_512");
     bctx->k_get_rows_q4_1          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q4_1,          SPASM_KLEN_GET_ROWS_Q4_1,          "get_rows_q4_1");
     bctx->k_get_rows_q5_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q5_0,          SPASM_KLEN_GET_ROWS_Q5_0,          "get_rows_q5_0");
     bctx->k_get_rows_q5_1          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q5_1,          SPASM_KLEN_GET_ROWS_Q5_1,          "get_rows_q5_1");
@@ -15149,7 +15377,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_add_f32 || !bctx->k_add_n_f32 || !bctx->k_weighted_sum_f32 || !bctx->k_unary_mul_f32 || !bctx->k_gdn_gate_f32 || !bctx->k_topk_moe_f32 || !bctx->k_concat_f32 || !bctx->k_mul_f32 ||
         !bctx->k_scale_f32 || !bctx->k_silu_f32 || !bctx->k_sigmoid_f32 || !bctx->k_softplus_f32 ||
         !bctx->k_cpy_f32_f32 || !bctx->k_cpy_f32_vec || !bctx->k_transpose_f32 || !bctx->k_cpy_f32_f16 || !bctx->k_cpy_f16_f32 ||
-        !bctx->k_cpy_f32_q8_0 || !bctx->k_cpy_q8_0_f32 || !bctx->k_cpy_q8_0_q8_0 ||
+        !bctx->k_cpy_f32_q8_0 || !bctx->k_cpy_q8_0_f32 || !bctx->k_cpy_q8_0_f16 || !bctx->k_cpy_q8_0_q8_0 ||
         !bctx->k_cpy_b16_b16 || !bctx->k_cpy_b8_b8 || !bctx->k_cpy_f32_bf16 || !bctx->k_cpy_bf16_f32 ||
         !bctx->k_cpy_f16_bf16 || !bctx->k_cpy_bf16_f16 || !bctx->k_cpy_f32_i32 ||
         !bctx->k_cpy_f32_q4_0 || !bctx->k_cpy_f32_q4_1 || !bctx->k_cpy_f32_q5_0 || !bctx->k_cpy_f32_q5_1 ||
@@ -15189,7 +15417,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_bf16 || !bctx->k_mul_mat_id_bf16_vec ||
         !bctx->k_mul_mat_id_q5_k_q8_1 || !bctx->k_mul_mat_id_q3_k_q8_1 || !bctx->k_mul_mat_id_q2_k_q8_1 || !bctx->k_mul_mat_id_q5_k_q8_1_k512 || !bctx->k_mul_mat_id_q6_k_q8_1_k512 || !bctx->k_mul_mat_id_iq4_xs_q8_1 || !bctx->k_mul_mat_id_mxfp4_q8_1 ||
         !bctx->k_tanh_f32 || !bctx->k_gelu_f32 || !bctx->k_log_f32 || !bctx->k_cpy_i32_f32 ||
-        !bctx->k_geglu_f32 || !bctx->k_swiglu_oai_f32 || !bctx->k_pad_f32 || !bctx->k_mul_mat_id_scale_f32 || !bctx->k_flash_attn_q8_0_vec_512 || !bctx->k_flash_attn_gqa8_vec_64 || !bctx->k_flash_attn_gqa8_vec_128 || !bctx->k_flash_attn_gqa8_vec || !bctx->k_flash_attn_gqa8_vec_512 ||
+        !bctx->k_geglu_f32 || !bctx->k_swiglu_oai_f32 || !bctx->k_pad_f32 || !bctx->k_mul_mat_id_scale_f32 || !bctx->k_flash_attn_q8_0_vec_512 || !bctx->k_flash_attn_gqa8_vec_64 || !bctx->k_flash_attn_gqa8_vec_128 || !bctx->k_flash_attn_gqa8_vec || !bctx->k_flash_attn_gqa8_vec_512 || !bctx->k_flash_attn_gqa_wmma_256 || !bctx->k_flash_attn_gqa_wmma_512 ||
         !bctx->k_get_rows_q4_1 || !bctx->k_get_rows_q5_0 || !bctx->k_get_rows_q5_1 || !bctx->k_get_rows_iq4_nl || !bctx->k_get_rows_nvfp4 ||
         !bctx->k_get_rows_q1_0 || !bctx->k_get_rows_q2_0 || !bctx->k_get_rows_tq1_0 || !bctx->k_get_rows_tq2_0 ||
         !bctx->k_get_rows_iq2_xxs || !bctx->k_get_rows_iq2_xs || !bctx->k_get_rows_iq2_s ||

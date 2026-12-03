@@ -1,6 +1,7 @@
 ; RDNA4 (gfx1201) FlashAttention Split-KV Reduction Kernel (DV <= 512)
-; Combines n_splits partial { m, l, O[0..DV-1] } records produced by split-KV flash_attn_*_vec
+; Combines n_splits partial { m, l, O[0..DV-1] } records produced by split-KV flash_attn_*
 ; into final normalized output dst[DV, HQ, NQ, B] (applying optional sinks).
+; Parallel 32-split {m, l} loads across Wave32 lanes + single-batch O loads per split.
 ;
 ; Launch: grid = (nq * 32, hq, b), wg = (32, 1, 1)
 ; Kernarg (s[0:1], 64 bytes):
@@ -68,8 +69,13 @@
     s_add_co_u32       s8, s8, s24
     s_add_co_ci_u32    s9, s9, s25
 
-    ; Pass 1: find M_final = max_s(m_s) (and optional sink)
-    v_mov_b32          v18, 0xff800000     ; M_final = -INF
+    s_mov_b32          s30, 0x76543210     ; permlanex16 lo
+    s_mov_b32          s31, 0xfedcba98     ; permlanex16 hi
+    s_lshl_b32         s34, s14, 5         ; 32 * partial_bytes
+    v_mul_lo_u32       v1, v0, s14         ; lane * partial_bytes
+
+    ; Pass 1: find M_final = max_s(m_s) (32 splits in parallel per load!)
+    v_mov_b32          v18, 0xff800000     ; local M_final = -INF
     v_mov_b32          v19, 0              ; sink_val
     s_and_b32          s24, s15, 4
     s_cmp_eq_u32       s24, 0
@@ -85,39 +91,43 @@ no_sink_load:
 
     s_mov_b32          s26, s4
     s_mov_b32          s27, s5
-    s_mov_b32          s28, 0              ; s = 0
-    v_mov_b32          v1, 0               ; offset 0
+    s_mov_b32          s28, 0              ; s_base = 0
 max_loop:
     s_cmp_lt_u32       s28, s13
     s_cbranch_scc0     max_done
-    global_load_b64    v[2:3], v1, s[26:27] offset:0 scope:SCOPE_CU ; v2=m_s, v3=l_s
+    v_add_nc_u32       v5, s28, v0         ; s = s_base + lane
+    v_mov_b32          v2, 0xff800000
+    v_mov_b32          v3, 0
+    v_cmp_gt_u32       vcc_lo, s13, v5
+    s_and_saveexec_b32 s24, vcc_lo
+    global_load_b64    v[2:3], v1, s[26:27] offset:0 scope:SCOPE_CU
     s_wait_loadcnt     0
+    s_mov_b32          exec_lo, s24
     v_cmp_lt_f32       vcc_lo, 0, v3
     v_max_num_f32      v4, v18, v2
     v_cndmask_b32      v18, v18, v4, vcc_lo
-    s_add_co_u32       s26, s26, s14
+    s_add_co_u32       s26, s26, s34
     s_add_co_ci_u32    s27, s27, 0
-    s_add_co_u32       s28, s28, 1
+    s_add_co_u32       s28, s28, 32
     s_branch           max_loop
 max_done:
+    ; Wave32 max reduction -> v18 = M_final in all lanes
+    v_max_num_f32_dpp  v18, v18, v18 quad_perm:[1,0,3,2]
+    v_max_num_f32_dpp  v18, v18, v18 quad_perm:[2,3,0,1]
+    v_max_num_f32_dpp  v18, v18, v18 row_xmask:4
+    v_max_num_f32_dpp  v18, v18, v18 row_xmask:8
+    v_permlanex16_b32  v4, v18, s30, s31
+    v_max_num_f32      v18, v18, v4
 
-    ; Pass 2: accumulate S_final and O[0..15] across splits
-    v_mov_b32          v10, 0
-    v_mov_b32          v11, 0
-    v_mov_b32          v12, 0
-    v_mov_b32          v13, 0
-    v_mov_b32          v14, 0
-    v_mov_b32          v15, 0
-    v_mov_b32          v16, 0
-    v_mov_b32          v17, 0
-    v_mov_b32          v32, 0
-    v_mov_b32          v33, 0
-    v_mov_b32          v34, 0
-    v_mov_b32          v35, 0
-    v_mov_b32          v36, 0
-    v_mov_b32          v37, 0
-    v_mov_b32          v38, 0
-    v_mov_b32          v39, 0
+    ; Pass 2: accumulate S_final and O[0..15] across splits in 32-split chunks
+    v_dual_mov_b32     v10, 0 :: v_dual_mov_b32 v11, 0
+    v_dual_mov_b32     v12, 0 :: v_dual_mov_b32 v13, 0
+    v_dual_mov_b32     v14, 0 :: v_dual_mov_b32 v15, 0
+    v_dual_mov_b32     v16, 0 :: v_dual_mov_b32 v17, 0
+    v_dual_mov_b32     v32, 0 :: v_dual_mov_b32 v33, 0
+    v_dual_mov_b32     v34, 0 :: v_dual_mov_b32 v35, 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
     v_mov_b32          v20, 0              ; S_final
 
     s_and_b32          s24, s15, 4
@@ -130,84 +140,124 @@ no_sink_add:
 
     v_lshlrev_b32      v21, 2, v0          ; lane * 4
     v_add_nc_u32       v22, 8, v21         ; 8 + lane * 4
-    s_mov_b32          s26, s4
+    s_mov_b32          s26, s4             ; chunk ptr_partials
     s_mov_b32          s27, s5
-    s_mov_b32          s28, 0
-acc_loop:
+    s_mov_b32          s28, 0              ; s_base = 0
+acc_chunk_loop:
     s_cmp_lt_u32       s28, s13
     s_cbranch_scc0     acc_done
-    global_load_b64    v[2:3], v1, s[26:27] offset:0 scope:SCOPE_CU ; v2=m_s, v3=l_s
+
+    ; Load 32 splits' {m_s, l_s} in parallel across 32 lanes
+    v_add_nc_u32       v5, s28, v0
+    v_mov_b32          v2, 0xff800000
+    v_mov_b32          v3, 0
+    v_cmp_gt_u32       vcc_lo, s13, v5
+    s_and_saveexec_b32 s24, vcc_lo
+    global_load_b64    v[2:3], v1, s[26:27] offset:0 scope:SCOPE_CU
     s_wait_loadcnt     0
-    v_readfirstlane_b32 s29, v3
+    s_mov_b32          exec_lo, s24
+
+    ; Per-lane scale_s = (l_s > 0) ? exp2((m_s - M_final) * LOG2_E) : 0.0f -> v23
+    v_sub_f32          v23, v2, v18
+    v_mul_f32          v23, 0x3fb8aa3b, v23
+    v_exp_f32          v23, v23
+    v_mov_b32          v4, 0
+    v_cmp_lt_f32       vcc_lo, 0, v3
+    v_cndmask_b32      v23, v4, v23, vcc_lo
+
+    ; Accumulate S_final += sum_lane(l_s * scale_s)
+    v_mul_f32          v4, v3, v23
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v4, v4, v4 row_xmask:4
+    v_add_f32_dpp      v4, v4, v4 row_xmask:8
+    v_permlanex16_b32  v5, v4, s30, s31
+    v_add_f32          v4, v4, v5
+    v_add_f32          v20, v20, v4
+
+    ; chunk_len = min(32, n_splits - s_base) in s33
+    s_sub_co_u32       s33, s13, s28
+    s_min_u32          s33, s33, 32
+    s_mov_b32          s32, 0              ; j = 0
+    s_mov_b32          s36, s26            ; cur_ptr
+    s_mov_b32          s37, s27
+
+acc_inner_loop:
+    s_cmp_lt_u32       s32, s33
+    s_cbranch_scc0     acc_chunk_next
+    v_readlane_b32     s29, v23, s32       ; scale_j
     s_cmp_eq_u32       s29, 0
-    s_cbranch_scc1     acc_next
+    s_cbranch_scc1     acc_inner_next
 
-    ; scale_s = exp2((m_s - M_final) * LOG2_E)
-    v_sub_f32          v4, v2, v18
-    v_mul_f32          v4, 0x3fb8aa3b, v4
-    v_exp_f32          v4, v4              ; scale_s
-    v_fma_f32          v20, v3, v4, v20    ; S_final += l_s * scale_s
-
-    global_load_b32    v24, v22, s[26:27] offset:0 scope:SCOPE_CU
+    ; Issue ALL active O loads (up to 16 x b32) in ONE single batch!
+    global_load_b32    v24, v22, s[36:37] offset:0 scope:SCOPE_CU
     s_cmp_ge_u32       32, s10
     s_cbranch_scc1     acc_wait
-    global_load_b32    v25, v22, s[26:27] offset:128 scope:SCOPE_CU
+    global_load_b32    v25, v22, s[36:37] offset:128 scope:SCOPE_CU
     s_cmp_ge_u32       64, s10
     s_cbranch_scc1     acc_wait
-    global_load_b32    v26, v22, s[26:27] offset:256 scope:SCOPE_CU
+    global_load_b32    v26, v22, s[36:37] offset:256 scope:SCOPE_CU
     s_cmp_ge_u32       96, s10
     s_cbranch_scc1     acc_wait
-    global_load_b32    v27, v22, s[26:27] offset:384 scope:SCOPE_CU
+    global_load_b32    v27, v22, s[36:37] offset:384 scope:SCOPE_CU
     s_cmp_ge_u32       128, s10
     s_cbranch_scc1     acc_wait
-    global_load_b32    v28, v22, s[26:27] offset:512 scope:SCOPE_CU
-    global_load_b32    v29, v22, s[26:27] offset:640 scope:SCOPE_CU
-    global_load_b32    v30, v22, s[26:27] offset:768 scope:SCOPE_CU
-    global_load_b32    v31, v22, s[26:27] offset:896 scope:SCOPE_CU
+    global_load_b32    v28, v22, s[36:37] offset:512 scope:SCOPE_CU
+    global_load_b32    v29, v22, s[36:37] offset:640 scope:SCOPE_CU
+    global_load_b32    v30, v22, s[36:37] offset:768 scope:SCOPE_CU
+    global_load_b32    v31, v22, s[36:37] offset:896 scope:SCOPE_CU
+    s_cmp_ge_u32       256, s10
+    s_cbranch_scc1     acc_wait
+    global_load_b32    v40, v22, s[36:37] offset:1024 scope:SCOPE_CU
+    global_load_b32    v41, v22, s[36:37] offset:1152 scope:SCOPE_CU
+    global_load_b32    v42, v22, s[36:37] offset:1280 scope:SCOPE_CU
+    global_load_b32    v43, v22, s[36:37] offset:1408 scope:SCOPE_CU
+    global_load_b32    v44, v22, s[36:37] offset:1536 scope:SCOPE_CU
+    global_load_b32    v45, v22, s[36:37] offset:1664 scope:SCOPE_CU
+    global_load_b32    v46, v22, s[36:37] offset:1792 scope:SCOPE_CU
+    global_load_b32    v47, v22, s[36:37] offset:1920 scope:SCOPE_CU
+
 acc_wait:
     s_wait_loadcnt     0
+    v_mov_b32          v4, s29
     v_fma_f32          v10, v24, v4, v10
     s_cmp_ge_u32       32, s10
-    s_cbranch_scc1     acc_next
+    s_cbranch_scc1     acc_inner_next
     v_fma_f32          v11, v25, v4, v11
     s_cmp_ge_u32       64, s10
-    s_cbranch_scc1     acc_next
+    s_cbranch_scc1     acc_inner_next
     v_fma_f32          v12, v26, v4, v12
     s_cmp_ge_u32       96, s10
-    s_cbranch_scc1     acc_next
+    s_cbranch_scc1     acc_inner_next
     v_fma_f32          v13, v27, v4, v13
     s_cmp_ge_u32       128, s10
-    s_cbranch_scc1     acc_next
+    s_cbranch_scc1     acc_inner_next
     v_fma_f32          v14, v28, v4, v14
     v_fma_f32          v15, v29, v4, v15
     v_fma_f32          v16, v30, v4, v16
     v_fma_f32          v17, v31, v4, v17
-
     s_cmp_ge_u32       256, s10
-    s_cbranch_scc1     acc_next
-    global_load_b32    v24, v22, s[26:27] offset:1024 scope:SCOPE_CU
-    global_load_b32    v25, v22, s[26:27] offset:1152 scope:SCOPE_CU
-    global_load_b32    v26, v22, s[26:27] offset:1280 scope:SCOPE_CU
-    global_load_b32    v27, v22, s[26:27] offset:1408 scope:SCOPE_CU
-    global_load_b32    v28, v22, s[26:27] offset:1536 scope:SCOPE_CU
-    global_load_b32    v29, v22, s[26:27] offset:1664 scope:SCOPE_CU
-    global_load_b32    v30, v22, s[26:27] offset:1792 scope:SCOPE_CU
-    global_load_b32    v31, v22, s[26:27] offset:1920 scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_fma_f32          v32, v24, v4, v32
-    v_fma_f32          v33, v25, v4, v33
-    v_fma_f32          v34, v26, v4, v34
-    v_fma_f32          v35, v27, v4, v35
-    v_fma_f32          v36, v28, v4, v36
-    v_fma_f32          v37, v29, v4, v37
-    v_fma_f32          v38, v30, v4, v38
-    v_fma_f32          v39, v31, v4, v39
+    s_cbranch_scc1     acc_inner_next
+    v_fma_f32          v32, v40, v4, v32
+    v_fma_f32          v33, v41, v4, v33
+    v_fma_f32          v34, v42, v4, v34
+    v_fma_f32          v35, v43, v4, v35
+    v_fma_f32          v36, v44, v4, v36
+    v_fma_f32          v37, v45, v4, v37
+    v_fma_f32          v38, v46, v4, v38
+    v_fma_f32          v39, v47, v4, v39
 
-acc_next:
-    s_add_co_u32       s26, s26, s14
+acc_inner_next:
+    s_add_co_u32       s36, s36, s14
+    s_add_co_ci_u32    s37, s37, 0
+    s_add_co_u32       s32, s32, 1
+    s_branch           acc_inner_loop
+
+acc_chunk_next:
+    s_add_co_u32       s26, s26, s34
     s_add_co_ci_u32    s27, s27, 0
-    s_add_co_u32       s28, s28, 1
-    s_branch           acc_loop
+    s_add_co_u32       s28, s28, 32
+    s_branch           acc_chunk_loop
 
 acc_done:
     ; S_inv = (S_final == 0) ? 0.0f : (1.0f / S_final)

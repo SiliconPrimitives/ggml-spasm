@@ -17,64 +17,64 @@ Models:
 
 | Model | KV | Depth | SPASM pp | ROCm pp | Vulkan pp | SPASM tg | ROCm tg | Vulkan tg |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | `f16` | 0 | **`1231.4`** | 1199.5 | 1036.6 | **`31.52`** | 28.70 | 29.61 |
-| Qwen3.8-27B | `f16` | 8K | **`1136.3`** | 1104.6 | 975.9 | **`29.79`** | 27.90 | 28.72 |
-| Qwen3.8-27B | `f16` | 32K | **`929.3`** | 875.5 | 811.2 | 26.38 | 25.99 | **`26.72`** |
-| Qwen3.8-27B | `f16` | 64K | **`750.7`** | 696.1 | 602.1 | 23.03 | 23.71 | **`24.46`** |
-| Qwen3.8-27B | `q8_0` | 0 | 1133.4 | **`1164.8`** | 1022.0 | **`30.95`** | 28.26 | 29.40 |
-| Qwen3.8-27B | `q8_0` | 8K | 1032.6 | **`1082.6`** | 944.8 | **`29.08`** | 27.12 | 28.70 |
-| Qwen3.8-27B | `q8_0` | 32K | 823.9 | **`862.8`** | 783.2 | 25.38 | 24.82 | **`27.33`** |
-| Qwen3.8-27B | `q8_0` | 64K | 635.0 | **`675.2`** | 632.3 | 21.61 | 21.92 | **`25.69`** |
-| Inkling-2-Mini | `f16` | 0 | **`1765.9`** | 1753.7 | 1510.6 | **`69.73`** | 59.89 | 49.17 |
-| Inkling-2-Mini | `f16` | 8K | **`1599.7`** | 1397.5 | 1399.3 | **`61.59`** | 56.84 | 47.45 |
-| Inkling-2-Mini | `f16` | 32K | **`1271.7`** | 943.4 | 1154.0 | **`51.42`** | 48.34 | 44.48 |
-| Inkling-2-Mini | `f16` | 64K | **`1001.9`** | 655.7 | 898.1 | 41.99 | **`48.53`** | 41.03 |
-| Inkling-2-Mini | `q8_0` | 0 | **`1725.6`** | 1704.2 | 1479.5 | **`65.89`** | 57.84 | 47.96 |
-| Inkling-2-Mini | `q8_0` | 8K | **`1555.5`** | 1362.2 | 1369.9 | **`59.01`** | 56.01 | 46.37 |
-| Inkling-2-Mini | `q8_0` | 32K | **`1224.7`** | 924.9 | 1130.8 | 49.83 | **`51.06`** | 44.53 |
-| Inkling-2-Mini | `q8_0` | 64K | **`927.2`** | 642.9 | 896.3 | 40.95 | **`48.54`** | 42.23 |
-| Gemma-4-31B | `f16` | 0 | **`1123.7`** | 897.7 | 869.3 | **`29.48`** | 27.37 | 28.42 |
-| Gemma-4-31B | `f16` | 8K | **`947.2`** | 600.9 | 776.8 | **`26.56`** | 25.45 | 26.40 |
-| Gemma-4-31B | `f16` | 32K | **`657.6`** | 345.6 | 594.7 | 23.16 | 23.32 | **`24.30`** |
-| Gemma-4-31B | `f16` | 64K | 445.6 | 206.7 | **`451.5`** | 19.70 | 21.30 | **`21.99`** |
-| Gemma-4-31B | `q8_0` | 0 | 804.0 | **`883.9`** | 844.4 | 27.69 | 26.69 | **`27.73`** |
-| Gemma-4-31B | `q8_0` | 8K | 681.4 | 596.9 | **`747.2`** | 24.89 | 24.36 | **`26.07`** |
-| Gemma-4-31B | `q8_0` | 32K | 487.7 | 334.8 | **`568.4`** | 21.59 | 20.05 | **`24.41`** |
-| Gemma-4-31B | `q8_0` | 64K | 343.1 | 210.2 | **`427.0`** | 18.25 | 16.40 | **`22.51`** |
+| Qwen3.8-27B | `f16` | 0 | **`1214.4`** | 1199.5 | 1036.6 | **`31.54`** | 28.70 | 29.61 |
+| Qwen3.8-27B | `f16` | 8K | **`1119.6`** | 1104.6 | 975.9 | **`30.43`** | 27.90 | 28.72 |
+| Qwen3.8-27B | `f16` | 32K | **`921.4`** | 875.5 | 811.2 | **`27.72`** | 25.99 | 26.72 |
+| Qwen3.8-27B | `f16` | 64K | **`742.7`** | 696.1 | 602.1 | **`25.26`** | 23.71 | 24.46 |
+| Qwen3.8-27B | `q8_0` | 0 | **`1216.1`** | 1164.8 | 1022.0 | **`31.12`** | 28.26 | 29.40 |
+| Qwen3.8-27B | `q8_0` | 8K | **`1119.9`** | 1082.6 | 944.8 | **`30.29`** | 27.12 | 28.70 |
+| Qwen3.8-27B | `q8_0` | 32K | **`912.2`** | 862.8 | 783.2 | **`28.78`** | 24.82 | 27.33 |
+| Qwen3.8-27B | `q8_0` | 64K | **`734.0`** | 675.2 | 632.3 | **`26.29`** | 21.92 | 25.69 |
+| Inkling-2-Mini | `f16` | 0 | 1725.7 | **`1753.7`** | 1510.6 | **`70.18`** | 59.89 | 49.17 |
+| Inkling-2-Mini | `f16` | 8K | **`1562.8`** | 1397.5 | 1399.3 | **`64.73`** | 56.84 | 47.45 |
+| Inkling-2-Mini | `f16` | 32K | **`1250.3`** | 943.4 | 1154.0 | **`59.04`** | 48.34 | 44.48 |
+| Inkling-2-Mini | `f16` | 64K | **`986.3`** | 655.7 | 898.1 | **`53.18`** | 48.53 | 41.03 |
+| Inkling-2-Mini | `q8_0` | 0 | 1702.3 | **`1704.2`** | 1479.5 | **`65.10`** | 57.84 | 47.96 |
+| Inkling-2-Mini | `q8_0` | 8K | **`1542.1`** | 1362.2 | 1369.9 | **`61.83`** | 56.01 | 46.37 |
+| Inkling-2-Mini | `q8_0` | 32K | **`1228.5`** | 924.9 | 1130.8 | **`58.35`** | 51.06 | 44.53 |
+| Inkling-2-Mini | `q8_0` | 64K | **`963.7`** | 642.9 | 896.3 | **`53.13`** | 48.54 | 42.23 |
+| Gemma-4-31B | `f16` | 0 | **`1092.8`** | 897.7 | 869.3 | **`29.55`** | 27.37 | 28.42 |
+| Gemma-4-31B | `f16` | 8K | **`932.9`** | 600.9 | 776.8 | **`27.32`** | 25.45 | 26.40 |
+| Gemma-4-31B | `f16` | 32K | **`652.4`** | 345.6 | 594.7 | **`24.64`** | 23.32 | 24.30 |
+| Gemma-4-31B | `f16` | 64K | 444.7 | 206.7 | **`451.5`** | 21.78 | 21.30 | **`21.99`** |
+| Gemma-4-31B | `q8_0` | 0 | **`1071.0`** | 883.9 | 844.4 | 27.61 | 26.69 | **`27.73`** |
+| Gemma-4-31B | `q8_0` | 8K | **`904.3`** | 596.9 | 747.2 | **`26.23`** | 24.36 | 26.07 |
+| Gemma-4-31B | `q8_0` | 32K | **`631.6`** | 334.8 | 568.4 | **`24.83`** | 20.05 | 24.41 |
+| Gemma-4-31B | `q8_0` | 64K | **`435.4`** | 210.2 | 427.0 | **`23.45`** | 16.40 | 22.51 |
 
 ### Plain vs. Speculative Decoding (`llama-server`, `-c 65536`, `--temp 0`, `n=256`, 2 reps)
 
 | Model | KV | Mode | Prompt | SPASM tg | ROCm tg | Vulkan tg | Accept (S / R / V) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| Qwen3.8-27B | `f16` | plain | 354 | **`31.12`** | 28.33 | 29.33 | - |
-| Qwen3.8-27B | `f16` | plain | 11,809 | **`28.97`** | 27.30 | 28.24 | - |
-| Qwen3.8-27B | `f16` | MTP (n=6) | 354 | 58.48 | **`61.79`** | 55.35 | 54.3% / 54.0% / 54.2% |
-| Qwen3.8-27B | `f16` | MTP (n=6) | 11,809 | 41.83 | 38.54 | **`43.40`** | 47.4% / 30.3% / 34.3% |
-| Qwen3.8-27B | `q8_0` | plain | 354 | **`30.71`** | 28.19 | 29.18 | - |
-| Qwen3.8-27B | `q8_0` | plain | 11,809 | 28.36 | 26.81 | **`28.38`** | - |
-| Qwen3.8-27B | `q8_0` | MTP (n=6) | 354 | 57.79 | **`64.01`** | 61.30 | 54.0% / 57.3% / 54.3% |
-| Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | 35.59 | 37.64 | **`42.67`** | 40.0% / 29.9% / 35.0% |
-| Inkling-2-Mini | `f16` | plain | 358 | **`67.04`** | 58.39 | 48.37 | - |
-| Inkling-2-Mini | `f16` | plain | 12,765 | **`57.75`** | 54.93 | 46.08 | - |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | 81.45 | **`92.11`** | 62.80 | 63.1% / 73.8% / 59.7% |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | 63.35 | **`81.95`** | 64.57 | 69.8% / 68.4% / 67.6% |
-| Inkling-2-Mini | `q8_0` | plain | 358 | **`63.47`** | 56.74 | 47.09 | - |
-| Inkling-2-Mini | `q8_0` | plain | 12,765 | **`55.57`** | 53.54 | 45.42 | - |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | 75.42 | **`86.37`** | 65.82 | 58.5% / 72.6% / 67.9% |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | 66.71 | **`76.27`** | 64.38 | 80.5% / 69.8% / 68.4% |
-| Gemma-4-31B | `f16` | plain | 345 | **`28.65`** | 26.72 | 27.73 | - |
-| Gemma-4-31B | `f16` | plain | 13,777 | 24.99 | 24.30 | **`25.65`** | - |
-| Gemma-4-31B | `f16` | MTP (n=6) | 345 | **`85.73`** | 79.78 | 76.44 | 60.8% / 63.7% / 60.3% |
-| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | 53.68 | 56.02 | **`64.83`** | 60.3% / 55.4% / 54.5% |
-| Gemma-4-31B | `q8_0` | plain | 345 | 26.97 | 26.36 | **`27.19`** | - |
-| Gemma-4-31B | `q8_0` | plain | 13,777 | 23.47 | 22.69 | **`25.31`** | - |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | **`79.38`** | 75.85 | 74.92 | 59.6% / 63.7% / 60.3% |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | 46.88 | 57.66 | **`60.37`** | 56.0% / 63.2% / 53.9% |
+| Qwen3.8-27B | `f16` | plain | 354 | **`31.45`** | 28.33 | 29.33 | - |
+| Qwen3.8-27B | `f16` | plain | 11,809 | **`29.65`** | 27.30 | 28.24 | - |
+| Qwen3.8-27B | `f16` | MTP (n=6) | 354 | **`67.95`** | 61.79 | 55.35 | 54.5% / 54.0% / 54.2% |
+| Qwen3.8-27B | `f16` | MTP (n=6) | 11,809 | **`53.24`** | 38.54 | 43.40 | 41.2% / 30.3% / 34.3% |
+| Qwen3.8-27B | `q8_0` | plain | 354 | **`30.81`** | 28.19 | 29.18 | - |
+| Qwen3.8-27B | `q8_0` | plain | 11,809 | **`29.80`** | 26.81 | 28.38 | - |
+| Qwen3.8-27B | `q8_0` | MTP (n=6) | 354 | **`65.40`** | 64.01 | 61.30 | 52.9% / 57.3% / 54.3% |
+| Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | **`51.51`** | 37.64 | 42.67 | 40.0% / 29.9% / 35.0% |
+| Inkling-2-Mini | `f16` | plain | 358 | **`68.01`** | 58.39 | 48.37 | - |
+| Inkling-2-Mini | `f16` | plain | 12,765 | **`62.44`** | 54.93 | 46.08 | - |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | **`92.34`** | 92.11 | 62.80 | 64.1% / 73.8% / 59.7% |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | **`88.91`** | 81.95 | 64.57 | 66.2% / 68.4% / 67.6% |
+| Inkling-2-Mini | `q8_0` | plain | 358 | **`63.23`** | 56.74 | 47.09 | - |
+| Inkling-2-Mini | `q8_0` | plain | 12,765 | **`60.56`** | 53.54 | 45.42 | - |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | **`88.26`** | 86.37 | 65.82 | 64.1% / 72.6% / 67.9% |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | **`86.39`** | 76.27 | 64.38 | 65.2% / 69.8% / 68.4% |
+| Gemma-4-31B | `f16` | plain | 345 | **`28.94`** | 26.72 | 27.73 | - |
+| Gemma-4-31B | `f16` | plain | 13,777 | **`26.48`** | 24.30 | 25.65 | - |
+| Gemma-4-31B | `f16` | MTP (n=6) | 345 | **`87.60`** | 79.78 | 76.44 | 60.2% / 63.7% / 60.3% |
+| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | **`79.58`** | 56.02 | 64.83 | 61.0% / 55.4% / 54.5% |
+| Gemma-4-31B | `q8_0` | plain | 345 | 26.99 | 26.36 | **`27.19`** | - |
+| Gemma-4-31B | `q8_0` | plain | 13,777 | **`25.65`** | 22.69 | 25.31 | - |
+| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | **`84.85`** | 75.85 | 74.92 | 62.2% / 63.7% / 60.3% |
+| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | **`68.23`** | 57.66 | 60.37 | 53.0% / 63.2% / 53.9% |
 
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 335 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 338 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 
@@ -126,14 +126,14 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
 - **Matrix Multiplication (`MUL_MAT`)**:
   - Weight types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `MXFP4`, `NVFP4`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`.
   - Activation (`src1`) types: `F32`, `F16`, `BF16`.
-  - Decode GEMV (`vec` / `q8_1`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
+  - Decode GEMV (`vec` / `q8_1`), 16x16x16 INT8 WMMA small-batch `Q5_K`/`IQ4_XS` (`_mc`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
 - **Mixture of Experts (`MUL_MAT_ID`)**:
   - Same full weight and activation (`F32`/`F16`/`BF16`) type coverage as `MUL_MAT`.
   - Decode GEMV (including direct-F32 small-K paths with optional fused expert scale), `grp8` multi-token kernels (including `Q2_K`/`Q3_K`), and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for MXFP4) with cached tile grouping and optional fused `ADD_ID`.
 - **FlashAttention (`FLASH_ATTN_EXT`)**:
   - Query (`Q`) types: `F32`, `F16`.
   - KV cache types: `F16`, `BF16`, `F32`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q1_0`, `Q2_0` (including all mixed K/V pairs), with `SET_ROWS` covering `F32`/`F16`/`BF16` inputs to `F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`.
-  - Fast WMMA prefill (`128`, `256`, `512`, `576`) and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
+  - Fast WMMA prefill (`128`, `256`, `512`, `576`) with one-shot `Q8_0 -> F16` scratch KV dequant, GQA + query-token-folded WMMA split-KV decode/verify (`256`, `512`) and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
   - Supports split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
 - **Graph Operations & Fusions**:
   - Norms (`RMS_NORM`, `NORM` / LayerNorm, `GROUP_NORM`, `L2_NORM`), RoPE (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`, `VISION` across `F32`/`F16`/`BF16` with YaRN and `freq_factors`), `SOFT_MAX`, `GET_ROWS` (all 28 types), `SET_ROWS`, `ARGSORT` (LDS bitonic for `ne[0] <= 4096`, multi-pass global bitonic for `ne[0] > 4096`), `TOP_K`, `TOP_K_MASK`, `ARANGE`, `SUM`, `SUM_ROWS`, `MEAN`, `ARGMAX`, `COUNT_EQUAL`, `DIAG`, `ROLL`, `SET`, `ACC`, `OUT_PROD`, `CONCAT`, `REPEAT`, `PAD`, `PAD_REFLECT_1D`, `FILL`, `SCALE`, `CLAMP`, `TIMESTEP_EMBEDDING`, `CPY` / `CONT` / `DUP` (`F32`/`F16`/`BF16`/`I32`/`I16`/`I8`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, all same-type quant copies, and general 4D non-contiguous dst permutations).
