@@ -56,25 +56,25 @@ Models:
 | Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | **`51.51`** | 37.64 | 42.67 | +20.7% | 40.0% / 29.9% / 35.0% |
 | Inkling-2-Mini | `f16` | plain | 358 | **`68.48`** | 58.39 | 48.37 | +17.3% | - |
 | Inkling-2-Mini | `f16` | plain | 12,765 | **`63.00`** | 54.93 | 46.08 | +14.7% | - |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | **`92.74`** | 92.11 | 62.80 | +0.7% | 64.1% / 73.8% / 59.7% |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | **`88.76`** | 81.95 | 64.57 | +8.3% | 66.2% / 68.4% / 67.6% |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | **`92.19`** | 92.11 | 62.80 | +0.1% | 64.1% / 73.8% / 59.7% |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | **`88.33`** | 81.95 | 64.57 | +7.8% | 66.2% / 68.4% / 67.6% |
 | Inkling-2-Mini | `q8_0` | plain | 358 | **`67.04`** | 56.74 | 47.09 | +18.2% | - |
 | Inkling-2-Mini | `q8_0` | plain | 12,765 | **`63.78`** | 53.54 | 45.42 | +19.1% | - |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | **`90.60`** | 86.37 | 65.82 | +4.9% | 63.4% / 72.6% / 67.9% |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | **`90.64`** | 76.27 | 64.38 | +18.8% | 68.7% / 69.8% / 68.4% |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | **`90.93`** | 86.37 | 65.82 | +5.3% | 63.4% / 72.6% / 67.9% |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | **`91.68`** | 76.27 | 64.38 | +20.2% | 68.7% / 69.8% / 68.4% |
 | Gemma-4-31B | `f16` | plain | 345 | **`29.04`** | 26.72 | 27.73 | +4.7% | - |
 | Gemma-4-31B | `f16` | plain | 13,777 | **`26.89`** | 24.30 | 25.65 | +4.8% | - |
-| Gemma-4-31B | `f16` | MTP (n=6) | 345 | **`88.46`** | 79.78 | 76.44 | +10.9% | 60.8% / 63.7% / 60.3% |
-| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | 64.46 | 56.02 | **`64.83`** | -0.6% | 45.8% / 55.4% / 54.5% |
+| Gemma-4-31B | `f16` | MTP (n=6) | 345 | **`95.96`** | 79.78 | 76.44 | +20.3% | 60.2% / 63.7% / 60.3% |
+| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | **`78.13`** | 56.02 | 64.83 | +20.5% | 52.8% / 55.4% / 54.5% |
 | Gemma-4-31B | `q8_0` | plain | 345 | **`28.35`** | 26.36 | 27.19 | +4.3% | - |
 | Gemma-4-31B | `q8_0` | plain | 13,777 | **`27.02`** | 22.69 | 25.31 | +6.8% | - |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | **`86.66`** | 75.85 | 74.92 | +14.3% | 60.8% / 63.7% / 60.3% |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | **`74.40`** | 57.66 | 60.37 | +23.2% | 56.5% / 63.2% / 53.9% |
+| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | **`94.45`** | 75.85 | 74.92 | +24.5% | 60.8% / 63.7% / 60.3% |
+| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | **`79.71`** | 57.66 | 60.37 | +32.0% | 55.5% / 63.2% / 53.9% |
 
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 341 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 342 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 
@@ -126,7 +126,7 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
 - **Matrix Multiplication (`MUL_MAT`)**:
   - Weight types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `MXFP4`, `NVFP4`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`.
   - Activation (`src1`) types: `F32`, `F16`, `BF16`.
-  - Decode GEMV (`vec` / `q8_1`), 16x16x16 INT8 WMMA small-batch `Q5_K`/`IQ4_XS` (`_mc`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
+  - Decode GEMV (`vec` / `q8_1`), 16x16x16 INT8 WMMA small-batch `Q4_K`/`Q5_K`/`IQ4_XS` (`_mc`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
 - **Mixture of Experts (`MUL_MAT_ID`)**:
   - Same full weight and activation (`F32`/`F16`/`BF16`) type coverage as `MUL_MAT`.
   - Decode GEMV (including direct-F32 small-K paths with optional fused expert scale), `grp8` multi-token kernels (including `Q2_K`/`Q3_K`), and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for `MXFP4` and `NVFP4`) with cached tile grouping, optional fused `ADD_ID`, and fused per-expert `src[3]` scale.
