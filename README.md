@@ -25,14 +25,14 @@ Models:
 | Qwen3.8-27B | `q8_0` | 8K | 1032.6 | **1082.6** | 944.8 | **29.08** | 27.12 | 28.70 |
 | Qwen3.8-27B | `q8_0` | 32K | 823.9 | **862.8** | 783.2 | 25.38 | 24.82 | **27.33** |
 | Qwen3.8-27B | `q8_0` | 64K | 635.0 | **675.2** | 632.3 | 21.61 | 21.92 | **25.69** |
-| Inkling-2-Mini | `f16` | 0 | **1771.8** | 1753.7 | 1510.6 | **69.98** | 59.89 | 49.17 |
-| Inkling-2-Mini | `f16` | 8K | **1601.5** | 1397.5 | 1399.3 | **62.01** | 56.84 | 47.45 |
-| Inkling-2-Mini | `f16` | 32K | **1276.9** | 943.4 | 1154.0 | **51.89** | 48.34 | 44.48 |
-| Inkling-2-Mini | `f16` | 64K | **1000.2** | 655.7 | 898.1 | 41.64 | **48.53** | 41.03 |
-| Inkling-2-Mini | `q8_0` | 0 | **1739.4** | 1704.2 | 1479.5 | **65.87** | 57.84 | 47.96 |
-| Inkling-2-Mini | `q8_0` | 8K | **1564.4** | 1362.2 | 1369.9 | **59.24** | 56.01 | 46.37 |
-| Inkling-2-Mini | `q8_0` | 32K | **1230.2** | 924.9 | 1130.8 | 50.09 | **51.06** | 44.53 |
-| Inkling-2-Mini | `q8_0` | 64K | **945.9** | 642.9 | 896.3 | 40.52 | **48.54** | 42.23 |
+| Inkling-2-Mini | `f16` | 0 | **1765.9** | 1753.7 | 1510.6 | **69.73** | 59.89 | 49.17 |
+| Inkling-2-Mini | `f16` | 8K | **1599.7** | 1397.5 | 1399.3 | **61.59** | 56.84 | 47.45 |
+| Inkling-2-Mini | `f16` | 32K | **1271.7** | 943.4 | 1154.0 | **51.42** | 48.34 | 44.48 |
+| Inkling-2-Mini | `f16` | 64K | **1001.9** | 655.7 | 898.1 | 41.99 | **48.53** | 41.03 |
+| Inkling-2-Mini | `q8_0` | 0 | **1725.6** | 1704.2 | 1479.5 | **65.89** | 57.84 | 47.96 |
+| Inkling-2-Mini | `q8_0` | 8K | **1555.5** | 1362.2 | 1369.9 | **59.01** | 56.01 | 46.37 |
+| Inkling-2-Mini | `q8_0` | 32K | **1224.7** | 924.9 | 1130.8 | 49.83 | **51.06** | 44.53 |
+| Inkling-2-Mini | `q8_0` | 64K | **927.2** | 642.9 | 896.3 | 40.95 | **48.54** | 42.23 |
 | Gemma-4-31B | `f16` | 0 | **1123.7** | 897.7 | 869.3 | **29.48** | 27.37 | 28.42 |
 | Gemma-4-31B | `f16` | 8K | **947.2** | 600.9 | 776.8 | **26.56** | 25.45 | 26.40 |
 | Gemma-4-31B | `f16` | 32K | **657.6** | 345.6 | 594.7 | 23.16 | 23.32 | **24.30** |
@@ -54,14 +54,14 @@ Models:
 | Qwen3.8-27B | `q8_0` | plain | 11,809 | 28.36 | 26.81 | **28.38** | - |
 | Qwen3.8-27B | `q8_0` | MTP (n=6) | 354 | 31.62 | **64.01** | 61.30 | 54.8% / 57.3% / 54.3% |
 | Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | 17.37 | 37.64 | **42.67** | 31.1% / 29.9% / 35.0% |
-| Inkling-2-Mini | `f16` | plain | 358 | **67.64** | 58.39 | 48.37 | - |
-| Inkling-2-Mini | `f16` | plain | 12,765 | **58.12** | 54.93 | 46.08 | - |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | 31.10 | **92.11** | 62.80 | 0.0% / 73.8% / 59.7% |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | 24.74 | **81.95** | 64.57 | 0.0% / 68.4% / 67.6% |
-| Inkling-2-Mini | `q8_0` | plain | 358 | **63.95** | 56.74 | 47.09 | - |
-| Inkling-2-Mini | `q8_0` | plain | 12,765 | **55.76** | 53.54 | 45.42 | - |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | 30.48 | **86.37** | 65.82 | 0.2% / 72.6% / 67.9% |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | 24.29 | **76.27** | 64.38 | 0.0% / 69.8% / 68.4% |
+| Inkling-2-Mini | `f16` | plain | 358 | **67.04** | 58.39 | 48.37 | - |
+| Inkling-2-Mini | `f16` | plain | 12,765 | **57.75** | 54.93 | 46.08 | - |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | 68.14 | **92.11** | 62.80 | 59.2% / 73.8% / 59.7% |
+| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | 52.74 | **81.95** | 64.57 | 55.8% / 68.4% / 67.6% |
+| Inkling-2-Mini | `q8_0` | plain | 358 | **63.47** | 56.74 | 47.09 | - |
+| Inkling-2-Mini | `q8_0` | plain | 12,765 | **55.57** | 53.54 | 45.42 | - |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | 68.75 | **86.37** | 65.82 | 62.8% / 72.6% / 67.9% |
+| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | 58.77 | **76.27** | 64.38 | 70.6% / 69.8% / 68.4% |
 | Gemma-4-31B | `f16` | plain | 345 | **28.65** | 26.72 | 27.73 | - |
 | Gemma-4-31B | `f16` | plain | 13,777 | 24.99 | 24.30 | **25.65** | - |
 | Gemma-4-31B | `f16` | MTP (n=6) | 345 | 36.62 | **79.78** | 76.44 | 60.8% / 63.7% / 60.3% |
@@ -71,14 +71,13 @@ Models:
 | Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | 35.78 | **75.85** | 74.92 | 60.8% / 63.7% / 60.3% |
 | Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | 19.64 | 57.66 | **60.37** | 44.6% / 63.2% / 53.9% |
 
-Notes on speculative decoding gaps identified above:
-- **MTP verify batch (`n=7`)**: On both `Qwen3.8-27B` and `Gemma-4-31B`, SPASM matches ROCm/Vulkan on acceptance rate (~54-61%) and greedy output, but small-batch verify dispatch (`nq=7`) is currently much slower than `nq=1` decode.
-- **Inkling-2-Mini `DFlash2`**: SPASM currently gets ~0% draft acceptance on the `DFlash2` draft graph (needs investigation; plain Inkling-2-Mini decode and prefill lead both ROCm and Vulkan).
+Note on speculative decoding verify throughput:
+- On all three models (`MTP n=6` -> `nq=7` verify, `DFlash2 n=2` -> `nq=3` verify), SPASM matches ROCm/Vulkan on acceptance rates (~54-71%), but small-batch verify dispatch (`nq = 3..7`) is currently slower than ROCm/Vulkan relative to `nq=1` decode.
 
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 332 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 333 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 

@@ -1,0 +1,89 @@
+; RDNA4 (gfx1201) 3D-Batched in-place MUL_MAT_ID weight scale epilogue (F32)
+; Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_mul_mat_id_scale layout):
+;   [0x00] ptr_dst   : u64 (s[16:17])
+;   [0x08] ptr_scale : u64 (s[18:19])
+;   [0x10] ptr_ids   : u64 (s[20:21])
+;   [0x18] ne0       : u32 (s22)
+;   [0x1c] dst_nb1   : u32 (s23)
+;   [0x20] dst_nb2   : u32 (s24)
+;   [0x24] ids_nb0   : u32 (s25)
+;   [0x28] ids_nb1   : u32 (s26)
+;   [0x2c] s_nb0     : u32 (s27)  (per-channel byte stride, or 0 for scalar/per-expert)
+;   [0x30] s_exp_nb  : u32 (s28)  (per-expert byte stride, or 0 for per-tensor scalar)
+;   [0x34] pad[3]    : u32 (s[29:31])
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s4, ttmp7, 0xffff   ; i1
+    s_lshr_b32         s5, ttmp7, 16       ; i2
+
+    ; ptr_ids += i1 * ids_nb0 + i2 * ids_nb1
+    v_mov_b32          v8, s4
+    v_mul_lo_u32       v9, v8, s25
+    v_mul_hi_u32       v10, v8, s25
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s20, s20, s6
+    s_add_co_ci_u32    s21, s21, s7
+
+    v_mov_b32          v8, s5
+    v_mul_lo_u32       v9, v8, s26
+    v_mul_hi_u32       v10, v8, s26
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s20, s20, s6
+    s_add_co_ci_u32    s21, s21, s7
+
+    ; Load expert id; skip slot if expert < 0
+    s_load_b32         s8, s[20:21], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    s_cmp_lt_i32       s8, 0
+    s_cbranch_scc1     done
+
+    ; ptr_scale += (u64)expert * s_exp_nb
+    v_mov_b32          v8, s8
+    v_mul_lo_u32       v9, v8, s28
+    v_mul_hi_u32       v10, v8, s28
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    ; ptr_dst += i1 * dst_nb1 + i2 * dst_nb2
+    v_mov_b32          v8, s4
+    v_mul_lo_u32       v9, v8, s23
+    v_mul_hi_u32       v10, v8, s23
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v8, s5
+    v_mul_lo_u32       v9, v8, s24
+    v_mul_hi_u32       v10, v8, s24
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; i0
+    v_cmp_gt_u32       vcc_lo, s22, v1
+    s_and_saveexec_b32 s9, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1           ; dst byte offset = i0 * 4
+    v_mul_lo_u32       v3, v1, s27         ; scale byte offset = i0 * s_nb0
+    global_load_b32    v4, v2, s[16:17] scope:SCOPE_CU
+    global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v4, v4, v5
+    global_store_b32   v2, v4, s[16:17] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm
