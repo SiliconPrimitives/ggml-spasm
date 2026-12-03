@@ -1,0 +1,660 @@
+; RDNA4 (gfx1201) Fast Walsh-Hadamard Transform (F32, N in {32, 64, 128, 256, 512})
+; Launch: grid = (n_rows * 32, 1, 1), wg = (32, 1, 1)
+; Args (32 bytes):
+;   0x00: u64 ptr_src
+;   0x08: u64 ptr_dst
+;   0x10: u32 n_el (32, 64, 128, 256, or 512)
+;   0x14: f32 scale (1.0f / sqrtf(n_el))
+;   0x18: u32 n_rows
+;   0x1c: u32 pad
+.arch gfx1201
+.wg_dims 1
+
+    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
+    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    ; row_bytes = n_el * 4
+    s_lshl_b32         s12, s8, 2
+    ; 64-bit byte offset = row * row_bytes
+    v_mov_b32          v6, ttmp9
+    v_mul_lo_u32       v7, v6, s12
+    v_mul_hi_u32       v8, v6, s12
+    v_readfirstlane_b32 s12, v7
+    v_readfirstlane_b32 s13, v8
+    s_add_co_u32       s4, s4, s12
+    s_add_co_ci_u32    s5, s5, s13
+    s_add_co_u32       s6, s6, s12
+    s_add_co_ci_u32    s7, s7, s13
+
+    ; Precompute lane sign masks for h = 1, 2, 4, 8, 16
+    v_lshlrev_b32      v1, 31, v0
+    v_lshlrev_b32      v2, 30, v0
+    v_and_b32          v2, 0x80000000, v2
+    v_lshlrev_b32      v3, 29, v0
+    v_and_b32          v3, 0x80000000, v3
+    v_lshlrev_b32      v4, 28, v0
+    v_and_b32          v4, 0x80000000, v4
+    v_lshlrev_b32      v5, 27, v0
+    v_and_b32          v5, 0x80000000, v5
+
+    s_mov_b32          s14, 0x76543210
+    s_mov_b32          s15, 0xfedcba98
+    v_lshlrev_b32      v24, 2, v0          ; lane * 4
+
+    ; Fast dispatch by n_el (64 first for Gemma-4)
+    s_cmp_eq_u32       s8, 64
+    s_cbranch_scc1     do_n64
+    s_cmp_eq_u32       s8, 32
+    s_cbranch_scc1     do_n32
+    s_cmp_eq_u32       s8, 128
+    s_cbranch_scc1     do_n128
+    s_cmp_eq_u32       s8, 256
+    s_cbranch_scc1     do_n256
+    s_branch           do_n512
+
+do_n64:
+    global_load_b32    v8, v24, s[4:5] offset:0 scope:SCOPE_CU
+    global_load_b32    v9, v24, s[4:5] offset:128 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v8, s9, v8
+    v_mul_f32          v9, s9, v9
+    v_xor_b32          v6, v8, v1
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v9, v1
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v8, v2
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v9, v2
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v8, v3
+    v_add_f32_dpp      v8, v8, v6 row_xmask:4
+    v_xor_b32          v6, v9, v3
+    v_add_f32_dpp      v9, v9, v6 row_xmask:4
+    v_xor_b32          v6, v8, v4
+    v_add_f32_dpp      v8, v8, v6 row_xmask:8
+    v_xor_b32          v6, v9, v4
+    v_add_f32_dpp      v9, v9, v6 row_xmask:8
+    v_permlanex16_b32  v6, v8, s14, s15
+    v_xor_b32          v7, v8, v5
+    v_add_f32          v8, v6, v7
+    v_permlanex16_b32  v6, v9, s14, s15
+    v_xor_b32          v7, v9, v5
+    v_add_f32          v9, v6, v7
+    v_add_f32          v6, v8, v9
+    v_sub_f32          v9, v8, v9
+    v_mov_b32          v8, v6
+    global_store_b32   v24, v8, s[6:7] offset:0 scope:SCOPE_CU
+    global_store_b32   v24, v9, s[6:7] offset:128 scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_endpgm
+
+do_n32:
+    global_load_b32    v8, v24, s[4:5] offset:0 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v8, s9, v8
+    v_xor_b32          v6, v8, v1
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v8, v2
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v8, v3
+    v_add_f32_dpp      v8, v8, v6 row_xmask:4
+    v_xor_b32          v6, v8, v4
+    v_add_f32_dpp      v8, v8, v6 row_xmask:8
+    v_permlanex16_b32  v6, v8, s14, s15
+    v_xor_b32          v7, v8, v5
+    v_add_f32          v8, v6, v7
+    global_store_b32   v24, v8, s[6:7] offset:0 scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_endpgm
+
+do_n128:
+    global_load_b32    v8, v24, s[4:5] offset:0 scope:SCOPE_CU
+    global_load_b32    v9, v24, s[4:5] offset:128 scope:SCOPE_CU
+    global_load_b32    v10, v24, s[4:5] offset:256 scope:SCOPE_CU
+    global_load_b32    v11, v24, s[4:5] offset:384 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v8, s9, v8
+    v_mul_f32          v9, s9, v9
+    v_mul_f32          v10, s9, v10
+    v_mul_f32          v11, s9, v11
+    v_xor_b32          v6, v8, v1
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v9, v1
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v10, v1
+    v_add_f32_dpp      v10, v10, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v11, v1
+    v_add_f32_dpp      v11, v11, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v8, v2
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v9, v2
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v10, v2
+    v_add_f32_dpp      v10, v10, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v11, v2
+    v_add_f32_dpp      v11, v11, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v8, v3
+    v_add_f32_dpp      v8, v8, v6 row_xmask:4
+    v_xor_b32          v6, v9, v3
+    v_add_f32_dpp      v9, v9, v6 row_xmask:4
+    v_xor_b32          v6, v10, v3
+    v_add_f32_dpp      v10, v10, v6 row_xmask:4
+    v_xor_b32          v6, v11, v3
+    v_add_f32_dpp      v11, v11, v6 row_xmask:4
+    v_xor_b32          v6, v8, v4
+    v_add_f32_dpp      v8, v8, v6 row_xmask:8
+    v_xor_b32          v6, v9, v4
+    v_add_f32_dpp      v9, v9, v6 row_xmask:8
+    v_xor_b32          v6, v10, v4
+    v_add_f32_dpp      v10, v10, v6 row_xmask:8
+    v_xor_b32          v6, v11, v4
+    v_add_f32_dpp      v11, v11, v6 row_xmask:8
+    v_permlanex16_b32  v6, v8, s14, s15
+    v_xor_b32          v7, v8, v5
+    v_add_f32          v8, v6, v7
+    v_permlanex16_b32  v6, v9, s14, s15
+    v_xor_b32          v7, v9, v5
+    v_add_f32          v9, v6, v7
+    v_permlanex16_b32  v6, v10, s14, s15
+    v_xor_b32          v7, v10, v5
+    v_add_f32          v10, v6, v7
+    v_permlanex16_b32  v6, v11, s14, s15
+    v_xor_b32          v7, v11, v5
+    v_add_f32          v11, v6, v7
+    v_add_f32          v6, v8, v9
+    v_sub_f32          v9, v8, v9
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v10, v11
+    v_sub_f32          v11, v10, v11
+    v_mov_b32          v10, v6
+    v_add_f32          v6, v8, v10
+    v_sub_f32          v10, v8, v10
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v9, v11
+    v_sub_f32          v11, v9, v11
+    v_mov_b32          v9, v6
+    global_store_b32   v24, v8, s[6:7] offset:0 scope:SCOPE_CU
+    global_store_b32   v24, v9, s[6:7] offset:128 scope:SCOPE_CU
+    global_store_b32   v24, v10, s[6:7] offset:256 scope:SCOPE_CU
+    global_store_b32   v24, v11, s[6:7] offset:384 scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_endpgm
+
+do_n256:
+    global_load_b32    v8, v24, s[4:5] offset:0 scope:SCOPE_CU
+    global_load_b32    v9, v24, s[4:5] offset:128 scope:SCOPE_CU
+    global_load_b32    v10, v24, s[4:5] offset:256 scope:SCOPE_CU
+    global_load_b32    v11, v24, s[4:5] offset:384 scope:SCOPE_CU
+    global_load_b32    v12, v24, s[4:5] offset:512 scope:SCOPE_CU
+    global_load_b32    v13, v24, s[4:5] offset:640 scope:SCOPE_CU
+    global_load_b32    v14, v24, s[4:5] offset:768 scope:SCOPE_CU
+    global_load_b32    v15, v24, s[4:5] offset:896 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v8, s9, v8
+    v_mul_f32          v9, s9, v9
+    v_mul_f32          v10, s9, v10
+    v_mul_f32          v11, s9, v11
+    v_mul_f32          v12, s9, v12
+    v_mul_f32          v13, s9, v13
+    v_mul_f32          v14, s9, v14
+    v_mul_f32          v15, s9, v15
+    v_xor_b32          v6, v8, v1
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v9, v1
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v10, v1
+    v_add_f32_dpp      v10, v10, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v11, v1
+    v_add_f32_dpp      v11, v11, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v12, v1
+    v_add_f32_dpp      v12, v12, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v13, v1
+    v_add_f32_dpp      v13, v13, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v14, v1
+    v_add_f32_dpp      v14, v14, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v15, v1
+    v_add_f32_dpp      v15, v15, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v8, v2
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v9, v2
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v10, v2
+    v_add_f32_dpp      v10, v10, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v11, v2
+    v_add_f32_dpp      v11, v11, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v12, v2
+    v_add_f32_dpp      v12, v12, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v13, v2
+    v_add_f32_dpp      v13, v13, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v14, v2
+    v_add_f32_dpp      v14, v14, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v15, v2
+    v_add_f32_dpp      v15, v15, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v8, v3
+    v_add_f32_dpp      v8, v8, v6 row_xmask:4
+    v_xor_b32          v6, v9, v3
+    v_add_f32_dpp      v9, v9, v6 row_xmask:4
+    v_xor_b32          v6, v10, v3
+    v_add_f32_dpp      v10, v10, v6 row_xmask:4
+    v_xor_b32          v6, v11, v3
+    v_add_f32_dpp      v11, v11, v6 row_xmask:4
+    v_xor_b32          v6, v12, v3
+    v_add_f32_dpp      v12, v12, v6 row_xmask:4
+    v_xor_b32          v6, v13, v3
+    v_add_f32_dpp      v13, v13, v6 row_xmask:4
+    v_xor_b32          v6, v14, v3
+    v_add_f32_dpp      v14, v14, v6 row_xmask:4
+    v_xor_b32          v6, v15, v3
+    v_add_f32_dpp      v15, v15, v6 row_xmask:4
+    v_xor_b32          v6, v8, v4
+    v_add_f32_dpp      v8, v8, v6 row_xmask:8
+    v_xor_b32          v6, v9, v4
+    v_add_f32_dpp      v9, v9, v6 row_xmask:8
+    v_xor_b32          v6, v10, v4
+    v_add_f32_dpp      v10, v10, v6 row_xmask:8
+    v_xor_b32          v6, v11, v4
+    v_add_f32_dpp      v11, v11, v6 row_xmask:8
+    v_xor_b32          v6, v12, v4
+    v_add_f32_dpp      v12, v12, v6 row_xmask:8
+    v_xor_b32          v6, v13, v4
+    v_add_f32_dpp      v13, v13, v6 row_xmask:8
+    v_xor_b32          v6, v14, v4
+    v_add_f32_dpp      v14, v14, v6 row_xmask:8
+    v_xor_b32          v6, v15, v4
+    v_add_f32_dpp      v15, v15, v6 row_xmask:8
+    v_permlanex16_b32  v6, v8, s14, s15
+    v_xor_b32          v7, v8, v5
+    v_add_f32          v8, v6, v7
+    v_permlanex16_b32  v6, v9, s14, s15
+    v_xor_b32          v7, v9, v5
+    v_add_f32          v9, v6, v7
+    v_permlanex16_b32  v6, v10, s14, s15
+    v_xor_b32          v7, v10, v5
+    v_add_f32          v10, v6, v7
+    v_permlanex16_b32  v6, v11, s14, s15
+    v_xor_b32          v7, v11, v5
+    v_add_f32          v11, v6, v7
+    v_permlanex16_b32  v6, v12, s14, s15
+    v_xor_b32          v7, v12, v5
+    v_add_f32          v12, v6, v7
+    v_permlanex16_b32  v6, v13, s14, s15
+    v_xor_b32          v7, v13, v5
+    v_add_f32          v13, v6, v7
+    v_permlanex16_b32  v6, v14, s14, s15
+    v_xor_b32          v7, v14, v5
+    v_add_f32          v14, v6, v7
+    v_permlanex16_b32  v6, v15, s14, s15
+    v_xor_b32          v7, v15, v5
+    v_add_f32          v15, v6, v7
+    v_add_f32          v6, v8, v9
+    v_sub_f32          v9, v8, v9
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v10, v11
+    v_sub_f32          v11, v10, v11
+    v_mov_b32          v10, v6
+    v_add_f32          v6, v12, v13
+    v_sub_f32          v13, v12, v13
+    v_mov_b32          v12, v6
+    v_add_f32          v6, v14, v15
+    v_sub_f32          v15, v14, v15
+    v_mov_b32          v14, v6
+    v_add_f32          v6, v8, v10
+    v_sub_f32          v10, v8, v10
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v9, v11
+    v_sub_f32          v11, v9, v11
+    v_mov_b32          v9, v6
+    v_add_f32          v6, v12, v14
+    v_sub_f32          v14, v12, v14
+    v_mov_b32          v12, v6
+    v_add_f32          v6, v13, v15
+    v_sub_f32          v15, v13, v15
+    v_mov_b32          v13, v6
+    v_add_f32          v6, v8, v12
+    v_sub_f32          v12, v8, v12
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v9, v13
+    v_sub_f32          v13, v9, v13
+    v_mov_b32          v9, v6
+    v_add_f32          v6, v10, v14
+    v_sub_f32          v14, v10, v14
+    v_mov_b32          v10, v6
+    v_add_f32          v6, v11, v15
+    v_sub_f32          v15, v11, v15
+    v_mov_b32          v11, v6
+    global_store_b32   v24, v8, s[6:7] offset:0 scope:SCOPE_CU
+    global_store_b32   v24, v9, s[6:7] offset:128 scope:SCOPE_CU
+    global_store_b32   v24, v10, s[6:7] offset:256 scope:SCOPE_CU
+    global_store_b32   v24, v11, s[6:7] offset:384 scope:SCOPE_CU
+    global_store_b32   v24, v12, s[6:7] offset:512 scope:SCOPE_CU
+    global_store_b32   v24, v13, s[6:7] offset:640 scope:SCOPE_CU
+    global_store_b32   v24, v14, s[6:7] offset:768 scope:SCOPE_CU
+    global_store_b32   v24, v15, s[6:7] offset:896 scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_endpgm
+
+do_n512:
+    global_load_b32    v8, v24, s[4:5] offset:0 scope:SCOPE_CU
+    global_load_b32    v9, v24, s[4:5] offset:128 scope:SCOPE_CU
+    global_load_b32    v10, v24, s[4:5] offset:256 scope:SCOPE_CU
+    global_load_b32    v11, v24, s[4:5] offset:384 scope:SCOPE_CU
+    global_load_b32    v12, v24, s[4:5] offset:512 scope:SCOPE_CU
+    global_load_b32    v13, v24, s[4:5] offset:640 scope:SCOPE_CU
+    global_load_b32    v14, v24, s[4:5] offset:768 scope:SCOPE_CU
+    global_load_b32    v15, v24, s[4:5] offset:896 scope:SCOPE_CU
+    global_load_b32    v16, v24, s[4:5] offset:1024 scope:SCOPE_CU
+    global_load_b32    v17, v24, s[4:5] offset:1152 scope:SCOPE_CU
+    global_load_b32    v18, v24, s[4:5] offset:1280 scope:SCOPE_CU
+    global_load_b32    v19, v24, s[4:5] offset:1408 scope:SCOPE_CU
+    global_load_b32    v20, v24, s[4:5] offset:1536 scope:SCOPE_CU
+    global_load_b32    v21, v24, s[4:5] offset:1664 scope:SCOPE_CU
+    global_load_b32    v22, v24, s[4:5] offset:1792 scope:SCOPE_CU
+    global_load_b32    v23, v24, s[4:5] offset:1920 scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v8, s9, v8
+    v_mul_f32          v9, s9, v9
+    v_mul_f32          v10, s9, v10
+    v_mul_f32          v11, s9, v11
+    v_mul_f32          v12, s9, v12
+    v_mul_f32          v13, s9, v13
+    v_mul_f32          v14, s9, v14
+    v_mul_f32          v15, s9, v15
+    v_mul_f32          v16, s9, v16
+    v_mul_f32          v17, s9, v17
+    v_mul_f32          v18, s9, v18
+    v_mul_f32          v19, s9, v19
+    v_mul_f32          v20, s9, v20
+    v_mul_f32          v21, s9, v21
+    v_mul_f32          v22, s9, v22
+    v_mul_f32          v23, s9, v23
+    v_xor_b32          v6, v8, v1
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v9, v1
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v10, v1
+    v_add_f32_dpp      v10, v10, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v11, v1
+    v_add_f32_dpp      v11, v11, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v12, v1
+    v_add_f32_dpp      v12, v12, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v13, v1
+    v_add_f32_dpp      v13, v13, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v14, v1
+    v_add_f32_dpp      v14, v14, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v15, v1
+    v_add_f32_dpp      v15, v15, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v16, v1
+    v_add_f32_dpp      v16, v16, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v17, v1
+    v_add_f32_dpp      v17, v17, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v18, v1
+    v_add_f32_dpp      v18, v18, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v19, v1
+    v_add_f32_dpp      v19, v19, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v20, v1
+    v_add_f32_dpp      v20, v20, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v21, v1
+    v_add_f32_dpp      v21, v21, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v22, v1
+    v_add_f32_dpp      v22, v22, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v23, v1
+    v_add_f32_dpp      v23, v23, v6 quad_perm:[1,0,3,2]
+    v_xor_b32          v6, v8, v2
+    v_add_f32_dpp      v8, v8, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v9, v2
+    v_add_f32_dpp      v9, v9, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v10, v2
+    v_add_f32_dpp      v10, v10, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v11, v2
+    v_add_f32_dpp      v11, v11, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v12, v2
+    v_add_f32_dpp      v12, v12, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v13, v2
+    v_add_f32_dpp      v13, v13, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v14, v2
+    v_add_f32_dpp      v14, v14, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v15, v2
+    v_add_f32_dpp      v15, v15, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v16, v2
+    v_add_f32_dpp      v16, v16, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v17, v2
+    v_add_f32_dpp      v17, v17, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v18, v2
+    v_add_f32_dpp      v18, v18, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v19, v2
+    v_add_f32_dpp      v19, v19, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v20, v2
+    v_add_f32_dpp      v20, v20, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v21, v2
+    v_add_f32_dpp      v21, v21, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v22, v2
+    v_add_f32_dpp      v22, v22, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v23, v2
+    v_add_f32_dpp      v23, v23, v6 quad_perm:[2,3,0,1]
+    v_xor_b32          v6, v8, v3
+    v_add_f32_dpp      v8, v8, v6 row_xmask:4
+    v_xor_b32          v6, v9, v3
+    v_add_f32_dpp      v9, v9, v6 row_xmask:4
+    v_xor_b32          v6, v10, v3
+    v_add_f32_dpp      v10, v10, v6 row_xmask:4
+    v_xor_b32          v6, v11, v3
+    v_add_f32_dpp      v11, v11, v6 row_xmask:4
+    v_xor_b32          v6, v12, v3
+    v_add_f32_dpp      v12, v12, v6 row_xmask:4
+    v_xor_b32          v6, v13, v3
+    v_add_f32_dpp      v13, v13, v6 row_xmask:4
+    v_xor_b32          v6, v14, v3
+    v_add_f32_dpp      v14, v14, v6 row_xmask:4
+    v_xor_b32          v6, v15, v3
+    v_add_f32_dpp      v15, v15, v6 row_xmask:4
+    v_xor_b32          v6, v16, v3
+    v_add_f32_dpp      v16, v16, v6 row_xmask:4
+    v_xor_b32          v6, v17, v3
+    v_add_f32_dpp      v17, v17, v6 row_xmask:4
+    v_xor_b32          v6, v18, v3
+    v_add_f32_dpp      v18, v18, v6 row_xmask:4
+    v_xor_b32          v6, v19, v3
+    v_add_f32_dpp      v19, v19, v6 row_xmask:4
+    v_xor_b32          v6, v20, v3
+    v_add_f32_dpp      v20, v20, v6 row_xmask:4
+    v_xor_b32          v6, v21, v3
+    v_add_f32_dpp      v21, v21, v6 row_xmask:4
+    v_xor_b32          v6, v22, v3
+    v_add_f32_dpp      v22, v22, v6 row_xmask:4
+    v_xor_b32          v6, v23, v3
+    v_add_f32_dpp      v23, v23, v6 row_xmask:4
+    v_xor_b32          v6, v8, v4
+    v_add_f32_dpp      v8, v8, v6 row_xmask:8
+    v_xor_b32          v6, v9, v4
+    v_add_f32_dpp      v9, v9, v6 row_xmask:8
+    v_xor_b32          v6, v10, v4
+    v_add_f32_dpp      v10, v10, v6 row_xmask:8
+    v_xor_b32          v6, v11, v4
+    v_add_f32_dpp      v11, v11, v6 row_xmask:8
+    v_xor_b32          v6, v12, v4
+    v_add_f32_dpp      v12, v12, v6 row_xmask:8
+    v_xor_b32          v6, v13, v4
+    v_add_f32_dpp      v13, v13, v6 row_xmask:8
+    v_xor_b32          v6, v14, v4
+    v_add_f32_dpp      v14, v14, v6 row_xmask:8
+    v_xor_b32          v6, v15, v4
+    v_add_f32_dpp      v15, v15, v6 row_xmask:8
+    v_xor_b32          v6, v16, v4
+    v_add_f32_dpp      v16, v16, v6 row_xmask:8
+    v_xor_b32          v6, v17, v4
+    v_add_f32_dpp      v17, v17, v6 row_xmask:8
+    v_xor_b32          v6, v18, v4
+    v_add_f32_dpp      v18, v18, v6 row_xmask:8
+    v_xor_b32          v6, v19, v4
+    v_add_f32_dpp      v19, v19, v6 row_xmask:8
+    v_xor_b32          v6, v20, v4
+    v_add_f32_dpp      v20, v20, v6 row_xmask:8
+    v_xor_b32          v6, v21, v4
+    v_add_f32_dpp      v21, v21, v6 row_xmask:8
+    v_xor_b32          v6, v22, v4
+    v_add_f32_dpp      v22, v22, v6 row_xmask:8
+    v_xor_b32          v6, v23, v4
+    v_add_f32_dpp      v23, v23, v6 row_xmask:8
+    v_permlanex16_b32  v6, v8, s14, s15
+    v_xor_b32          v7, v8, v5
+    v_add_f32          v8, v6, v7
+    v_permlanex16_b32  v6, v9, s14, s15
+    v_xor_b32          v7, v9, v5
+    v_add_f32          v9, v6, v7
+    v_permlanex16_b32  v6, v10, s14, s15
+    v_xor_b32          v7, v10, v5
+    v_add_f32          v10, v6, v7
+    v_permlanex16_b32  v6, v11, s14, s15
+    v_xor_b32          v7, v11, v5
+    v_add_f32          v11, v6, v7
+    v_permlanex16_b32  v6, v12, s14, s15
+    v_xor_b32          v7, v12, v5
+    v_add_f32          v12, v6, v7
+    v_permlanex16_b32  v6, v13, s14, s15
+    v_xor_b32          v7, v13, v5
+    v_add_f32          v13, v6, v7
+    v_permlanex16_b32  v6, v14, s14, s15
+    v_xor_b32          v7, v14, v5
+    v_add_f32          v14, v6, v7
+    v_permlanex16_b32  v6, v15, s14, s15
+    v_xor_b32          v7, v15, v5
+    v_add_f32          v15, v6, v7
+    v_permlanex16_b32  v6, v16, s14, s15
+    v_xor_b32          v7, v16, v5
+    v_add_f32          v16, v6, v7
+    v_permlanex16_b32  v6, v17, s14, s15
+    v_xor_b32          v7, v17, v5
+    v_add_f32          v17, v6, v7
+    v_permlanex16_b32  v6, v18, s14, s15
+    v_xor_b32          v7, v18, v5
+    v_add_f32          v18, v6, v7
+    v_permlanex16_b32  v6, v19, s14, s15
+    v_xor_b32          v7, v19, v5
+    v_add_f32          v19, v6, v7
+    v_permlanex16_b32  v6, v20, s14, s15
+    v_xor_b32          v7, v20, v5
+    v_add_f32          v20, v6, v7
+    v_permlanex16_b32  v6, v21, s14, s15
+    v_xor_b32          v7, v21, v5
+    v_add_f32          v21, v6, v7
+    v_permlanex16_b32  v6, v22, s14, s15
+    v_xor_b32          v7, v22, v5
+    v_add_f32          v22, v6, v7
+    v_permlanex16_b32  v6, v23, s14, s15
+    v_xor_b32          v7, v23, v5
+    v_add_f32          v23, v6, v7
+    v_add_f32          v6, v8, v9
+    v_sub_f32          v9, v8, v9
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v10, v11
+    v_sub_f32          v11, v10, v11
+    v_mov_b32          v10, v6
+    v_add_f32          v6, v12, v13
+    v_sub_f32          v13, v12, v13
+    v_mov_b32          v12, v6
+    v_add_f32          v6, v14, v15
+    v_sub_f32          v15, v14, v15
+    v_mov_b32          v14, v6
+    v_add_f32          v6, v16, v17
+    v_sub_f32          v17, v16, v17
+    v_mov_b32          v16, v6
+    v_add_f32          v6, v18, v19
+    v_sub_f32          v19, v18, v19
+    v_mov_b32          v18, v6
+    v_add_f32          v6, v20, v21
+    v_sub_f32          v21, v20, v21
+    v_mov_b32          v20, v6
+    v_add_f32          v6, v22, v23
+    v_sub_f32          v23, v22, v23
+    v_mov_b32          v22, v6
+    v_add_f32          v6, v8, v10
+    v_sub_f32          v10, v8, v10
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v9, v11
+    v_sub_f32          v11, v9, v11
+    v_mov_b32          v9, v6
+    v_add_f32          v6, v12, v14
+    v_sub_f32          v14, v12, v14
+    v_mov_b32          v12, v6
+    v_add_f32          v6, v13, v15
+    v_sub_f32          v15, v13, v15
+    v_mov_b32          v13, v6
+    v_add_f32          v6, v16, v18
+    v_sub_f32          v18, v16, v18
+    v_mov_b32          v16, v6
+    v_add_f32          v6, v17, v19
+    v_sub_f32          v19, v17, v19
+    v_mov_b32          v17, v6
+    v_add_f32          v6, v20, v22
+    v_sub_f32          v22, v20, v22
+    v_mov_b32          v20, v6
+    v_add_f32          v6, v21, v23
+    v_sub_f32          v23, v21, v23
+    v_mov_b32          v21, v6
+    v_add_f32          v6, v8, v12
+    v_sub_f32          v12, v8, v12
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v9, v13
+    v_sub_f32          v13, v9, v13
+    v_mov_b32          v9, v6
+    v_add_f32          v6, v10, v14
+    v_sub_f32          v14, v10, v14
+    v_mov_b32          v10, v6
+    v_add_f32          v6, v11, v15
+    v_sub_f32          v15, v11, v15
+    v_mov_b32          v11, v6
+    v_add_f32          v6, v16, v20
+    v_sub_f32          v20, v16, v20
+    v_mov_b32          v16, v6
+    v_add_f32          v6, v17, v21
+    v_sub_f32          v21, v17, v21
+    v_mov_b32          v17, v6
+    v_add_f32          v6, v18, v22
+    v_sub_f32          v22, v18, v22
+    v_mov_b32          v18, v6
+    v_add_f32          v6, v19, v23
+    v_sub_f32          v23, v19, v23
+    v_mov_b32          v19, v6
+    v_add_f32          v6, v8, v16
+    v_sub_f32          v16, v8, v16
+    v_mov_b32          v8, v6
+    v_add_f32          v6, v9, v17
+    v_sub_f32          v17, v9, v17
+    v_mov_b32          v9, v6
+    v_add_f32          v6, v10, v18
+    v_sub_f32          v18, v10, v18
+    v_mov_b32          v10, v6
+    v_add_f32          v6, v11, v19
+    v_sub_f32          v19, v11, v19
+    v_mov_b32          v11, v6
+    v_add_f32          v6, v12, v20
+    v_sub_f32          v20, v12, v20
+    v_mov_b32          v12, v6
+    v_add_f32          v6, v13, v21
+    v_sub_f32          v21, v13, v21
+    v_mov_b32          v13, v6
+    v_add_f32          v6, v14, v22
+    v_sub_f32          v22, v14, v22
+    v_mov_b32          v14, v6
+    v_add_f32          v6, v15, v23
+    v_sub_f32          v23, v15, v23
+    v_mov_b32          v15, v6
+    global_store_b32   v24, v8, s[6:7] offset:0 scope:SCOPE_CU
+    global_store_b32   v24, v9, s[6:7] offset:128 scope:SCOPE_CU
+    global_store_b32   v24, v10, s[6:7] offset:256 scope:SCOPE_CU
+    global_store_b32   v24, v11, s[6:7] offset:384 scope:SCOPE_CU
+    global_store_b32   v24, v12, s[6:7] offset:512 scope:SCOPE_CU
+    global_store_b32   v24, v13, s[6:7] offset:640 scope:SCOPE_CU
+    global_store_b32   v24, v14, s[6:7] offset:768 scope:SCOPE_CU
+    global_store_b32   v24, v15, s[6:7] offset:896 scope:SCOPE_CU
+    global_store_b32   v24, v16, s[6:7] offset:1024 scope:SCOPE_CU
+    global_store_b32   v24, v17, s[6:7] offset:1152 scope:SCOPE_CU
+    global_store_b32   v24, v18, s[6:7] offset:1280 scope:SCOPE_CU
+    global_store_b32   v24, v19, s[6:7] offset:1408 scope:SCOPE_CU
+    global_store_b32   v24, v20, s[6:7] offset:1536 scope:SCOPE_CU
+    global_store_b32   v24, v21, s[6:7] offset:1664 scope:SCOPE_CU
+    global_store_b32   v24, v22, s[6:7] offset:1792 scope:SCOPE_CU
+    global_store_b32   v24, v23, s[6:7] offset:1920 scope:SCOPE_CU
+    s_wait_storecnt    0
+    s_endpgm

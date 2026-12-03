@@ -9,6 +9,10 @@
     s_load_b256        s[32:39], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
 
+    s_mov_b32          s46, s36
+    s_mov_b32          s47, s37
+    s_mov_b32          s48, s38
+
     s_and_b32          s8, ttmp7, 0xffff
     s_lshl_b32         s8, s8, 8
     s_add_co_u32       s22, s22, s8
@@ -361,6 +365,33 @@ nv_loop:
     s_cmp_gt_u32       s12, 0
     s_cbranch_scc1     nv_loop
 epilogue:
+    s_or_b32           s9, s46, s47
+    s_cmp_eq_u32       s9, 0
+    s_cbranch_scc1     no_wscale
+    s_cmp_lt_i32       s36, 0
+    s_cbranch_scc1     no_wscale
+    s_mul_i32          s9, s36, s48
+    s_add_co_u32       s46, s46, s9
+    s_add_co_ci_u32    s47, s47, 0
+    s_load_b32         s9, s[46:47], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    v_mul_f32          v32, s9, v32
+    v_mul_f32          v33, s9, v33
+    v_mul_f32          v34, s9, v34
+    v_mul_f32          v35, s9, v35
+    v_mul_f32          v36, s9, v36
+    v_mul_f32          v37, s9, v37
+    v_mul_f32          v38, s9, v38
+    v_mul_f32          v39, s9, v39
+    v_mul_f32          v40, s9, v40
+    v_mul_f32          v41, s9, v41
+    v_mul_f32          v42, s9, v42
+    v_mul_f32          v43, s9, v43
+    v_mul_f32          v44, s9, v44
+    v_mul_f32          v45, s9, v45
+    v_mul_f32          v46, s9, v46
+    v_mul_f32          v47, s9, v47
+no_wscale:
     v_add_nc_u32       v4, s13, v29        ; local_n = wy_n + r16 (0..31)
     v_cmp_gt_u32       vcc_lo, s37, v4     ; local_n < n_cols
     s_and_saveexec_b32 s10, vcc_lo
