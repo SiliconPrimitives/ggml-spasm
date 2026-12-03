@@ -16507,7 +16507,7 @@ static bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tens
             const struct ggml_tensor * sinks        = op->src[4];
             const struct ggml_tensor * bias_table   = op->src[6];
             const struct ggml_tensor * bias_indices = op->src[7];
-            const bool has_bias = (((const int32_t *)op->op_params)[5] != 0);
+            const bool has_bias = (bias_table != NULL && bias_indices != NULL);
             if (!q || !k || !v || op->src[5] != NULL) {
                 return false;
             }
