@@ -4,7 +4,7 @@
 ; - Swizzled LDS qs layout (addr ^ ((addr & 128) >> 2)) eliminates 2x LDS bank conflicts on ds_load_b128
 ; - Double-buffered LDS loads (Bank A v[40:51], Bank B v[64:75]) hide LDS latency across cols 0..7 in 79 VGPRs (100% occ)
 ; - VOPD dual-issue (v_dual_mul_f32 / v_dual_fmac_f32) halves FP32 epilogue cycles per column
-; Requires K >= 1024 and K % 1024 == 0.
+; Requires K >= 256 and K % 256 == 0.
 ; Launch: grid = (((M + 15) / 16) * 256, (N + 7) / 8, ne12), wg = (256, 1, 1)
 
 .arch gfx1201
@@ -183,7 +183,9 @@ head_a_done:
     s_mov_b32          s40, 0x00003030
     s_mov_b32          s41, 0x00000f0f
     s_mov_b32          s42, 0x000000ff
-    s_lshr_b32         s33, s24, 10
+    s_add_co_u32       s33, s24, 1023
+    s_lshr_b32         s33, s33, 10        ; ceil(K / 1024)
+    s_and_b32          s57, s24, 1023      ; rem_k = K % 1024 (0, 256, 512, 768)
 
     ; Interleaved accumulators: col c -> Row 0 = v(8+2c), Row 1 = v(9+2c)
     v_mov_b32          v8, 0
@@ -204,6 +206,11 @@ head_a_done:
     v_mov_b32          v23, 0
 
 k_loop:
+    s_cmp_eq_u32       s33, 1
+    s_cbranch_scc0     k_loop_full
+    s_cmp_lg_u32       s57, 0
+    s_cbranch_scc1     k_loop_tail
+k_loop_full:
     ; 1. Issue cooperative Q8_1 X loads (2-3 global_load_b128/thread)
     s_cmp_lt_u32       s52, s50
     s_cbranch_scc0     skip_q0
@@ -227,6 +234,7 @@ skip_ds_ld:
     global_load_b128   v[36:39], v2, s[6:7]   offset:0 scope:SCOPE_CU
 
     s_wait_loadcnt     4
+k_loop_store_lds:
 
     s_cmp_lt_u32       s52, s50
     s_cbranch_scc0     skip_sq0
@@ -872,3 +880,66 @@ st_next_6:
 st_next_7:
 done:
     s_endpgm
+
+k_loop_tail:
+    ; Guarded final iteration for K % 1024 in {256, 512, 768}
+    v_mov_b32          v40, 0
+    v_mov_b32          v41, 0
+    v_mov_b32          v42, 0
+    v_mov_b32          v43, 0
+    v_mov_b32          v48, 0
+    v_mov_b32          v49, 0
+    v_mov_b32          v50, 0
+    v_mov_b32          v51, 0
+    v_mov_b32          v44, 0
+    v_mov_b32          v45, 0
+    v_mov_b32          v46, 0
+    v_mov_b32          v47, 0
+    v_mov_b32          v24, 0
+    v_mov_b32          v28, 0
+    v_mov_b32          v29, 0
+    v_mov_b32          v30, 0
+    v_mov_b32          v31, 0
+    v_mov_b32          v32, 0
+    v_mov_b32          v36, 0
+    v_mov_b32          v37, 0
+    v_mov_b32          v38, 0
+    v_mov_b32          v39, 0
+
+    v_cmp_gt_u32       vcc_lo, s57, v6
+    s_and_saveexec_b32 s58, vcc_lo
+    s_cbranch_execz    tail_qs_done
+    s_cmp_lt_u32       s52, s50
+    s_cbranch_scc0     tail_skip_q0
+    global_load_b128   v[40:43], v6, s[44:45] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+tail_skip_q0:
+    s_add_co_u32       s46, s44, s53
+    s_add_co_ci_u32    s47, s45, 0
+    s_add_co_u32       s14, s52, 4
+    s_cmp_lt_u32       s14, s50
+    s_cbranch_scc0     tail_qs_done
+    global_load_b128   v[48:51], v6, s[46:47] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+tail_qs_done:
+    s_mov_b32          exec_lo, s58
+
+    s_cmp_lt_u32       s56, 4
+    s_cbranch_scc0     tail_ds_done
+    s_lshr_b32         s59, s57, 6
+    v_and_b32          v60, 15, v0
+    v_cmp_gt_u32       vcc_lo, s59, v60
+    s_and_saveexec_b32 s58, vcc_lo
+    global_load_b128   v[44:47], v7, s[20:21] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    s_mov_b32          exec_lo, s58
+tail_ds_done:
+
+    s_lshr_b32         s59, s57, 5
+    v_cmp_gt_u32       vcc_lo, s59, v0
+    s_and_saveexec_b32 s58, vcc_lo
+    global_load_b32    v24,      v1, s[16:17] offset:0 scope:SCOPE_CU
+    global_load_b128   v[28:31], v2, s[16:17] offset:0 scope:SCOPE_CU
+    global_load_b32    v32,      v1, s[6:7]   offset:0 scope:SCOPE_CU
+    global_load_b128   v[36:39], v2, s[6:7]   offset:0 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s58
+
+    s_wait_loadcnt     0
+    s_branch           k_loop_store_lds
