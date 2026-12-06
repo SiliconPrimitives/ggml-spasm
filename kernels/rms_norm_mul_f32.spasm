@@ -14,7 +14,8 @@
 ;   [0x2c] src_nb2  : u32
 ;   [0x30] dst_nb2  : u32
 ;   [0x34] scale    : f32 (s29, default 1.0f; fused RMS_NORM + SCALE + MUL)
-;   [0x38] pad[2]
+;   [0x38] w_nb1    : u32 (s30, 0 for 1D broadcast w[ne00], else byte stride per i1)
+;   [0x3c] pad0     : u32
 
 .arch gfx1201
 .wg_dims 2
@@ -33,6 +34,17 @@
     v_readfirstlane_b32 s7, v10
     s_add_co_u32       s16, s16, s6
     s_add_co_ci_u32    s17, s17, s7
+
+    ; ptr_w (s[18:19]) += ttmp9 * w_nb1 (s30)
+    s_cmp_eq_u32       s30, 0
+    s_cbranch_scc1     w_off_done
+    v_mul_lo_u32       v9, v8, s30
+    v_mul_hi_u32       v10, v8, s30
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+w_off_done:
 
     v_mov_b32          v11, s4
     v_mul_lo_u32       v9, v11, s27

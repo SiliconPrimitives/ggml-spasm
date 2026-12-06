@@ -22,7 +22,9 @@
 ;   [0x58] nbd0     : u32
 ;   [0x5c] nbd1     : u32
 ;   [0x60] nbd2     : u32
-;   [0x64] pad[3]
+;   [0x64] post_sc  : f32 (s40, scale applied after sigmoid when flags & 1)
+;   [0x68] flags    : u32 (s41, bit0 = apply post_sc * sigmoid(post))
+;   [0x6c] pad0     : u32
 
 .arch gfx1201
 .wg_dims 3
@@ -34,6 +36,7 @@
     s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; nbr2, nbp0, nbp1, nbc0
     s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; nbc1, nbc2, nbd0, nbd1
     s_load_b32         s28,      s[0:1], 0x60 scope:SCOPE_CU ; nbd2
+    s_load_b64         s[40:41], s[0:1], 0x64 scope:SCOPE_CU ; post_sc, flags
     s_wait_kmcnt       0
 
     ; idst = ttmp7 & 0xffff, it = ttmp7 >> 16
@@ -96,28 +99,52 @@
     v_mul_lo_u32       v12, v1, s26        ; i0 * nbd0
     v_mov_b32          v7, 0
 
+    ; Load uniform post[idst, it] via scalar cache
+    s_load_b32         s38, s[8:9], 0x0 scope:SCOPE_CU
     global_load_b32    v4, v2, s[4:5] scope:SCOPE_CU ; x[i0, it]
-    global_load_b32    v5, v7, s[8:9] scope:SCOPE_CU ; post[idst, it]
-    s_wait_loadcnt     0
-    v_mul_f32          v4, v4, v5          ; sum = x * post
 
     s_or_b32           s34, s10, s11
     s_cmp_eq_u32       s34, 0
     s_cbranch_scc0     has_comb
 
-    ; No comb: sum += res[i0, idst, it]
+    ; No comb: overlap res[i0, idst, it] load with x and post
     v_mul_lo_u32       v10, v8, s19
     v_mul_hi_u32       v11, v8, s19
     v_readfirstlane_b32 s32, v10
     v_readfirstlane_b32 s33, v11
     s_add_co_u32       s6, s6, s32
     s_add_co_ci_u32    s7, s7, s33
-    global_load_b32    v5, v3, s[6:7] scope:SCOPE_CU
+    global_load_b32    v6, v3, s[6:7] scope:SCOPE_CU
+
+    s_wait_kmcnt       0
+    v_mov_b32          v5, s38
+    s_and_b32          s39, s41, 1
+    s_cmp_eq_u32       s39, 0
+    s_cbranch_scc1     nocomb_no_sig
+    v_mul_f32          v5, 0xbfb8aa3b, v5
+    v_exp_f32          v5, v5
+    v_add_f32          v5, 1.0, v5
+    v_rcp_f32          v5, v5
+    v_mul_f32          v5, s40, v5
+nocomb_no_sig:
     s_wait_loadcnt     0
-    v_add_f32          v4, v4, v5
+    v_fma_f32          v4, v4, v5, v6
     s_branch           store_out
 
 has_comb:
+    s_wait_kmcnt       0
+    v_mov_b32          v5, s38
+    s_and_b32          s39, s41, 1
+    s_cmp_eq_u32       s39, 0
+    s_cbranch_scc1     comb_no_sig
+    v_mul_f32          v5, 0xbfb8aa3b, v5
+    v_exp_f32          v5, v5
+    v_add_f32          v5, 1.0, v5
+    v_rcp_f32          v5, v5
+    v_mul_f32          v5, s40, v5
+comb_no_sig:
+    s_wait_loadcnt     0
+    v_mul_f32          v4, v4, v5          ; sum = x * post
     ; ptr_comb += idst * nbc0 (s23) + it * nbc2 (s25)
     v_mul_lo_u32       v10, v8, s23
     v_mul_hi_u32       v11, v8, s23
@@ -149,7 +176,6 @@ comb_loop:
 
 store_out:
     global_store_b32   v12, v4, s[12:13] scope:SCOPE_CU
-    s_wait_storecnt    0
 
 done:
     s_endpgm

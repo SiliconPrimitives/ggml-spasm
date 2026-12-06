@@ -15,7 +15,8 @@
 ;   [0x2c] dst_nb1  : u32 (s27)
 ;   [0x30] dst_nb2  : u32 (s28)
 ;   [0x34] n_t      : u32 (s29)
-;   [0x38] pad[2]
+;   [0x38] do_silu  : u32 (s30, non-zero -> apply fused SiLU)
+;   [0x3c] pad0     : u32
 
 .arch gfx1201
 .wg_dims 3
@@ -110,6 +111,15 @@ p1_k_loop:
     s_sub_co_u32       s13, s13, 1
     s_cmp_eq_u32       s13, 0
     s_cbranch_scc0     p1_k_loop
+
+    s_cmp_eq_u32       s30, 0
+    s_cbranch_scc1     p1_no_silu
+    v_mul_f32          v9, 0xbfb8aa3b, v7  ; -log2(e) * x
+    v_exp_f32          v9, v9
+    v_add_f32          v9, 1.0, v9
+    v_rcp_f32          v9, v9
+    v_mul_f32          v7, v7, v9
+p1_no_silu:
 
     ; Store transposed to LDS: [lane * 132 + dc * 4]
     s_lshl_b32         s8, s10, 2

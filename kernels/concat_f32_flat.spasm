@@ -1,0 +1,160 @@
+; RDNA4 (gfx1201) Flat 2D-Batched CONCAT F32/I32 for small ne0 (dim = 0, 1, or 2)
+; Flattens (ne0, ne1) or (ne0, ne2) along X so all 64 lanes stay active when ne0 < 32.
+; Launch: grid = (align_up(total_x, 64), slow_dim, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 80 bytes):
+;   [0x00] ptr_a   : u64 (s[16:17])
+;   [0x08] ptr_b   : u64 (s[18:19])
+;   [0x10] ptr_d   : u64 (s[20:21])
+;   [0x18] total_x : u32 (s22 = fast_dim * ne0, < 2^23)
+;   [0x1c] ne0     : u32 (s23)
+;   [0x20] inv_ne0 : f32 (s24)
+;   [0x24] split   : u32 (s25 = src0->ne[dim])
+;   [0x28] dim     : u32 (s26: bits[1:0]=dim 0..2, bit4=swap_12)
+;   [0x2c] a_nb0   : u32 (s27)
+;   [0x30] a_nb1   : u32 (s28)
+;   [0x34] a_nb2   : u32 (s29)
+;   [0x38] b_nb0   : u32 (s30)
+;   [0x3c] b_nb1   : u32 (s31)
+;   [0x40] b_nb2   : u32 (s32)
+;   [0x44] d_nb0   : u32 (s33)
+;   [0x48] d_nb1   : u32 (s34)
+;   [0x4c] d_nb2   : u32 (s35)
+
+.arch gfx1201
+.wg_dims 2
+
+    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s22, v1
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz    done
+
+    s_and_b32          s4, ttmp7, 0xffff   ; wg_y
+
+    ; q (v2) = v1 / ne0, i0 (v3) = v1 % ne0
+    v_cvt_f32_u32      v2, v1
+    v_mul_f32          v2, s24, v2
+    v_cvt_u32_f32      v2, v2
+    v_mul_lo_u32       v6, v2, s23
+    v_cmp_gt_u32       vcc_lo, v6, v1
+    v_subrev_nc_u32    v7, 1, v2
+    v_cndmask_b32      v2, v2, v7, vcc_lo
+    v_subrev_nc_u32    v7, s23, v6
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_sub_nc_u32       v3, v1, v6
+    v_cmp_le_u32       vcc_lo, s23, v3
+    v_add_nc_u32       v7, 1, v2
+    v_cndmask_b32      v2, v2, v7, vcc_lo
+    v_subrev_nc_u32    v7, s23, v3
+    v_cndmask_b32      v3, v3, v7, vcc_lo
+
+    ; Assign i1 (v4) and i2 (v5)
+    s_and_b32          s5, s26, 16
+    s_cmp_lg_u32       s5, 0
+    s_cbranch_scc1     swapped_12
+    v_mov_b32          v4, v2              ; i1 = q
+    v_mov_b32          v5, s4              ; i2 = wg_y
+    s_branch           coords_ok
+swapped_12:
+    v_mov_b32          v5, v2              ; i2 = q
+    v_mov_b32          v4, s4              ; i1 = wg_y
+
+coords_ok:
+    ; Select coord along concat dim -> v6
+    s_and_b32          s5, s26, 3          ; dim_idx
+    s_cmp_eq_u32       s5, 0
+    s_cbranch_scc1     sel_d0
+    s_cmp_eq_u32       s5, 1
+    s_cbranch_scc1     sel_d1
+    v_mov_b32          v6, v5
+    s_branch           sel_done
+sel_d0:
+    v_mov_b32          v6, v3
+    s_branch           sel_done
+sel_d1:
+    v_mov_b32          v6, v4
+
+sel_done:
+    ; s6 = lanes coming from src0 (coord < split)
+    v_cmp_gt_u32       s6, s25, v6
+
+    ; Save active exec in s7, run src0 lanes
+    s_and_saveexec_b32 s7, s6
+    s_cbranch_execz    load_b_lanes
+
+    ; 64-bit src0 addr: ptr_a + i0*a_nb0 + i1*a_nb1 + i2*a_nb2
+    v_mul_lo_u32       v12, v3, s27
+    v_mul_hi_u32       v13, v3, s27
+    v_mul_lo_u32       v14, v4, s28
+    v_mul_hi_u32       v15, v4, s28
+    v_add_co_u32       v12, vcc_lo, v12, v14
+    v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
+    v_mul_lo_u32       v14, v5, s29
+    v_mul_hi_u32       v15, v5, s29
+    v_add_co_u32       v12, vcc_lo, v12, v14
+    v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
+    v_add_co_u32       v12, vcc_lo, s16, v12
+    v_add_co_ci_u32    v13, vcc_lo, s17, v13, vcc_lo
+    global_load_b32    v10, v[12:13], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+load_b_lanes:
+    s_and_not1_b32     exec_lo, s7, s6
+    s_cbranch_execz    after_load
+
+    ; Copy coords and subtract split on dim_idx
+    v_mov_b32          v7, v3
+    v_mov_b32          v8, v4
+    v_mov_b32          v9, v5
+    s_cmp_eq_u32       s5, 0
+    s_cbranch_scc1     sub_d0
+    s_cmp_eq_u32       s5, 1
+    s_cbranch_scc1     sub_d1
+    v_subrev_nc_u32    v9, s25, v9
+    s_branch           sub_done
+sub_d0:
+    v_subrev_nc_u32    v7, s25, v7
+    s_branch           sub_done
+sub_d1:
+    v_subrev_nc_u32    v8, s25, v8
+
+sub_done:
+    ; 64-bit src1 addr: ptr_b + j0*b_nb0 + j1*b_nb1 + j2*b_nb2
+    v_mul_lo_u32       v12, v7, s30
+    v_mul_hi_u32       v13, v7, s30
+    v_mul_lo_u32       v14, v8, s31
+    v_mul_hi_u32       v15, v8, s31
+    v_add_co_u32       v12, vcc_lo, v12, v14
+    v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
+    v_mul_lo_u32       v14, v9, s32
+    v_mul_hi_u32       v15, v9, s32
+    v_add_co_u32       v12, vcc_lo, v12, v14
+    v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
+    v_add_co_u32       v12, vcc_lo, s18, v12
+    v_add_co_ci_u32    v13, vcc_lo, s19, v13, vcc_lo
+    global_load_b32    v10, v[12:13], off scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+after_load:
+    s_mov_b32          exec_lo, s7
+
+    ; 64-bit dst addr: ptr_d + i0*d_nb0 + i1*d_nb1 + i2*d_nb2
+    v_mul_lo_u32       v12, v3, s33
+    v_mul_hi_u32       v13, v3, s33
+    v_mul_lo_u32       v14, v4, s34
+    v_mul_hi_u32       v15, v4, s34
+    v_add_co_u32       v12, vcc_lo, v12, v14
+    v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
+    v_mul_lo_u32       v14, v5, s35
+    v_mul_hi_u32       v15, v5, s35
+    v_add_co_u32       v12, vcc_lo, v12, v14
+    v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
+    v_add_co_u32       v12, vcc_lo, s20, v12
+    v_add_co_ci_u32    v13, vcc_lo, s21, v13, vcc_lo
+    global_store_b32   v[12:13], v10, off scope:SCOPE_CU
+
+done:
+    s_endpgm

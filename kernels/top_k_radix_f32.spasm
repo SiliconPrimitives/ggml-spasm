@@ -1,0 +1,350 @@
+; RDNA4 (gfx1201) Single-Dispatch 3D-Batched Radix-Select TOP_K (F32 -> I32)
+; Works for arbitrary ne0 and arbitrary 1 <= k <= ne0 in O(ne0) time, 1 WG per row.
+; Deterministic tie-breaking: takes all elements > threshold plus lowest-index ties == threshold.
+; Launch: grid = (256, ne1, ne2), wg = (256, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_top_k layout):
+;   [0x00] ptr_src  : u64 (s[16:17])
+;   [0x08] ptr_dst  : u64 (s[18:19])
+;   [0x10] ne0      : u32 (s20)
+;   [0x14] k        : u32 (s21)
+;   [0x18] n_chunks : u32 (s22, unused)
+;   [0x1c] src_nb1  : u32 (s23)
+;   [0x20] src_nb2  : u32 (s24)
+;   [0x24] dst_nb1  : u32 (s25)
+;   [0x28] dst_nb2  : u32 (s26)
+;   [0x2c..0x3f] pad[5]
+; LDS layout (2112 bytes):
+;   [0..1023]    : hist_a[256] (u32, descending bin = 255 - byte)
+;   [1024..2047] : hist_b[256] (u32, ping-pong for inclusive prefix scan)
+;   [2048..2079] : wave_sum[8] (u32, packed gt_cnt | (eq_cnt << 16))
+;   [2080..2095] : shared[4]   (0=prefix_val, 1=rem, 2=gt_cnt, 3=pad)
+
+.arch gfx1201
+.wg_dims 3
+.lds 2112
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    ; Offset ptr_src and ptr_dst by (i1, i2)
+    s_and_b32          s4, ttmp7, 0xffff   ; i1
+    s_lshr_b32         s5, ttmp7, 16       ; i2
+
+    v_mov_b32          v1, s4
+    v_mul_lo_u32       v2, v1, s23
+    v_mul_hi_u32       v3, v1, s23
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+    v_mov_b32          v1, s5
+    v_mul_lo_u32       v2, v1, s24
+    v_mul_hi_u32       v3, v1, s24
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    v_mov_b32          v1, s4
+    v_mul_lo_u32       v2, v1, s25
+    v_mul_hi_u32       v3, v1, s25
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+    v_mov_b32          v1, s5
+    v_mul_lo_u32       v2, v1, s26
+    v_mul_hi_u32       v3, v1, s26
+    v_readfirstlane_b32 s6, v2
+    v_readfirstlane_b32 s7, v3
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    ; Radix state:
+    ; s32 = prefix_mask (0 -> 0xff000000 -> 0xffff0000 -> 0xffffff00)
+    ; s33 = prefix_val
+    ; s34 = rem (starts at k)
+    ; s35 = gt_cnt (starts at 0)
+    ; s36 = shift (24, 16, 8, 0)
+    s_mov_b32          s32, 0
+    s_mov_b32          s33, 0
+    s_mov_b32          s34, s21
+    s_mov_b32          s35, 0
+    s_mov_b32          s36, 24
+
+    v_lshlrev_b32      v20, 2, v0          ; tid * 4 (LDS byte offset in hist_a)
+    v_mov_b32          v21, 0              ; constant 0
+    v_mov_b32          v22, 1              ; constant 1
+
+radix_pass:
+    ; Clear hist_a[tid] = 0
+    ds_store_b32       v20, v21
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Stream src[0..ne0-1] in 256-elem strides and accumulate histogram for matching prefix
+    s_mov_b32          s37, 0              ; base = 0
+hist_loop:
+    v_add_nc_u32       v1, s37, v0         ; idx = base + tid
+    v_cmp_gt_u32       s38, s20, v1        ; valid: idx < ne0
+    s_and_saveexec_b32 s39, s38
+    s_cbranch_execz    hist_next
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    ; Canonicalize -0.0f -> +0.0f and map IEEE-754 f32 -> order-preserving u32
+    v_cmp_eq_u32       vcc_lo, 0x80000000, v3
+    v_cndmask_b32      v3, v3, v21, vcc_lo
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v3, v3, v4          ; key
+
+    ; Match prefix: (key & prefix_mask) == prefix_val
+    v_and_b32          v5, s32, v3
+    v_cmp_eq_u32       s40, s33, v5
+    s_and_saveexec_b32 s41, s40
+    s_cbranch_execz    hist_no_match
+
+    v_lshrrev_b32      v6, s36, v3
+    v_and_b32          v6, 0xff, v6
+    v_sub_nc_u32       v6, 255, v6         ; descending bin = 255 - byte
+    v_lshlrev_b32      v6, 2, v6
+    ds_add_u32         v6, v22
+
+hist_no_match:
+    s_mov_b32          exec_lo, s41
+hist_next:
+    s_mov_b32          exec_lo, s39
+    s_add_co_u32       s37, s37, 256
+    s_cmp_lt_u32       s37, s20
+    s_cbranch_scc1     hist_loop
+
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; 8-step Hillis-Steele inclusive prefix sum over hist_a[0..255] using ping-pong hist_b
+    s_mov_b32          s37, 1              ; d = 1, 2, 4, 8, 16, 32, 64, 128
+    s_mov_b32          s38, 0              ; src_base = 0
+    s_mov_b32          s39, 1024           ; dst_base = 1024
+scan_loop:
+    v_add_nc_u32       v2, s38, v20        ; src_base + tid*4
+    ds_load_b32        v3, v2
+    v_cmp_le_u32       s40, s37, v0        ; d <= tid
+    v_mov_b32          v4, 0
+    s_and_saveexec_b32 s41, s40
+    s_cbranch_execz    scan_no_prev
+    v_subrev_nc_u32    v5, s37, v0
+    v_lshlrev_b32      v5, 2, v5
+    v_add_nc_u32       v5, s38, v5
+    ds_load_b32        v4, v5
+scan_no_prev:
+    s_mov_b32          exec_lo, s41
+    s_wait_dscnt       0
+    v_add_nc_u32       v3, v3, v4
+    v_add_nc_u32       v6, s39, v20        ; dst_base + tid*4
+    ds_store_b32       v6, v3
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Swap src_base and dst_base, d <<= 1
+    s_mov_b32          s40, s38
+    s_mov_b32          s38, s39
+    s_mov_b32          s39, s40
+    s_lshl_b32         s37, s37, 1
+    s_cmp_lt_u32       s37, 256
+    s_cbranch_scc1     scan_loop
+
+    ; After 8 steps, inclusive prefix sum is back in hist_a[0..255]
+    ds_load_b32        v3, v20             ; pref = hist_a[tid]
+    v_cmp_lt_u32       s40, 0, v0
+    v_mov_b32          v4, 0               ; excl = 0 for tid == 0
+    s_and_saveexec_b32 s41, s40
+    s_cbranch_execz    excl_zero
+    v_subrev_nc_u32    v5, 4, v20
+    ds_load_b32        v4, v5              ; excl = hist_a[tid - 1]
+excl_zero:
+    s_mov_b32          exec_lo, s41
+    s_wait_dscnt       0
+
+    ; Exactly one bin satisfies: excl < rem && pref >= rem
+    v_cmp_gt_u32       s40, s34, v4
+    v_cmp_le_u32       s41, s34, v3
+    s_and_b32          s40, s40, s41
+    s_and_saveexec_b32 s42, s40
+    s_cbranch_execz    no_bin_pick
+
+    v_sub_nc_u32       v5, 255, v0         ; chosen_byte = 255 - tid
+    v_lshlrev_b32      v5, s36, v5
+    v_or_b32           v5, s33, v5         ; new prefix_val
+    v_sub_nc_u32       v6, s34, v4         ; new rem = rem - excl
+    v_add_nc_u32       v7, s35, v4         ; new gt_cnt = gt_cnt + excl
+    ds_store_b32       v21, v5 offset:2080
+    ds_store_b32       v21, v6 offset:2084
+    ds_store_b32       v21, v7 offset:2088
+
+no_bin_pick:
+    s_mov_b32          exec_lo, s42
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Broadcast updated radix state from LDS to SGPRs
+    ds_load_b32        v5, v21 offset:2080
+    ds_load_b32        v6, v21 offset:2084
+    ds_load_b32        v7, v21 offset:2088
+    s_wait_dscnt       0
+    v_readfirstlane_b32 s33, v5            ; prefix_val
+    v_readfirstlane_b32 s34, v6            ; rem
+    v_readfirstlane_b32 s35, v7            ; gt_cnt
+
+    ; Advance prefix_mask and shift
+    s_lshr_b32         s32, s32, 8
+    s_or_b32           s32, s32, 0xff000000
+    s_cmp_eq_u32       s36, 0
+    s_cbranch_scc1     radix_done
+    s_sub_co_u32       s36, s36, 8
+    s_branch           radix_pass
+
+radix_done:
+    ; s33 = threshold, s35 = gt_total (< k), s43 = tie_rem = k - gt_total (>= 1)
+    s_sub_co_u32       s43, s21, s35       ; tie_rem
+    s_mov_b32          s44, 0              ; gt_pos
+    s_mov_b32          s45, 0              ; eq_pos
+    s_mov_b32          s37, 0              ; base = 0
+
+    v_lshrrev_b32      v23, 5, v0          ; wave_id (0..7)
+    v_and_b32          v24, 31, v0         ; lane_id (0..31)
+    v_lshlrev_b32      v25, 2, v23         ; wave_id * 4
+
+emit_loop:
+    v_add_nc_u32       v1, s37, v0         ; idx = base + tid
+    v_cmp_gt_u32       s38, s20, v1        ; valid
+    v_mov_b32          v3, 0
+    s_and_saveexec_b32 s39, s38
+    s_cbranch_execz    emit_after_load
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cmp_eq_u32       vcc_lo, 0x80000000, v3
+    v_cndmask_b32      v3, v3, v21, vcc_lo
+    v_ashrrev_i32      v4, 31, v3
+    v_or_b32           v4, 0x80000000, v4
+    v_xor_b32          v3, v3, v4          ; key
+
+emit_after_load:
+    s_mov_b32          exec_lo, s39
+
+    ; Wave ballot for GT and EQ among valid lanes
+    v_cmp_lt_u32       s40, s33, v3        ; thresh < key
+    s_and_b32          s40, s40, s38       ; m_gt
+    v_cmp_eq_u32       s41, s33, v3        ; thresh == key
+    s_and_b32          s41, s41, s38       ; m_eq
+
+    v_mbcnt_lo_u32_b32 v4, s40, v21        ; gt_w_rank
+    s_bcnt1_i32_b32    s46, s40            ; gt_w_cnt (0..32)
+    v_mbcnt_lo_u32_b32 v5, s41, v21        ; eq_w_rank
+    s_bcnt1_i32_b32    s47, s41            ; eq_w_cnt (0..32)
+
+    ; Pack gt_w_cnt | (eq_w_cnt << 16) and store wave_sum[wave_id] from lane 0
+    s_lshl_b32         s48, s47, 16
+    s_or_b32           s48, s46, s48
+    v_cmp_eq_u32       s49, 0, v24
+    s_and_saveexec_b32 s50, s49
+    s_cbranch_execz    skip_wave_store
+    v_mov_b32          v6, s48
+    ds_store_b32       v25, v6 offset:2048
+skip_wave_store:
+    s_mov_b32          exec_lo, s50
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ; Load all 8 packed wave counts (2 x ds_load_b128)
+    ds_load_b128       v[8:11],  v21 offset:2048
+    ds_load_b128       v[12:15], v21 offset:2064
+    s_wait_dscnt       0
+
+    ; Exclusive prefix over wave_id (packed u16+u16 never carries since sum <= 256)
+    v_mov_b32          v6, 0               ; packed prefix for this wave
+    v_cmp_lt_u32       vcc_lo, 0, v23
+    v_add_nc_u32       v7, v6, v8
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, 1, v23
+    v_add_nc_u32       v7, v6, v9
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, 2, v23
+    v_add_nc_u32       v7, v6, v10
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, 3, v23
+    v_add_nc_u32       v7, v6, v11
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, 4, v23
+    v_add_nc_u32       v7, v6, v12
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, 5, v23
+    v_add_nc_u32       v7, v6, v13
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+    v_cmp_lt_u32       vcc_lo, 6, v23
+    v_add_nc_u32       v7, v6, v14
+    v_cndmask_b32      v6, v6, v7, vcc_lo
+
+    ; Total across all 8 waves
+    v_add_nc_u32       v8,  v8,  v9
+    v_add_nc_u32       v10, v10, v11
+    v_add_nc_u32       v12, v12, v13
+    v_add_nc_u32       v14, v14, v15
+    v_add_nc_u32       v8,  v8,  v10
+    v_add_nc_u32       v12, v12, v14
+    v_add_nc_u32       v8,  v8,  v12
+    v_readfirstlane_b32 s48, v8
+    s_and_b32          s49, s48, 0xffff    ; tile_gt
+    s_lshr_b32         s50, s48, 16        ; tile_eq
+
+    ; Unpack per-wave offsets
+    v_and_b32          v7, 0xffff, v6      ; gt_w_off
+    v_lshrrev_b32      v6, 16, v6          ; eq_w_off
+
+    ; Store GT indices
+    s_and_saveexec_b32 s51, s40
+    s_cbranch_execz    skip_gt_store
+    v_add_nc_u32       v4, v4, v7
+    v_add_nc_u32       v4, s44, v4         ; pos = gt_pos + gt_w_off + gt_w_rank
+    v_lshlrev_b32      v4, 2, v4
+    global_store_b32   v4, v1, s[18:19] scope:SCOPE_CU
+skip_gt_store:
+    s_mov_b32          exec_lo, s51
+
+    ; Store EQ indices with eq_rank < tie_rem
+    v_add_nc_u32       v5, v5, v6
+    v_add_nc_u32       v5, s45, v5         ; eq_rank = eq_pos + eq_w_off + eq_w_rank
+    v_cmp_gt_u32       s52, s43, v5        ; tie_rem > eq_rank
+    s_and_b32          s52, s52, s41
+    s_and_saveexec_b32 s51, s52
+    s_cbranch_execz    skip_eq_store
+    v_add_nc_u32       v5, s35, v5         ; pos = gt_total + eq_rank
+    v_lshlrev_b32      v5, 2, v5
+    global_store_b32   v5, v1, s[18:19] scope:SCOPE_CU
+skip_eq_store:
+    s_mov_b32          exec_lo, s51
+
+    s_add_co_u32       s44, s44, s49       ; gt_pos += tile_gt
+    s_add_co_u32       s45, s45, s50       ; eq_pos += tile_eq
+    s_add_co_u32       s37, s37, 256       ; base += 256
+
+    ; Early exit once all gt_total and tie_rem elements have been emitted
+    s_cmp_ge_u32       s44, s35
+    s_cbranch_scc0     emit_check_end
+    s_cmp_ge_u32       s45, s43
+    s_cbranch_scc1     done
+emit_check_end:
+    s_cmp_lt_u32       s37, s20
+    s_cbranch_scc1     emit_loop
+
+done:
+    s_endpgm
