@@ -11,8 +11,8 @@ Full benchmark results comparing `ggml-spasm` against `llama.cpp`'s ROCm/HIP and
 | System RAM | 96 GB (93.9 GiB usable) |
 | OS | Fedora Linux 45 (Workstation Edition) |
 | Kernel | `7.3.4-300.fc45.x86_64` |
-| `llama.cpp` | commit `ee4671584` (ROCm/HIP and Vulkan built from the same commit) |
-| `ggml-spasm` | commit `4135d83` |
+| `llama.cpp` | commit `ee4671584` (`Qwen3.8-27B`, `Inkling-2-Mini`, `Gemma-4-31B`); commit `4f96610ea` (`Qwen4-35B-A3B`, ROCm/HIP and Vulkan built from the same commit) |
+| `ggml-spasm` | commit `4135d83` (`Qwen3.8-27B`, `Inkling-2-Mini`, `Gemma-4-31B`); commit `2b85025` (`Qwen4-35B-A3B`) |
 | `spasm` | commit `7b3ecc0` |
 | ROCm / HIP | HIP `7.2.53211-9999` (`clang 22.0.0.rocm`) |
 | Vulkan | Mesa `26.2.7` RADV (`Vulkan API 1.4.354`) |
@@ -26,6 +26,7 @@ Full benchmark results comparing `ggml-spasm` against `llama.cpp`'s ROCm/HIP and
   - `Qwen3.8-27B`: `Qwen3.8-27B-UD-Q4_K_XL.gguf` (built-in MTP head)
   - `Inkling-2-Mini`: `Inkling-2-Mini-UD-Q4_K_M.gguf` + `Inkling-2-Mini-DFlash2-Q8_0.gguf`
   - `Gemma-4-31B`: `gemma-4-31B-it-Q4_K_M.gguf` + `mtp-gemma-4-31B-it.gguf`
+  - `Qwen4-35B-A3B`: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards with lazy-loaded 20B PLE table + built-in `blk.40` MTP head)
 
 ## 210 W vs. 300 W Scaling Summary
 
@@ -42,9 +43,9 @@ At 210 W (70% of stock power), plain decode retains ~97-98% of stock throughput 
 
 ## 210 W Profile
 
-SPASM wins **72 / 72** cells across both tables.
+SPASM wins **96 / 96** cells across both tables.
 
-Note: In the 210 W speculative table below, `Qwen3.8-27B` MTP rows were measured on `ggml-spasm` commit `6e51153` (just before `4135d83` added the small-batch `Q4_K` INT8 WMMA kernel); all other 210 W rows and all 300 W rows reflect `4135d83`.
+Note: In the 210 W speculative table below, `Qwen3.8-27B` MTP rows were measured on `ggml-spasm` commit `6e51153` (just before `4135d83` added the small-batch `Q4_K` INT8 WMMA kernel); `Qwen4-35B-A3B` rows were measured on `llama.cpp` `4f96610ea` and `ggml-spasm` `2b85025` (`348` kernels, including WMMA `LIGHTNING_INDEXER`, single-dispatch radix `TOP_K`, tiled transpose/conv, and GDN prefill replay). All other 210 W rows and all 300 W rows reflect `llama.cpp` `ee4671584` and `ggml-spasm` `4135d83`.
 
 ### Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`, 3 reps)
 
@@ -74,6 +75,14 @@ Note: In the 210 W speculative table below, `Qwen3.8-27B` MTP rows were measured
 | Gemma-4-31B | `q8_0` | 8K | **`947.3`** | 596.9 | 747.2 | +26.8% | **`27.42`** | 24.36 | 26.07 | +5.2% |
 | Gemma-4-31B | `q8_0` | 32K | **`707.9`** | 334.8 | 568.4 | +24.5% | **`26.04`** | 20.05 | 24.41 | +6.7% |
 | Gemma-4-31B | `q8_0` | 64K | **`509.5`** | 210.2 | 427.0 | +19.3% | **`24.43`** | 16.40 | 22.51 | +8.5% |
+| Qwen4-35B-A3B | `f16` | 0 | **`3675.3`** | 3461.1 | 3553.5 | +3.4% | **`107.11`** | 58.56 | 86.71 | +23.5% |
+| Qwen4-35B-A3B | `f16` | 8K | **`3408.9`** | 3324.6 | 3222.3 | +2.5% | **`101.50`** | 56.30 | 83.03 | +22.2% |
+| Qwen4-35B-A3B | `f16` | 32K | **`2854.9`** | 2420.8 | 2433.1 | +17.3% | **`92.41`** | 50.77 | 76.06 | +21.5% |
+| Qwen4-35B-A3B | `f16` | 64K | **`2491.1`** | 1749.3 | 1657.3 | +42.4% | **`85.20`** | 48.68 | 71.10 | +19.8% |
+| Qwen4-35B-A3B | `q8_0` | 0 | **`4508.7`** | 3691.5 | 3510.6 | +22.1% | **`105.12`** | 59.00 | 85.81 | +22.5% |
+| Qwen4-35B-A3B | `q8_0` | 8K | **`4055.3`** | 3351.8 | 3111.6 | +21.0% | **`101.31`** | 56.34 | 81.79 | +23.9% |
+| Qwen4-35B-A3B | `q8_0` | 32K | **`3177.4`** | 2454.7 | 2280.8 | +29.4% | **`92.85`** | 52.58 | 76.23 | +21.8% |
+| Qwen4-35B-A3B | `q8_0` | 64K | **`2621.1`** | 1819.0 | 1641.3 | +44.1% | **`85.75`** | 48.12 | 71.14 | +20.5% |
 
 ### Plain vs. Speculative Decoding (`llama-server`, `-c 65536`, `--temp 0`, `n=256`, 2 reps)
 
@@ -103,6 +112,14 @@ Note: In the 210 W speculative table below, `Qwen3.8-27B` MTP rows were measured
 | Gemma-4-31B | `q8_0` | plain | 13,777 | **`27.02`** | 22.69 | 25.31 | +6.8% | - |
 | Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | **`94.45`** | 75.85 | 74.92 | +24.5% | 60.8% / 63.7% / 60.3% |
 | Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | **`79.71`** | 57.66 | 60.37 | +32.0% | 55.5% / 63.2% / 53.9% |
+| Qwen4-35B-A3B | `f16` | plain | 324 | **`106.44`** | 58.46 | 84.39 | +26.1% | - |
+| Qwen4-35B-A3B | `f16` | plain | 11,779 | **`100.44`** | 54.60 | 81.42 | +23.4% | - |
+| Qwen4-35B-A3B | `f16` | MTP (n=2) | 324 | **`116.52`** | 82.61 | 98.71 | +18.0% | 59.5% / 55.8% / 50.8% |
+| Qwen4-35B-A3B | `f16` | MTP (n=2) | 11,779 | **`114.77`** | 79.76 | 109.71 | +4.6% | 64.1% / 59.2% / 67.6% |
+| Qwen4-35B-A3B | `q8_0` | plain | 324 | **`104.93`** | 57.55 | 83.69 | +25.4% | - |
+| Qwen4-35B-A3B | `q8_0` | plain | 11,779 | **`99.06`** | 55.01 | 80.32 | +23.3% | - |
+| Qwen4-35B-A3B | `q8_0` | MTP (n=2) | 324 | **`109.80`** | 86.61 | 100.36 | +9.4% | 54.3% / 62.3% / 53.5% |
+| Qwen4-35B-A3B | `q8_0` | MTP (n=2) | 11,779 | **`115.23`** | 78.52 | 96.79 | +19.1% | 65.2% / 59.1% / 55.6% |
 
 ## 300 W Profile (Stock TDP)
 

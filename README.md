@@ -6,7 +6,7 @@ All compute kernels are written in RDNA4 assembly (`.spasm`), assembled at runti
 
 ## Benchmarks
 
-Summary highlights on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM, 210 W power limit) against `llama.cpp` commit `ee4671584` (`ggml-spasm` `4135d83`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache). Throughput is in tokens/sec (`t/s`); `vs Best` compares SPASM against `max(ROCm, Vulkan)`.
+Summary highlights on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM, 210 W power limit) against `llama.cpp` (`ee4671584` / `4f96610ea`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache). Throughput is in tokens/sec (`t/s`); `vs Best` compares SPASM against `max(ROCm, Vulkan)`.
 
 | Model | Workload | SPASM | ROCm | Vulkan | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -22,13 +22,17 @@ Summary highlights on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB V
 | Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | **`504.1`** | 206.7 | 451.5 | +11.7% |
 | Gemma-4-31B | Decode (`tg128`, `d=0`) | **`29.64`** | 27.37 | 28.42 | +4.3% |
 | Gemma-4-31B | Speculative (`MTP n=6`, short) | **`95.96`** | 79.78 | 76.44 | +20.3% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | **`3675.3`** | 3461.1 | 3553.5 | +3.4% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=64K`) | **`2491.1`** | 1749.3 | 1657.3 | +42.4% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | **`107.11`** | 58.56 | 86.71 | +23.5% |
+| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | **`116.52`** | 82.61 | 98.71 | +18.0% |
 
-SPASM wins **72 / 72** test cells across the full suite at both 210 W and stock 300 W. See [BENCHMARKS.md](BENCHMARKS.md) for the complete 210 W and 300 W tables (`f16` and `q8_0` KV, 0-64K depths, short/long speculative runs), 210 W vs. 300 W scaling, and full OS/hardware specifications.
+SPASM wins **96 / 96** test cells across the full 210 W suite (and 72 / 72 at stock 300 W). See [BENCHMARKS.md](BENCHMARKS.md) for the complete 210 W and 300 W tables (`f16` and `q8_0` KV, 0-64K depths, short/long speculative runs), 210 W vs. 300 W scaling, and full OS/hardware specifications.
 
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 342 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & Lightning Indexer, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 348 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 
@@ -90,12 +94,12 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
   - Fast WMMA prefill (`128`, `256`, `512`, `576`) with zero-LDS K (`global_load_b128`) and RDNA4 hardware-transposed V (`global_load_tr_b128`) in `256`/`512`, one-shot `Q8_0 -> F16` scratch KV dequant, GQA + query-token-folded WMMA split-KV decode/verify (`256`, `512`, with `global_load_tr_b128` F16 V) and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
   - Supports split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
 - **Graph Operations & Fusions**:
-  - Norms (`RMS_NORM`, `NORM` / LayerNorm, `GROUP_NORM`, `L2_NORM`), RoPE (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`, `VISION` across `F32`/`F16`/`BF16` with YaRN and `freq_factors`), `SOFT_MAX`, `GET_ROWS` (all 28 types), `SET_ROWS`, `ARGSORT` (LDS bitonic for `ne[0] <= 4096`, multi-pass global bitonic for `ne[0] > 4096`), `TOP_K`, `TOP_K_MASK`, `ARANGE`, `SUM`, `SUM_ROWS`, `MEAN`, `ARGMAX`, `COUNT_EQUAL`, `DIAG`, `ROLL`, `SET`, `ACC`, `OUT_PROD`, `CONCAT`, `REPEAT`, `PAD`, `PAD_REFLECT_1D`, `FILL`, `SCALE`, `CLAMP`, `TIMESTEP_EMBEDDING`, `CPY` / `CONT` / `DUP` (`F32`/`F16`/`BF16`/`I32`/`I16`/`I8`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, all same-type quant copies, and general 4D non-contiguous dst permutations).
+  - Norms (`RMS_NORM`, `NORM` / LayerNorm, `GROUP_NORM`, `L2_NORM`), RoPE (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`, `VISION` across `F32`/`F16`/`BF16` with YaRN and `freq_factors`), `SOFT_MAX`, `GET_ROWS` (all 28 types), `SET_ROWS`, `ARGSORT` (LDS bitonic for `ne[0] <= 4096`, multi-pass global bitonic for `ne[0] > 4096`), `TOP_K` (single-dispatch 4-pass MSB radix select), `TOP_K_MASK`, `ARANGE`, `SUM`, `SUM_ROWS`, `MEAN`, `ARGMAX`, `COUNT_EQUAL`, `DIAG`, `ROLL`, `SET`, `ACC`, `OUT_PROD`, `CONCAT` (with flat 2D and 32x32 LDS-tiled transpose paths), `REPEAT`, `PAD`, `PAD_REFLECT_1D`, `FILL`, `SCALE`, `CLAMP`, `TIMESTEP_EMBEDDING`, `CPY` / `CONT` / `DUP` (`F32`/`F16`/`BF16`/`I32`/`I16`/`I8`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, all same-type quant copies, 32x32 LDS-tiled 2D transpose, and general 4D non-contiguous dst permutations).
   - Elementwise, Unary & GLU ops: `ADD`/`SUB`/`MUL`/`DIV` (`F32`/`F16`/`BF16`/`I32` with mixed types and 4D modulo broadcast), `SQR`, `SQRT`, `SIN`, `COS`, `LEAKY_RELU`, all 22 `GGML_UNARY_OP_*` ops (`F32`/`F16`/`BF16`), and all 7 `GGML_GLU_OP_*` ops (`REGLU`, `GEGLU`, `SWIGLU`, `SWIGLU_OAI`, `GEGLU_ERF`, `GEGLU_QUICK`, `SILU` across `F32`/`F16`/`BF16`).
-  - Hybrid / SSM / Recurrent / Next-gen LLM ops: `SSM_CONV`, `SSM_SCAN` (Mamba-1 & Mamba-2 with rollback snapshots), `GATED_DELTA_NET` (including `K > 1`, `S_v <= 256`, and replay), `SOLVE_TRI`, `TRI`, `CUMSUM`, `RWKV_WKV6`, `RWKV_WKV7`, `GATED_LINEAR_ATTN`, `DSV4_HC_COMB`, `DSV4_HC_PRE`, `DSV4_HC_POST`, and `LIGHTNING_INDEXER` (all 9 K types).
-  - Vision / Multimodal & Audio ops: `IM2COL` (1D/2D, `F32`/`F16`), `IM2COL_3D`, `COL2IM_1D` (`F32`/`F16`/`BF16`), `CONV_2D`, `CONV_2D_DW` (WHCN & CWHN), `CONV_3D`, `CONV_TRANSPOSE_1D`, `CONV_TRANSPOSE_2D`, `POOL_1D`, `POOL_2D`, and `UPSCALE` (`NEAREST`, `BILINEAR`, `BICUBIC`, `ANTIALIAS`, `ALIGN_CORNERS`).
+  - Hybrid / SSM / Recurrent / Next-gen LLM ops: `SSM_CONV` (tiled prefill + decode), `SSM_SCAN` (Mamba-1 & Mamba-2 with rollback snapshots), `GATED_DELTA_NET` (including `K > 1`, `S_v <= 256`, pending-token replay + tiled prefill fast path), `SOLVE_TRI`, `TRI`, `CUMSUM`, `RWKV_WKV6`, `RWKV_WKV7`, `GATED_LINEAR_ATTN`, `DSV4_HC_COMB`, `DSV4_HC_PRE`, `DSV4_HC_POST`, and `LIGHTNING_INDEXER` (tiled FP16 WMMA for `F16`/`F32` K plus all 9 K types).
+  - Vision / Multimodal & Audio ops: `IM2COL` (single-dispatch flat 1D + 2D, `F32`/`F16`), `IM2COL_3D`, `COL2IM_1D` (`F32`/`F16`/`BF16`), `CONV_2D`, `CONV_2D_DW` (WHCN & CWHN), `CONV_3D`, `CONV_TRANSPOSE_1D`, `CONV_TRANSPOSE_2D`, `POOL_1D`, `POOL_2D`, and `UPSCALE` (`NEAREST`, `BILINEAR`, `BICUBIC`, `ANTIALIAS`, `ALIGN_CORNERS`).
   - Training backward pass & optimizers: `GET_ROWS_BACK`, `REPEAT_BACK`, `RMS_NORM_BACK`, `ROPE_BACK`, `SILU_BACK`, `SOFT_MAX_BACK`, `CROSS_ENTROPY_LOSS`, `CROSS_ENTROPY_LOSS_BACK`, `OPT_STEP_ADAMW`, and `OPT_STEP_SGD`.
-  - Decode graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `FWHT` Hadamard KV rotation (`GGML_HINT_SRC0_IS_HADAMARD`) + fused `FWHT + SET_ROWS q8_0`, `SSM_CONV + SILU`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
+  - Graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + MUL` (1D & 2D gamma), `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `FWHT` Hadamard KV rotation (`GGML_HINT_SRC0_IS_HADAMARD`) + fused `FWHT + SET_ROWS q8_0`, `SSM_CONV + SILU` (decode & tiled prefill), `SIGMOID + [SCALE] + DSV4_HC_POST`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
   - Wave-scheduling `graph_optimize` pass that groups independent compute chains for concurrent `SPASM_DISPATCH_NO_BARRIER` execution while keeping fusion chains intact.
 - **Backend Capabilities**:
   - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback, `mmap_support`, and dynamic batch-size `offload_op` (`GGML_OP_OFFLOAD_MIN_BATCH`).
