@@ -1766,6 +1766,7 @@ struct spasm_deferred_get {
 struct spasm_ggml_backend_ctx {
     struct spasm_ggml_device_ctx * dev_ctx;
     spasm_queue  * queue;
+    bool           has_wmma;
     uint32_t       pending_dispatches;
     uint32_t       concurrent_dispatches;
     bool           next_no_barrier;
@@ -2210,15 +2211,245 @@ static bool ensure_device_open(struct spasm_ggml_device_ctx * dctx) {
     return true;
 }
 
-static spasm_kernel * load_embedded_kernel(
+static bool arch_is_rdna35(spasm_arch arch) {
+    return arch == SPASM_ARCH_RDNA35_GFX1150 ||
+           arch == SPASM_ARCH_RDNA35_GFX1151 ||
+           arch == SPASM_ARCH_RDNA35_GFX1152 ||
+           arch == SPASM_ARCH_RDNA35_GFX1153;
+}
+
+static bool arch_is_rdna4(spasm_arch arch) {
+    return arch == SPASM_ARCH_RDNA4_GFX1200 ||
+           arch == SPASM_ARCH_RDNA4_GFX1201;
+}
+
+struct spasm_strbuf {
+    char * data;
+    size_t len;
+    size_t cap;
+};
+
+static bool sb_append_n(struct spasm_strbuf * sb, const char * s, size_t n) {
+    if (sb->len + n + 1u > sb->cap) {
+        size_t ncap = sb->cap ? sb->cap * 2u : 4096u;
+        while (ncap < sb->len + n + 1u) {
+            ncap *= 2u;
+        }
+        char * nd = (char *)realloc(sb->data, ncap);
+        if (!nd) {
+            return false;
+        }
+        sb->data = nd;
+        sb->cap  = ncap;
+    }
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+    return true;
+}
+
+static bool sb_append(struct spasm_strbuf * sb, const char * s) {
+    return sb_append_n(sb, s, strlen(s));
+}
+
+static bool is_spasm_ident(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == ':';
+}
+
+static bool tok_eq(const char * s, size_t n, const char * lit) {
+    return strlen(lit) == n && memcmp(s, lit, n) == 0;
+}
+
+/* Mechanically translate RDNA 4 (gfx1201) non-WMMA .spasm source to RDNA 3.5 (gfx1150). */
+static char * translate_rdna4_to_rdna35(const char * src, size_t len, size_t * out_len) {
+    int wg_dims = 1;
+    const char * p = src;
+    const char * end = src + len;
+    while (p < end) {
+        const char * nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char * lend = nl ? nl : end;
+        const char * semi = (const char *)memchr(p, ';', (size_t)(lend - p));
+        const char * cend = semi ? semi : lend;
+        const char * s = p;
+        while (s < cend && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
+        if ((size_t)(cend - s) >= 8u && memcmp(s, ".wg_dims", 8u) == 0) {
+            const char * q = s + 8;
+            while (q < cend && (*q == ' ' || *q == '\t')) q++;
+            if (q < cend && *q >= '1' && *q <= '3') {
+                wg_dims = *q - '0';
+            }
+        }
+        p = nl ? (nl + 1) : end;
+    }
+
+    struct spasm_strbuf sb = { NULL, 0u, 0u };
+    bool prologue_emitted = false;
+    p = src;
+    while (p < end) {
+        const char * nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char * lend = nl ? nl : end;
+        const char * semi = (const char *)memchr(p, ';', (size_t)(lend - p));
+        const char * cend = semi ? semi : lend;
+        const char * s = p;
+        while (s < cend && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
+        while (cend > s && (cend[-1] == ' ' || cend[-1] == '\t' || cend[-1] == '\r')) cend--;
+        p = nl ? (nl + 1) : end;
+
+        size_t clen = (size_t)(cend - s);
+        if (clen == 0u) {
+            continue;
+        }
+        if (s[0] == '.') {
+            if (clen >= 5u && memcmp(s, ".arch", 5u) == 0 &&
+                (clen == 5u || s[5] == ' ' || s[5] == '\t')) {
+                if (!sb_append(&sb, ".arch gfx1150\n")) goto fail;
+            } else {
+                if (!sb_append_n(&sb, s, clen) || !sb_append_n(&sb, "\n", 1u)) goto fail;
+            }
+            continue;
+        }
+        if (!prologue_emitted) {
+            /* GFX11 delivers wgid_x/y/z in s2/s3/s4 (not ttmp9/ttmp7); preserve in s104/s105. */
+            if (!sb_append(&sb, "    s_mov_b32 s104, s2\n")) goto fail;
+            if (wg_dims == 2) {
+                if (!sb_append(&sb, "    s_mov_b32 s105, s3\n")) goto fail;
+            } else if (wg_dims == 3) {
+                if (!sb_append(&sb, "    s_lshl_b32 s105, s4, 16\n    s_or_b32 s105, s105, s3\n")) goto fail;
+            }
+            prologue_emitted = true;
+        }
+        if (s[clen - 1u] == ':') {
+            if (!sb_append_n(&sb, s, clen) || !sb_append_n(&sb, "\n", 1u)) goto fail;
+            continue;
+        }
+
+        const char * m_end = s;
+        while (m_end < cend && *m_end != ' ' && *m_end != '\t') m_end++;
+        size_t mlen = (size_t)(m_end - s);
+        const char * rest = m_end;
+        while (rest < cend && (*rest == ' ' || *rest == '\t')) rest++;
+        size_t rlen = (size_t)(cend - rest);
+
+        if (tok_eq(s, mlen, "s_barrier_signal")) {
+            if (!sb_append(&sb, "    s_barrier\n")) goto fail;
+            continue;
+        }
+        if (tok_eq(s, mlen, "s_barrier_wait")) {
+            continue;
+        }
+        if (tok_eq(s, mlen, "s_wait_loadcnt")) {
+            if (!sb_append(&sb, "    s_waitcnt vmcnt(") || !sb_append_n(&sb, rest, rlen) || !sb_append(&sb, ")\n")) goto fail;
+            continue;
+        }
+        if (tok_eq(s, mlen, "s_wait_storecnt")) {
+            if (!sb_append(&sb, "    s_waitcnt_vscnt null, ") || !sb_append_n(&sb, rest, rlen) || !sb_append(&sb, "\n")) goto fail;
+            continue;
+        }
+        if (tok_eq(s, mlen, "s_wait_kmcnt")) {
+            if (!sb_append(&sb, "    s_waitcnt lgkmcnt(") || !sb_append_n(&sb, rest, rlen) || !sb_append(&sb, ")\n")) goto fail;
+            continue;
+        }
+        if (tok_eq(s, mlen, "s_wait_dscnt")) {
+            /* GFX11 lgkmcnt combines SMEM + LDS; always drain to 0 to avoid DS/SMEM races. */
+            if (!sb_append(&sb, "    s_waitcnt lgkmcnt(0)\n")) goto fail;
+            continue;
+        }
+
+        const char * mapped = NULL;
+        if      (tok_eq(s, mlen, "s_add_co_u32"))      mapped = "s_add_u32";
+        else if (tok_eq(s, mlen, "s_sub_co_u32"))      mapped = "s_sub_u32";
+        else if (tok_eq(s, mlen, "s_add_co_ci_u32"))   mapped = "s_addc_u32";
+        else if (tok_eq(s, mlen, "s_sub_co_ci_u32"))   mapped = "s_subb_u32";
+        else if (tok_eq(s, mlen, "s_add_co_i32"))      mapped = "s_add_i32";
+        else if (tok_eq(s, mlen, "s_sub_co_i32"))      mapped = "s_sub_i32";
+        else if (tok_eq(s, mlen, "v_min_num_f32"))     mapped = "v_min_f32";
+        else if (tok_eq(s, mlen, "v_max_num_f32"))     mapped = "v_max_f32";
+        else if (tok_eq(s, mlen, "v_min_num_f32_dpp")) mapped = "v_min_f32_dpp";
+        else if (tok_eq(s, mlen, "v_max_num_f32_dpp")) mapped = "v_max_f32_dpp";
+        else if (tok_eq(s, mlen, "v_max3_num_f32"))    mapped = "v_max3_f32";
+        else if (tok_eq(s, mlen, "v_med3_num_f32"))    mapped = "v_med3_f32";
+
+        if (!sb_append(&sb, "    ")) goto fail;
+        if (mapped) {
+            if (!sb_append(&sb, mapped)) goto fail;
+        } else {
+            if (!sb_append_n(&sb, s, mlen)) goto fail;
+        }
+
+        if (rlen > 0u) {
+            if (!sb_append_n(&sb, " ", 1u)) goto fail;
+            bool has_glc = false;
+            const char * q = rest;
+            while (q < cend) {
+                if (is_spasm_ident(*q)) {
+                    const char * t0 = q;
+                    while (q < cend && is_spasm_ident(*q)) q++;
+                    size_t tlen = (size_t)(q - t0);
+                    if (tok_eq(t0, tlen, "ttmp9")) {
+                        if (!sb_append(&sb, "s104")) goto fail;
+                    } else if (tok_eq(t0, tlen, "ttmp7")) {
+                        if (!sb_append(&sb, "s105")) goto fail;
+                    } else if (tok_eq(t0, tlen, "scope:SCOPE_SYS") ||
+                               tok_eq(t0, tlen, "scope:SCOPE_DEV") ||
+                               tok_eq(t0, tlen, "th:TH_ATOMIC_RETURN") ||
+                               tok_eq(t0, tlen, "th:TH_ATOMIC_NT_RETURN")) {
+                        if (!has_glc) {
+                            if (!sb_append(&sb, "glc")) goto fail;
+                            has_glc = true;
+                        }
+                    } else if (tok_eq(t0, tlen, "scope:SCOPE_CU") ||
+                               tok_eq(t0, tlen, "scope:SCOPE_SE")) {
+                        /* default on GFX11 */
+                    } else if (tok_eq(t0, tlen, "th:TH_LOAD_NT")) {
+                        if (!sb_append(&sb, "slc")) goto fail;
+                    } else if (tlen >= 6u && memcmp(t0, "th:TH_", 6u) == 0) {
+                        /* strip RDNA4-only temporal hints */
+                    } else {
+                        if (!sb_append_n(&sb, t0, tlen)) goto fail;
+                    }
+                } else {
+                    if (!sb_append_n(&sb, q, 1u)) goto fail;
+                    q++;
+                }
+            }
+        }
+        if (!sb_append_n(&sb, "\n", 1u)) goto fail;
+    }
+
+    if (out_len) {
+        *out_len = sb.len;
+    }
+    return sb.data;
+
+fail:
+    free(sb.data);
+    return NULL;
+}
+
+static spasm_kernel * load_embedded_kernel_arch(
     spasm_ctx * ctx,
     spasm_device * dev,
+    spasm_arch arch,
     const char * src,
     size_t len,
     const char * label
 ) {
+    char * translated = NULL;
+    const char * asm_src = src;
+    size_t asm_len = len;
+    if (arch_is_rdna35(arch)) {
+        translated = translate_rdna4_to_rdna35(src, len, &asm_len);
+        if (!translated) {
+            fprintf(stderr, "ggml-spasm: translate %s for RDNA3.5 failed (OOM)\n", label);
+            return NULL;
+        }
+        asm_src = translated;
+    }
+
     spasm_bytecode * bc = NULL;
-    spasm_status st = spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, src, len, &bc);
+    spasm_status st = spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, asm_src, asm_len, &bc);
+    free(translated);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: assemble %s failed (%d): %s\n",
                 label, (int)st, spasm_last_error());
@@ -2474,8 +2705,8 @@ static bool ensure_dma_ready(struct spasm_ggml_device_ctx * dctx) {
     if (spasm_queue_create(dctx->dev, &dctx->dma_queue) != SPASM_OK) {
         return false;
     }
-    dctx->k_dma_copy = load_embedded_kernel(
-        dctx->ctx, dctx->dev,
+    dctx->k_dma_copy = load_embedded_kernel_arch(
+        dctx->ctx, dctx->dev, dctx->arch,
         SPASM_KSRC_DMA_COPY_U32, SPASM_KLEN_DMA_COPY_U32, "dma_copy_u32"
     );
     if (!dctx->k_dma_copy) {
@@ -3185,8 +3416,12 @@ static enum ggml_status op_mul_mat_ex(
         (src0->type == GGML_TYPE_IQ4_XS && K >= 256 && (K % 256) == 0) ||
         (src0->type == GGML_TYPE_Q4_0 && K >= 1024 && (K % 1024) == 0) ||
         (src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0);
+    const enum ggml_prec src1_prec = ggml_prec_get_src(mm_node, 1);
+    const bool no_f16_src1 = (src0->type == GGML_TYPE_F16 &&
+        (src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16));
+
     const bool use_wmma_small_n = (N >= 2 && !has_multi_col_q8_1 && M >= 64);
-    if (bias == NULL &&
+    if (bctx->has_wmma && bias == NULL && !no_f16_src1 &&
         (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || is_new_quant_wmma) &&
         ((N >= 16 && !(src0->type == GGML_TYPE_Q4_K && N == 16 && K >= 256 && (K % 256) == 0)) || use_wmma_small_n) &&
         K >= 32 && (K % 32) == 0 &&
@@ -3405,7 +3640,7 @@ static enum ggml_status op_mul_mat_ex(
     }
 
     /* Fast 4-row/wave (and 1-row/wave small-M) F16/BF16 GEMV for ANY K % 8 == 0 (chunks N > 65535) */
-    if (can_3d_base && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+    if (can_3d_base && !no_f16_src1 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
         K >= 8 && (K % 8) == 0) {
         const bool use_f16_vec1 = (src0->type == GGML_TYPE_F16 && M <= 512 && N <= 4);
         spasm_kernel * b16_kern = use_f16_vec1
@@ -3474,7 +3709,7 @@ static enum ggml_status op_mul_mat_ex(
         } else if (src0->type == GGML_TYPE_Q5_1) {
             q8_1_kern = bctx->k_mul_mat_q5_1_q8_1;
         } else if (src0->type == GGML_TYPE_Q5_K) {
-            q8_1_kern = (N >= 2 && K >= 256 && (K % 256) == 0) ? bctx->k_mul_mat_q5_k_q8_1_mc : bctx->k_mul_mat_q5_k_q8_1;
+            q8_1_kern = (bctx->has_wmma && N >= 2 && K >= 256 && (K % 256) == 0) ? bctx->k_mul_mat_q5_k_q8_1_mc : bctx->k_mul_mat_q5_k_q8_1;
         } else if (src0->type == GGML_TYPE_Q3_K) {
             q8_1_kern = bctx->k_mul_mat_q3_k_q8_1;
         } else if (src0->type == GGML_TYPE_Q2_K) {
@@ -3482,7 +3717,7 @@ static enum ggml_status op_mul_mat_ex(
         } else if (src0->type == GGML_TYPE_IQ4_NL) {
             q8_1_kern = bctx->k_mul_mat_iq4_nl_q8_1;
         } else if (src0->type == GGML_TYPE_IQ4_XS) {
-            q8_1_kern = (N >= 2 && K >= 256 && (K % 256) == 0) ? bctx->k_mul_mat_iq4_xs_q8_1_mc : bctx->k_mul_mat_iq4_xs_q8_1;
+            q8_1_kern = (bctx->has_wmma && N >= 2 && K >= 256 && (K % 256) == 0) ? bctx->k_mul_mat_iq4_xs_q8_1_mc : bctx->k_mul_mat_iq4_xs_q8_1;
         } else if (src0->type == GGML_TYPE_NVFP4) {
             q8_1_kern = bctx->k_mul_mat_nvfp4_q8_1;
         } else if (src0->type == GGML_TYPE_Q1_0) {
@@ -3510,14 +3745,16 @@ static enum ggml_status op_mul_mat_ex(
         } else {
             q8_1_kern = bctx->k_mul_mat_mxfp4_q8_1;
         }
-    } else if (can_3d && N >= 1 && N <= 16) {
+    } else if (can_3d && N >= 1 && (N <= 16 || !bctx->has_wmma)) {
         if (src0->type == GGML_TYPE_Q4_K) {
-            q8_1_kern = (N == 1 || K < 256 || (K % 256) != 0) ? bctx->k_mul_mat_q4_k_q8_1_v1 : bctx->k_mul_mat_q4_k_q8_1_mc;
-        } else if (src0->type == GGML_TYPE_Q6_K && N <= 15) {
+            q8_1_kern = (N == 1 || K < 256 || (K % 256) != 0)
+                ? bctx->k_mul_mat_q4_k_q8_1_v1
+                : (bctx->has_wmma ? bctx->k_mul_mat_q4_k_q8_1_mc : bctx->k_mul_mat_q4_k_q8_1);
+        } else if (src0->type == GGML_TYPE_Q6_K && (N <= 15 || !bctx->has_wmma)) {
             q8_1_kern = (N == 1 || K < 256 || (K % 256) != 0) ? bctx->k_mul_mat_q6_k_q8_1_v1 : bctx->k_mul_mat_q6_k_q8_1;
-        } else if (src0->type == GGML_TYPE_Q4_0 && N <= 15 && K >= 1024 && (K % 1024) == 0) {
+        } else if (src0->type == GGML_TYPE_Q4_0 && (N <= 15 || !bctx->has_wmma) && K >= 1024 && (K % 1024) == 0) {
             q8_1_kern = (N == 1) ? bctx->k_mul_mat_q4_0_q8_1_v1 : bctx->k_mul_mat_q4_0_q8_1;
-        } else if (src0->type == GGML_TYPE_Q8_0 && N >= 2 && N <= 15 && K >= 64 && (K % 64) == 0) {
+        } else if (src0->type == GGML_TYPE_Q8_0 && N >= 2 && (N <= 15 || !bctx->has_wmma) && K >= 64 && (K % 64) == 0) {
             q8_1_kern = bctx->k_mul_mat_q8_0_q8_1;
         }
     }
@@ -3604,7 +3841,7 @@ static enum ggml_status op_mul_mat_ex(
                     .n        = (uint32_t)N,
                     .ptr_lut  = iq_lut_va_for_type(bctx->dev_ctx, src0->type),
                 };
-                const bool is_wmma_i8_16x16 = (
+                const bool is_wmma_i8_16x16 = bctx->has_wmma && (
                     q8_1_kern == bctx->k_mul_mat_q4_k_q8_1_mc ||
                     q8_1_kern == bctx->k_mul_mat_q5_k_q8_1_mc ||
                     q8_1_kern == bctx->k_mul_mat_iq4_xs_q8_1_mc
@@ -6410,6 +6647,7 @@ static enum ggml_status op_flash_attn_ext(
     const uint32_t tiles_per_kv   = (total_gqa_rows + 15u) / 16u;
     const uint32_t n_wmma_y_groups = hkv * tiles_per_kv;
     const bool can_gqa_wmma =
+        bctx->has_wmma &&
         !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
         nq >= 1u && nq <= 15u &&
         rk2 == rv2 && rk2 >= 1u && (rk2 >= 2u || nq >= 2u) &&
@@ -6528,6 +6766,7 @@ static enum ggml_status op_flash_attn_ext(
         (!v_q8 || (dv % 32u == 0u && v->ne[2] <= 65535 && v->nb[1] <= (size_t)UINT32_MAX && v->nb[2] <= (size_t)UINT32_MAX));
 
     const bool can_wmma =
+        bctx->has_wmma &&
         (dk <= 576u && dv <= 512u) &&
         (!need_576 || !any_ext || can_dequant_q8_kv) &&
         (nq >= 16u || (nq >= 2u && !can_gqa8 && (hq * b >= 16u || nq >= 4u))) &&
@@ -8785,7 +9024,7 @@ static enum ggml_status op_lightning_indexer(
     const uint64_t base_m = tensor_va(m);
     const uint64_t base_d = tensor_va(dst);
 
-    if ((k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) && n_embd == 128 && n_tokens >= 4 &&
+    if (bctx->has_wmma && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) && n_embd == 128 && n_tokens >= 4 &&
         n_kv <= (int64_t)UINT32_MAX && n_tokens <= (int64_t)UINT32_MAX &&
         ((uint64_t)(n_kv + 31) / 32u) * 128u <= (uint64_t)UINT32_MAX) {
         const uint32_t gx = (uint32_t)(((n_kv + 31) / 32) * 128);
@@ -10739,6 +10978,10 @@ static spasm_kernel * select_mmid_wmma32_kernel(
     const struct ggml_tensor * dst,
     int64_t * out_max_tiles
 ) {
+    if (!bctx->has_wmma) {
+        return NULL;
+    }
+
     const int64_t K      = as->ne[0];
     const int64_t M      = as->ne[1];
     const int64_t n_mats = as->ne[2];
@@ -11138,7 +11381,7 @@ static enum ggml_status op_mul_mat_id_ex(
     if (max_tiles > total_pairs) {
         max_tiles = total_pairs;
     }
-    if (n_tok <= 65535 && max_tiles <= 65535) {
+    if (bias == NULL && n_tok <= 65535 && max_tiles <= 65535) {
         const uint64_t ids_span = (uint64_t)(n_tok - 1) * (uint64_t)ids->nb[1] +
                                   (uint64_t)(n_used - 1) * (uint64_t)ids->nb[0] + 4u;
         if ((n_tok >= 2 && (n_tok >= 4 || total_pairs >= 8)) &&
@@ -15777,7 +16020,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     if (!bctx) {
         return NULL;
     }
-    bctx->dev_ctx = dctx;
+    bctx->dev_ctx  = dctx;
+    bctx->has_wmma = !arch_is_rdna35(dctx->arch);
 
     spasm_status st = spasm_queue_create(dctx->dev, &bctx->queue);
     if (st != SPASM_OK) {
@@ -15786,6 +16030,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         free(bctx);
         return NULL;
     }
+
+#define load_embedded_kernel(c, d, s, l, lbl) load_embedded_kernel_arch((c), (d), dctx->arch, (s), (l), (lbl))
+#define load_wmma_kernel(c, d, s, l, lbl)     (bctx->has_wmma ? load_embedded_kernel_arch((c), (d), dctx->arch, (s), (l), (lbl)) : NULL)
 
     bctx->k_quantize_q8_1    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_QUANTIZE_Q8_1,    SPASM_KLEN_QUANTIZE_Q8_1,    "quantize_q8_1");
     bctx->k_mul_mat_f32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F32,      SPASM_KLEN_MUL_MAT_F32,      "mul_mat_f32");
@@ -15798,41 +16045,41 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_f16_vec4 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_VEC4, SPASM_KLEN_MUL_MAT_F16_VEC4, "mul_mat_f16_vec4");
     bctx->k_mul_mat_f16_vec1  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_VEC1,  SPASM_KLEN_MUL_MAT_F16_VEC1,  "mul_mat_f16_vec1");
     bctx->k_mul_mat_f16_k4_m1 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_K4_M1, SPASM_KLEN_MUL_MAT_F16_K4_M1, "mul_mat_f16_k4_m1");
-    bctx->k_mul_mat_f16_wmma = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_WMMA, SPASM_KLEN_MUL_MAT_F16_WMMA, "mul_mat_f16_wmma");
+    bctx->k_mul_mat_f16_wmma = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_WMMA, SPASM_KLEN_MUL_MAT_F16_WMMA, "mul_mat_f16_wmma");
     bctx->k_mul_mat_q8_0      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0,      SPASM_KLEN_MUL_MAT_Q8_0,      "mul_mat_q8_0");
     bctx->k_mul_mat_q8_0_vec  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_VEC,  SPASM_KLEN_MUL_MAT_Q8_0_VEC,  "mul_mat_q8_0_vec");
     bctx->k_mul_mat_q8_0_vec4    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_VEC4,    SPASM_KLEN_MUL_MAT_Q8_0_VEC4,    "mul_mat_q8_0_vec4");
     bctx->k_mul_mat_q8_0_q8_1    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_Q8_1,    SPASM_KLEN_MUL_MAT_Q8_0_Q8_1,    "mul_mat_q8_0_q8_1");
-    bctx->k_mul_mat_q8_0_wmma    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA,    SPASM_KLEN_MUL_MAT_Q8_0_WMMA,    "mul_mat_q8_0_wmma");
-    bctx->k_mul_mat_q8_0_wmma_lg = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA_LG, SPASM_KLEN_MUL_MAT_Q8_0_WMMA_LG, "mul_mat_q8_0_wmma_lg");
-    bctx->k_mul_mat_q8_0_wmma_128x64 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q8_0_WMMA_128X64, "mul_mat_q8_0_wmma_128x64");
-    bctx->k_mul_mat_q8_0_wmma_64x128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q8_0_WMMA_64X128, "mul_mat_q8_0_wmma_64x128");
+    bctx->k_mul_mat_q8_0_wmma    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA,    SPASM_KLEN_MUL_MAT_Q8_0_WMMA,    "mul_mat_q8_0_wmma");
+    bctx->k_mul_mat_q8_0_wmma_lg = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA_LG, SPASM_KLEN_MUL_MAT_Q8_0_WMMA_LG, "mul_mat_q8_0_wmma_lg");
+    bctx->k_mul_mat_q8_0_wmma_128x64 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q8_0_WMMA_128X64, "mul_mat_q8_0_wmma_128x64");
+    bctx->k_mul_mat_q8_0_wmma_64x128 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q8_0_WMMA_64X128, "mul_mat_q8_0_wmma_64x128");
     bctx->k_mul_mat_q4_0         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0,         SPASM_KLEN_MUL_MAT_Q4_0,         "mul_mat_q4_0");
     bctx->k_mul_mat_q4_0_vec4    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_VEC4,    SPASM_KLEN_MUL_MAT_Q4_0_VEC4,    "mul_mat_q4_0_vec4");
     bctx->k_mul_mat_q4_0_vec8    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_VEC8,    SPASM_KLEN_MUL_MAT_Q4_0_VEC8,    "mul_mat_q4_0_vec8");
     bctx->k_mul_mat_q4_0_q8_1_v1 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_Q8_1_V1, SPASM_KLEN_MUL_MAT_Q4_0_Q8_1_V1, "mul_mat_q4_0_q8_1_v1");
     bctx->k_mul_mat_q4_0_q8_1    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_Q8_1,    SPASM_KLEN_MUL_MAT_Q4_0_Q8_1,    "mul_mat_q4_0_q8_1");
-    bctx->k_mul_mat_q4_0_wmma    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA,    SPASM_KLEN_MUL_MAT_Q4_0_WMMA,    "mul_mat_q4_0_wmma");
-    bctx->k_mul_mat_q4_0_wmma_lg = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA_LG, SPASM_KLEN_MUL_MAT_Q4_0_WMMA_LG, "mul_mat_q4_0_wmma_lg");
-    bctx->k_mul_mat_q4_0_wmma_128x64 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q4_0_WMMA_128X64, "mul_mat_q4_0_wmma_128x64");
-    bctx->k_mul_mat_q4_0_wmma_64x128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q4_0_WMMA_64X128, "mul_mat_q4_0_wmma_64x128");
+    bctx->k_mul_mat_q4_0_wmma    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA,    SPASM_KLEN_MUL_MAT_Q4_0_WMMA,    "mul_mat_q4_0_wmma");
+    bctx->k_mul_mat_q4_0_wmma_lg = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA_LG, SPASM_KLEN_MUL_MAT_Q4_0_WMMA_LG, "mul_mat_q4_0_wmma_lg");
+    bctx->k_mul_mat_q4_0_wmma_128x64 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q4_0_WMMA_128X64, "mul_mat_q4_0_wmma_128x64");
+    bctx->k_mul_mat_q4_0_wmma_64x128 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_0_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q4_0_WMMA_64X128, "mul_mat_q4_0_wmma_64x128");
     bctx->k_mul_mat_q4_k_vec     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_VEC,     SPASM_KLEN_MUL_MAT_Q4_K_VEC,     "mul_mat_q4_k_vec");
     bctx->k_mul_mat_q4_k_vec2    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_VEC2,    SPASM_KLEN_MUL_MAT_Q4_K_VEC2,    "mul_mat_q4_k_vec2");
     bctx->k_mul_mat_q4_k_q8_1_v1 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_Q8_1_V1, SPASM_KLEN_MUL_MAT_Q4_K_Q8_1_V1, "mul_mat_q4_k_q8_1_v1");
     bctx->k_mul_mat_q4_k_q8_1    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_Q8_1,    SPASM_KLEN_MUL_MAT_Q4_K_Q8_1,    "mul_mat_q4_k_q8_1");
-    bctx->k_mul_mat_q4_k_q8_1_mc = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_Q8_1_MC, SPASM_KLEN_MUL_MAT_Q4_K_Q8_1_MC, "mul_mat_q4_k_q8_1_mc");
-    bctx->k_mul_mat_q4_k_wmma    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA,    SPASM_KLEN_MUL_MAT_Q4_K_WMMA,    "mul_mat_q4_k_wmma");
-    bctx->k_mul_mat_q4_k_wmma_lg = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA_LG, SPASM_KLEN_MUL_MAT_Q4_K_WMMA_LG, "mul_mat_q4_k_wmma_lg");
-    bctx->k_mul_mat_q4_k_wmma_128x64 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q4_K_WMMA_128X64, "mul_mat_q4_k_wmma_128x64");
-    bctx->k_mul_mat_q4_k_wmma_64x128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q4_K_WMMA_64X128, "mul_mat_q4_k_wmma_64x128");
+    bctx->k_mul_mat_q4_k_q8_1_mc = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_Q8_1_MC, SPASM_KLEN_MUL_MAT_Q4_K_Q8_1_MC, "mul_mat_q4_k_q8_1_mc");
+    bctx->k_mul_mat_q4_k_wmma    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA,    SPASM_KLEN_MUL_MAT_Q4_K_WMMA,    "mul_mat_q4_k_wmma");
+    bctx->k_mul_mat_q4_k_wmma_lg = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA_LG, SPASM_KLEN_MUL_MAT_Q4_K_WMMA_LG, "mul_mat_q4_k_wmma_lg");
+    bctx->k_mul_mat_q4_k_wmma_128x64 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q4_K_WMMA_128X64, "mul_mat_q4_k_wmma_128x64");
+    bctx->k_mul_mat_q4_k_wmma_64x128 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q4_K_WMMA_64X128, "mul_mat_q4_k_wmma_64x128");
     bctx->k_mul_mat_q6_k_vec     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_VEC,     SPASM_KLEN_MUL_MAT_Q6_K_VEC,     "mul_mat_q6_k_vec");
     bctx->k_mul_mat_q6_k_vec2    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_VEC2,    SPASM_KLEN_MUL_MAT_Q6_K_VEC2,    "mul_mat_q6_k_vec2");
     bctx->k_mul_mat_q6_k_q8_1_v1 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_Q8_1_V1, SPASM_KLEN_MUL_MAT_Q6_K_Q8_1_V1, "mul_mat_q6_k_q8_1_v1");
     bctx->k_mul_mat_q6_k_q8_1    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_Q8_1,    SPASM_KLEN_MUL_MAT_Q6_K_Q8_1,    "mul_mat_q6_k_q8_1");
-    bctx->k_mul_mat_q6_k_wmma    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA,    SPASM_KLEN_MUL_MAT_Q6_K_WMMA,    "mul_mat_q6_k_wmma");
-    bctx->k_mul_mat_q6_k_wmma_lg = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA_LG, SPASM_KLEN_MUL_MAT_Q6_K_WMMA_LG, "mul_mat_q6_k_wmma_lg");
-    bctx->k_mul_mat_q6_k_wmma_128x64 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q6_K_WMMA_128X64, "mul_mat_q6_k_wmma_128x64");
-    bctx->k_mul_mat_q6_k_wmma_64x128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q6_K_WMMA_64X128, "mul_mat_q6_k_wmma_64x128");
+    bctx->k_mul_mat_q6_k_wmma    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA,    SPASM_KLEN_MUL_MAT_Q6_K_WMMA,    "mul_mat_q6_k_wmma");
+    bctx->k_mul_mat_q6_k_wmma_lg = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA_LG, SPASM_KLEN_MUL_MAT_Q6_K_WMMA_LG, "mul_mat_q6_k_wmma_lg");
+    bctx->k_mul_mat_q6_k_wmma_128x64 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA_128X64, SPASM_KLEN_MUL_MAT_Q6_K_WMMA_128X64, "mul_mat_q6_k_wmma_128x64");
+    bctx->k_mul_mat_q6_k_wmma_64x128 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_WMMA_64X128, SPASM_KLEN_MUL_MAT_Q6_K_WMMA_64X128, "mul_mat_q6_k_wmma_64x128");
     bctx->k_add_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ADD_F32,          SPASM_KLEN_ADD_F32,          "add_f32");
     bctx->k_add_n_f32        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ADD_N_F32,        SPASM_KLEN_ADD_N_F32,        "add_n_f32");
     bctx->k_weighted_sum_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_WEIGHTED_SUM_F32, SPASM_KLEN_WEIGHTED_SUM_F32, "weighted_sum_f32");
@@ -15906,14 +16153,14 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_gdn_128_prefill_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_128_PREFILL_F32, SPASM_KLEN_GATED_DELTA_NET_128_PREFILL_F32, "gated_delta_net_128_prefill_f32");
     bctx->k_gdn_gen_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_GEN_F32,         SPASM_KLEN_GATED_DELTA_NET_GEN_F32,         "gated_delta_net_gen_f32");
     bctx->k_flash_attn_f16_vec       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_VEC,       SPASM_KLEN_FLASH_ATTN_F16_VEC,       "flash_attn_f16_vec");
-    bctx->k_flash_attn_f16_wmma_128  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_128,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_128,  "flash_attn_f16_wmma_128");
-    bctx->k_flash_attn_f16_wmma_256  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_256,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_256,  "flash_attn_f16_wmma_256");
-    bctx->k_flash_attn_f16_wmma_512  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_512,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_512,  "flash_attn_f16_wmma_512");
-    bctx->k_flash_attn_f16_wmma_576  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_576,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_576,  "flash_attn_f16_wmma_576");
+    bctx->k_flash_attn_f16_wmma_128  = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_128,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_128,  "flash_attn_f16_wmma_128");
+    bctx->k_flash_attn_f16_wmma_256  = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_256,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_256,  "flash_attn_f16_wmma_256");
+    bctx->k_flash_attn_f16_wmma_512  = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_512,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_512,  "flash_attn_f16_wmma_512");
+    bctx->k_flash_attn_f16_wmma_576  = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_WMMA_576,  SPASM_KLEN_FLASH_ATTN_F16_WMMA_576,  "flash_attn_f16_wmma_576");
     bctx->k_flash_attn_q8_0_vec      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_VEC,      SPASM_KLEN_FLASH_ATTN_Q8_0_VEC,      "flash_attn_q8_0_vec");
-    bctx->k_flash_attn_q8_0_wmma_128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_128, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_128, "flash_attn_q8_0_wmma_128");
-    bctx->k_flash_attn_q8_0_wmma_256 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_256, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_256, "flash_attn_q8_0_wmma_256");
-    bctx->k_flash_attn_q8_0_wmma_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_512, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_512, "flash_attn_q8_0_wmma_512");
+    bctx->k_flash_attn_q8_0_wmma_128 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_128, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_128, "flash_attn_q8_0_wmma_128");
+    bctx->k_flash_attn_q8_0_wmma_256 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_256, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_256, "flash_attn_q8_0_wmma_256");
+    bctx->k_flash_attn_q8_0_wmma_512 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_512, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_512, "flash_attn_q8_0_wmma_512");
     bctx->k_flash_attn_gen_vec       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GEN_VEC,       SPASM_KLEN_FLASH_ATTN_GEN_VEC,       "flash_attn_gen_vec");
     bctx->k_flash_attn_large_d       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_LARGE_D,       SPASM_KLEN_FLASH_ATTN_LARGE_D,       "flash_attn_large_d");
     bctx->k_flash_attn_split_reduce  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_SPLIT_REDUCE,  SPASM_KLEN_FLASH_ATTN_SPLIT_REDUCE,  "flash_attn_split_reduce");
@@ -15952,7 +16199,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_dsv4_hc_pre_f32           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_PRE_F32,           SPASM_KLEN_DSV4_HC_PRE_F32,           "dsv4_hc_pre_f32");
     bctx->k_dsv4_hc_post_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_DSV4_HC_POST_F32,          SPASM_KLEN_DSV4_HC_POST_F32,          "dsv4_hc_post_f32");
     bctx->k_lightning_indexer         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER,         SPASM_KLEN_LIGHTNING_INDEXER,         "lightning_indexer");
-    bctx->k_lightning_indexer_wmma    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER_WMMA,    SPASM_KLEN_LIGHTNING_INDEXER_WMMA,    "lightning_indexer_wmma");
+    bctx->k_lightning_indexer_wmma    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER_WMMA,    SPASM_KLEN_LIGHTNING_INDEXER_WMMA,    "lightning_indexer_wmma");
     bctx->k_im2col                    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL,                    SPASM_KLEN_IM2COL,                    "im2col");
     bctx->k_im2col_1d_flat            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL_1D_FLAT,            SPASM_KLEN_IM2COL_1D_FLAT,            "im2col_1d_flat");
     bctx->k_col2im_1d                 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_COL2IM_1D,                 SPASM_KLEN_COL2IM_1D,                 "col2im_1d");
@@ -15995,13 +16242,13 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_bf16        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16,        SPASM_KLEN_MUL_MAT_BF16,        "mul_mat_bf16");
     bctx->k_mul_mat_bf16_vec    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_VEC,    SPASM_KLEN_MUL_MAT_BF16_VEC,    "mul_mat_bf16_vec");
     bctx->k_mul_mat_bf16_vec4   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_VEC4,   SPASM_KLEN_MUL_MAT_BF16_VEC4,   "mul_mat_bf16_vec4");
-    bctx->k_mul_mat_bf16_wmma   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_WMMA,   SPASM_KLEN_MUL_MAT_BF16_WMMA,   "mul_mat_bf16_wmma");
+    bctx->k_mul_mat_bf16_wmma   = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_BF16_WMMA,   SPASM_KLEN_MUL_MAT_BF16_WMMA,   "mul_mat_bf16_wmma");
     bctx->k_mul_mat_q5_k_q8_1      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_Q8_1,      SPASM_KLEN_MUL_MAT_Q5_K_Q8_1,      "mul_mat_q5_k_q8_1");
-    bctx->k_mul_mat_q5_k_q8_1_mc   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_Q8_1_MC,   SPASM_KLEN_MUL_MAT_Q5_K_Q8_1_MC,   "mul_mat_q5_k_q8_1_mc");
+    bctx->k_mul_mat_q5_k_q8_1_mc   = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_Q8_1_MC,   SPASM_KLEN_MUL_MAT_Q5_K_Q8_1_MC,   "mul_mat_q5_k_q8_1_mc");
     bctx->k_mul_mat_q3_k_q8_1      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q3_K_Q8_1,      SPASM_KLEN_MUL_MAT_Q3_K_Q8_1,      "mul_mat_q3_k_q8_1");
     bctx->k_mul_mat_q2_k_q8_1      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q2_K_Q8_1,      SPASM_KLEN_MUL_MAT_Q2_K_Q8_1,      "mul_mat_q2_k_q8_1");
     bctx->k_mul_mat_iq4_xs_q8_1    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_Q8_1,    SPASM_KLEN_MUL_MAT_IQ4_XS_Q8_1,    "mul_mat_iq4_xs_q8_1");
-    bctx->k_mul_mat_iq4_xs_q8_1_mc = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_Q8_1_MC, SPASM_KLEN_MUL_MAT_IQ4_XS_Q8_1_MC, "mul_mat_iq4_xs_q8_1_mc");
+    bctx->k_mul_mat_iq4_xs_q8_1_mc = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_Q8_1_MC, SPASM_KLEN_MUL_MAT_IQ4_XS_Q8_1_MC, "mul_mat_iq4_xs_q8_1_mc");
     bctx->k_mul_mat_mxfp4_q8_1  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_MXFP4_Q8_1,  SPASM_KLEN_MUL_MAT_MXFP4_Q8_1,  "mul_mat_mxfp4_q8_1");
     bctx->k_mul_mat_id_bf16        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_BF16,        SPASM_KLEN_MUL_MAT_ID_BF16,        "mul_mat_id_bf16");
     bctx->k_mul_mat_id_bf16_vec    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_BF16_VEC,    SPASM_KLEN_MUL_MAT_ID_BF16_VEC,    "mul_mat_id_bf16_vec");
@@ -16025,8 +16272,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_flash_attn_gqa8_vec_128 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_128, SPASM_KLEN_FLASH_ATTN_GQA8_VEC_128, "flash_attn_gqa8_vec_128");
     bctx->k_flash_attn_gqa8_vec     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC,     SPASM_KLEN_FLASH_ATTN_GQA8_VEC,     "flash_attn_gqa8_vec");
     bctx->k_flash_attn_gqa8_vec_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA8_VEC_512, SPASM_KLEN_FLASH_ATTN_GQA8_VEC_512, "flash_attn_gqa8_vec_512");
-    bctx->k_flash_attn_gqa_wmma_256 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA_WMMA_256, SPASM_KLEN_FLASH_ATTN_GQA_WMMA_256, "flash_attn_gqa_wmma_256");
-    bctx->k_flash_attn_gqa_wmma_512 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA_WMMA_512, SPASM_KLEN_FLASH_ATTN_GQA_WMMA_512, "flash_attn_gqa_wmma_512");
+    bctx->k_flash_attn_gqa_wmma_256 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA_WMMA_256, SPASM_KLEN_FLASH_ATTN_GQA_WMMA_256, "flash_attn_gqa_wmma_256");
+    bctx->k_flash_attn_gqa_wmma_512 = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_GQA_WMMA_512, SPASM_KLEN_FLASH_ATTN_GQA_WMMA_512, "flash_attn_gqa_wmma_512");
     bctx->k_get_rows_q4_1          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q4_1,          SPASM_KLEN_GET_ROWS_Q4_1,          "get_rows_q4_1");
     bctx->k_get_rows_q5_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q5_0,          SPASM_KLEN_GET_ROWS_Q5_0,          "get_rows_q5_0");
     bctx->k_get_rows_q5_1          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_Q5_1,          SPASM_KLEN_GET_ROWS_Q5_1,          "get_rows_q5_1");
@@ -16088,40 +16335,40 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q5_0_q8_1_grp8   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_0_Q8_1_GRP8,   SPASM_KLEN_MUL_MAT_ID_Q5_0_Q8_1_GRP8,   "mul_mat_id_q5_0_q8_1_grp8");
     bctx->k_mul_mat_id_q4_0_q8_1_grp8   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_0_Q8_1_GRP8,   SPASM_KLEN_MUL_MAT_ID_Q4_0_Q8_1_GRP8,   "mul_mat_id_q4_0_q8_1_grp8");
     bctx->k_mul_mat_id_iq4_nl_q8_1_grp8 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_NL_Q8_1_GRP8, SPASM_KLEN_MUL_MAT_ID_IQ4_NL_Q8_1_GRP8, "mul_mat_id_iq4_nl_q8_1_grp8");
-    bctx->k_mul_mat_q5_0_wmma           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_0_WMMA,           SPASM_KLEN_MUL_MAT_Q5_0_WMMA,           "mul_mat_q5_0_wmma");
-    bctx->k_mul_mat_q5_0_wmma_lg        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_0_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q5_0_WMMA_LG,        "mul_mat_q5_0_wmma_lg");
-    bctx->k_mul_mat_iq4_nl_wmma         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_NL_WMMA,         SPASM_KLEN_MUL_MAT_IQ4_NL_WMMA,         "mul_mat_iq4_nl_wmma");
-    bctx->k_mul_mat_iq4_nl_wmma_lg      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_NL_WMMA_LG,      SPASM_KLEN_MUL_MAT_IQ4_NL_WMMA_LG,      "mul_mat_iq4_nl_wmma_lg");
-    bctx->k_mul_mat_mxfp4_wmma          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_MXFP4_WMMA,          SPASM_KLEN_MUL_MAT_MXFP4_WMMA,          "mul_mat_mxfp4_wmma");
-    bctx->k_mul_mat_mxfp4_wmma_lg       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_MXFP4_WMMA_LG,       SPASM_KLEN_MUL_MAT_MXFP4_WMMA_LG,       "mul_mat_mxfp4_wmma_lg");
-    bctx->k_mul_mat_nvfp4_wmma          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_NVFP4_WMMA,          SPASM_KLEN_MUL_MAT_NVFP4_WMMA,          "mul_mat_nvfp4_wmma");
-    bctx->k_mul_mat_nvfp4_wmma_lg       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_NVFP4_WMMA_LG,       SPASM_KLEN_MUL_MAT_NVFP4_WMMA_LG,       "mul_mat_nvfp4_wmma_lg");
-    bctx->k_mul_mat_q5_k_wmma           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_WMMA,           SPASM_KLEN_MUL_MAT_Q5_K_WMMA,           "mul_mat_q5_k_wmma");
-    bctx->k_mul_mat_q5_k_wmma_lg        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q5_K_WMMA_LG,        "mul_mat_q5_k_wmma_lg");
-    bctx->k_mul_mat_q2_k_wmma           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q2_K_WMMA,           SPASM_KLEN_MUL_MAT_Q2_K_WMMA,           "mul_mat_q2_k_wmma");
-    bctx->k_mul_mat_q2_k_wmma_lg        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q2_K_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q2_K_WMMA_LG,        "mul_mat_q2_k_wmma_lg");
-    bctx->k_mul_mat_q3_k_wmma           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q3_K_WMMA,           SPASM_KLEN_MUL_MAT_Q3_K_WMMA,           "mul_mat_q3_k_wmma");
-    bctx->k_mul_mat_q3_k_wmma_lg        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q3_K_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q3_K_WMMA_LG,        "mul_mat_q3_k_wmma_lg");
-    bctx->k_mul_mat_iq4_xs_wmma         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA,         SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA,         "mul_mat_iq4_xs_wmma");
-    bctx->k_mul_mat_iq4_xs_wmma_lg      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_LG,      SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_LG,      "mul_mat_iq4_xs_wmma_lg");
-    bctx->k_mul_mat_iq4_xs_wmma_128x64  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_128X64,  SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_128X64,  "mul_mat_iq4_xs_wmma_128x64");
-    bctx->k_mul_mat_iq4_xs_wmma_64x128  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_64X128,  SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_64X128,  "mul_mat_iq4_xs_wmma_64x128");
+    bctx->k_mul_mat_q5_0_wmma           = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_0_WMMA,           SPASM_KLEN_MUL_MAT_Q5_0_WMMA,           "mul_mat_q5_0_wmma");
+    bctx->k_mul_mat_q5_0_wmma_lg        = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_0_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q5_0_WMMA_LG,        "mul_mat_q5_0_wmma_lg");
+    bctx->k_mul_mat_iq4_nl_wmma         = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_NL_WMMA,         SPASM_KLEN_MUL_MAT_IQ4_NL_WMMA,         "mul_mat_iq4_nl_wmma");
+    bctx->k_mul_mat_iq4_nl_wmma_lg      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_NL_WMMA_LG,      SPASM_KLEN_MUL_MAT_IQ4_NL_WMMA_LG,      "mul_mat_iq4_nl_wmma_lg");
+    bctx->k_mul_mat_mxfp4_wmma          = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_MXFP4_WMMA,          SPASM_KLEN_MUL_MAT_MXFP4_WMMA,          "mul_mat_mxfp4_wmma");
+    bctx->k_mul_mat_mxfp4_wmma_lg       = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_MXFP4_WMMA_LG,       SPASM_KLEN_MUL_MAT_MXFP4_WMMA_LG,       "mul_mat_mxfp4_wmma_lg");
+    bctx->k_mul_mat_nvfp4_wmma          = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_NVFP4_WMMA,          SPASM_KLEN_MUL_MAT_NVFP4_WMMA,          "mul_mat_nvfp4_wmma");
+    bctx->k_mul_mat_nvfp4_wmma_lg       = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_NVFP4_WMMA_LG,       SPASM_KLEN_MUL_MAT_NVFP4_WMMA_LG,       "mul_mat_nvfp4_wmma_lg");
+    bctx->k_mul_mat_q5_k_wmma           = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_WMMA,           SPASM_KLEN_MUL_MAT_Q5_K_WMMA,           "mul_mat_q5_k_wmma");
+    bctx->k_mul_mat_q5_k_wmma_lg        = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q5_K_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q5_K_WMMA_LG,        "mul_mat_q5_k_wmma_lg");
+    bctx->k_mul_mat_q2_k_wmma           = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q2_K_WMMA,           SPASM_KLEN_MUL_MAT_Q2_K_WMMA,           "mul_mat_q2_k_wmma");
+    bctx->k_mul_mat_q2_k_wmma_lg        = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q2_K_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q2_K_WMMA_LG,        "mul_mat_q2_k_wmma_lg");
+    bctx->k_mul_mat_q3_k_wmma           = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q3_K_WMMA,           SPASM_KLEN_MUL_MAT_Q3_K_WMMA,           "mul_mat_q3_k_wmma");
+    bctx->k_mul_mat_q3_k_wmma_lg        = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q3_K_WMMA_LG,        SPASM_KLEN_MUL_MAT_Q3_K_WMMA_LG,        "mul_mat_q3_k_wmma_lg");
+    bctx->k_mul_mat_iq4_xs_wmma         = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA,         SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA,         "mul_mat_iq4_xs_wmma");
+    bctx->k_mul_mat_iq4_xs_wmma_lg      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_LG,      SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_LG,      "mul_mat_iq4_xs_wmma_lg");
+    bctx->k_mul_mat_iq4_xs_wmma_128x64  = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_128X64,  SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_128X64,  "mul_mat_iq4_xs_wmma_128x64");
+    bctx->k_mul_mat_iq4_xs_wmma_64x128  = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_WMMA_64X128,  SPASM_KLEN_MUL_MAT_IQ4_XS_WMMA_64X128,  "mul_mat_iq4_xs_wmma_64x128");
     bctx->k_moe_group_ids_32            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MOE_GROUP_IDS_32,            SPASM_KLEN_MOE_GROUP_IDS_32,            "moe_group_ids_32");
     bctx->k_moe_group_ids_64            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MOE_GROUP_IDS_64,            SPASM_KLEN_MOE_GROUP_IDS_64,            "moe_group_ids_64");
-    bctx->k_mul_mat_id_q8_0_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q8_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q8_0_WMMA32,      "mul_mat_id_q8_0_wmma32");
-    bctx->k_mul_mat_id_q4_0_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q4_0_WMMA32,      "mul_mat_id_q4_0_wmma32");
-    bctx->k_mul_mat_id_q5_0_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_0_WMMA32,      "mul_mat_id_q5_0_wmma32");
-    bctx->k_mul_mat_id_iq4_nl_wmma32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_NL_WMMA32,    SPASM_KLEN_MUL_MAT_ID_IQ4_NL_WMMA32,    "mul_mat_id_iq4_nl_wmma32");
-    bctx->k_mul_mat_id_mxfp4_wmma32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_MXFP4_WMMA32,     SPASM_KLEN_MUL_MAT_ID_MXFP4_WMMA32,     "mul_mat_id_mxfp4_wmma32");
-    bctx->k_mul_mat_id_mxfp4_wmma64     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_MXFP4_WMMA64,     SPASM_KLEN_MUL_MAT_ID_MXFP4_WMMA64,     "mul_mat_id_mxfp4_wmma64");
-    bctx->k_mul_mat_id_nvfp4_wmma32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_NVFP4_WMMA32,     SPASM_KLEN_MUL_MAT_ID_NVFP4_WMMA32,     "mul_mat_id_nvfp4_wmma32");
-    bctx->k_mul_mat_id_nvfp4_wmma64     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_NVFP4_WMMA64,     SPASM_KLEN_MUL_MAT_ID_NVFP4_WMMA64,     "mul_mat_id_nvfp4_wmma64");
-    bctx->k_mul_mat_id_q4_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q4_K_WMMA32,      "mul_mat_id_q4_k_wmma32");
-    bctx->k_mul_mat_id_q5_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_K_WMMA32,      "mul_mat_id_q5_k_wmma32");
-    bctx->k_mul_mat_id_q2_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q2_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q2_K_WMMA32,      "mul_mat_id_q2_k_wmma32");
-    bctx->k_mul_mat_id_q3_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q3_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q3_K_WMMA32,      "mul_mat_id_q3_k_wmma32");
-    bctx->k_mul_mat_id_q6_k_wmma32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q6_K_WMMA32,      "mul_mat_id_q6_k_wmma32");
-    bctx->k_mul_mat_id_iq4_xs_wmma32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_XS_WMMA32,    SPASM_KLEN_MUL_MAT_ID_IQ4_XS_WMMA32,    "mul_mat_id_iq4_xs_wmma32");
+    bctx->k_mul_mat_id_q8_0_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q8_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q8_0_WMMA32,      "mul_mat_id_q8_0_wmma32");
+    bctx->k_mul_mat_id_q4_0_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q4_0_WMMA32,      "mul_mat_id_q4_0_wmma32");
+    bctx->k_mul_mat_id_q5_0_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_0_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_0_WMMA32,      "mul_mat_id_q5_0_wmma32");
+    bctx->k_mul_mat_id_iq4_nl_wmma32    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_NL_WMMA32,    SPASM_KLEN_MUL_MAT_ID_IQ4_NL_WMMA32,    "mul_mat_id_iq4_nl_wmma32");
+    bctx->k_mul_mat_id_mxfp4_wmma32     = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_MXFP4_WMMA32,     SPASM_KLEN_MUL_MAT_ID_MXFP4_WMMA32,     "mul_mat_id_mxfp4_wmma32");
+    bctx->k_mul_mat_id_mxfp4_wmma64     = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_MXFP4_WMMA64,     SPASM_KLEN_MUL_MAT_ID_MXFP4_WMMA64,     "mul_mat_id_mxfp4_wmma64");
+    bctx->k_mul_mat_id_nvfp4_wmma32     = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_NVFP4_WMMA32,     SPASM_KLEN_MUL_MAT_ID_NVFP4_WMMA32,     "mul_mat_id_nvfp4_wmma32");
+    bctx->k_mul_mat_id_nvfp4_wmma64     = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_NVFP4_WMMA64,     SPASM_KLEN_MUL_MAT_ID_NVFP4_WMMA64,     "mul_mat_id_nvfp4_wmma64");
+    bctx->k_mul_mat_id_q4_k_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q4_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q4_K_WMMA32,      "mul_mat_id_q4_k_wmma32");
+    bctx->k_mul_mat_id_q5_k_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q5_K_WMMA32,      "mul_mat_id_q5_k_wmma32");
+    bctx->k_mul_mat_id_q2_k_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q2_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q2_K_WMMA32,      "mul_mat_id_q2_k_wmma32");
+    bctx->k_mul_mat_id_q3_k_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q3_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q3_K_WMMA32,      "mul_mat_id_q3_k_wmma32");
+    bctx->k_mul_mat_id_q6_k_wmma32      = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_WMMA32,      SPASM_KLEN_MUL_MAT_ID_Q6_K_WMMA32,      "mul_mat_id_q6_k_wmma32");
+    bctx->k_mul_mat_id_iq4_xs_wmma32    = load_wmma_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_XS_WMMA32,    SPASM_KLEN_MUL_MAT_ID_IQ4_XS_WMMA32,    "mul_mat_id_iq4_xs_wmma32");
     bctx->k_mul_mat_id_q5_k_f32_k512    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q5_K_F32_K512,    SPASM_KLEN_MUL_MAT_ID_Q5_K_F32_K512,    "mul_mat_id_q5_k_f32_k512");
     bctx->k_mul_mat_id_q6_k_f32_k512    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_F32_K512,    SPASM_KLEN_MUL_MAT_ID_Q6_K_F32_K512,    "mul_mat_id_q6_k_f32_k512");
     bctx->k_mul_mat_id_q8_0_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q8_0_F32,         SPASM_KLEN_MUL_MAT_ID_Q8_0_F32,         "mul_mat_id_q8_0_f32");
@@ -16135,11 +16382,42 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_fwht_f32                    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FWHT_F32,                    SPASM_KLEN_FWHT_F32,                    "fwht_f32");
     bctx->k_fwht_set_rows_q8_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FWHT_SET_ROWS_Q8_0,          SPASM_KLEN_FWHT_SET_ROWS_Q8_0,          "fwht_set_rows_q8_0");
 
-    if (!bctx->k_quantize_q8_1 || !bctx->k_mul_mat_f32 || !bctx->k_mul_mat_f32_vec4 || !bctx->k_mul_mat_f32_sk || !bctx->k_mul_mat_f32_tile || !bctx->k_mul_mat_f32_small_k || !bctx->k_mul_mat_f16 || !bctx->k_mul_mat_f16_vec || !bctx->k_mul_mat_f16_vec4 || !bctx->k_mul_mat_f16_vec1 || !bctx->k_mul_mat_f16_k4_m1 || !bctx->k_mul_mat_f16_wmma ||
-        !bctx->k_mul_mat_q8_0 || !bctx->k_mul_mat_q8_0_vec || !bctx->k_mul_mat_q8_0_vec4 || !bctx->k_mul_mat_q8_0_q8_1 || !bctx->k_mul_mat_q8_0_wmma || !bctx->k_mul_mat_q8_0_wmma_lg || !bctx->k_mul_mat_q8_0_wmma_128x64 || !bctx->k_mul_mat_q8_0_wmma_64x128 ||
-        !bctx->k_mul_mat_q4_0 || !bctx->k_mul_mat_q4_0_vec4 || !bctx->k_mul_mat_q4_0_vec8 || !bctx->k_mul_mat_q4_0_q8_1_v1 || !bctx->k_mul_mat_q4_0_q8_1 || !bctx->k_mul_mat_q4_0_wmma || !bctx->k_mul_mat_q4_0_wmma_lg || !bctx->k_mul_mat_q4_0_wmma_128x64 || !bctx->k_mul_mat_q4_0_wmma_64x128 ||
-        !bctx->k_mul_mat_q4_k_vec || !bctx->k_mul_mat_q4_k_vec2 || !bctx->k_mul_mat_q4_k_q8_1_v1 || !bctx->k_mul_mat_q4_k_q8_1 || !bctx->k_mul_mat_q4_k_q8_1_mc || !bctx->k_mul_mat_q4_k_wmma || !bctx->k_mul_mat_q4_k_wmma_lg || !bctx->k_mul_mat_q4_k_wmma_128x64 || !bctx->k_mul_mat_q4_k_wmma_64x128 ||
-        !bctx->k_mul_mat_q6_k_vec || !bctx->k_mul_mat_q6_k_vec2 || !bctx->k_mul_mat_q6_k_q8_1_v1 || !bctx->k_mul_mat_q6_k_q8_1 || !bctx->k_mul_mat_q6_k_wmma || !bctx->k_mul_mat_q6_k_wmma_lg || !bctx->k_mul_mat_q6_k_wmma_128x64 || !bctx->k_mul_mat_q6_k_wmma_64x128 ||
+#undef load_embedded_kernel
+#undef load_wmma_kernel
+
+    const bool missing_wmma = bctx->has_wmma && (
+        !bctx->k_mul_mat_f16_wmma ||
+        !bctx->k_mul_mat_q8_0_wmma || !bctx->k_mul_mat_q8_0_wmma_lg || !bctx->k_mul_mat_q8_0_wmma_128x64 || !bctx->k_mul_mat_q8_0_wmma_64x128 ||
+        !bctx->k_mul_mat_q4_0_wmma || !bctx->k_mul_mat_q4_0_wmma_lg || !bctx->k_mul_mat_q4_0_wmma_128x64 || !bctx->k_mul_mat_q4_0_wmma_64x128 ||
+        !bctx->k_mul_mat_q4_k_q8_1_mc || !bctx->k_mul_mat_q4_k_wmma || !bctx->k_mul_mat_q4_k_wmma_lg || !bctx->k_mul_mat_q4_k_wmma_128x64 || !bctx->k_mul_mat_q4_k_wmma_64x128 ||
+        !bctx->k_mul_mat_q6_k_wmma || !bctx->k_mul_mat_q6_k_wmma_lg || !bctx->k_mul_mat_q6_k_wmma_128x64 || !bctx->k_mul_mat_q6_k_wmma_64x128 ||
+        !bctx->k_flash_attn_f16_wmma_128 || !bctx->k_flash_attn_f16_wmma_256 || !bctx->k_flash_attn_f16_wmma_512 || !bctx->k_flash_attn_f16_wmma_576 ||
+        !bctx->k_flash_attn_q8_0_wmma_128 || !bctx->k_flash_attn_q8_0_wmma_256 || !bctx->k_flash_attn_q8_0_wmma_512 ||
+        !bctx->k_lightning_indexer_wmma || !bctx->k_mul_mat_bf16_wmma ||
+        !bctx->k_mul_mat_q5_k_q8_1_mc || !bctx->k_mul_mat_iq4_xs_q8_1_mc ||
+        !bctx->k_flash_attn_gqa_wmma_256 || !bctx->k_flash_attn_gqa_wmma_512 ||
+        !bctx->k_mul_mat_q5_0_wmma || !bctx->k_mul_mat_q5_0_wmma_lg ||
+        !bctx->k_mul_mat_iq4_nl_wmma || !bctx->k_mul_mat_iq4_nl_wmma_lg ||
+        !bctx->k_mul_mat_mxfp4_wmma || !bctx->k_mul_mat_mxfp4_wmma_lg ||
+        !bctx->k_mul_mat_nvfp4_wmma || !bctx->k_mul_mat_nvfp4_wmma_lg ||
+        !bctx->k_mul_mat_q5_k_wmma || !bctx->k_mul_mat_q5_k_wmma_lg ||
+        !bctx->k_mul_mat_q2_k_wmma || !bctx->k_mul_mat_q2_k_wmma_lg ||
+        !bctx->k_mul_mat_q3_k_wmma || !bctx->k_mul_mat_q3_k_wmma_lg ||
+        !bctx->k_mul_mat_iq4_xs_wmma || !bctx->k_mul_mat_iq4_xs_wmma_lg || !bctx->k_mul_mat_iq4_xs_wmma_128x64 || !bctx->k_mul_mat_iq4_xs_wmma_64x128 ||
+        !bctx->k_mul_mat_id_q8_0_wmma32 || !bctx->k_mul_mat_id_q4_0_wmma32 ||
+        !bctx->k_mul_mat_id_q5_0_wmma32 || !bctx->k_mul_mat_id_iq4_nl_wmma32 ||
+        !bctx->k_mul_mat_id_mxfp4_wmma32 || !bctx->k_mul_mat_id_mxfp4_wmma64 || !bctx->k_mul_mat_id_nvfp4_wmma32 || !bctx->k_mul_mat_id_nvfp4_wmma64 ||
+        !bctx->k_mul_mat_id_q4_k_wmma32 || !bctx->k_mul_mat_id_q5_k_wmma32 ||
+        !bctx->k_mul_mat_id_q2_k_wmma32 || !bctx->k_mul_mat_id_q3_k_wmma32 ||
+        !bctx->k_mul_mat_id_q6_k_wmma32 || !bctx->k_mul_mat_id_iq4_xs_wmma32
+    );
+
+    if (missing_wmma ||
+        !bctx->k_quantize_q8_1 || !bctx->k_mul_mat_f32 || !bctx->k_mul_mat_f32_vec4 || !bctx->k_mul_mat_f32_sk || !bctx->k_mul_mat_f32_tile || !bctx->k_mul_mat_f32_small_k || !bctx->k_mul_mat_f16 || !bctx->k_mul_mat_f16_vec || !bctx->k_mul_mat_f16_vec4 || !bctx->k_mul_mat_f16_vec1 || !bctx->k_mul_mat_f16_k4_m1 ||
+        !bctx->k_mul_mat_q8_0 || !bctx->k_mul_mat_q8_0_vec || !bctx->k_mul_mat_q8_0_vec4 || !bctx->k_mul_mat_q8_0_q8_1 ||
+        !bctx->k_mul_mat_q4_0 || !bctx->k_mul_mat_q4_0_vec4 || !bctx->k_mul_mat_q4_0_vec8 || !bctx->k_mul_mat_q4_0_q8_1_v1 || !bctx->k_mul_mat_q4_0_q8_1 ||
+        !bctx->k_mul_mat_q4_k_vec || !bctx->k_mul_mat_q4_k_vec2 || !bctx->k_mul_mat_q4_k_q8_1_v1 || !bctx->k_mul_mat_q4_k_q8_1 ||
+        !bctx->k_mul_mat_q6_k_vec || !bctx->k_mul_mat_q6_k_vec2 || !bctx->k_mul_mat_q6_k_q8_1_v1 || !bctx->k_mul_mat_q6_k_q8_1 ||
         !bctx->k_add_f32 || !bctx->k_add_n_f32 || !bctx->k_weighted_sum_f32 || !bctx->k_unary_mul_f32 || !bctx->k_gdn_gate_f32 || !bctx->k_topk_moe_f32 || !bctx->k_concat_f32 || !bctx->k_concat_f32_flat || !bctx->k_cpy_f32_transpose2d || !bctx->k_mul_f32 ||
         !bctx->k_scale_f32 || !bctx->k_silu_f32 || !bctx->k_sigmoid_f32 || !bctx->k_softplus_f32 ||
         !bctx->k_cpy_f32_f32 || !bctx->k_cpy_f32_vec || !bctx->k_transpose_f32 || !bctx->k_cpy_f32_f16 || !bctx->k_cpy_f16_f32 ||
@@ -16155,8 +16433,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_set_rows_f32_q4_1 || !bctx->k_set_rows_f32_q5_0 || !bctx->k_set_rows_f32_q5_1 ||
         !bctx->k_swiglu_f32 || !bctx->k_fill_f32 || !bctx->k_fill_f16 || !bctx->k_rope_f32 ||
         !bctx->k_mrope_f32 || !bctx->k_ssm_conv_f32 || !bctx->k_ssm_conv_f32_tiled || !bctx->k_gdn_128_f32 || !bctx->k_gdn_128_prefill_f32 || !bctx->k_gdn_gen_f32 ||
-        !bctx->k_flash_attn_f16_vec || !bctx->k_flash_attn_f16_wmma_128 || !bctx->k_flash_attn_f16_wmma_256 || !bctx->k_flash_attn_f16_wmma_512 || !bctx->k_flash_attn_f16_wmma_576 ||
-        !bctx->k_flash_attn_q8_0_vec || !bctx->k_flash_attn_q8_0_wmma_128 || !bctx->k_flash_attn_q8_0_wmma_256 || !bctx->k_flash_attn_q8_0_wmma_512 ||
+        !bctx->k_flash_attn_f16_vec ||
+        !bctx->k_flash_attn_q8_0_vec ||
         !bctx->k_flash_attn_gen_vec || !bctx->k_flash_attn_large_d ||
         !bctx->k_flash_attn_split_reduce ||
         !bctx->k_sub_f32 || !bctx->k_div_f32 || !bctx->k_binop_4d || !bctx->k_sqrt_f32 || !bctx->k_clamp_f32 ||
@@ -16167,7 +16445,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_diag || !bctx->k_roll_f32 || !bctx->k_out_prod || !bctx->k_ssm_scan_f32 ||
         !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 ||
         !bctx->k_rwkv_wkv6_f32 || !bctx->k_gla_f32 || !bctx->k_rwkv_wkv7_f32 ||
-        !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer || !bctx->k_lightning_indexer_wmma ||
+        !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer ||
         !bctx->k_im2col || !bctx->k_im2col_1d_flat || !bctx->k_col2im_1d || !bctx->k_conv_nd || !bctx->k_conv_2d_dw || !bctx->k_conv_transpose_nd ||
         !bctx->k_pool_nd || !bctx->k_group_norm_f32 || !bctx->k_upscale_f32 || !bctx->k_pad_reflect_1d_f32 || !bctx->k_timestep_embedding_f32 || !bctx->k_rope_ext ||
         !bctx->k_get_rows_back || !bctx->k_repeat_back_f32 || !bctx->k_silu_back || !bctx->k_rms_norm_back_f32 || !bctx->k_soft_max_back_f32 ||
@@ -16178,12 +16456,12 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_q4_k_vec || !bctx->k_mul_mat_id_q4_k_q8_1 ||
         !bctx->k_mul_mat_id_q6_k_vec || !bctx->k_mul_mat_id_q6_k_q8_1 ||
         !bctx->k_get_rows_bf16 || !bctx->k_get_rows_q5_k || !bctx->k_get_rows_q3_k || !bctx->k_get_rows_q2_k || !bctx->k_get_rows_iq4_xs || !bctx->k_get_rows_mxfp4 ||
-        !bctx->k_mul_mat_bf16 || !bctx->k_mul_mat_bf16_vec || !bctx->k_mul_mat_bf16_vec4 || !bctx->k_mul_mat_bf16_wmma ||
-        !bctx->k_mul_mat_q5_k_q8_1 || !bctx->k_mul_mat_q5_k_q8_1_mc || !bctx->k_mul_mat_q3_k_q8_1 || !bctx->k_mul_mat_q2_k_q8_1 || !bctx->k_mul_mat_iq4_xs_q8_1 || !bctx->k_mul_mat_iq4_xs_q8_1_mc || !bctx->k_mul_mat_mxfp4_q8_1 ||
+        !bctx->k_mul_mat_bf16 || !bctx->k_mul_mat_bf16_vec || !bctx->k_mul_mat_bf16_vec4 ||
+        !bctx->k_mul_mat_q5_k_q8_1 || !bctx->k_mul_mat_q3_k_q8_1 || !bctx->k_mul_mat_q2_k_q8_1 || !bctx->k_mul_mat_iq4_xs_q8_1 || !bctx->k_mul_mat_mxfp4_q8_1 ||
         !bctx->k_mul_mat_id_bf16 || !bctx->k_mul_mat_id_bf16_vec ||
         !bctx->k_mul_mat_id_q5_k_q8_1 || !bctx->k_mul_mat_id_q3_k_q8_1 || !bctx->k_mul_mat_id_q2_k_q8_1 || !bctx->k_mul_mat_id_q5_k_q8_1_k512 || !bctx->k_mul_mat_id_q6_k_q8_1_k512 || !bctx->k_mul_mat_id_iq4_xs_q8_1 || !bctx->k_mul_mat_id_mxfp4_q8_1 ||
         !bctx->k_tanh_f32 || !bctx->k_gelu_f32 || !bctx->k_log_f32 || !bctx->k_cpy_i32_f32 ||
-        !bctx->k_geglu_f32 || !bctx->k_swiglu_oai_f32 || !bctx->k_pad_f32 || !bctx->k_mul_mat_id_scale_f32 || !bctx->k_flash_attn_q8_0_vec_512 || !bctx->k_flash_attn_gqa8_vec_64 || !bctx->k_flash_attn_gqa8_vec_128 || !bctx->k_flash_attn_gqa8_vec || !bctx->k_flash_attn_gqa8_vec_512 || !bctx->k_flash_attn_gqa_wmma_256 || !bctx->k_flash_attn_gqa_wmma_512 ||
+        !bctx->k_geglu_f32 || !bctx->k_swiglu_oai_f32 || !bctx->k_pad_f32 || !bctx->k_mul_mat_id_scale_f32 || !bctx->k_flash_attn_q8_0_vec_512 || !bctx->k_flash_attn_gqa8_vec_64 || !bctx->k_flash_attn_gqa8_vec_128 || !bctx->k_flash_attn_gqa8_vec || !bctx->k_flash_attn_gqa8_vec_512 ||
         !bctx->k_get_rows_q4_1 || !bctx->k_get_rows_q5_0 || !bctx->k_get_rows_q5_1 || !bctx->k_get_rows_iq4_nl || !bctx->k_get_rows_nvfp4 ||
         !bctx->k_get_rows_q1_0 || !bctx->k_get_rows_q2_0 || !bctx->k_get_rows_tq1_0 || !bctx->k_get_rows_tq2_0 ||
         !bctx->k_get_rows_iq2_xxs || !bctx->k_get_rows_iq2_xs || !bctx->k_get_rows_iq2_s ||
@@ -16201,21 +16479,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_q2_k_q8_1_grp8 || !bctx->k_mul_mat_id_q3_k_q8_1_grp8 ||
         !bctx->k_mul_mat_id_nvfp4_q8_1_grp8 || !bctx->k_mul_mat_id_q8_0_q8_1_grp8 || !bctx->k_mul_mat_id_q5_0_q8_1_grp8 ||
         !bctx->k_mul_mat_id_q4_0_q8_1_grp8 || !bctx->k_mul_mat_id_iq4_nl_q8_1_grp8 ||
-        !bctx->k_mul_mat_q5_0_wmma || !bctx->k_mul_mat_q5_0_wmma_lg ||
-        !bctx->k_mul_mat_iq4_nl_wmma || !bctx->k_mul_mat_iq4_nl_wmma_lg ||
-        !bctx->k_mul_mat_mxfp4_wmma || !bctx->k_mul_mat_mxfp4_wmma_lg ||
-        !bctx->k_mul_mat_nvfp4_wmma || !bctx->k_mul_mat_nvfp4_wmma_lg ||
-        !bctx->k_mul_mat_q5_k_wmma || !bctx->k_mul_mat_q5_k_wmma_lg ||
-        !bctx->k_mul_mat_q2_k_wmma || !bctx->k_mul_mat_q2_k_wmma_lg ||
-        !bctx->k_mul_mat_q3_k_wmma || !bctx->k_mul_mat_q3_k_wmma_lg ||
-        !bctx->k_mul_mat_iq4_xs_wmma || !bctx->k_mul_mat_iq4_xs_wmma_lg || !bctx->k_mul_mat_iq4_xs_wmma_128x64 || !bctx->k_mul_mat_iq4_xs_wmma_64x128 ||
         !bctx->k_moe_group_ids_32 || !bctx->k_moe_group_ids_64 ||
-        !bctx->k_mul_mat_id_q8_0_wmma32 || !bctx->k_mul_mat_id_q4_0_wmma32 ||
-        !bctx->k_mul_mat_id_q5_0_wmma32 || !bctx->k_mul_mat_id_iq4_nl_wmma32 ||
-        !bctx->k_mul_mat_id_mxfp4_wmma32 || !bctx->k_mul_mat_id_mxfp4_wmma64 || !bctx->k_mul_mat_id_nvfp4_wmma32 || !bctx->k_mul_mat_id_nvfp4_wmma64 ||
-        !bctx->k_mul_mat_id_q4_k_wmma32 || !bctx->k_mul_mat_id_q5_k_wmma32 ||
-        !bctx->k_mul_mat_id_q2_k_wmma32 || !bctx->k_mul_mat_id_q3_k_wmma32 ||
-        !bctx->k_mul_mat_id_q6_k_wmma32 || !bctx->k_mul_mat_id_iq4_xs_wmma32 ||
         !bctx->k_mul_mat_id_q5_k_f32_k512 || !bctx->k_mul_mat_id_q6_k_f32_k512 ||
         !bctx->k_mul_mat_id_q8_0_f32 || !bctx->k_mul_mat_id_q5_0_f32 ||
         !bctx->k_rms_norm_mul_rope_f32 || !bctx->k_rms_norm_mul_mrope_f32 ||
@@ -17927,9 +18191,13 @@ static struct ggml_backend_reg g_spasm_reg = {
 
 static const char * arch_label(spasm_arch arch) {
     switch (arch) {
-        case SPASM_ARCH_RDNA4_GFX1200: return "gfx1200";
-        case SPASM_ARCH_RDNA4_GFX1201: return "gfx1201";
-        default:                       return "unknown";
+        case SPASM_ARCH_RDNA4_GFX1200:  return "gfx1200";
+        case SPASM_ARCH_RDNA4_GFX1201:  return "gfx1201";
+        case SPASM_ARCH_RDNA35_GFX1150: return "gfx1150";
+        case SPASM_ARCH_RDNA35_GFX1151: return "gfx1151";
+        case SPASM_ARCH_RDNA35_GFX1152: return "gfx1152";
+        case SPASM_ARCH_RDNA35_GFX1153: return "gfx1153";
+        default:                        return "unknown";
     }
 }
 
@@ -17951,7 +18219,7 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             if (spasm_ctx_device_arch(g_reg_ctx.ctx, i, &arch) != SPASM_OK) {
                 continue;
             }
-            if (arch != SPASM_ARCH_RDNA4_GFX1200 && arch != SPASM_ARCH_RDNA4_GFX1201) {
+            if (!arch_is_rdna4(arch) && !arch_is_rdna35(arch)) {
                 continue;
             }
 
@@ -17969,7 +18237,8 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             snprintf(dctx->name, sizeof(dctx->name), "SPASM%zu", slot);
             snprintf(dctx->host_name, sizeof(dctx->host_name), "SPASM%zu_Host", slot);
             snprintf(dctx->description, sizeof(dctx->description),
-                     "SPASM RDNA4 (%s, %u CUs, %s)",
+                     "SPASM %s (%s, %u CUs, %s)",
+                     arch_is_rdna35(dctx->arch) ? "RDNA3.5" : "RDNA4",
                      arch_label(dctx->arch), dctx->cu_count,
                      dctx->pci_bus_id[0] ? dctx->pci_bus_id : "kfd");
 

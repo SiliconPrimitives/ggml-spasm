@@ -17,14 +17,17 @@
     s_add_co_ci_u32    s7, s7, s9
 
     v_lshlrev_b32      v1, 4, v0           ; tid * 16 (0..4080)
-    global_load_b128   v[4:7],   v1, s[4:5] offset:0     scope:SCOPE_CU
-    global_load_b128   v[8:11],  v1, s[4:5] offset:4096  scope:SCOPE_CU
-    global_load_b128   v[12:15], v1, s[4:5] offset:8192  scope:SCOPE_CU
-    global_load_b128   v[16:19], v1, s[4:5] offset:12288 scope:SCOPE_CU
+    v_add_nc_u32       v2, 4096, v1
+    v_add_nc_u32       v3, 8192, v1
+    v_add_nc_u32       v0, 12288, v1
+    global_load_b128   v[4:7],   v1, s[4:5] scope:SCOPE_CU
+    global_load_b128   v[8:11],  v2, s[4:5] scope:SCOPE_CU
+    global_load_b128   v[12:15], v3, s[4:5] scope:SCOPE_CU
+    global_load_b128   v[16:19], v0, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
-    global_store_b128  v1, v[4:7],   s[6:7] offset:0     scope:SCOPE_CU
-    global_store_b128  v1, v[8:11],  s[6:7] offset:4096  scope:SCOPE_CU
-    global_store_b128  v1, v[12:15], s[6:7] offset:8192  scope:SCOPE_CU
-    global_store_b128  v1, v[16:19], s[6:7] offset:12288 scope:SCOPE_CU
+    global_store_b128  v1, v[4:7],   s[6:7] scope:SCOPE_CU
+    global_store_b128  v2, v[8:11],  s[6:7] scope:SCOPE_CU
+    global_store_b128  v3, v[12:15], s[6:7] scope:SCOPE_CU
+    global_store_b128  v0, v[16:19], s[6:7] scope:SCOPE_CU
     s_wait_storecnt    0
     s_endpgm

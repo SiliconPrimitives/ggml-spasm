@@ -62,10 +62,13 @@
     s_cbranch_scc0     general_path
 
     v_lshlrev_b32      v3, 4, v0
-    global_load_b128   v[4:7],   v3, s[4:5] offset:0     scope:SCOPE_CU
-    global_load_b128   v[8:11],  v3, s[4:5] offset:4096  scope:SCOPE_CU
-    global_load_b128   v[12:15], v3, s[4:5] offset:8192  scope:SCOPE_CU
-    global_load_b128   v[16:19], v3, s[4:5] offset:12288 scope:SCOPE_CU
+    v_add_nc_u32       v28, 4096, v3
+    v_add_nc_u32       v29, 8192, v3
+    v_add_nc_u32       v30, 12288, v3
+    global_load_b128   v[4:7],   v3,  s[4:5] scope:SCOPE_CU
+    global_load_b128   v[8:11],  v28, s[4:5] scope:SCOPE_CU
+    global_load_b128   v[12:15], v29, s[4:5] scope:SCOPE_CU
+    global_load_b128   v[16:19], v30, s[4:5] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_mul_f32          v1, v4, v4
     v_mul_f32          v2, v8, v8
@@ -130,10 +133,10 @@
     v_dual_mul_f32     v14, v14, v1 :: v_dual_mul_f32 v15, v15, v2
     v_dual_mul_f32     v16, v16, v1 :: v_dual_mul_f32 v17, v17, v2
     v_dual_mul_f32     v18, v18, v1 :: v_dual_mul_f32 v19, v19, v2
-    global_store_b128  v3, v[4:7],   s[6:7] offset:0     scope:SCOPE_CU
-    global_store_b128  v3, v[8:11],  s[6:7] offset:4096  scope:SCOPE_CU
-    global_store_b128  v3, v[12:15], s[6:7] offset:8192  scope:SCOPE_CU
-    global_store_b128  v3, v[16:19], s[6:7] offset:12288 scope:SCOPE_CU
+    global_store_b128  v3,  v[4:7],   s[6:7] scope:SCOPE_CU
+    global_store_b128  v28, v[8:11],  s[6:7] scope:SCOPE_CU
+    global_store_b128  v29, v[12:15], s[6:7] scope:SCOPE_CU
+    global_store_b128  v30, v[16:19], s[6:7] scope:SCOPE_CU
     s_wait_storecnt    0
     s_endpgm
 
