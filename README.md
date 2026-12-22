@@ -8,50 +8,50 @@ All compute kernels are written in RDNA4 / RDNA 3.5 assembly (`.spasm`), assembl
 
 Summary highlights on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM, 210 W power limit) against `llama.cpp` (`ee4671584` / `4f96610ea`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache). Throughput is in tokens/sec (`t/s`); `vs Best` compares SPASM against `max(ROCm, Vulkan)`.
 
-| Model | Workload | SPASM | ROCm | Vulkan | vs Best |
+| Model | Workload | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | **`1229.4`** | 1199.5 | 1036.6 | +2.5% |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=64K`) | **`776.9`** | 696.1 | 602.1 | +11.6% |
-| Qwen3.8-27B | Decode (`tg128`, `d=0`) | **`31.61`** | 28.70 | 29.61 | +6.8% |
-| Qwen3.8-27B | Speculative (`MTP n=6`, short) | **`67.95`** | 61.79 | 55.35 | +10.0% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | **`2122.4`** | 1753.7 | 1510.6 | +21.0% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=64K`) | **`1110.3`** | 655.7 | 898.1 | +23.6% |
-| Inkling-2-Mini | Decode (`tg128`, `d=0`) | **`70.12`** | 59.89 | 49.17 | +17.1% |
-| Inkling-2-Mini | Speculative (`DFlash2 n=2`, short) | **`92.19`** | 92.11 | 62.80 | +0.1% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | **`1104.9`** | 897.7 | 869.3 | +23.1% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | **`504.1`** | 206.7 | 451.5 | +11.7% |
-| Gemma-4-31B | Decode (`tg128`, `d=0`) | **`29.64`** | 27.37 | 28.42 | +4.3% |
-| Gemma-4-31B | Speculative (`MTP n=6`, short) | **`95.96`** | 79.78 | 76.44 | +20.3% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | **`3675.3`** | 3461.1 | 3553.5 | +3.4% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=64K`) | **`2491.1`** | 1749.3 | 1657.3 | +42.4% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | **`107.11`** | 58.56 | 86.71 | +23.5% |
-| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | **`116.52`** | 82.61 | 98.71 | +18.0% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 1199.5 | 1036.6 | **`1229.4`** | +2.5% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=64K`) | 696.1 | 602.1 | **`776.9`** | +11.6% |
+| Qwen3.8-27B | Decode (`tg128`, `d=0`) | 28.70 | 29.61 | **`31.61`** | +6.8% |
+| Qwen3.8-27B | Speculative (`MTP n=6`, short) | 61.79 | 55.35 | **`67.95`** | +10.0% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 1753.7 | 1510.6 | **`2122.4`** | +21.0% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=64K`) | 655.7 | 898.1 | **`1110.3`** | +23.6% |
+| Inkling-2-Mini | Decode (`tg128`, `d=0`) | 59.89 | 49.17 | **`70.12`** | +17.1% |
+| Inkling-2-Mini | Speculative (`DFlash2 n=2`, short) | 92.11 | 62.80 | **`92.19`** | +0.1% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 897.7 | 869.3 | **`1104.9`** | +23.1% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | 206.7 | 451.5 | **`504.1`** | +11.7% |
+| Gemma-4-31B | Decode (`tg128`, `d=0`) | 27.37 | 28.42 | **`29.64`** | +4.3% |
+| Gemma-4-31B | Speculative (`MTP n=6`, short) | 79.78 | 76.44 | **`95.96`** | +20.3% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 3461.1 | 3553.5 | **`3675.3`** | +3.4% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=64K`) | 1749.3 | 1657.3 | **`2491.1`** | +42.4% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 58.56 | 86.71 | **`107.11`** | +23.5% |
+| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | 82.61 | 98.71 | **`116.52`** | +18.0% |
 
-SPASM wins **96 / 96** test cells across the full RDNA 4 210 W suite (and 72 / 72 at stock 300 W).
+SPASM wins **96 / 96** test cells across the full RDNA 4 210 W suite (and 72 / 72 at stock 300 W). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for the complete RDNA 4 (`gfx1201`) 210 W and 300 W tables, scaling analysis, and full OS/hardware specifications.
 
 ### RDNA 3.5 APU Highlights (`AMD Radeon 890M`, `gfx1150`)
 
 Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB LPDDR5X unified memory, ~28 W sustained TDP) against `llama.cpp` (`ca717f305`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache):
 
-| Model | Workload | SPASM | ROCm | Vulkan | vs Best |
+| Model | Workload | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | **`164.1`** | 126.1 | 117.7 | +30.2% |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=32K`) | **`117.6`** | 35.5 | 88.0 | +33.6% |
-| Qwen3.8-27B | Speculative (`MTP n=6`, short) | **`18.09`** | 17.90 | 17.00 | +1.1% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=0`, `q8_0`) | **`303.9`** | 213.3 | 267.8 | +13.5% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=32K`, `f16`) | **`208.3`** | 122.5 | 193.3 | +7.8% |
-| Inkling-2-Mini | Decode (`tg128`, `d=32K`, `q8_0`) | **`16.29`** | 13.46 | 14.65 | +11.2% |
-| Inkling-2-Mini | Speculative (`DFlash2 n=2`, long) | **`19.41`** | 15.75 | 13.82 | +23.2% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=0`, `q8_0`) | **`136.9`** | 85.9 | 99.3 | +37.9% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=32K`, `q8_0`) | **`76.3`** | 44.5 | 57.5 | +32.8% |
-| Gemma-4-31B | Decode (`tg128`, `d=32K`, `q8_0`) | **`4.43`** | 3.93 | 4.13 | +7.3% |
-| Gemma-4-31B | Speculative (`MTP n=6`, long, `q8_0`) | **`14.32`** | 11.31 | 10.55 | +26.6% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`, `q8_0`) | **`596.6`** | 482.7 | 548.6 | +8.8% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=32K`, `q8_0`) | **`529.5`** | 378.0 | 397.8 | +33.1% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=0`, `f16`) | **`24.35`** | 22.84 | 23.74 | +2.6% |
-| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | **`30.24`** | 26.69 | 27.34 | +10.6% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 126.1 | 117.7 | **`164.1`** | +30.2% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=32K`) | 35.5 | 88.0 | **`117.6`** | +33.6% |
+| Qwen3.8-27B | Speculative (`MTP n=6`, short) | 17.90 | 17.00 | **`18.09`** | +1.1% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=0`, `q8_0`) | 213.3 | 267.8 | **`303.9`** | +13.5% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=32K`, `f16`) | 122.5 | 193.3 | **`208.3`** | +7.8% |
+| Inkling-2-Mini | Decode (`tg128`, `d=32K`, `q8_0`) | 13.46 | 14.65 | **`16.29`** | +11.2% |
+| Inkling-2-Mini | Speculative (`DFlash2 n=2`, long) | 15.75 | 13.82 | **`19.41`** | +23.2% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=0`, `q8_0`) | 85.9 | 99.3 | **`136.9`** | +37.9% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=32K`, `q8_0`) | 44.5 | 57.5 | **`76.3`** | +32.8% |
+| Gemma-4-31B | Decode (`tg128`, `d=32K`, `q8_0`) | 3.93 | 4.13 | **`4.43`** | +7.3% |
+| Gemma-4-31B | Speculative (`MTP n=6`, long, `q8_0`) | 11.31 | 10.55 | **`14.32`** | +26.6% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`, `q8_0`) | 482.7 | 548.6 | **`596.6`** | +8.8% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=32K`, `q8_0`) | 378.0 | 397.8 | **`529.5`** | +33.1% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`, `f16`) | 22.84 | 23.74 | **`24.35`** | +2.6% |
+| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | 26.69 | 27.34 | **`30.24`** | +10.6% |
 
-On RDNA 3.5, SPASM wins **54 / 80** cells overall, including **24 / 24 (100%)** prefill configs, **12 / 16** speculative decoding configs, **19 / 20** cells on `Inkling-2-Mini`, and **10 / 12** `llama-bench` cells on `Qwen4-35B-A3B`. See [BENCHMARKS.md](BENCHMARKS.md) for the complete RDNA 4 (210 W and 300 W) and RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0-64K / 0-32K depths, short/long speculative runs), scaling analysis, and full OS/hardware specifications.
+On RDNA 3.5, SPASM wins **54 / 80** cells overall, including **24 / 24 (100%)** prefill configs, **12 / 16** speculative decoding configs, **19 / 20** cells on `Inkling-2-Mini`, and **10 / 12** `llama-bench` cells on `Qwen4-35B-A3B`. See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0-32K depths, short/long speculative runs) and full OS/hardware specifications.
 
 ## Repository Layout
 
