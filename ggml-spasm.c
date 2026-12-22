@@ -1949,6 +1949,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_q4_k_rdna35_w64;
     spasm_kernel * k_mul_mat_q5_k_rdna35_w64;
     spasm_kernel * k_mul_mat_q6_k_rdna35_w64;
+    spasm_kernel * k_mul_mat_q8_0_rdna35_w64;
     spasm_kernel * k_mul_mat_iq4_xs_rdna35_w64;
     spasm_kernel * k_mul_mat_q2_k_rdna35_w64;
     spasm_kernel * k_mul_mat_f16_rdna35_w64;
@@ -4125,11 +4126,13 @@ static enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* RDNA 3.5 Wave64 1-row/wave direct-F32 Q6_K GEMV (N=1, zero quantize_q8_1) */
-    if (can_3d && src0->type == GGML_TYPE_Q6_K && N == 1 &&
-        K >= 256 && (K % 256) == 0 &&
-        bctx->k_mul_mat_q6_k_rdna35_w64 != NULL &&
-        (uint64_t)M * 64u <= (uint64_t)UINT32_MAX) {
+    /* RDNA 3.5 Wave64 1-row/wave direct-F32 Q6_K / Q8_0 GEMV (N=1, zero quantize_q8_1) */
+    if (can_3d && N == 1 && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX &&
+        ((src0->type == GGML_TYPE_Q6_K && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_q6_k_rdna35_w64 != NULL) ||
+         (src0->type == GGML_TYPE_Q8_0 && K >= 1024 && (K % 32) == 0 && bctx->k_mul_mat_q8_0_rdna35_w64 != NULL))) {
+        spasm_kernel * r35_f32_kern = (src0->type == GGML_TYPE_Q8_0)
+            ? bctx->k_mul_mat_q8_0_rdna35_w64
+            : bctx->k_mul_mat_q6_k_rdna35_w64;
         for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
             const int64_t i03 = i3 / r3;
             struct ka_mul_mat ka = {
@@ -4146,12 +4149,12 @@ static enum ggml_status op_mul_mat_ex(
                 .r2_shift = r2_recip,
                 .m        = (uint32_t)M,
                 .n        = (uint32_t)N,
-                .ptr_bias = 0u,
+                .ptr_bias = (bias && src0->type == GGML_TYPE_Q8_0) ? tensor_va(bias) : 0u,
                 .bias_nb1 = 0u,
                 .pad_bias = 0u,
             };
             enum ggml_status st = dispatch_async(
-                bctx, bctx->k_mul_mat_q6_k_rdna35_w64,
+                bctx, r35_f32_kern,
                 (uint32_t)M * 64u, (uint32_t)N, (uint32_t)src1->ne[2],
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
@@ -12557,6 +12560,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_q4_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q5_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q6_k_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_q8_0_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_iq4_xs_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q2_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_f16_rdna35_w64);
@@ -16900,6 +16904,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_q6_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q6_K_RDNA35_W64, SPASM_KLEN_MUL_MAT_Q6_K_RDNA35_W64, "mul_mat_q6_k_rdna35_w64")
         : NULL;
+    bctx->k_mul_mat_q8_0_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q8_0_RDNA35_W64, SPASM_KLEN_MUL_MAT_Q8_0_RDNA35_W64, "mul_mat_q8_0_rdna35_w64")
+        : NULL;
     bctx->k_mul_mat_iq4_xs_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ4_XS_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ4_XS_RDNA35_W64, "mul_mat_iq4_xs_rdna35_w64")
         : NULL;
@@ -17180,7 +17187,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_flash_attn_rdna35_wmma_256 || !bctx->k_flash_attn_rdna35_wmma_512 ||
         !bctx->k_flash_attn_rdna35_sparse_wmma_256 || !bctx->k_flash_attn_rdna35_sparse_wmma_512 ||
         !bctx->k_mul_mat_q4_k_rdna35_w64 || !bctx->k_mul_mat_q5_k_rdna35_w64 || !bctx->k_mul_mat_q6_k_rdna35_w64 ||
-        !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
+        !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
         !bctx->k_mul_mat_id_q8_0_rdna35_w64 || !bctx->k_mul_mat_id_q6_k_rdna35_w64 ||
         !bctx->k_lightning_indexer_rdna35_wmma
     );
