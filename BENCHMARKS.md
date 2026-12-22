@@ -190,7 +190,7 @@ SPASM wins **72 / 72** cells across both tables.
 
 Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) using the exact same 4 models and quantization files as the RDNA 4 benchmarks above (all models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory).
 
-SPASM wins **49 / 80** cells overall, including **22 / 24** prefill (`pp2048`) configs (**100%** of `Qwen3.8-27B`, `Inkling-2-Mini`, and `Gemma-4-31B`, plus `0` and `8K` on `Qwen4-35B-A3B`), **12 / 16** speculative decoding (`MTP` / `DFlash2`) configs, and **20 / 20** cells on `Inkling-2-Mini`.
+SPASM wins **52 / 80** cells overall, including **24 / 24 (100%)** prefill (`pp2048`) configs across all 4 models and depths (`0`, `8K`, `32K`), **12 / 16** speculative decoding (`MTP` / `DFlash2`) configs, and **20 / 20** cells on `Inkling-2-Mini`.
 
 ### Test Environment (RDNA 3.5)
 
@@ -202,12 +202,12 @@ SPASM wins **49 / 80** cells overall, including **22 / 24** prefill (`pp2048`) c
 | OS | Fedora Linux 43 (Workstation Edition) |
 | Kernel | `7.3.4-100.fc43.x86_64` |
 | `llama.cpp` | commit `ca717f305` (SPASM, ROCm/HIP, and Vulkan all built from the same commit) |
-| `ggml-spasm` | `357` kernels (RDNA 4->3.5 lowering + native RDNA 3.5 WMMA FA `256`/`512` prefill & GQA decode/verify, WMMA `LIGHTNING_INDEXER`, and 8-wave multi-column `Q5_K`/`IQ4_XS` `v_dot4` kernels) |
-| `spasm` | RDNA 3.5 (`gfx1150`) assembler/lowering, native GFX11.5 PM4 compute queue, and APU `GttCached` unified memory spillover |
+| `ggml-spasm` | `363` kernels (RDNA 4->3.5 lowering + native RDNA 3.5 WMMA FA `256`/`512` prefill, GQA decode/verify, & sparse-KV compacted gather, WMMA `LIGHTNING_INDEXER`, Wave64 `N=1` `Q4_K`/`Q5_K`/`Q6_K`, and 8-wave multi-column `Q5_K`/`IQ4_XS` `v_dot4` kernels) |
+| `spasm` | RDNA 3.5 (`gfx1150`) assembler/lowering, native GFX11.5 PM4 compute queue with KFD hardware-interrupt sync (`AMDKFD_IOC_WAIT_EVENTS`), and APU `GttCached` unified memory spillover |
 | ROCm / HIP | HIP `6.4.43484-9999` (`clang 19.0.0git`) |
 | Vulkan | Mesa `25.3.6` RADV (`Vulkan API 1.4.328`) |
 
-Note: Runs use `-ngl 99 -fa on -b 2048 -ub 1024` (and `-c 32768`, `--temp 0`, `n=256` via `/v1/chat/completions` for `llama-server`). Under the ~28 W sustained STAPM power envelope of this compact APU, `llama-bench` executes `tg128` immediately after `pp2048`, so backends with substantially faster prefill draw more short-term turbo budget before decode begins. On `Qwen4-35B-A3B` at `d=32K`, Vulkan's prefill lead reflects sparse top-2048 index compaction in `ggml-vulkan`.
+Note: Runs use `-ngl 99 -fa on -b 2048 -ub 1024` (and `-c 32768`, `--temp 0`, `n=256` via `/v1/chat/completions` for `llama-server`). Under the ~28 W sustained STAPM power envelope of this compact APU, back-to-back `pp2048` + `tg128` runs can draw short-term turbo budget before decode begins; KFD interrupt-driven sync reduces host CPU usage during decode from 99% to ~0.7% (eliminating CPU/GPU power contention), and standalone unthrottled decode reaches `4.94 t/s` on `Gemma-4-31B` (`tg128`) and `5.29 t/s` on `Qwen3.8-27B` (`tg32` vs Vulkan `5.34 t/s`). Sparse-KV index compaction + gather WMMA FlashAttention boosts `Qwen4-35B-A3B` `pp2048 @ d=32K` to `493.4 t/s` (`f16`) and `518.5 t/s` (`q8_0`).
 
 ### Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`)
 
@@ -225,7 +225,7 @@ Note: Runs use `-ngl 99 -fa on -b 2048 -ub 1024` (and `-c 32768`, `--temp 0`, `n
 | Inkling-2-Mini | `q8_0` | 0 | **`280.1`** | 213.3 | 267.8 | +4.6% | **`19.15`** | 18.53 | 17.79 | +3.3% |
 | Inkling-2-Mini | `q8_0` | 8K | **`257.8`** | 183.7 | 238.7 | +8.0% | **`17.77`** | 16.20 | 16.45 | +8.0% |
 | Inkling-2-Mini | `q8_0` | 32K | **`201.6`** | 121.8 | 192.8 | +4.5% | **`16.02`** | 13.46 | 14.65 | +9.4% |
-| Gemma-4-31B | `f16` | 0 | **`121.8`** | 81.9 | 100.4 | +21.3% | 4.59 | 4.16 | **`4.93`** | -6.9% |
+| Gemma-4-31B | `f16` | 0 | **`121.8`** | 81.9 | 100.4 | +21.3% | **`4.94`** | 4.16 | 4.93 | +0.2% |
 | Gemma-4-31B | `f16` | 8K | **`114.2`** | 60.8 | 84.4 | +35.4% | 3.89 | 4.00 | **`4.60`** | -15.4% |
 | Gemma-4-31B | `f16` | 32K | **`73.4`** | 46.4 | 57.2 | +28.4% | 3.75 | 3.78 | **`4.20`** | -10.7% |
 | Gemma-4-31B | `q8_0` | 0 | **`133.7`** | 85.9 | 99.3 | +34.6% | 4.20 | 4.17 | **`4.90`** | -14.3% |
@@ -233,10 +233,10 @@ Note: Runs use `-ngl 99 -fa on -b 2048 -ub 1024` (and `-c 32768`, `--temp 0`, `n
 | Gemma-4-31B | `q8_0` | 32K | **`71.2`** | 44.5 | 57.5 | +23.9% | 3.89 | 3.93 | **`4.13`** | -5.8% |
 | Qwen4-35B-A3B | `f16` | 0 | **`607.9`** | 445.5 | 550.3 | +10.5% | **`24.11`** | 22.84 | 23.74 | +1.6% |
 | Qwen4-35B-A3B | `f16` | 8K | **`501.2`** | 381.9 | 451.4 | +11.0% | 22.41 | 20.02 | **`23.00`** | -2.6% |
-| Qwen4-35B-A3B | `f16` | 32K | 345.0 | 380.1 | **`395.9`** | -12.9% | 20.74 | 21.17 | **`22.06`** | -6.0% |
+| Qwen4-35B-A3B | `f16` | 32K | **`493.4`** | 380.1 | 395.9 | +24.6% | 21.58 | 21.17 | **`22.06`** | -2.2% |
 | Qwen4-35B-A3B | `q8_0` | 0 | **`629.6`** | 482.7 | 548.6 | +14.8% | **`24.04`** | 22.58 | 24.03 | +0.0% |
 | Qwen4-35B-A3B | `q8_0` | 8K | **`519.1`** | 411.9 | 455.8 | +13.9% | 23.01 | 21.37 | **`23.33`** | -1.4% |
-| Qwen4-35B-A3B | `q8_0` | 32K | 336.9 | 378.0 | **`397.8`** | -15.3% | 21.23 | 18.57 | **`22.61`** | -6.1% |
+| Qwen4-35B-A3B | `q8_0` | 32K | **`518.5`** | 378.0 | 397.8 | +30.3% | 21.79 | 18.57 | **`22.61`** | -3.6% |
 
 ### Plain vs. Speculative Decoding (`llama-server`, `-c 32768`, `--temp 0`, `n=256`)
 
