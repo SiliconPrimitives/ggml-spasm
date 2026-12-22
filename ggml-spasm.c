@@ -2189,6 +2189,8 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_id_q5_0_f32;
     spasm_kernel * k_mul_mat_id_q8_0_rdna35_w64;
     spasm_kernel * k_mul_mat_id_q6_k_rdna35_w64;
+    spasm_kernel * k_mul_mat_id_iq4_xs_rdna35_w64;
+    spasm_kernel * k_mul_mat_id_q2_k_rdna35_w64;
     spasm_kernel * k_rms_norm_mul_rope_f32;
     spasm_kernel * k_rms_norm_mul_mrope_f32;
     spasm_kernel * k_rope_set_rows_f16;
@@ -12181,11 +12183,15 @@ static enum ggml_status op_mul_mat_id_ex(
         } else if (as->type == GGML_TYPE_Q3_K) {
             q8_1_kern = bctx->k_mul_mat_id_q3_k_q8_1;
         } else if (as->type == GGML_TYPE_Q2_K) {
-            q8_1_kern = bctx->k_mul_mat_id_q2_k_q8_1;
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_id_q2_k_rdna35_w64 != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_id_q2_k_rdna35_w64
+                : bctx->k_mul_mat_id_q2_k_q8_1;
         } else if (as->type == GGML_TYPE_IQ4_NL) {
             q8_1_kern = bctx->k_mul_mat_id_iq4_nl_q8_1;
         } else if (as->type == GGML_TYPE_IQ4_XS) {
-            q8_1_kern = bctx->k_mul_mat_id_iq4_xs_q8_1;
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_id_iq4_xs_rdna35_w64 != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_id_iq4_xs_rdna35_w64
+                : bctx->k_mul_mat_id_iq4_xs_q8_1;
         } else if (as->type == GGML_TYPE_MXFP4) {
             q8_1_kern = bctx->k_mul_mat_id_mxfp4_q8_1;
         } else if (as->type == GGML_TYPE_NVFP4) {
@@ -12400,18 +12406,23 @@ static enum ggml_status op_mul_mat_id_ex(
                 .pad_bias     = 0u,
                 .ptr_lut      = iq_lut_va_for_type(bctx->dev_ctx, as->type),
             };
+            const bool is_r35_w64_4row = (q8_1_kern == bctx->k_mul_mat_id_iq4_xs_rdna35_w64 ||
+                                          q8_1_kern == bctx->k_mul_mat_id_q2_k_rdna35_w64);
             const bool is_wg128_r16 = (q8_1_kern == bctx->k_mul_mat_id_q5_k_q8_1_k512 ||
                                        q8_1_kern == bctx->k_mul_mat_id_mxfp4_q8_1);
             const bool is_wg128_r32 = (q8_1_kern == bctx->k_mul_mat_id_q6_k_q8_1_k512);
-            const uint32_t gx = is_wg128_r16
-                ? ((((uint32_t)M + 15u) / 16u) * 128u)
-                : is_wg128_r32
-                    ? ((((uint32_t)M + 31u) / 32u) * 128u)
-                    : ((((uint32_t)M + 3u) / 4u) * 32u);
+            const uint32_t gx = is_r35_w64_4row
+                ? ((((uint32_t)M + 3u) / 4u) * 64u)
+                : is_wg128_r16
+                    ? ((((uint32_t)M + 15u) / 16u) * 128u)
+                    : is_wg128_r32
+                        ? ((((uint32_t)M + 31u) / 32u) * 128u)
+                        : ((((uint32_t)M + 3u) / 4u) * 32u);
+            const uint16_t wg_x = is_r35_w64_4row ? 64u : ((is_wg128_r16 || is_wg128_r32) ? 128u : 32u);
             return dispatch_async(
                 bctx, q8_1_kern,
                 gx, (uint32_t)n_used, (uint32_t)n_tok,
-                (is_wg128_r16 || is_wg128_r32) ? 128u : 32u, 1u, 1u,
+                wg_x, 1u, 1u,
                 0u, &mka, sizeof(mka)
             );
         }
@@ -12945,6 +12956,8 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_id_q5_0_f32);
         spasm_kernel_unload(bctx->k_mul_mat_id_q8_0_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_id_q6_k_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_id_iq4_xs_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_id_q2_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_rms_norm_mul_rope_f32);
         spasm_kernel_unload(bctx->k_rms_norm_mul_mrope_f32);
         spasm_kernel_unload(bctx->k_rope_set_rows_f16);
@@ -17321,6 +17334,12 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q6_k_rdna35_w64  = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q6_K_RDNA35_W64, SPASM_KLEN_MUL_MAT_ID_Q6_K_RDNA35_W64, "mul_mat_id_q6_k_rdna35_w64")
         : NULL;
+    bctx->k_mul_mat_id_iq4_xs_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_IQ4_XS_RDNA35_W64, SPASM_KLEN_MUL_MAT_ID_IQ4_XS_RDNA35_W64, "mul_mat_id_iq4_xs_rdna35_w64")
+        : NULL;
+    bctx->k_mul_mat_id_q2_k_rdna35_w64  = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_ID_Q2_K_RDNA35_W64, SPASM_KLEN_MUL_MAT_ID_Q2_K_RDNA35_W64, "mul_mat_id_q2_k_rdna35_w64")
+        : NULL;
     bctx->k_rms_norm_mul_rope_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_MUL_ROPE_F32,       SPASM_KLEN_RMS_NORM_MUL_ROPE_F32,       "rms_norm_mul_rope_f32");
     bctx->k_rms_norm_mul_mrope_f32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_MUL_MROPE_F32,      SPASM_KLEN_RMS_NORM_MUL_MROPE_F32,      "rms_norm_mul_mrope_f32");
     bctx->k_rope_set_rows_f16           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ROPE_SET_ROWS_F16,           SPASM_KLEN_ROPE_SET_ROWS_F16,           "rope_set_rows_f16");
@@ -17371,6 +17390,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
         !bctx->k_mul_mat_f32_rdna35_w64 || !bctx->k_mul_mat_bf16_rdna35_w64 || !bctx->k_mul_mat_q3_k_rdna35_w64 || !bctx->k_mul_mat_iq4_nl_rdna35_w64 || !bctx->k_mul_mat_q5_0_rdna35_w64 ||
         !bctx->k_mul_mat_id_q8_0_rdna35_w64 || !bctx->k_mul_mat_id_q6_k_rdna35_w64 ||
+        !bctx->k_mul_mat_id_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_id_q2_k_rdna35_w64 ||
         !bctx->k_cpy_f32_transpose2d_rdna35_w64 ||
         !bctx->k_lightning_indexer_rdna35_wmma
     );
