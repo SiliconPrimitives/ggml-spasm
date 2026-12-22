@@ -1,0 +1,310 @@
+; RDNA 3.5 (gfx1150) Wave64 Direct-F32 2-Row/Wave 40-VGPR Aligned MUL_MAT_ID Q6_K (K % 512 == 0)
+; - ZERO quantize_q8_1 dispatch, ZERO LDS, ZERO barriers!
+; - 40 VGPRs -> 16 Wave64s/SIMD (100% hardware occupancy on RDNA 3.5!)
+; - 2 contiguous rows/Wave64 (half_w=0 -> row0, half_w=1 -> row0+1): 840-byte contiguous footprint/wave
+; - 100% 4-byte-aligned global_load_b64 + v_alignbyte_b32 for ql0/ql1/qh (eliminates sb=1 210B unaligned stalls!)
+; - Coalesced 16-byte global_load_i8 for scales + ds_bpermute_b32 register shuffle (zero LDS!)
+; - Optional fused MUL(scale) via ka_mul_mat_id_f32.ptr_scale; works for any M >= 1.
+; Launch: grid = (((M + 1) / 2) * 64, n_used, n_tok), wg = (64, 1, 1)
+; Kernarg: ka_mul_mat_id_f32 (96 bytes)
+
+.arch gfx1150
+.wave64
+.wg_dims 3
+
+    s_mov_b32          s38, s4             ; t = wgid_z
+    s_mov_b32          s37, s3             ; e = wgid_y
+    s_lshl_b32         s36, s2, 1          ; row0 = wgid_x * 2
+
+    s_load_b512        s[16:31], s[0:1], 0x00
+    s_load_b256        s[40:47], s[0:1], 0x40
+    s_waitcnt          lgkmcnt(0)
+
+    s_cmp_ge_u32       s36, s31
+    s_cbranch_scc1     done
+
+    ; Issue expert_id load early
+    s_mul_i32          s14, s37, s40
+    s_mul_hi_u32       s15, s37, s40
+    s_add_u32          s22, s22, s14
+    s_addc_u32         s23, s23, s15
+    s_mul_i32          s14, s38, s41
+    s_mul_hi_u32       s15, s38, s41
+    s_add_u32          s22, s22, s14
+    s_addc_u32         s23, s23, s15
+    s_load_b32         s39, s[22:23], 0x0
+
+    ; Optional fused routing scale load
+    s_mov_b32          s50, 0x3f800000
+    s_or_b32           s14, s42, s43
+    s_cmp_eq_u32       s14, 0
+    s_cbranch_scc1     scale_load_done
+    s_mul_i32          s14, s37, s44
+    s_mul_hi_u32       s15, s37, s44
+    s_add_u32          s42, s42, s14
+    s_addc_u32         s43, s43, s15
+    s_mul_i32          s14, s38, s45
+    s_mul_hi_u32       s15, s38, s45
+    s_add_u32          s42, s42, s14
+    s_addc_u32         s43, s43, s15
+    s_load_b32         s50, s[42:43], 0x0
+scale_load_done:
+
+    ; ptr_c += e * nb1 + t * nb2 + row0 * 4
+    s_mul_i32          s14, s37, s29
+    s_mul_hi_u32       s15, s37, s29
+    s_add_u32          s20, s20, s14
+    s_addc_u32         s21, s21, s15
+    s_mul_i32          s14, s38, s30
+    s_mul_hi_u32       s15, s38, s30
+    s_add_u32          s20, s20, s14
+    s_addc_u32         s21, s21, s15
+    s_lshl_b32         s14, s36, 2
+    s_add_u32          s20, s20, s14
+    s_addc_u32         s21, s21, 0
+
+    ; ptr_b += e * nb11 + t * nb12
+    s_mul_i32          s14, s37, s27
+    s_mul_hi_u32       s15, s37, s27
+    s_add_u32          s18, s18, s14
+    s_addc_u32         s19, s19, s15
+    s_mul_i32          s14, s38, s28
+    s_mul_hi_u32       s15, s38, s28
+    s_add_u32          s18, s18, s14
+    s_addc_u32         s19, s19, s15
+
+    ; row1 stride (0 if odd tail)
+    s_add_u32          s14, s36, 1
+    s_cmp_lt_u32       s14, s31
+    s_cselect_b32      s53, s25, 0
+
+    ; Wait for expert_id (+ scale) and compute ptr_a with 4-byte base alignment
+    s_waitcnt          lgkmcnt(0)
+    s_cmp_lt_i32       s39, 0
+    s_cbranch_scc1     zero_out
+
+    ; ptr_a += row0 * nb01 + expert_id * nb02
+    s_mul_i32          s14, s36, s25
+    s_mul_hi_u32       s15, s36, s25
+    s_add_u32          s16, s16, s14
+    s_addc_u32         s17, s17, s15
+    s_mul_i32          s14, s39, s26
+    s_mul_hi_u32       s15, s39, s26
+    s_add_u32          s16, s16, s14
+    s_addc_u32         s17, s17, s15
+
+    ; Align ptr_a down to 4 bytes; s32 = base misalignment (0 or 2)
+    s_and_b32          s32, s16, 2
+    s_and_b32          s16, s16, -4
+
+    ; Lane mapping: half_w = lane>>5, sb = (lane>>4)&1, k16 = lane&15, h = k16>>3, l8 = k16&7, is = l8>>2
+    v_lshrrev_b32      v32, 5, v0          ; half_w
+    v_bfe_u32          v33, v0, 4, 1       ; sb
+    v_and_b32          v34, 15, v0         ; k16 (0..15)
+    v_lshrrev_b32      v35, 3, v34         ; h (0..1)
+    v_and_b32          v36, 7, v34         ; l8 (0..7)
+    v_lshrrev_b32      v37, 2, v36         ; is (0..1)
+
+    ; sb_off_raw = s32 + half_w * row1_stride + sb * 210
+    v_mul_lo_u32       v38, v32, s53
+    v_mul_lo_u32       v39, v33, 210
+    v_add_nc_u32       v38, v38, v39
+    v_add_nc_u32       v38, s32, v38       ; exact byte offset from aligned ptr_a
+    v_and_b32          v6,  3,   v38       ; v6 = byte alignment (0 or 2) for v_alignbyte_b32!
+    v_and_b32          v39, -4,  v38       ; sb_off_aligned (4-byte aligned!)
+
+    v_lshlrev_b32      v32, 2, v36         ; l8 * 4
+    ; v1 = ql0_off_aligned = sb_off_aligned + h * 64 + l8 * 4 (ql1 at offset:32)
+    v_lshlrev_b32      v1,  6, v35
+    v_add_nc_u32       v1,  v1, v32
+    v_add_nc_u32       v1,  v39, v1
+    ; v2 = qh_off_aligned  = sb_off_aligned + 128 + h * 32 + l8 * 4
+    v_lshlrev_b32      v2,  5, v35
+    v_add_nc_u32       v2,  v2, v32
+    v_add_nc_u32       v2,  128, v2
+    v_add_nc_u32       v2,  v39, v2
+    ; v3 = sc_off (exact coalesced byte) = sb_off_raw + 192 + k16
+    v_add_nc_u32       v3,  192, v34
+    v_add_nc_u32       v3,  v38, v3
+    ; v5 = d_off (exact 2-byte aligned) = sb_off_raw + 208
+    v_add_nc_u32       v5,  208, v38
+    ; v4 = x_off = sb * 1024 + h * 512 + l8 * 16
+    v_lshlrev_b32      v4,  10, v33
+    v_lshlrev_b32      v32, 9,  v35
+    v_add_nc_u32       v4,  v4, v32
+    v_lshlrev_b32      v32, 4,  v36
+    v_add_nc_u32       v4,  v4, v32
+
+    ; Precompute ds_bpermute_b32 byte address for sc[h*8 + is + 0] -> v7
+    ; base_lane = (lane & ~15) + h * 8 + is; addr = base_lane * 4
+    v_and_b32          v7,  -16, v0
+    v_lshl_or_b32      v7,  v35, 3, v7
+    v_or_b32           v7,  v7,  v37
+    v_lshlrev_b32      v7,  2,   v7        ; v7 = sc0 bpermute addr (sc2=+8, sc4=+16, sc6=+24)
+
+    s_mov_b32          s48, 0x0f0f0f0f
+    s_mov_b32          s49, 0x30303030
+    s_mov_b32          s51, 0xc2000000     ; -32.0f
+    s_lshr_b32         s33, s24, 9         ; n_iters = K / 512
+
+    v_mov_b32          v0,  0              ; acc
+
+k_loop:
+    s_clause           0x4
+    global_load_b64    v[8:9],   v1, s[16:17] offset:0
+    global_load_b64    v[10:11], v1, s[16:17] offset:32
+    global_load_b64    v[12:13], v2, s[16:17] offset:0
+    global_load_i8     v14,      v3, s[16:17] offset:0
+    global_load_u16    v15,      v5, s[16:17] offset:0
+    s_clause           0x3
+    global_load_b128   v[16:19], v4, s[18:19] offset:0
+    global_load_b128   v[20:23], v4, s[18:19] offset:128
+    global_load_b128   v[24:27], v4, s[18:19] offset:256
+    global_load_b128   v[28:31], v4, s[18:19] offset:384
+
+    ; Wait for ql0, ql1, qh, sc, d while all 4 X loads are in flight
+    s_waitcnt          vmcnt(4)
+    v_alignbyte_b32    v8,  v9,  v8,  v6   ; aligned ql0
+    v_alignbyte_b32    v10, v11, v10, v6   ; aligned ql1
+    v_alignbyte_b32    v12, v13, v12, v6   ; aligned qh
+    v_cvt_f32_i32      v14, v14            ; float(scales[k16])
+
+    ; Shuffle 4 float scales into v32, v33, v34, v35 via ds_bpermute_b32 (runs during X latency!)
+    v_add_nc_u32       v9,  8,  v7
+    v_add_nc_u32       v11, 16, v7
+    v_add_nc_u32       v13, 24, v7
+    ds_bpermute_b32    v32, v7,  v14       ; sc[is+0]
+    ds_bpermute_b32    v33, v9,  v14       ; sc[is+2]
+    ds_bpermute_b32    v34, v11, v14       ; sc[is+4]
+    ds_bpermute_b32    v35, v13, v14       ; sc[is+6]
+
+    ; Pre-decode q1 (ql0 lo, qh bits 1:0)
+    v_and_b32          v9,  s48, v8
+    v_lshlrev_b32      v13, 4,   v12
+    v_and_or_b32       v9,  v13, s49, v9
+    v_cvt_f32_ubyte0   v36, v9
+    v_cvt_f32_ubyte1   v37, v9
+    v_cvt_f32_ubyte2   v38, v9
+    v_cvt_f32_ubyte3   v39, v9
+
+    s_waitcnt          vmcnt(3) & lgkmcnt(0)
+    v_mul_f32          v36, v36, v16
+    v_fma_f32          v36, v37, v17, v36
+    v_fma_f32          v36, v38, v18, v36
+    v_fma_f32          v36, v39, v19, v36
+    v_add_f32          v16, v16, v17
+    v_add_f32          v18, v18, v19
+    v_add_f32          v16, v16, v18
+    v_fma_f32          v36, s51, v16, v36
+    v_mul_f32          v16, v36, v32       ; scaled_dot -> v16
+
+    ; q2 (ql1 lo, qh bits 3:2)
+    v_and_b32          v9,  s48, v10
+    v_lshlrev_b32      v13, 2,   v12
+    v_and_or_b32       v9,  v13, s49, v9
+    v_cvt_f32_ubyte0   v36, v9
+    v_cvt_f32_ubyte1   v37, v9
+    v_cvt_f32_ubyte2   v38, v9
+    v_cvt_f32_ubyte3   v39, v9
+
+    s_waitcnt          vmcnt(2)
+    v_mul_f32          v36, v36, v20
+    v_fma_f32          v36, v37, v21, v36
+    v_fma_f32          v36, v38, v22, v36
+    v_fma_f32          v36, v39, v23, v36
+    v_add_f32          v20, v20, v21
+    v_add_f32          v22, v22, v23
+    v_add_f32          v20, v20, v22
+    v_fma_f32          v36, s51, v20, v36
+    v_fma_f32          v16, v36, v33, v16
+
+    ; q3 (ql0 hi, qh bits 5:4)
+    v_lshrrev_b32      v9,  4,   v8
+    v_and_b32          v9,  s48, v9
+    v_and_or_b32       v9,  v12, s49, v9
+    v_cvt_f32_ubyte0   v36, v9
+    v_cvt_f32_ubyte1   v37, v9
+    v_cvt_f32_ubyte2   v38, v9
+    v_cvt_f32_ubyte3   v39, v9
+
+    s_waitcnt          vmcnt(1)
+    v_mul_f32          v36, v36, v24
+    v_fma_f32          v36, v37, v25, v36
+    v_fma_f32          v36, v38, v26, v36
+    v_fma_f32          v36, v39, v27, v36
+    v_add_f32          v24, v24, v25
+    v_add_f32          v26, v26, v27
+    v_add_f32          v24, v24, v26
+    v_fma_f32          v36, s51, v24, v36
+    v_fma_f32          v16, v36, v34, v16
+
+    ; q4 (ql1 hi, qh bits 7:6)
+    v_lshrrev_b32      v9,  4,   v10
+    v_and_b32          v9,  s48, v9
+    v_lshrrev_b32      v13, 2,   v12
+    v_and_or_b32       v9,  v13, s49, v9
+    v_cvt_f32_ubyte0   v36, v9
+    v_cvt_f32_ubyte1   v37, v9
+    v_cvt_f32_ubyte2   v38, v9
+    v_cvt_f32_ubyte3   v39, v9
+
+    s_waitcnt          vmcnt(0)
+    v_mul_f32          v36, v36, v28
+    v_fma_f32          v36, v37, v29, v36
+    v_fma_f32          v36, v38, v30, v36
+    v_fma_f32          v36, v39, v31, v36
+    v_add_f32          v28, v28, v29
+    v_add_f32          v30, v30, v31
+    v_add_f32          v28, v28, v30
+    v_fma_f32          v36, s51, v28, v36
+    v_fma_f32          v16, v36, v35, v16
+
+    v_fma_mix_f32      v0,  v15, v16, v0  op_sel:[0,0,0] op_sel_hi:[1,0,0]
+
+    s_sub_u32          s33, s33, 1
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     reduce
+
+    ; Advance ptr_a by 2*210 = 420 bytes (4-byte aligned!), ptr_b by 2048 bytes
+    s_add_u32          s16, s16, 420
+    s_addc_u32         s17, s17, 0
+    s_add_u32          s18, s18, 2048
+    s_addc_u32         s19, s19, 0
+    s_branch           k_loop
+
+reduce:
+    v_add_f32_dpp      v0, v0, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v0, v0, v0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v0, v0, v0 row_half_mirror row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v0, v0, v0 row_mirror row_mask:0xf bank_mask:0xf
+    v_permlanex16_b32  v1, v0, 0, 0
+    v_add_f32          v0, v0, v1
+
+    v_readlane_b32     s14, v0, 0
+    v_readlane_b32     s15, v0, 32
+    s_mul_f32          s14, s14, s50
+    s_mul_f32          s15, s15, s50
+
+    s_mov_b64          exec, 1
+    v_mov_b32          v2, 0
+    v_mov_b32          v0, s14
+    v_mov_b32          v1, s15
+    s_cmp_eq_u32       s53, 0
+    s_cbranch_scc1     store_1
+    global_store_b64   v2, v[0:1], s[20:21] offset:0
+    s_endpgm
+
+store_1:
+    global_store_b32   v2, v0, s[20:21] offset:0
+    s_endpgm
+
+zero_out:
+    s_mov_b64          exec, 1
+    v_mov_b32          v2, 0
+    v_mov_b32          v0, 0
+    v_mov_b32          v1, 0
+    s_cmp_eq_u32       s53, 0
+    s_cbranch_scc1     store_1
+    global_store_b64   v2, v[0:1], s[20:21] offset:0
+done:
+    s_endpgm
