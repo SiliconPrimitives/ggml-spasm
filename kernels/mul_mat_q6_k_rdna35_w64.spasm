@@ -1,0 +1,462 @@
+; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave Direct-F32 Aligned MUL_MAT Q6_K x F32 -> F32
+; - Zero quantize_q8_1, zero LDS, zero barriers
+; - 16 lanes/superblock, 4 superblocks/Wave64 = 1024 elems (840 B sequential) per iter
+; - 100% 4-byte-aligned global_load_b64 + v_alignbyte_b32 (handles odd nb01 % 4 == 2!)
+; - s_clause grouped weight & X loads, 44 VGPRs (max Wave64 occupancy)
+; - Handles ANY K >= 256 && K % 256 == 0
+; Launch: grid = (M * 64, N, ne12), wg = (64, 1, 1)
+; Kernarg: ka_mul_mat (64 bytes)
+
+.arch gfx1150
+.wave64
+.wg_dims 3
+
+    ; Save GFX11 hardware workgroup IDs (s2=row, s3=col, s4=head)
+    s_mov_b32          s36, s2             ; row = wgid_x
+    s_mov_b32          s37, s3             ; col = wgid_y
+    s_mov_b32          s38, s4             ; head = wgid_z
+
+    s_load_b512        s[16:31], s[0:1], 0x0
+    s_waitcnt          lgkmcnt(0)
+
+    ; s[16:17]=ptr_a, s[18:19]=ptr_b, s[20:21]=ptr_c
+    ; s22=K, s23=nb01, s24=nb02, s25=nb11, s26=nb12, s27=nb1, s28=nb2, s29=r2_mul, s30=M, s31=N
+    s_cmp_ge_u32       s36, s30
+    s_cbranch_scc1     done
+    s_cmp_ge_u32       s37, s31
+    s_cbranch_scc1     done
+
+    ; head_a = (r2_mul == 0) ? head : mulhi(head, r2_mul)
+    s_mov_b32          s39, s38
+    s_cmp_eq_u32       s29, 0
+    s_cbranch_scc1     head_a_done
+    v_mov_b32          v3, s38
+    v_mul_hi_u32       v4, v3, s29
+    v_readfirstlane_b32 s39, v4
+head_a_done:
+
+    ; ptr_a (s[16:17]) += row * nb01 + head_a * nb02
+    v_mov_b32          v3, s36
+    v_mul_lo_u32       v4, v3, s23
+    v_mul_hi_u32       v5, v3, s23
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_u32          s16, s16, s14
+    s_addc_u32         s17, s17, s15
+
+    v_mov_b32          v3, s39
+    v_mul_lo_u32       v4, v3, s24
+    v_mul_hi_u32       v5, v3, s24
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_u32          s16, s16, s14
+    s_addc_u32         s17, s17, s15
+
+    ; Align ptr_a DOWN to 4 bytes; record row_misalign (0 or 2) in s32
+    s_and_b32          s32, s16, 2
+    s_and_b32          s16, s16, -4
+
+    ; ptr_b (s[18:19]) += col * nb11 + head * nb12
+    v_mov_b32          v3, s37
+    v_mul_lo_u32       v4, v3, s25
+    v_mul_hi_u32       v5, v3, s25
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_u32          s18, s18, s14
+    s_addc_u32         s19, s19, s15
+
+    v_mov_b32          v3, s38
+    v_mul_lo_u32       v4, v3, s26
+    v_mul_hi_u32       v5, v3, s26
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_u32          s18, s18, s14
+    s_addc_u32         s19, s19, s15
+
+    ; ptr_c (s[20:21]) += col * nb1 + head * nb2 + row * 4
+    v_mov_b32          v3, s37
+    v_mul_lo_u32       v4, v3, s27
+    v_mul_hi_u32       v5, v3, s27
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_u32          s20, s20, s14
+    s_addc_u32         s21, s21, s15
+
+    v_mov_b32          v3, s38
+    v_mul_lo_u32       v4, v3, s28
+    v_mul_hi_u32       v5, v3, s28
+    v_readfirstlane_b32 s14, v4
+    v_readfirstlane_b32 s15, v5
+    s_add_u32          s20, s20, s14
+    s_addc_u32         s21, s21, s15
+
+    s_lshl_b32         s14, s36, 2
+    s_add_u32          s20, s20, s14
+    s_addc_u32         s21, s21, 0
+
+    ; Per-lane offsets (lane = v0 in 0..63):
+    ;   sb   = lane >> 4  (0..3)
+    ;   itid = lane & 15  (0..15)
+    ;   v_im = itid >> 3  (0 or 1)
+    ;   v_in = itid & 7   (0..7)
+    ;   l0   = v_in << 2  (0,4,8,...,28)
+    ;   is   = v_in >> 2  (0 or 1)
+    v_lshrrev_b32      v9,  4, v0          ; sb (0..3)
+    v_and_b32          v10, 15, v0         ; itid (0..15)
+    v_lshrrev_b32      v11, 3, v10         ; v_im (0 or 1)
+    v_and_b32          v12, 7, v10         ; v_in (0..7)
+    v_lshlrev_b32      v13, 2, v12         ; l0 = 4 * v_in
+    v_lshrrev_b32      v14, 2, v12         ; is (0 or 1)
+
+    ; sb_off = sb * 210 + row_misalign
+    v_mul_lo_u32       v15, v9, 210
+    v_add_nc_u32       v15, s32, v15       ; sb_off_from_aligned_ptr
+    v_and_b32          v6,  3, v15         ; v6 = align_shift (0 or 2)
+    v_and_b32          v16, -4, v15        ; sb_aligned (multiple of 4)
+
+    ; v1 = ql0_off = sb_aligned + 64 * v_im + l0
+    v_lshlrev_b32      v1,  6, v11
+    v_add_nc_u32       v1,  v1, v13
+    v_add_nc_u32       v1,  v16, v1
+
+    ; v2 = qh_off = sb_aligned + 128 + 32 * v_im + l0
+    v_lshlrev_b32      v2,  5, v11
+    v_add_nc_u32       v2,  v2, v13
+    v_add_nc_u32       v2,  128, v2
+    v_add_nc_u32       v2,  v16, v2
+
+    ; v3 = sc_off = sb_aligned + 192 + 8 * v_im
+    v_lshlrev_b32      v3,  3, v11
+    v_add_nc_u32       v3,  192, v3
+    v_add_nc_u32       v3,  v16, v3
+
+    ; v4 = d_off = sb_off_from_aligned_ptr + 208 (2-byte aligned!)
+    v_add_nc_u32       v4,  208, v15
+
+    ; v5 = x_off = sb * 1024 + 512 * v_im + l0 * 4
+    v_lshlrev_b32      v5,  10, v9
+    v_lshlrev_b32      v17, 9, v11
+    v_add_nc_u32       v5,  v5, v17
+    v_lshlrev_b32      v17, 2, v13
+    v_add_nc_u32       v5,  v5, v17
+
+    ; v7 = is * 8 (0 or 8), v8 = is * 8 + 16 (16 or 24)
+    v_lshlrev_b32      v7,  3, v14
+    v_add_nc_u32       v8,  16, v7
+
+    ; Constants
+    s_mov_b32          s40, 0x0f0f0f0f
+    s_mov_b32          s41, 0x03030303
+    s_mov_b32          s42, 0x0c0c0c0c
+    s_mov_b32          s43, 0x30303030
+    s_mov_b32          s44, 0xc0c0c0c0
+    s_mov_b32          s45, 0x60606060
+    s_mov_b32          s46, 0x80808080
+
+    ; Loop counts: n_sb = K / 256, n_full = n_sb / 4, rem_sb = n_sb % 4
+    s_lshr_b32         s50, s22, 8         ; n_sb
+    s_lshr_b32         s33, s50, 2         ; n_full = n_sb / 4
+    s_and_b32          s51, s50, 3         ; rem_sb (0..3)
+
+    ; v0 = accumulator (save lane in v9 = sb for tail check!)
+    v_mov_b32          v0, 0
+
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     do_tail
+
+k_loop:
+    ; Issue 6 aligned weight loads (1 clause) + 4 F32 X loads (1 clause)
+    s_clause           0x5
+    global_load_b64    v[10:11], v1, s[16:17] offset:0
+    global_load_b64    v[12:13], v1, s[16:17] offset:32
+    global_load_b64    v[14:15], v2, s[16:17] offset:0
+    global_load_b64    v[16:17], v3, s[16:17] offset:0
+    global_load_u16    v18,      v3, s[16:17] offset:8
+    global_load_u16    v19,      v4, s[16:17] offset:0
+
+    s_clause           0x3
+    global_load_b128   v[20:23], v5, s[18:19] offset:0
+    global_load_b128   v[24:27], v5, s[18:19] offset:128
+    global_load_b128   v[28:31], v5, s[18:19] offset:256
+    global_load_b128   v[32:35], v5, s[18:19] offset:384
+
+    ; Advance pointers while loads are in flight (840 B = 4*210, 4096 B = 1024*4)
+    s_add_u32          s16, s16, 840
+    s_addc_u32         s17, s17, 0
+    s_add_u32          s18, s18, 4096
+    s_addc_u32         s19, s19, 0
+
+    ; Wait for weights (leave 4 X loads in flight!)
+    s_waitcnt          vmcnt(4)
+
+    ; Align ql0, ql32, qh, scales (1 cycle each via v_alignbyte_b32)
+    v_alignbyte_b32    v10, v11, v10, v6   ; ql0_u32
+    v_alignbyte_b32    v12, v13, v12, v6   ; ql32_u32
+    v_alignbyte_b32    v14, v15, v14, v6   ; qh_u32
+    v_alignbyte_b32    v16, v17, v16, v6   ; sc_lo4
+    v_alignbyte_b32    v17, v18, v17, v6   ; sc_hi4
+
+    ; Unpack 4 x 4-byte signed weights (q - 32) into v[36:39]
+    ; q0 = (ql0 & 0x0f0f0f0f) | ((qh & 0x03030303) << 4)
+    v_and_b32          v36, s40, v10
+    v_and_b32          v40, s41, v14
+    v_lshl_or_b32      v36, v40, 4, v36
+    v_add_nc_u32       v36, s45, v36
+    v_xor_b32          v36, s46, v36       ; signed i8x4 q0
+
+    ; q1 = (ql32 & 0x0f0f0f0f) | ((qh & 0x0c0c0c0c) << 2)
+    v_and_b32          v37, s40, v12
+    v_and_b32          v40, s42, v14
+    v_lshl_or_b32      v37, v40, 2, v37
+    v_add_nc_u32       v37, s45, v37
+    v_xor_b32          v37, s46, v37       ; signed i8x4 q1
+
+    ; q2 = ((ql0 >> 4) & 0x0f0f0f0f) | (qh & 0x30303030)
+    v_lshrrev_b32      v38, 4, v10
+    v_and_b32          v38, s40, v38
+    v_and_or_b32       v38, v14, s43, v38
+    v_add_nc_u32       v38, s45, v38
+    v_xor_b32          v38, s46, v38       ; signed i8x4 q2
+
+    ; q3 = ((ql32 >> 4) & 0x0f0f0f0f) | ((qh & 0xc0c0c0c0) >> 2)
+    v_lshrrev_b32      v39, 4, v12
+    v_and_b32          v39, s40, v39
+    v_and_b32          v40, s44, v14
+    v_lshrrev_b32      v40, 2, v40
+    v_or_b32           v39, v39, v40
+    v_add_nc_u32       v39, s45, v39
+    v_xor_b32          v39, s46, v39       ; signed i8x4 q3
+
+    ; Unpack 4 signed scales into v[10:13] and d into v19
+    v_bfe_i32          v10, v16, v7, 8
+    v_bfe_i32          v11, v16, v8, 8
+    v_bfe_i32          v12, v17, v7, 8
+    v_bfe_i32          v13, v17, v8, 8
+    v_cvt_f32_i32      v10, v10
+    v_cvt_f32_i32      v11, v11
+    v_cvt_f32_i32      v12, v12
+    v_cvt_f32_i32      v13, v13
+    v_cvt_f32_f16      v19, v19
+
+    ; Wait for F32 X loads
+    s_waitcnt          vmcnt(0)
+
+    ; Group 0 (q0 . x0) -> v40
+    v_bfe_i32          v14, v36, 0,  8
+    v_bfe_i32          v15, v36, 8,  8
+    v_bfe_i32          v16, v36, 16, 8
+    v_ashrrev_i32      v17, 24, v36
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v40, v14, v20
+    v_fma_f32          v40, v15, v21, v40
+    v_fma_f32          v40, v16, v22, v40
+    v_fma_f32          v40, v17, v23, v40
+
+    ; Group 1 (q1 . x32) -> v41
+    v_bfe_i32          v14, v37, 0,  8
+    v_bfe_i32          v15, v37, 8,  8
+    v_bfe_i32          v16, v37, 16, 8
+    v_ashrrev_i32      v17, 24, v37
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v41, v14, v24
+    v_fma_f32          v41, v15, v25, v41
+    v_fma_f32          v41, v16, v26, v41
+    v_fma_f32          v41, v17, v27, v41
+
+    ; Group 2 (q2 . x64) -> v42
+    v_bfe_i32          v14, v38, 0,  8
+    v_bfe_i32          v15, v38, 8,  8
+    v_bfe_i32          v16, v38, 16, 8
+    v_ashrrev_i32      v17, 24, v38
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v42, v14, v28
+    v_fma_f32          v42, v15, v29, v42
+    v_fma_f32          v42, v16, v30, v42
+    v_fma_f32          v42, v17, v31, v42
+
+    ; Group 3 (q3 . x96) -> v43
+    v_bfe_i32          v14, v39, 0,  8
+    v_bfe_i32          v15, v39, 8,  8
+    v_bfe_i32          v16, v39, 16, 8
+    v_ashrrev_i32      v17, 24, v39
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v43, v14, v32
+    v_fma_f32          v43, v15, v33, v43
+    v_fma_f32          v43, v16, v34, v43
+    v_fma_f32          v43, v17, v35, v43
+
+    ; Weighted sum: acc += d * (sum0*sc0 + sum1*sc1 + sum2*sc2 + sum3*sc3)
+    v_mul_f32          v40, v40, v10
+    v_fma_f32          v40, v41, v11, v40
+    v_fma_f32          v40, v42, v12, v40
+    v_fma_f32          v40, v43, v13, v40
+    v_fma_f32          v0,  v40, v19, v0
+
+    s_sub_u32          s33, s33, 1
+    s_cmp_lg_u32       s33, 0
+    s_cbranch_scc1     k_loop
+
+do_tail:
+    s_cmp_eq_u32       s51, 0
+    s_cbranch_scc1     reduce
+
+    ; Mask active lanes to sb < rem_sb (v9 = sb in 0..3)
+    v_cmp_gt_u32       vcc, s51, v9
+    s_and_saveexec_b64 s[52:53], vcc
+    s_cbranch_execz    tail_restore
+
+    s_clause           0x5
+    global_load_b64    v[10:11], v1, s[16:17] offset:0
+    global_load_b64    v[12:13], v1, s[16:17] offset:32
+    global_load_b64    v[14:15], v2, s[16:17] offset:0
+    global_load_b64    v[16:17], v3, s[16:17] offset:0
+    global_load_u16    v18,      v3, s[16:17] offset:8
+    global_load_u16    v19,      v4, s[16:17] offset:0
+
+    s_clause           0x3
+    global_load_b128   v[20:23], v5, s[18:19] offset:0
+    global_load_b128   v[24:27], v5, s[18:19] offset:128
+    global_load_b128   v[28:31], v5, s[18:19] offset:256
+    global_load_b128   v[32:35], v5, s[18:19] offset:384
+
+    s_waitcnt          vmcnt(4)
+
+    v_alignbyte_b32    v10, v11, v10, v6
+    v_alignbyte_b32    v12, v13, v12, v6
+    v_alignbyte_b32    v14, v15, v14, v6
+    v_alignbyte_b32    v16, v17, v16, v6
+    v_alignbyte_b32    v17, v18, v17, v6
+
+    v_and_b32          v36, s40, v10
+    v_and_b32          v40, s41, v14
+    v_lshl_or_b32      v36, v40, 4, v36
+    v_add_nc_u32       v36, s45, v36
+    v_xor_b32          v36, s46, v36
+
+    v_and_b32          v37, s40, v12
+    v_and_b32          v40, s42, v14
+    v_lshl_or_b32      v37, v40, 2, v37
+    v_add_nc_u32       v37, s45, v37
+    v_xor_b32          v37, s46, v37
+
+    v_lshrrev_b32      v38, 4, v10
+    v_and_b32          v38, s40, v38
+    v_and_or_b32       v38, v14, s43, v38
+    v_add_nc_u32       v38, s45, v38
+    v_xor_b32          v38, s46, v38
+
+    v_lshrrev_b32      v39, 4, v12
+    v_and_b32          v39, s40, v39
+    v_and_b32          v40, s44, v14
+    v_lshrrev_b32      v40, 2, v40
+    v_or_b32           v39, v39, v40
+    v_add_nc_u32       v39, s45, v39
+    v_xor_b32          v39, s46, v39
+
+    v_bfe_i32          v10, v16, v7, 8
+    v_bfe_i32          v11, v16, v8, 8
+    v_bfe_i32          v12, v17, v7, 8
+    v_bfe_i32          v13, v17, v8, 8
+    v_cvt_f32_i32      v10, v10
+    v_cvt_f32_i32      v11, v11
+    v_cvt_f32_i32      v12, v12
+    v_cvt_f32_i32      v13, v13
+    v_cvt_f32_f16      v19, v19
+
+    s_waitcnt          vmcnt(0)
+
+    v_bfe_i32          v14, v36, 0,  8
+    v_bfe_i32          v15, v36, 8,  8
+    v_bfe_i32          v16, v36, 16, 8
+    v_ashrrev_i32      v17, 24, v36
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v40, v14, v20
+    v_fma_f32          v40, v15, v21, v40
+    v_fma_f32          v40, v16, v22, v40
+    v_fma_f32          v40, v17, v23, v40
+
+    v_bfe_i32          v14, v37, 0,  8
+    v_bfe_i32          v15, v37, 8,  8
+    v_bfe_i32          v16, v37, 16, 8
+    v_ashrrev_i32      v17, 24, v37
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v41, v14, v24
+    v_fma_f32          v41, v15, v25, v41
+    v_fma_f32          v41, v16, v26, v41
+    v_fma_f32          v41, v17, v27, v41
+
+    v_bfe_i32          v14, v38, 0,  8
+    v_bfe_i32          v15, v38, 8,  8
+    v_bfe_i32          v16, v38, 16, 8
+    v_ashrrev_i32      v17, 24, v38
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v42, v14, v28
+    v_fma_f32          v42, v15, v29, v42
+    v_fma_f32          v42, v16, v30, v42
+    v_fma_f32          v42, v17, v31, v42
+
+    v_bfe_i32          v14, v39, 0,  8
+    v_bfe_i32          v15, v39, 8,  8
+    v_bfe_i32          v16, v39, 16, 8
+    v_ashrrev_i32      v17, 24, v39
+    v_cvt_f32_i32      v14, v14
+    v_cvt_f32_i32      v15, v15
+    v_cvt_f32_i32      v16, v16
+    v_cvt_f32_i32      v17, v17
+    v_mul_f32          v43, v14, v32
+    v_fma_f32          v43, v15, v33, v43
+    v_fma_f32          v43, v16, v34, v43
+    v_fma_f32          v43, v17, v35, v43
+
+    v_mul_f32          v40, v40, v10
+    v_fma_f32          v40, v41, v11, v40
+    v_fma_f32          v40, v42, v12, v40
+    v_fma_f32          v40, v43, v13, v40
+    v_fma_f32          v0,  v40, v19, v0
+
+tail_restore:
+    s_mov_b64          exec, s[52:53]
+
+reduce:
+    ; Wave64 reduction across all 64 lanes with ZERO LDS & ZERO barriers:
+    ; DPP within each 16-lane row -> lanes 15, 31, 47, 63 -> v_readlane_b32
+    v_add_f32_dpp      v0, v0, v0 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v0, v0, v0 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v0, v0, v0 row_shr:4
+    v_add_f32_dpp      v0, v0, v0 row_shr:8
+    v_readlane_b32     s4, v0, 15
+    v_readlane_b32     s5, v0, 31
+    v_readlane_b32     s6, v0, 47
+    v_readlane_b32     s7, v0, 63
+    s_mov_b64          exec, 1
+    v_mov_b32          v1, s4
+    v_add_f32          v1, s5, v1
+    v_mov_b32          v2, s6
+    v_add_f32          v2, s7, v2
+    v_add_f32          v0, v1, v2
+    v_mov_b32          v3, 0
+    global_store_b32   v3, v0, s[20:21] offset:0
+
+done:
+    s_endpgm
