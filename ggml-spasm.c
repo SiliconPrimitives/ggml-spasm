@@ -1994,6 +1994,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_cumsum_f32;
     spasm_kernel * k_solve_tri_f32;
     spasm_kernel * k_gdn_ext_f32;
+    spasm_kernel * k_gdn_128_ext_f32;
     spasm_kernel * k_rwkv_wkv6_f32;
     spasm_kernel * k_gla_f32;
     spasm_kernel * k_rwkv_wkv7_f32;
@@ -6942,10 +6943,11 @@ static enum ggml_status op_gated_delta_net(
                 .pgb_nb2       = src_pgb ? (uint32_t)src_pgb->nb[2] : 0u,
                 .pad           = 0u,
             };
+            const bool use_128_ext = (S_v == 128 && bctx->k_gdn_128_ext_f32 != NULL);
             enum ggml_status st = dispatch_async(
-                bctx, bctx->k_gdn_ext_f32,
-                (uint32_t)S_v * 32u, (uint32_t)H, 1u,
-                32u, 1u, 1u,
+                bctx, use_128_ext ? bctx->k_gdn_128_ext_f32 : bctx->k_gdn_ext_f32,
+                use_128_ext ? 1024u : ((uint32_t)S_v * 32u), (uint32_t)H, 1u,
+                use_128_ext ? 128u : 32u, 1u, 1u,
                 0u, &ka, sizeof(ka)
             );
             if (st != GGML_STATUS_SUCCESS) {
@@ -12769,6 +12771,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_cumsum_f32);
         spasm_kernel_unload(bctx->k_solve_tri_f32);
         spasm_kernel_unload(bctx->k_gdn_ext_f32);
+        spasm_kernel_unload(bctx->k_gdn_128_ext_f32);
         spasm_kernel_unload(bctx->k_rwkv_wkv6_f32);
         spasm_kernel_unload(bctx->k_gla_f32);
         spasm_kernel_unload(bctx->k_rwkv_wkv7_f32);
@@ -17136,7 +17139,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_tri                       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TRI,                       SPASM_KLEN_TRI,                       "tri");
     bctx->k_cumsum_f32                = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CUMSUM_F32,                SPASM_KLEN_CUMSUM_F32,                "cumsum_f32");
     bctx->k_solve_tri_f32             = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SOLVE_TRI_F32,             SPASM_KLEN_SOLVE_TRI_F32,             "solve_tri_f32");
-    bctx->k_gdn_ext_f32               = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_EXT_F32,   SPASM_KLEN_GATED_DELTA_NET_EXT_F32,   "gated_delta_net_ext_f32");
+    bctx->k_gdn_ext_f32               = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_EXT_F32,     SPASM_KLEN_GATED_DELTA_NET_EXT_F32,     "gated_delta_net_ext_f32");
+    bctx->k_gdn_128_ext_f32           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_128_EXT_F32, SPASM_KLEN_GATED_DELTA_NET_128_EXT_F32, "gated_delta_net_128_ext_f32");
     bctx->k_rwkv_wkv6_f32             = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RWKV_WKV6_F32,             SPASM_KLEN_RWKV_WKV6_F32,             "rwkv_wkv6_f32");
     bctx->k_gla_f32                   = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GLA_F32,                   SPASM_KLEN_GLA_F32,                   "gla_f32");
     bctx->k_rwkv_wkv7_f32             = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RWKV_WKV7_F32,             SPASM_KLEN_RWKV_WKV7_F32,             "rwkv_wkv7_f32");
@@ -17426,7 +17430,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_arange_f32 || !bctx->k_top_k_stage1 || !bctx->k_top_k_stage2 || !bctx->k_top_k_radix_f32 ||
         !bctx->k_sum_all || !bctx->k_argmax_f32 || !bctx->k_count_equal_i32 || !bctx->k_top_k_mask ||
         !bctx->k_diag || !bctx->k_roll_f32 || !bctx->k_out_prod || !bctx->k_ssm_scan_f32 ||
-        !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 ||
+        !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 || !bctx->k_gdn_128_ext_f32 ||
         !bctx->k_rwkv_wkv6_f32 || !bctx->k_gla_f32 || !bctx->k_rwkv_wkv7_f32 ||
         !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer ||
         !bctx->k_im2col || !bctx->k_im2col_1d_flat || !bctx->k_col2im_1d || !bctx->k_conv_nd || !bctx->k_conv_2d_dw || !bctx->k_conv_transpose_nd ||
