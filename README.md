@@ -1,8 +1,8 @@
 # ggml-spasm
 
-A dynamically loadable GGML GPU backend for AMD RDNA4 (`gfx1200` / `gfx1201`) built directly on [spasm](../spasm).
+A dynamically loadable GGML GPU backend for AMD RDNA 4 (`gfx1200` / `gfx1201`) and RDNA 3.5 (`gfx1150`–`gfx1153`) built directly on [spasm](../spasm).
 
-All compute kernels are written in RDNA4 assembly (`.spasm`), assembled at runtime via `libspasm`, and dispatched directly to `/dev/kfd` user-mode queues (native GFX12 PM4 compute queues + SDMA 7.0 DMA engine). No ROCm, HIP, LLVM, or Vulkan runtime is required.
+All compute kernels are written in RDNA4 / RDNA 3.5 assembly (`.spasm`), assembled and lowered at runtime via `libspasm`, and dispatched directly to `/dev/kfd` user-mode queues (native PM4 compute queues + SDMA DMA engine, with automatic cached GTT unified-memory spillover on APUs). No ROCm, HIP, LLVM, or Vulkan runtime is required.
 
 ## Benchmarks
 
@@ -27,18 +27,41 @@ Summary highlights on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB V
 | Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | **`107.11`** | 58.56 | 86.71 | +23.5% |
 | Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | **`116.52`** | 82.61 | 98.71 | +18.0% |
 
-SPASM wins **96 / 96** test cells across the full 210 W suite (and 72 / 72 at stock 300 W). See [BENCHMARKS.md](BENCHMARKS.md) for the complete 210 W and 300 W tables (`f16` and `q8_0` KV, 0-64K depths, short/long speculative runs), 210 W vs. 300 W scaling, and full OS/hardware specifications.
+SPASM wins **96 / 96** test cells across the full RDNA 4 210 W suite (and 72 / 72 at stock 300 W).
+
+### RDNA 3.5 APU Highlights (`AMD Radeon 890M`, `gfx1150`)
+
+Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB LPDDR5X unified memory, ~28 W sustained TDP) against `llama.cpp` (`ca717f305`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache):
+
+| Model | Workload | SPASM | ROCm | Vulkan | vs Best |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | **`146.4`** | 126.1 | 117.7 | +16.1% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=32K`) | **`104.4`** | 35.5 | 88.0 | +18.6% |
+| Qwen3.8-27B | Speculative (`MTP n=6`, short) | **`18.09`** | 17.90 | 17.00 | +1.1% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | **`280.4`** | 210.7 | 268.4 | +4.5% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=32K`) | **`202.2`** | 122.5 | 193.3 | +4.6% |
+| Inkling-2-Mini | Decode (`tg128`, `d=32K`, `q8_0`) | **`16.02`** | 13.46 | 14.65 | +9.4% |
+| Inkling-2-Mini | Speculative (`DFlash2 n=2`, long) | **`19.41`** | 15.75 | 13.82 | +23.2% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | **`121.8`** | 81.9 | 100.4 | +21.3% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=32K`) | **`73.4`** | 46.4 | 57.2 | +28.4% |
+| Gemma-4-31B | Speculative (`MTP n=6`, long, `q8_0`) | **`14.32`** | 11.31 | 10.55 | +26.6% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | **`607.9`** | 445.5 | 550.3 | +10.5% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=8K`) | **`501.2`** | 381.9 | 451.4 | +11.0% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | **`24.11`** | 22.84 | 23.74 | +1.6% |
+| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | **`30.24`** | 26.69 | 27.34 | +10.6% |
+
+On RDNA 3.5, SPASM wins **22 / 24** prefill configs, **12 / 16** speculative decoding configs, and **20 / 20** cells on `Inkling-2-Mini`. See [BENCHMARKS.md](BENCHMARKS.md) for the complete RDNA 4 (210 W and 300 W) and RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0-64K / 0-32K depths, short/long speculative runs), scaling analysis, and full OS/hardware specifications.
 
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 348 hand-written RDNA4 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 357 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 
 ## Requirements
 
-- Linux with `amdgpu` driver, AMD RDNA4 GPU (`gfx1200` / `gfx1201`), and read/write access to `/dev/kfd`.
+- Linux with `amdgpu` driver, AMD RDNA 4 (`gfx1200` / `gfx1201`) or RDNA 3.5 (`gfx1150`–`gfx1153`) GPU, and read/write access to `/dev/kfd`.
 - Built `spasm` workspace (`cargo build --release` producing `libspasm.so` and `spasm`).
 - Built `llama.cpp` with dynamic backend loading enabled (`-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF` or similar, producing `libggml-base.so`).
 - C11 compiler (`gcc`) and Python 3.
@@ -84,14 +107,14 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
 - **Matrix Multiplication (`MUL_MAT`)**:
   - Weight types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `MXFP4`, `NVFP4`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`.
   - Activation (`src1`) types: `F32`, `F16`, `BF16`.
-  - Decode GEMV (`vec` / `q8_1`), 16x16x16 INT8 WMMA small-batch `Q4_K`/`Q5_K`/`IQ4_XS` (`_mc`), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
+  - Decode GEMV (`vec` / `q8_1`), 16x16x16 INT8 WMMA small-batch `Q4_K`/`Q5_K`/`IQ4_XS` (`_mc` on RDNA 4) and 8-wave LDS-shared-X multi-column `v_dot4` (`_v8` on RDNA 3.5), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
 - **Mixture of Experts (`MUL_MAT_ID`)**:
   - Same full weight and activation (`F32`/`F16`/`BF16`) type coverage as `MUL_MAT`.
   - Decode GEMV (including direct-F32 small-K paths with optional fused expert scale), `grp8` multi-token kernels (including `Q2_K`/`Q3_K`), and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for `MXFP4` and `NVFP4`) with cached tile grouping, optional fused `ADD_ID`, and fused per-expert `src[3]` scale.
 - **FlashAttention (`FLASH_ATTN_EXT`)**:
   - Query (`Q`) types: `F32`, `F16`.
   - KV cache types: `F16`, `BF16`, `F32`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q1_0`, `Q2_0` (including all mixed K/V pairs), with `SET_ROWS` covering `F32`/`F16`/`BF16` inputs to `F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`.
-  - Fast WMMA prefill (`128`, `256`, `512`, `576`) with zero-LDS K (`global_load_b128`) and RDNA4 hardware-transposed V (`global_load_tr_b128`) in `256`/`512`, one-shot `Q8_0 -> F16` scratch KV dequant, GQA + query-token-folded WMMA split-KV decode/verify (`256`, `512`, with `global_load_tr_b128` F16 V) and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
+  - Fast WMMA prefill (`128`, `256`, `512`, `576`) with zero-LDS K (`global_load_b128`) and RDNA 4 hardware-transposed V (`global_load_tr_b128`) in `256`/`512` plus native RDNA 3.5 WMMA prefill (`256`, `512`) with batched `global_load_b128` K/V prefetch and software-pipelined WMMA, one-shot `Q8_0 -> F16` scratch KV dequant, GQA + query-token-folded WMMA split-KV decode/verify (`256`, `512` on both RDNA 4 and RDNA 3.5) and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
   - Supports split-KV, logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
 - **Graph Operations & Fusions**:
   - Norms (`RMS_NORM`, `NORM` / LayerNorm, `GROUP_NORM`, `L2_NORM`), RoPE (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`, `VISION` across `F32`/`F16`/`BF16` with YaRN and `freq_factors`), `SOFT_MAX`, `GET_ROWS` (all 28 types), `SET_ROWS`, `ARGSORT` (LDS bitonic for `ne[0] <= 4096`, multi-pass global bitonic for `ne[0] > 4096`), `TOP_K` (single-dispatch 4-pass MSB radix select), `TOP_K_MASK`, `ARANGE`, `SUM`, `SUM_ROWS`, `MEAN`, `ARGMAX`, `COUNT_EQUAL`, `DIAG`, `ROLL`, `SET`, `ACC`, `OUT_PROD`, `CONCAT` (with flat 2D and 32x32 LDS-tiled transpose paths), `REPEAT`, `PAD`, `PAD_REFLECT_1D`, `FILL`, `SCALE`, `CLAMP`, `TIMESTEP_EMBEDDING`, `CPY` / `CONT` / `DUP` (`F32`/`F16`/`BF16`/`I32`/`I16`/`I8`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, all same-type quant copies, 32x32 LDS-tiled 2D transpose, and general 4D non-contiguous dst permutations).
@@ -102,7 +125,7 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
   - Graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + MUL` (1D & 2D gamma), `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `FWHT` Hadamard KV rotation (`GGML_HINT_SRC0_IS_HADAMARD`) + fused `FWHT + SET_ROWS q8_0`, `SSM_CONV + SILU` (decode & tiled prefill), `SIGMOID + [SCALE] + DSV4_HC_POST`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
   - Wave-scheduling `graph_optimize` pass that groups independent compute chains for concurrent `SPASM_DISPATCH_NO_BARRIER` execution while keeping fusion chains intact.
 - **Backend Capabilities**:
-  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback, `mmap_support`, and dynamic batch-size `offload_op` (`GGML_OP_OFFLOAD_MIN_BATCH`).
+  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback, `mmap_support`, automatic APU cached GTT unified-memory spillover beyond the VRAM carveout, and dynamic batch-size `offload_op` (`GGML_OP_OFFLOAD_MIN_BATCH`).
   - Async transfer hooks (`set_tensor_async`, `get_tensor_async`, `set_tensor_2d_async`, `get_tensor_2d_async`, `cpy_tensor_async`) backed by hardware SDMA 7.0 and a coherent GTT staging ring.
   - GPU-side timeline events (`event_new`, `event_free`, `event_record`, `event_wait`, `event_synchronize`) using PM4 `RELEASE_MEM`/`WAIT_REG_MEM` and SDMA `POLL_REGMEM`/`FENCE` without host stalls.
 
