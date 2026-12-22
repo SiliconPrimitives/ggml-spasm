@@ -5747,7 +5747,7 @@ static enum ggml_status op_norm_f32_ex(
         src0->nb[2] <= (size_t)UINT32_MAX &&
         dst->nb[2]  <= (size_t)UINT32_MAX;
 
-    const bool use_rms_w32 = (kern == bctx->k_rms_norm_f32 && ne00 <= 4096u);
+    const bool use_rms_w32 = (kern == bctx->k_rms_norm_f32 && (ne00 <= 512u || (nrows <= 4u && ne00 <= 4096u)));
     spasm_kernel * dispatch_kern = use_rms_w32 ? bctx->k_rms_norm_f32_w32 : kern;
     const uint32_t wg_x = use_rms_w32 ? 128u : ((kern == bctx->k_rms_norm_f32) ? 256u : 32u);
     const uint32_t gx   = use_rms_w32 ? (((nrows + 3u) / 4u) * 128u) : (nrows * wg_x);
