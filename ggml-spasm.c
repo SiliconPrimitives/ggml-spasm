@@ -4411,32 +4411,41 @@ static enum ggml_status op_mul_mat_ex(
                     q8_1_kern == bctx->k_mul_mat_q5_k_q8_1_v8 ||
                     q8_1_kern == bctx->k_mul_mat_iq4_xs_q8_1_v8
                 );
+                const bool is_rdna35_w64_4row = (
+                    q8_1_kern == bctx->k_mul_mat_q4_k_rdna35_w64
+                );
+                const bool is_rdna35_w64_2row = (
+                    q8_1_kern == bctx->k_mul_mat_q5_k_rdna35_w64
+                );
                 const bool is_rdna35_w64_1row = (
-                    q8_1_kern == bctx->k_mul_mat_q4_k_rdna35_w64 ||
-                    q8_1_kern == bctx->k_mul_mat_q5_k_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_iq4_xs_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_q2_k_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_q3_k_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_iq4_nl_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_q5_0_rdna35_w64
                 );
-                const bool is_v1_layout = !is_wmma_i8_16x16 && !is_wg256_v8_m3 && !is_rdna35_w64_1row && (
+                const bool is_rdna35_w64 = is_rdna35_w64_1row || is_rdna35_w64_2row || is_rdna35_w64_4row;
+                const bool is_v1_layout = !is_wmma_i8_16x16 && !is_wg256_v8_m3 && !is_rdna35_w64 && (
                     is_m3_q8_1 ||
                     q8_1_kern == bctx->k_mul_mat_q4_k_q8_1_v1 ||
                     q8_1_kern == bctx->k_mul_mat_q6_k_q8_1_v1 ||
                     q8_1_kern == bctx->k_mul_mat_q4_0_q8_1_v1
                 );
-                const uint32_t mm_gx_k = is_rdna35_w64_1row
-                    ? ((uint32_t)M * 64u)
-                    : (is_wmma_i8_16x16
-                        ? ((((uint32_t)M + 15u) / 16u) * 128u)
-                        : (is_wg128_2row
-                            ? ((((uint32_t)M + 7u) / 8u) * 128u)
-                            : (is_v1_layout ? ((((uint32_t)M + 3u) / 4u) * 32u) : ((((uint32_t)M + 15u) / 16u) * 256u))));
-                const uint32_t mm_wg_k = is_rdna35_w64_1row ? 64u : (is_wmma_i8_16x16 ? 128u : (is_wg128_2row ? 128u : (is_v1_layout ? 32u : 256u)));
+                const uint32_t mm_gx_k = is_rdna35_w64_4row
+                    ? ((((uint32_t)M + 3u) / 4u) * 64u)
+                    : (is_rdna35_w64_2row
+                        ? ((((uint32_t)M + 1u) / 2u) * 64u)
+                        : (is_rdna35_w64_1row
+                            ? ((uint32_t)M * 64u)
+                            : (is_wmma_i8_16x16
+                                ? ((((uint32_t)M + 15u) / 16u) * 128u)
+                                : (is_wg128_2row
+                                    ? ((((uint32_t)M + 7u) / 8u) * 128u)
+                                    : (is_v1_layout ? ((((uint32_t)M + 3u) / 4u) * 32u) : ((((uint32_t)M + 15u) / 16u) * 256u))))));
+                const uint32_t mm_wg_k = is_rdna35_w64 ? 64u : (is_wmma_i8_16x16 ? 128u : (is_wg128_2row ? 128u : (is_v1_layout ? 32u : 256u)));
                 const uint32_t mm_gy   = is_wmma_i8_16x16
                     ? (((uint32_t)N + 15u) / 16u)
-                    : ((is_v1_layout || is_rdna35_w64_1row) ? (uint32_t)N : (((uint32_t)N + 7u) / 8u));
+                    : ((is_v1_layout || is_rdna35_w64) ? (uint32_t)N : (((uint32_t)N + 7u) / 8u));
                 enum ggml_status st = dispatch_async(
                     bctx, q8_1_kern,
                     mm_gx_k, mm_gy, (uint32_t)src1->ne[2],
