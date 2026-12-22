@@ -1910,6 +1910,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_unary_ext;
     spasm_kernel * k_glu_ext;
     spasm_kernel * k_soft_max_f32;
+    spasm_kernel * k_soft_max_f32_wg256;
     spasm_kernel * k_get_rows_f32;
     spasm_kernel * k_get_rows_f32_vec;
     spasm_kernel * k_get_rows_f16;
@@ -6146,6 +6147,10 @@ static enum ggml_status op_soft_max(
         dst->nb[2]  <= (size_t)UINT32_MAX &&
         (!src1 || ((src1->ne[2] == 1 || src1->ne[2] == src0->ne[2]) && src1->nb[2] <= (size_t)UINT32_MAX));
 
+    const bool use_wg256 = (ne00 >= 256u && (uint64_t)nrows * 256u <= (uint64_t)UINT32_MAX);
+    spasm_kernel * sm_kern = use_wg256 ? bctx->k_soft_max_f32_wg256 : bctx->k_soft_max_f32;
+    const uint32_t sm_wg   = use_wg256 ? 256u : 32u;
+
     for (int64_t i3 = 0; i3 < src0->ne[3]; i3++) {
         if (can_2d) {
             uint64_t ptr_mask = src1 ? (base_m + (uint64_t)(i3 % ne13) * src1->nb[3]) : 0u;
@@ -6168,9 +6173,9 @@ static enum ggml_status op_soft_max(
                 .pad      = 0u,
             };
             enum ggml_status st = dispatch_async(
-                bctx, bctx->k_soft_max_f32,
-                nrows * 32u, (uint32_t)src0->ne[2], 1u,
-                32u, 1u, 1u,
+                bctx, sm_kern,
+                nrows * sm_wg, (uint32_t)src0->ne[2], 1u,
+                sm_wg, 1u, 1u,
                 0u, &ka, sizeof(ka)
             );
             if (st != GGML_STATUS_SUCCESS) {
@@ -6213,9 +6218,9 @@ static enum ggml_status op_soft_max(
                 .pad      = 0u,
             };
             enum ggml_status st = dispatch_async(
-                bctx, bctx->k_soft_max_f32,
-                nrows * 32u, 1u, 1u,
-                32u, 1u, 1u,
+                bctx, sm_kern,
+                nrows * sm_wg, 1u, 1u,
+                sm_wg, 1u, 1u,
                 0u, &ka, sizeof(ka)
             );
             if (st != GGML_STATUS_SUCCESS) {
@@ -12513,6 +12518,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_unary_ext);
         spasm_kernel_unload(bctx->k_glu_ext);
         spasm_kernel_unload(bctx->k_soft_max_f32);
+        spasm_kernel_unload(bctx->k_soft_max_f32_wg256);
         spasm_kernel_unload(bctx->k_get_rows_f32);
         spasm_kernel_unload(bctx->k_get_rows_f32_vec);
         spasm_kernel_unload(bctx->k_get_rows_f16);
@@ -16833,7 +16839,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_norm_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_NORM_F32,         SPASM_KLEN_NORM_F32,         "norm_f32");
     bctx->k_unary_ext        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_UNARY_EXT,        SPASM_KLEN_UNARY_EXT,        "unary_ext");
     bctx->k_glu_ext          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GLU_EXT,          SPASM_KLEN_GLU_EXT,          "glu_ext");
-    bctx->k_soft_max_f32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SOFT_MAX_F32,     SPASM_KLEN_SOFT_MAX_F32,     "soft_max_f32");
+    bctx->k_soft_max_f32       = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SOFT_MAX_F32,       SPASM_KLEN_SOFT_MAX_F32,       "soft_max_f32");
+    bctx->k_soft_max_f32_wg256 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SOFT_MAX_F32_WG256, SPASM_KLEN_SOFT_MAX_F32_WG256, "soft_max_f32_wg256");
     bctx->k_get_rows_f32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_F32,     SPASM_KLEN_GET_ROWS_F32,     "get_rows_f32");
     bctx->k_get_rows_f32_vec = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_F32_VEC, SPASM_KLEN_GET_ROWS_F32_VEC, "get_rows_f32_vec");
     bctx->k_get_rows_f16     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GET_ROWS_F16,     SPASM_KLEN_GET_ROWS_F16,     "get_rows_f16");
@@ -17192,7 +17199,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_cpy_f16_bf16 || !bctx->k_cpy_bf16_f16 || !bctx->k_cpy_f32_i32 ||
         !bctx->k_cpy_f32_q4_0 || !bctx->k_cpy_f32_q4_1 || !bctx->k_cpy_f32_q5_0 || !bctx->k_cpy_f32_q5_1 ||
         !bctx->k_cpy_q4_0_f32 || !bctx->k_cpy_q4_1_f32 || !bctx->k_cpy_q5_0_f32 || !bctx->k_cpy_q5_1_f32 ||
-        !bctx->k_rms_norm_f32 || !bctx->k_rms_norm_f32_w32 || !bctx->k_rms_norm_mul_f32 || !bctx->k_add_rms_norm_mul_f32 || !bctx->k_l2_norm_f32 || !bctx->k_norm_f32 || !bctx->k_unary_ext || !bctx->k_glu_ext || !bctx->k_soft_max_f32 ||
+        !bctx->k_rms_norm_f32 || !bctx->k_rms_norm_f32_w32 || !bctx->k_rms_norm_mul_f32 || !bctx->k_add_rms_norm_mul_f32 || !bctx->k_l2_norm_f32 || !bctx->k_norm_f32 || !bctx->k_unary_ext || !bctx->k_glu_ext || !bctx->k_soft_max_f32 || !bctx->k_soft_max_f32_wg256 ||
         !bctx->k_get_rows_f32 || !bctx->k_get_rows_f32_vec || !bctx->k_get_rows_f16 || !bctx->k_get_rows_q8_0 ||
         !bctx->k_get_rows_q4_0 || !bctx->k_get_rows_q4_k || !bctx->k_get_rows_q6_k ||
         !bctx->k_set_rows_f32_f16 || !bctx->k_set_rows_f32_bf16 || !bctx->k_set_rows_f32_f32 || !bctx->k_set_rows_f32_q8_0 || !bctx->k_set_rows_f32_q4_0 ||
