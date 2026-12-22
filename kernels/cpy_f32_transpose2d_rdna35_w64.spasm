@@ -1,0 +1,232 @@
+; RDNA 3.5 (gfx1150) 1-Wave64 Zero-Barrier b128 Tiled 32x32 LDS Transpose Copy F32
+; - 64 threads = 1 single Wave64 per 32x32 tile -> ZERO s_barrier needed!
+; - 4x batched global_load_b128 (4096 B in 4 VMEM loads) + 4x batched global_store_b128 (4 VMEM stores)
+; - Zero-bank-conflict [32][33] LDS (4224 B) + bijective diagonal tile swizzle bx' = (bx + by) % gx_tiles
+; - Requires ne0 % 4 == 0, ne1 % 4 == 0, s_nb1 == 4, d_nb0 == 4 (all offsets 4B-aligned)
+; Launch: grid = (ceil(ne0 / 32) * 64, ceil(ne1 / 32), ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 48 bytes): ka_cpy_transpose2d
+
+.arch gfx1150
+.wave64
+.wg_dims 3
+.lds 4224
+
+    s_mov_b32          s6, s4              ; i2 = wgid_z (read s4 BEFORE overwriting!)
+    s_mov_b32          s5, s3              ; by = wgid_y
+    s_mov_b32          s4, s2              ; bx = wgid_x
+
+    s_load_b256        s[16:23], s[0:1], 0x0
+    s_load_b64         s[24:25], s[0:1], 0x20
+    s_waitcnt          lgkmcnt(0)
+
+    ; s[16:17]=ptr_src, s[18:19]=ptr_dst, s20=ne0, s21=ne1, s22=s_nb0, s23=s_nb2, s24=d_nb1, s25=d_nb2
+
+    ; Bijective diagonal tile swizzle: bx' = (bx + by) % gx_tiles
+    s_add_u32          s7, s20, 31
+    s_lshr_b32         s7, s7, 5           ; gx_tiles >= 1
+    s_add_u32          s8, s4, s5
+    v_cvt_f32_u32      v2, s8
+    v_cvt_f32_u32      v3, s7
+    v_rcp_f32          v3, v3
+    v_mul_f32          v2, v2, v3
+    v_cvt_u32_f32      v2, v2
+    v_readfirstlane_b32 s9, v2
+    s_mul_i32          s10, s9, s7
+    s_cmp_lt_u32       s8, s10
+    s_cbranch_scc0     swiz_fix1
+    s_sub_u32          s10, s10, s7
+swiz_fix1:
+    s_sub_u32          s4, s8, s10
+    s_cmp_ge_u32       s4, s7
+    s_cbranch_scc0     swiz_done
+    s_sub_u32          s4, s4, s7
+swiz_done:
+
+    s_lshl_b32         s4, s4, 5           ; x0 = bx' * 32
+    s_lshl_b32         s5, s5, 5           ; y0 = by * 32
+
+    ; Advance ptr_src and ptr_dst by i2 * nb2
+    s_cmp_eq_u32       s6, 0
+    s_cbranch_scc1     slice_off_done
+    v_mov_b32          v1, s6
+    v_mul_lo_u32       v2, v1, s23
+    v_mul_hi_u32       v3, v1, s23
+    v_readfirstlane_b32 s7, v2
+    v_readfirstlane_b32 s8, v3
+    s_add_u32          s16, s16, s7
+    s_addc_u32         s17, s17, s8
+    v_mul_lo_u32       v2, v1, s25
+    v_mul_hi_u32       v3, v1, s25
+    v_readfirstlane_b32 s7, v2
+    v_readfirstlane_b32 s8, v3
+    s_add_u32          s18, s18, s7
+    s_addc_u32         s19, s19, s8
+slice_off_done:
+
+    ; Lane decomposition (v0 in 0..63):
+    ;   v1 = tx4 = lane & 7 (0..7, vec4 col -> 4 consecutive elems)
+    ;   v2 = ty  = lane >> 3 (0..7, row in 8-row strip)
+    v_and_b32          v1, 7, v0
+    v_lshrrev_b32      v2, 3, v0
+    v_mov_b32          v11, 0
+
+    ; --- Step 1: 4x batched global_load_b128 from src ---
+    v_lshlrev_b32      v3, 2, v1           ; tx4 * 4
+    v_add_nc_u32       v3, s5, v3          ; i1_in = y0 + tx4 * 4
+    v_cmp_gt_u32       s[8:9], s21, v3     ; i1_in < ne1 (all 4 valid since ne1 % 4 == 0)
+    v_lshlrev_b32      v4, 2, v3           ; i1_in * 4
+    v_add_co_u32       v9,  vcc, s16, v4
+    v_add_co_ci_u32    v10, vcc, s17, v11, vcc
+
+    v_add_nc_u32       v6, s4, v2          ; i0_in0 = x0 + ty
+    v_mul_lo_u32       v7, v6, s22
+    v_mul_hi_u32       v8, v6, s22
+    v_add_co_u32       v7, vcc, v9,  v7
+    v_add_co_ci_u32    v8, vcc, v10, v8, vcc
+
+    ; 64-bit step = 8 * s_nb0 -> s[26:27]
+    s_lshl_b32         s26, s22, 3
+    s_lshr_b32         s27, s22, 29
+
+    ; Precompute 4 64-bit masks in s[28:35]
+    v_cmp_gt_u32       vcc, s20, v6
+    s_and_b64          s[28:29], vcc, s[8:9]
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       vcc, s20, v6
+    s_and_b64          s[30:31], vcc, s[8:9]
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       vcc, s20, v6
+    s_and_b64          s[32:33], vcc, s[8:9]
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       vcc, s20, v6
+    s_and_b64          s[34:35], vcc, s[8:9]
+
+    ; Issue all 4 global_load_b128 in parallel!
+    s_and_saveexec_b64 s[36:37], s[28:29]
+    global_load_b128   v[12:15], v[7:8], off
+    s_mov_b64          exec, s[36:37]
+
+    v_add_co_u32       v7, vcc, s26, v7
+    v_add_co_ci_u32    v8, vcc, s27, v8, vcc
+    s_and_saveexec_b64 s[36:37], s[30:31]
+    global_load_b128   v[16:19], v[7:8], off
+    s_mov_b64          exec, s[36:37]
+
+    v_add_co_u32       v7, vcc, s26, v7
+    v_add_co_ci_u32    v8, vcc, s27, v8, vcc
+    s_and_saveexec_b64 s[36:37], s[32:33]
+    global_load_b128   v[20:23], v[7:8], off
+    s_mov_b64          exec, s[36:37]
+
+    v_add_co_u32       v7, vcc, s26, v7
+    v_add_co_ci_u32    v8, vcc, s27, v8, vcc
+    s_and_saveexec_b64 s[36:37], s[34:35]
+    global_load_b128   v[24:27], v[7:8], off
+    s_mov_b64          exec, s[36:37]
+
+    ; LDS store offset: (ty * 33 + tx4 * 4) * 4 = ty * 132 + tx4 * 16
+    v_mul_lo_u32       v5, v2, 132
+    v_lshlrev_b32      v3, 4, v1
+    v_add_nc_u32       v5, v5, v3
+
+    s_waitcnt          vmcnt(0)
+
+    ; Write 32x32 tile into padded [32][33] LDS
+    ds_store_b32       v5, v12 offset:0
+    ds_store_b32       v5, v13 offset:4
+    ds_store_b32       v5, v14 offset:8
+    ds_store_b32       v5, v15 offset:12
+    ds_store_b32       v5, v16 offset:1056
+    ds_store_b32       v5, v17 offset:1060
+    ds_store_b32       v5, v18 offset:1064
+    ds_store_b32       v5, v19 offset:1068
+    ds_store_b32       v5, v20 offset:2112
+    ds_store_b32       v5, v21 offset:2116
+    ds_store_b32       v5, v22 offset:2120
+    ds_store_b32       v5, v23 offset:2124
+    ds_store_b32       v5, v24 offset:3168
+    ds_store_b32       v5, v25 offset:3172
+    ds_store_b32       v5, v26 offset:3176
+    ds_store_b32       v5, v27 offset:3180
+
+    ; Single Wave64 -> ZERO s_barrier needed! Only wait for LDS stores!
+    s_waitcnt          lgkmcnt(0)
+
+    ; --- Step 2: Transposed LDS read -> 4x batched global_store_b128 ---
+    ; LDS load base: (tx4 * 4 * 33 + ty) * 4 = tx4 * 528 + ty * 4
+    ; k in 0..3 adds k * 132 (0, 132, 264, 396); pass p in 0..3 adds p * 32 (0, 32, 64, 96)
+    v_mul_lo_u32       v5, v1, 528
+    v_lshlrev_b32      v3, 2, v2
+    v_add_nc_u32       v5, v5, v3
+
+    ds_load_b32        v12, v5 offset:0
+    ds_load_b32        v13, v5 offset:132
+    ds_load_b32        v14, v5 offset:264
+    ds_load_b32        v15, v5 offset:396
+    ds_load_b32        v16, v5 offset:32
+    ds_load_b32        v17, v5 offset:164
+    ds_load_b32        v18, v5 offset:296
+    ds_load_b32        v19, v5 offset:428
+    ds_load_b32        v20, v5 offset:64
+    ds_load_b32        v21, v5 offset:196
+    ds_load_b32        v22, v5 offset:328
+    ds_load_b32        v23, v5 offset:460
+    ds_load_b32        v24, v5 offset:96
+    ds_load_b32        v25, v5 offset:228
+    ds_load_b32        v26, v5 offset:360
+    ds_load_b32        v27, v5 offset:492
+
+    ; Destination addressing: i0_out = x0 + tx4 * 4, i1_out = y0 + ty + 8*p
+    v_lshlrev_b32      v3, 2, v1
+    v_add_nc_u32       v3, s4, v3          ; i0_out
+    v_cmp_gt_u32       s[8:9], s20, v3     ; i0_out < ne0 (all 4 valid since ne0 % 4 == 0)
+    v_lshlrev_b32      v4, 2, v3
+    v_add_co_u32       v9,  vcc, s18, v4
+    v_add_co_ci_u32    v10, vcc, s19, v11, vcc
+
+    v_add_nc_u32       v6, s5, v2          ; i1_out0 = y0 + ty
+    v_mul_lo_u32       v7, v6, s24
+    v_mul_hi_u32       v8, v6, s24
+    v_add_co_u32       v7, vcc, v9,  v7
+    v_add_co_ci_u32    v8, vcc, v10, v8, vcc
+
+    s_lshl_b32         s26, s24, 3
+    s_lshr_b32         s27, s24, 29
+
+    v_cmp_gt_u32       vcc, s21, v6
+    s_and_b64          s[28:29], vcc, s[8:9]
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       vcc, s21, v6
+    s_and_b64          s[30:31], vcc, s[8:9]
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       vcc, s21, v6
+    s_and_b64          s[32:33], vcc, s[8:9]
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       vcc, s21, v6
+    s_and_b64          s[34:35], vcc, s[8:9]
+
+    s_waitcnt          lgkmcnt(0)
+
+    s_and_saveexec_b64 s[36:37], s[28:29]
+    global_store_b128  v[7:8], v[12:15], off
+    s_mov_b64          exec, s[36:37]
+
+    v_add_co_u32       v7, vcc, s26, v7
+    v_add_co_ci_u32    v8, vcc, s27, v8, vcc
+    s_and_saveexec_b64 s[36:37], s[30:31]
+    global_store_b128  v[7:8], v[16:19], off
+    s_mov_b64          exec, s[36:37]
+
+    v_add_co_u32       v7, vcc, s26, v7
+    v_add_co_ci_u32    v8, vcc, s27, v8, vcc
+    s_and_saveexec_b64 s[36:37], s[32:33]
+    global_store_b128  v[7:8], v[20:23], off
+    s_mov_b64          exec, s[36:37]
+
+    v_add_co_u32       v7, vcc, s26, v7
+    v_add_co_ci_u32    v8, vcc, s27, v8, vcc
+    s_and_saveexec_b64 s[36:37], s[34:35]
+    global_store_b128  v[7:8], v[24:27], off
+    s_mov_b64          exec, s[36:37]
+
+    s_endpgm

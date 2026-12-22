@@ -2129,6 +2129,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_concat_f32;
     spasm_kernel * k_concat_f32_flat;
     spasm_kernel * k_cpy_f32_transpose2d;
+    spasm_kernel * k_cpy_f32_transpose2d_rdna35_w64;
     spasm_kernel * k_moe_group_ids;
     spasm_kernel * k_mul_mat_id_mxfp4_q8_1_grp8;
     spasm_kernel * k_mul_mat_id_iq4_xs_q8_1_grp8;
@@ -4918,7 +4919,16 @@ static enum ggml_status dispatch_cpy_like_3d(
         (ne1 + 31) / 32 <= 65535 &&
         s_nb0 <= (uint64_t)UINT32_MAX && s_nb2 <= (uint64_t)UINT32_MAX &&
         d_nb1 <= (uint64_t)UINT32_MAX && d_nb2 <= (uint64_t)UINT32_MAX) {
-        const uint32_t gx = (uint32_t)(((ne0 + 31) / 32) * 256);
+        const bool use_r35_w64 = (
+            bctx->k_cpy_f32_transpose2d_rdna35_w64 != NULL &&
+            (ne0 % 4) == 0 && (ne1 % 4) == 0 &&
+            (s_nb0 % 4) == 0 && (d_nb1 % 4) == 0
+        );
+        spasm_kernel * tr_kern = use_r35_w64
+            ? bctx->k_cpy_f32_transpose2d_rdna35_w64
+            : bctx->k_cpy_f32_transpose2d;
+        const uint32_t wg_x = use_r35_w64 ? 64u : 256u;
+        const uint32_t gx = (uint32_t)(((ne0 + 31) / 32) * (int64_t)wg_x);
         const uint32_t gy = (uint32_t)((ne1 + 31) / 32);
         for (int64_t i3 = 0; i3 < ne3; i3++) {
             struct ka_cpy_transpose2d ka = {
@@ -4932,7 +4942,7 @@ static enum ggml_status dispatch_cpy_like_3d(
                 .d_nb2   = (uint32_t)d_nb2,
                 .pad     = {0u, 0u},
             };
-            enum ggml_status st = dispatch_async(bctx, bctx->k_cpy_f32_transpose2d, gx, gy, (uint32_t)ne2, 256u, 1u, 1u, 4224u, &ka, sizeof(ka));
+            enum ggml_status st = dispatch_async(bctx, tr_kern, gx, gy, (uint32_t)ne2, wg_x, 1u, 1u, 4224u, &ka, sizeof(ka));
             if (st != GGML_STATUS_SUCCESS) {
                 return st;
             }
@@ -12483,6 +12493,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_concat_f32);
         spasm_kernel_unload(bctx->k_concat_f32_flat);
         spasm_kernel_unload(bctx->k_cpy_f32_transpose2d);
+        spasm_kernel_unload(bctx->k_cpy_f32_transpose2d_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_f32);
         spasm_kernel_unload(bctx->k_scale_f32);
         spasm_kernel_unload(bctx->k_silu_f32);
@@ -16806,6 +16817,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_concat_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CONCAT_F32,          SPASM_KLEN_CONCAT_F32,          "concat_f32");
     bctx->k_concat_f32_flat     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CONCAT_F32_FLAT,     SPASM_KLEN_CONCAT_F32_FLAT,     "concat_f32_flat");
     bctx->k_cpy_f32_transpose2d = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_F32_TRANSPOSE2D, SPASM_KLEN_CPY_F32_TRANSPOSE2D, "cpy_f32_transpose2d");
+    bctx->k_cpy_f32_transpose2d_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CPY_F32_TRANSPOSE2D_RDNA35_W64, SPASM_KLEN_CPY_F32_TRANSPOSE2D_RDNA35_W64, "cpy_f32_transpose2d_rdna35_w64")
+        : NULL;
     bctx->k_mul_f32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_F32,      SPASM_KLEN_MUL_F32,      "mul_f32");
     bctx->k_scale_f32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SCALE_F32,    SPASM_KLEN_SCALE_F32,    "scale_f32");
     bctx->k_silu_f32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SILU_F32,     SPASM_KLEN_SILU_F32,     "silu_f32");
@@ -17189,6 +17203,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_q4_k_rdna35_w64 || !bctx->k_mul_mat_q5_k_rdna35_w64 || !bctx->k_mul_mat_q6_k_rdna35_w64 ||
         !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
         !bctx->k_mul_mat_id_q8_0_rdna35_w64 || !bctx->k_mul_mat_id_q6_k_rdna35_w64 ||
+        !bctx->k_cpy_f32_transpose2d_rdna35_w64 ||
         !bctx->k_lightning_indexer_rdna35_wmma
     );
 

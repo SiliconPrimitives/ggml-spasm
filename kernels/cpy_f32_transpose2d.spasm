@@ -1,5 +1,7 @@
-; RDNA4 (gfx1201) Tiled 32x32 LDS Transpose Copy F32 (src_nb1 == 4, dst_nb0 == 4)
-; Copies src[i0, i1, i2] -> dst[i0, i1, i2] where src is contiguous along i1 and dst along i0.
+; RDNA4 (gfx1201) / RDNA3.5 Tiled 32x32 LDS Transpose Copy F32 (src_nb1 == 4, dst_nb0 == 4)
+; - 4x batched global_load_b32 (1 single s_wait_loadcnt 0 instead of 4 serial DRAM round-trips)
+; - 4x batched ds_load_b32 + 4x batched global_store_b32 (no trailing s_wait_storecnt)
+; - Bijective diagonal tile swizzle bx' = (bx + by) % gx_tiles to eliminate 4KB stride L2/DRAM bank conflicts
 ; Launch: grid = (ceil(ne0 / 32) * 256, ceil(ne1 / 32), ne2), wg = (256, 1, 1)
 ; Kernarg (s[0:1], 48 bytes):
 ;   [0x00] ptr_src : u64 (s[16:17])
@@ -10,8 +12,7 @@
 ;   [0x1c] s_nb2   : u32 (s23)
 ;   [0x20] d_nb1   : u32 (s24)
 ;   [0x24] d_nb2   : u32 (s25)
-;   [0x28..0x2f] pad[2]
-; LDS: 32 * 33 * 4 = 4224 bytes (padded stride 33 avoids bank conflicts on transpose read)
+; LDS: 32 * 33 * 4 = 4224 bytes
 
 .arch gfx1201
 .wg_dims 3
@@ -21,10 +22,33 @@
     s_load_b64         s[24:25], s[0:1], 0x20 scope:SCOPE_CU
     s_wait_kmcnt       0
 
-    s_lshl_b32         s4, ttmp9, 5        ; x0 = wgid_x * 32
-    s_and_b32          s5, ttmp7, 0xffff
-    s_lshl_b32         s5, s5, 5           ; y0 = wgid_y * 32
-    s_lshr_b32         s6, ttmp7, 16       ; i2 = wgid_z
+    s_mov_b32          s4, ttmp9           ; bx
+    s_and_b32          s5, ttmp7, 0xffff   ; by
+    s_lshr_b32         s6, ttmp7, 16       ; i2
+
+    ; Bijective diagonal tile swizzle: bx' = (bx + by) % gx_tiles
+    s_add_co_u32       s7, s20, 31
+    s_lshr_b32         s7, s7, 5           ; gx_tiles >= 1
+    s_add_co_u32       s8, s4, s5          ; sum = bx + by
+    v_cvt_f32_u32      v2, s8
+    v_cvt_f32_u32      v3, s7
+    v_rcp_f32          v3, v3
+    v_mul_f32          v2, v2, v3
+    v_cvt_u32_f32      v2, v2
+    v_readfirstlane_b32 s9, v2             ; approx q
+    s_mul_i32          s10, s9, s7
+    s_cmp_lt_u32       s8, s10
+    s_cbranch_scc0     swiz_fix1
+    s_sub_co_u32       s10, s10, s7
+swiz_fix1:
+    s_sub_co_u32       s4, s8, s10
+    s_cmp_ge_u32       s4, s7
+    s_cbranch_scc0     swiz_done
+    s_sub_co_u32       s4, s4, s7
+swiz_done:
+
+    s_lshl_b32         s4, s4, 5           ; x0 = bx' * 32
+    s_lshl_b32         s5, s5, 5           ; y0 = by * 32
 
     ; Advance ptr_src and ptr_dst by i2 * nb2
     s_cmp_eq_u32       s6, 0
@@ -48,161 +72,137 @@ slice_off_done:
     v_lshrrev_b32      v2, 5, v0           ; ty (0..7)
     v_mov_b32          v12, 0              ; zero VGPR
 
-    ; --- Step 1: Coalesced load from src (i1_in = y0 + tx, i0_in = x0 + ty + {0,8,16,24}) ---
-    v_add_nc_u32       v3, s5, v1          ; i1_in
+    ; --- Step 1: 4x batched coalesced global loads from src ---
+    v_add_nc_u32       v3, s5, v1          ; i1_in = y0 + tx
     v_cmp_gt_u32       s9, s21, v3         ; i1_in < ne1
     v_lshlrev_b32      v4, 2, v3           ; i1_in * 4
     v_add_co_u32       v10, vcc_lo, s16, v4
-    v_add_co_ci_u32    v11, vcc_lo, s17, v12, vcc_lo ; ptr_src + i1_in * 4
+    v_add_co_ci_u32    v11, vcc_lo, s17, v12, vcc_lo
 
-    ; LDS store offset for pass 0: (ty * 33 + tx) * 4; each +8 rows adds 8 * 33 * 4 = 1056B
+    ; Base address for pass 0: (x0 + ty) * s_nb0 + ptr_src + i1_in * 4
+    v_add_nc_u32       v6, s4, v2          ; i0_in0 = x0 + ty
+    v_mul_lo_u32       v7, v6, s22
+    v_mul_hi_u32       v8, v6, s22
+    v_add_co_u32       v7, vcc_lo, v10, v7
+    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
+
+    ; 64-bit step = 8 * s_nb0 -> s[26:27]
+    s_lshl_b32         s26, s22, 3
+    s_lshr_b32         s27, s22, 29
+
+    ; Precompute 4 masks s11..s14 for passes 0..3
+    v_cmp_gt_u32       s11, s20, v6
+    s_and_b32          s11, s11, s9
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       s12, s20, v6
+    s_and_b32          s12, s12, s9
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       s13, s20, v6
+    s_and_b32          s13, s13, s9
+    v_add_nc_u32       v6, 8, v6
+    v_cmp_gt_u32       s14, s20, v6
+    s_and_b32          s14, s14, s9
+
+    ; Issue all 4 global_load_b32 into v13..v16 BEFORE waiting!
+    s_and_saveexec_b32 s15, s11
+    global_load_b32    v13, v[7:8], off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    v_add_co_u32       v7, vcc_lo, s26, v7
+    v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
+    s_and_saveexec_b32 s15, s12
+    global_load_b32    v14, v[7:8], off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    v_add_co_u32       v7, vcc_lo, s26, v7
+    v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
+    s_and_saveexec_b32 s15, s13
+    global_load_b32    v15, v[7:8], off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    v_add_co_u32       v7, vcc_lo, s26, v7
+    v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
+    s_and_saveexec_b32 s15, s14
+    global_load_b32    v16, v[7:8], off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    ; LDS store offset: (ty * 33 + tx) * 4
     s_mov_b32          s10, 33
     v_mul_lo_u32       v5, v2, s10
     v_add_nc_u32       v5, v5, v1
-    v_lshlrev_b32      v5, 2, v5           ; lds_st_off
+    v_lshlrev_b32      v5, 2, v5
 
-    ; Pass 0 (ty + 0)
-    v_add_nc_u32       v6, s4, v2          ; i0_in
-    v_cmp_gt_u32       s11, s20, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    ld_p0_skip
-    v_mul_lo_u32       v7, v6, s22
-    v_mul_hi_u32       v8, v6, s22
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    global_load_b32    v9, v[7:8], off scope:SCOPE_CU
     s_wait_loadcnt     0
-    ds_store_b32       v5, v9 offset:0
-ld_p0_skip:
-    s_mov_b32          exec_lo, s12
 
-    ; Pass 1 (ty + 8)
-    v_add_nc_u32       v6, 8, v6
-    v_cmp_gt_u32       s11, s20, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    ld_p1_skip
-    v_mul_lo_u32       v7, v6, s22
-    v_mul_hi_u32       v8, v6, s22
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    global_load_b32    v9, v[7:8], off scope:SCOPE_CU
-    s_wait_loadcnt     0
-    ds_store_b32       v5, v9 offset:1056
-ld_p1_skip:
-    s_mov_b32          exec_lo, s12
-
-    ; Pass 2 (ty + 16)
-    v_add_nc_u32       v6, 8, v6
-    v_cmp_gt_u32       s11, s20, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    ld_p2_skip
-    v_mul_lo_u32       v7, v6, s22
-    v_mul_hi_u32       v8, v6, s22
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    global_load_b32    v9, v[7:8], off scope:SCOPE_CU
-    s_wait_loadcnt     0
-    ds_store_b32       v5, v9 offset:2112
-ld_p2_skip:
-    s_mov_b32          exec_lo, s12
-
-    ; Pass 3 (ty + 24)
-    v_add_nc_u32       v6, 8, v6
-    v_cmp_gt_u32       s11, s20, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    ld_p3_skip
-    v_mul_lo_u32       v7, v6, s22
-    v_mul_hi_u32       v8, v6, s22
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    global_load_b32    v9, v[7:8], off scope:SCOPE_CU
-    s_wait_loadcnt     0
-    ds_store_b32       v5, v9 offset:3168
-ld_p3_skip:
-    s_mov_b32          exec_lo, s12
+    ds_store_b32       v5, v13 offset:0
+    ds_store_b32       v5, v14 offset:1056
+    ds_store_b32       v5, v15 offset:2112
+    ds_store_b32       v5, v16 offset:3168
 
     s_wait_dscnt       0
     s_barrier_signal   -1
     s_barrier_wait     -1
 
-    ; --- Step 2: Coalesced store to dst (i0_out = x0 + tx, i1_out = y0 + ty + {0,8,16,24}) ---
-    v_add_nc_u32       v3, s4, v1          ; i0_out
+    ; --- Step 2: 4x batched LDS loads + 4x batched coalesced global stores ---
+    v_mul_lo_u32       v5, v1, s10
+    v_add_nc_u32       v5, v5, v2
+    v_lshlrev_b32      v5, 2, v5
+
+    ds_load_b32        v13, v5 offset:0
+    ds_load_b32        v14, v5 offset:32
+    ds_load_b32        v15, v5 offset:64
+    ds_load_b32        v16, v5 offset:96
+
+    v_add_nc_u32       v3, s4, v1          ; i0_out = x0 + tx
     v_cmp_gt_u32       s9, s20, v3         ; i0_out < ne0
     v_lshlrev_b32      v4, 2, v3           ; i0_out * 4
     v_add_co_u32       v10, vcc_lo, s18, v4
-    v_add_co_ci_u32    v11, vcc_lo, s19, v12, vcc_lo ; ptr_dst + i0_out * 4
+    v_add_co_ci_u32    v11, vcc_lo, s19, v12, vcc_lo
 
-    ; LDS load offset for pass 0: (tx * 33 + ty) * 4; each +8 cols adds 8 * 4 = 32B
-    v_mul_lo_u32       v5, v1, s10
-    v_add_nc_u32       v5, v5, v2
-    v_lshlrev_b32      v5, 2, v5           ; lds_ld_off
-
-    ; Pass 0 (ty + 0)
-    v_add_nc_u32       v6, s5, v2          ; i1_out
-    v_cmp_gt_u32       s11, s21, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    st_p0_skip
-    ds_load_b32        v9, v5 offset:0
+    v_add_nc_u32       v6, s5, v2          ; i1_out0 = y0 + ty
     v_mul_lo_u32       v7, v6, s24
     v_mul_hi_u32       v8, v6, s24
     v_add_co_u32       v7, vcc_lo, v10, v7
     v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    s_wait_dscnt       0
-    global_store_b32   v[7:8], v9, off scope:SCOPE_CU
-st_p0_skip:
-    s_mov_b32          exec_lo, s12
 
-    ; Pass 1 (ty + 8)
+    ; 64-bit step = 8 * d_nb1 -> s[26:27]
+    s_lshl_b32         s26, s24, 3
+    s_lshr_b32         s27, s24, 29
+
+    v_cmp_gt_u32       s11, s21, v6
+    s_and_b32          s11, s11, s9
     v_add_nc_u32       v6, 8, v6
-    v_cmp_gt_u32       s11, s21, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    st_p1_skip
-    ds_load_b32        v9, v5 offset:32
-    v_mul_lo_u32       v7, v6, s24
-    v_mul_hi_u32       v8, v6, s24
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    s_wait_dscnt       0
-    global_store_b32   v[7:8], v9, off scope:SCOPE_CU
-st_p1_skip:
-    s_mov_b32          exec_lo, s12
-
-    ; Pass 2 (ty + 16)
+    v_cmp_gt_u32       s12, s21, v6
+    s_and_b32          s12, s12, s9
     v_add_nc_u32       v6, 8, v6
-    v_cmp_gt_u32       s11, s21, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    st_p2_skip
-    ds_load_b32        v9, v5 offset:64
-    v_mul_lo_u32       v7, v6, s24
-    v_mul_hi_u32       v8, v6, s24
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
-    s_wait_dscnt       0
-    global_store_b32   v[7:8], v9, off scope:SCOPE_CU
-st_p2_skip:
-    s_mov_b32          exec_lo, s12
-
-    ; Pass 3 (ty + 24)
+    v_cmp_gt_u32       s13, s21, v6
+    s_and_b32          s13, s13, s9
     v_add_nc_u32       v6, 8, v6
-    v_cmp_gt_u32       s11, s21, v6
-    s_and_b32          s11, s11, s9
-    s_and_saveexec_b32 s12, s11
-    s_cbranch_execz    st_p3_skip
-    ds_load_b32        v9, v5 offset:96
-    v_mul_lo_u32       v7, v6, s24
-    v_mul_hi_u32       v8, v6, s24
-    v_add_co_u32       v7, vcc_lo, v10, v7
-    v_add_co_ci_u32    v8, vcc_lo, v11, v8, vcc_lo
+    v_cmp_gt_u32       s14, s21, v6
+    s_and_b32          s14, s14, s9
+
     s_wait_dscnt       0
-    global_store_b32   v[7:8], v9, off scope:SCOPE_CU
-st_p3_skip:
-    s_mov_b32          exec_lo, s12
+
+    s_and_saveexec_b32 s15, s11
+    global_store_b32   v[7:8], v13, off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    v_add_co_u32       v7, vcc_lo, s26, v7
+    v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
+    s_and_saveexec_b32 s15, s12
+    global_store_b32   v[7:8], v14, off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    v_add_co_u32       v7, vcc_lo, s26, v7
+    v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
+    s_and_saveexec_b32 s15, s13
+    global_store_b32   v[7:8], v15, off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
+
+    v_add_co_u32       v7, vcc_lo, s26, v7
+    v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
+    s_and_saveexec_b32 s15, s14
+    global_store_b32   v[7:8], v16, off scope:SCOPE_CU
+    s_mov_b32          exec_lo, s15
 
     s_endpgm
