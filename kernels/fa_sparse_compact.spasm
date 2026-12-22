@@ -349,11 +349,12 @@ fast_p1_x1:
     s_cbranch_scc0     fast_p1_done
     v_add_nc_u32       v3, s31, v22        ; k_lane = k0 + lane * 8
     v_cmp_gt_u32       vcc_lo, s12, v3     ; k_lane < seg_end (multiples of 8!)
+    s_mov_b32          s38, vcc_lo
     v_mov_b32          v4, 0x7c007c00
     v_mov_b32          v5, 0x7c007c00
     v_mov_b32          v6, 0x7c007c00
     v_mov_b32          v7, 0x7c007c00
-    s_and_saveexec_b32 s32, vcc_lo
+    s_and_saveexec_b32 s32, s38
     v_lshlrev_b32      v8, 1, v3
     global_load_b128   v[4:7], v8, s[16:17] offset:0 scope:SCOPE_CU
     s_wait_loadcnt     0
@@ -411,7 +412,9 @@ fast_p1_x1:
     s_add_co_u32       s30, s30, s33
     v_or_b32           v25, 128, v24
     v_cndmask_b32      v24, v24, v25, vcc_lo
+    s_and_saveexec_b32 s32, s38
     ds_store_b8        v23, v24 offset:0
+    s_mov_b32          exec_lo, s32
 
     s_add_co_u32       s31, s31, 256
     s_branch           fast_p1_x1
@@ -490,8 +493,13 @@ fast_p2_loop:
     s_cmp_lt_u32       s34, s21            ; slot < n_kv_max
     s_cbranch_scc0     pad_start
 
+    v_add_nc_u32       v12, s31, v22       ; k_base = k0 + lane * 8
+    v_cmp_gt_u32       vcc_lo, s12, v12    ; k_base < seg_end
+    v_mov_b32          v8, 0
+    s_and_saveexec_b32 s32, vcc_lo
     ds_load_u8         v8, v23 offset:0
     s_wait_dscnt       0
+    s_mov_b32          exec_lo, s32
     v_cmp_ne_u32       vcc_lo, 0, v8
     s_cmp_eq_u32       vcc_lo, 0
     s_cbranch_scc1     fast_p2_next        ; all 256 elements -INF -> skip!
