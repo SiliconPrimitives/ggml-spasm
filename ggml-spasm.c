@@ -1946,6 +1946,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_fa_sparse_compact;
     spasm_kernel * k_flash_attn_rdna35_sparse_wmma_256;
     spasm_kernel * k_flash_attn_rdna35_sparse_wmma_512;
+    spasm_kernel * k_flash_attn_f16_rdna35_vec;
     spasm_kernel * k_mul_mat_q4_k_rdna35_w64;
     spasm_kernel * k_mul_mat_q5_k_rdna35_w64;
     spasm_kernel * k_mul_mat_q6_k_rdna35_w64;
@@ -7723,6 +7724,86 @@ static enum ggml_status op_flash_attn_ext(
         return GGML_STATUS_SUCCESS;
     }
 
+    /* RDNA 3.5 native Wave64 1-Wave64/WG zero-LDS sub-group b128 2x-pipelined F16 split-KV decode */
+    const bool can_fa_f16_r35_vec =
+        bctx->k_flash_attn_f16_rdna35_vec != NULL &&
+        !any_ext && !has_bias && !q_f16 &&
+        ((dk == 128u && dv == 128u) || (dk == 256u && dv == 256u)) &&
+        ((uint64_t)k->nb[1] * 8u + 512u <= (uint64_t)UINT32_MAX) &&
+        ((uint64_t)v->nb[1] * 8u + 512u <= (uint64_t)UINT32_MAX);
+
+    if (can_fa_f16_r35_vec) {
+        struct ka_flash_attn ka_r35 = ka;
+        if (mask && mask->ne[1] == 1) {
+            ka_r35.m_nb1 = 0u;
+        }
+        const uint64_t r35_base_wgs = (uint64_t)nq * (uint64_t)hq * (uint64_t)b;
+        uint32_t r35_splits = 1u;
+        if (nkv >= 256u && r35_base_wgs < 64u) {
+            const uint32_t target_wgs = 64u;
+            uint32_t max_by_kv = nkv / 64u;
+            if (max_by_kv > 64u) max_by_kv = 64u;
+            r35_splits = (uint32_t)((target_wgs + r35_base_wgs - 1u) / r35_base_wgs);
+            if (r35_splits > max_by_kv) r35_splits = max_by_kv;
+            if (r35_splits < 2u) r35_splits = 1u;
+        }
+        if (r35_splits > 1u &&
+            (uint64_t)nq * (uint64_t)r35_splits * 64u <= (uint64_t)UINT32_MAX) {
+            const uint32_t split_kv = (((nkv + r35_splits - 1u) / r35_splits) + 7u) & ~7u;
+            r35_splits = (nkv + split_kv - 1u) / split_kv;
+            const uint32_t partial_bytes = 1040u;
+            const size_t need_bytes = (size_t)r35_base_wgs * (size_t)r35_splits * (size_t)partial_bytes;
+            if (r35_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                struct ka_flash_attn ka_sp = ka_r35;
+                ka_sp.ptr_dst       = bctx->q8_1_scratch_va;
+                ka_sp.flags        |= 64u;
+                ka_sp.n_splits      = r35_splits;
+                ka_sp.split_kv      = split_kv;
+                ka_sp.partial_bytes = partial_bytes;
+
+                enum ggml_status st = dispatch_async(
+                    bctx, bctx->k_flash_attn_f16_rdna35_vec,
+                    nq * r35_splits * 64u, hq, b,
+                    64u, 1u, 1u,
+                    0u, &ka_sp, sizeof(ka_sp)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+
+                struct ka_flash_attn_reduce ka_red = {
+                    .ptr_partials  = bctx->q8_1_scratch_va,
+                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
+                    .ptr_dst       = tensor_va(dst),
+                    .dv            = dv,
+                    .nq            = nq,
+                    .hq            = hq,
+                    .n_splits      = r35_splits,
+                    .partial_bytes = partial_bytes,
+                    .flags         = flags,
+                    .dst_nb1       = (uint32_t)dst->nb[1],
+                    .dst_nb2       = (uint32_t)dst->nb[2],
+                    .dst_nb3       = (uint32_t)dst->nb[3],
+                    .pad           = 0u,
+                };
+                return dispatch_async(
+                    bctx, bctx->k_flash_attn_split_reduce,
+                    nq * 32u, hq, b,
+                    32u, 1u, 1u,
+                    0u, &ka_red, sizeof(ka_red)
+                );
+            }
+        }
+        return dispatch_async(
+            bctx, bctx->k_flash_attn_f16_rdna35_vec,
+            nq * 64u, hq, b,
+            64u, 1u, 1u,
+            0u, &ka_r35, sizeof(ka_r35)
+        );
+    }
+
     /* Split-KV decode path for Q8_0 and F16 KV when WGs < 256 and nkv >= 256 */
     const uint64_t base_wgs = (uint64_t)nq * (uint64_t)hq * (uint64_t)b;
     uint32_t n_splits = 1u;
@@ -12568,6 +12649,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_fa_sparse_compact);
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_sparse_wmma_256);
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_sparse_wmma_512);
+        spasm_kernel_unload(bctx->k_flash_attn_f16_rdna35_vec);
         spasm_kernel_unload(bctx->k_mul_mat_q4_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q5_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q6_k_rdna35_w64);
@@ -16909,6 +16991,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_flash_attn_rdna35_sparse_wmma_512 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_RDNA35_SPARSE_WMMA_512, SPASM_KLEN_FLASH_ATTN_RDNA35_SPARSE_WMMA_512, "flash_attn_rdna35_sparse_wmma_512")
         : NULL;
+    bctx->k_flash_attn_f16_rdna35_vec = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_RDNA35_VEC, SPASM_KLEN_FLASH_ATTN_F16_RDNA35_VEC, "flash_attn_f16_rdna35_vec")
+        : NULL;
     bctx->k_mul_mat_q4_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_RDNA35_W64, SPASM_KLEN_MUL_MAT_Q4_K_RDNA35_W64, "mul_mat_q4_k_rdna35_w64")
         : NULL;
@@ -17200,6 +17285,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     const bool missing_wmma_r35 = arch_is_rdna35(dctx->arch) && (
         !bctx->k_flash_attn_rdna35_wmma_256 || !bctx->k_flash_attn_rdna35_wmma_512 ||
         !bctx->k_flash_attn_rdna35_sparse_wmma_256 || !bctx->k_flash_attn_rdna35_sparse_wmma_512 ||
+        !bctx->k_flash_attn_f16_rdna35_vec ||
         !bctx->k_mul_mat_q4_k_rdna35_w64 || !bctx->k_mul_mat_q5_k_rdna35_w64 || !bctx->k_mul_mat_q6_k_rdna35_w64 ||
         !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
         !bctx->k_mul_mat_id_q8_0_rdna35_w64 || !bctx->k_mul_mat_id_q6_k_rdna35_w64 ||
