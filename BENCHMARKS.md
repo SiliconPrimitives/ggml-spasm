@@ -190,7 +190,7 @@ SPASM wins **72 / 72** cells across both tables.
 
 Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) using the exact same 4 models and quantization files as the RDNA 4 benchmarks above (all models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory).
 
-SPASM wins **52 / 80** cells overall, including **24 / 24 (100%)** prefill (`pp2048`) configs across all 4 models and depths (`0`, `8K`, `32K`), **12 / 16** speculative decoding (`MTP` / `DFlash2`) configs, and **20 / 20** cells on `Inkling-2-Mini`.
+SPASM wins **50 / 80** cells overall, including **24 / 24 (100%)** prefill (`pp2048`) configs across all 4 models and depths (`0`, `8K`, `32K`), **12 / 16** speculative decoding (`MTP` / `DFlash2`) configs, and **19 / 20** cells on `Inkling-2-Mini`.
 
 ### Test Environment (RDNA 3.5)
 
@@ -202,41 +202,41 @@ SPASM wins **52 / 80** cells overall, including **24 / 24 (100%)** prefill (`pp2
 | OS | Fedora Linux 43 (Workstation Edition) |
 | Kernel | `7.3.4-100.fc43.x86_64` |
 | `llama.cpp` | commit `ca717f305` (SPASM, ROCm/HIP, and Vulkan all built from the same commit) |
-| `ggml-spasm` | `363` kernels (RDNA 4->3.5 lowering + native RDNA 3.5 WMMA FA `256`/`512` prefill, GQA decode/verify, & sparse-KV compacted gather, WMMA `LIGHTNING_INDEXER`, Wave64 `N=1` `Q4_K`/`Q5_K`/`Q6_K`, and 8-wave multi-column `Q5_K`/`IQ4_XS` `v_dot4` kernels) |
+| `ggml-spasm` | `369` kernels (RDNA 4->3.5 lowering + native RDNA 3.5 WMMA FA `256`/`512` prefill, GQA decode/verify, & single-pass `b128` sparse-KV compacted gather, WMMA `LIGHTNING_INDEXER`, Wave64 `N=1` `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q2_K`/`F16` + `MUL_MAT_ID` `Q8_0`/`Q6_K`, 8-wave multi-column `Q5_K`/`IQ4_XS` `v_dot4`, single-pass register-cached `RMS_NORM`/`RMS_NORM_MUL`, and vectorized `SOFT_MAX`) |
 | `spasm` | RDNA 3.5 (`gfx1150`) assembler/lowering, native GFX11.5 PM4 compute queue with KFD hardware-interrupt sync (`AMDKFD_IOC_WAIT_EVENTS`), and APU `GttCached` unified memory spillover |
 | ROCm / HIP | HIP `6.4.43484-9999` (`clang 19.0.0git`) |
 | Vulkan | Mesa `25.3.6` RADV (`Vulkan API 1.4.328`) |
 
-Note: Runs use `-ngl 99 -fa on -b 2048 -ub 1024` (and `-c 32768`, `--temp 0`, `n=256` via `/v1/chat/completions` for `llama-server`). Under the ~28 W sustained STAPM power envelope of this compact APU, back-to-back `pp2048` + `tg128` runs can draw short-term turbo budget before decode begins; KFD interrupt-driven sync reduces host CPU usage during decode from 99% to ~0.7% (eliminating CPU/GPU power contention), and standalone unthrottled decode reaches `4.94 t/s` on `Gemma-4-31B` (`tg128`) and `5.29 t/s` on `Qwen3.8-27B` (`tg32` vs Vulkan `5.34 t/s`). Sparse-KV index compaction + gather WMMA FlashAttention boosts `Qwen4-35B-A3B` `pp2048 @ d=32K` to `493.4 t/s` (`f16`) and `518.5 t/s` (`q8_0`).
+Note: Runs use `-ngl 99 -fa on -b 2048 -ub 1024` (and `-c 32768`, `--temp 0`, `n=256` via `/v1/chat/completions` for `llama-server`). Under the ~28 W sustained STAPM power envelope of this compact APU, continuous back-to-back `pp2048` + `tg128` sweeps draw sustained thermal/power budget before decode begins (standalone unthrottled decode reaches `4.94 t/s` on `Gemma-4-31B`, `5.29 t/s` on `Qwen3.8-27B`, and `24.11 t/s` on `Qwen4-35B-A3B`). KFD interrupt-driven sync reduces host CPU usage during decode from 99% to ~0.7%. Single-pass `b128` sparse-KV compaction + gather WMMA FlashAttention pushes `Qwen4-35B-A3B` `pp2048 @ d=32K` to `525.3 t/s` (`q8_0`, +32.0% vs. Vulkan), while single-pass `RMS_NORM` and Wave64 `N=1` decode lift `Qwen3.8-27B` prefill to `164.1 t/s` (+30.2%) and `Gemma-4-31B` `q8_0` decode at `d=32K` to `4.43 t/s` (+7.3% vs. Vulkan).
 
 ### Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`)
 
 | Model | KV | Depth | SPASM pp | ROCm pp | Vulkan pp | vs Best pp | SPASM tg | ROCm tg | Vulkan tg | vs Best tg |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | `f16` | 0 | **`146.4`** | 126.1 | 117.7 | +16.1% | 5.12 | 5.17 | **`5.38`** | -4.8% |
-| Qwen3.8-27B | `f16` | 8K | **`129.5`** | 75.4 | 107.2 | +20.8% | 4.57 | 4.81 | **`5.23`** | -12.6% |
-| Qwen3.8-27B | `f16` | 32K | **`104.4`** | 35.5 | 88.0 | +18.6% | 4.32 | 3.96 | **`4.83`** | -10.6% |
-| Qwen3.8-27B | `q8_0` | 0 | **`167.5`** | 125.8 | 117.4 | +33.2% | 4.70 | 5.05 | **`5.38`** | -12.6% |
-| Qwen3.8-27B | `q8_0` | 8K | **`143.4`** | 75.2 | 107.3 | +33.7% | 4.57 | 4.85 | **`5.25`** | -13.0% |
-| Qwen3.8-27B | `q8_0` | 32K | **`102.7`** | 35.5 | 88.1 | +16.5% | 4.35 | 4.13 | **`4.91`** | -11.4% |
-| Inkling-2-Mini | `f16` | 0 | **`280.4`** | 210.7 | 268.4 | +4.5% | **`18.96`** | 18.85 | 17.90 | +0.6% |
-| Inkling-2-Mini | `f16` | 8K | **`259.1`** | 184.6 | 239.6 | +8.2% | **`17.24`** | 15.73 | 16.46 | +4.7% |
-| Inkling-2-Mini | `f16` | 32K | **`202.2`** | 122.5 | 193.3 | +4.6% | **`14.98`** | 11.80 | 14.51 | +3.2% |
-| Inkling-2-Mini | `q8_0` | 0 | **`280.1`** | 213.3 | 267.8 | +4.6% | **`19.15`** | 18.53 | 17.79 | +3.3% |
-| Inkling-2-Mini | `q8_0` | 8K | **`257.8`** | 183.7 | 238.7 | +8.0% | **`17.77`** | 16.20 | 16.45 | +8.0% |
-| Inkling-2-Mini | `q8_0` | 32K | **`201.6`** | 121.8 | 192.8 | +4.5% | **`16.02`** | 13.46 | 14.65 | +9.4% |
-| Gemma-4-31B | `f16` | 0 | **`121.8`** | 81.9 | 100.4 | +21.3% | **`4.94`** | 4.16 | 4.93 | +0.2% |
-| Gemma-4-31B | `f16` | 8K | **`114.2`** | 60.8 | 84.4 | +35.4% | 3.89 | 4.00 | **`4.60`** | -15.4% |
-| Gemma-4-31B | `f16` | 32K | **`73.4`** | 46.4 | 57.2 | +28.4% | 3.75 | 3.78 | **`4.20`** | -10.7% |
-| Gemma-4-31B | `q8_0` | 0 | **`133.7`** | 85.9 | 99.3 | +34.6% | 4.20 | 4.17 | **`4.90`** | -14.3% |
-| Gemma-4-31B | `q8_0` | 8K | **`111.9`** | 64.7 | 83.4 | +34.2% | 4.03 | 4.08 | **`4.59`** | -12.2% |
-| Gemma-4-31B | `q8_0` | 32K | **`71.2`** | 44.5 | 57.5 | +23.9% | 3.89 | 3.93 | **`4.13`** | -5.8% |
-| Qwen4-35B-A3B | `f16` | 0 | **`607.9`** | 445.5 | 550.3 | +10.5% | **`24.11`** | 22.84 | 23.74 | +1.6% |
-| Qwen4-35B-A3B | `f16` | 8K | **`501.2`** | 381.9 | 451.4 | +11.0% | 22.41 | 20.02 | **`23.00`** | -2.6% |
-| Qwen4-35B-A3B | `f16` | 32K | **`493.4`** | 380.1 | 395.9 | +24.6% | 21.58 | 21.17 | **`22.06`** | -2.2% |
-| Qwen4-35B-A3B | `q8_0` | 0 | **`629.6`** | 482.7 | 548.6 | +14.8% | **`24.04`** | 22.58 | 24.03 | +0.0% |
-| Qwen4-35B-A3B | `q8_0` | 8K | **`519.1`** | 411.9 | 455.8 | +13.9% | 23.01 | 21.37 | **`23.33`** | -1.4% |
-| Qwen4-35B-A3B | `q8_0` | 32K | **`518.5`** | 378.0 | 397.8 | +30.3% | 21.79 | 18.57 | **`22.61`** | -3.6% |
+| Qwen3.8-27B | `f16` | 0 | **`164.1`** | 126.1 | 117.7 | +30.2% | 4.99 | 5.17 | **`5.38`** | -7.2% |
+| Qwen3.8-27B | `f16` | 8K | **`148.4`** | 75.4 | 107.2 | +38.4% | 4.90 | 4.81 | **`5.23`** | -6.3% |
+| Qwen3.8-27B | `f16` | 32K | **`117.6`** | 35.5 | 88.0 | +33.6% | 4.67 | 3.96 | **`4.83`** | -3.3% |
+| Qwen3.8-27B | `q8_0` | 0 | **`162.9`** | 125.8 | 117.4 | +29.5% | 5.09 | 5.05 | **`5.38`** | -5.4% |
+| Qwen3.8-27B | `q8_0` | 8K | **`148.2`** | 75.2 | 107.3 | +38.1% | 5.00 | 4.85 | **`5.25`** | -4.8% |
+| Qwen3.8-27B | `q8_0` | 32K | **`116.0`** | 35.5 | 88.1 | +31.7% | 4.80 | 4.13 | **`4.91`** | -2.2% |
+| Inkling-2-Mini | `f16` | 0 | **`283.6`** | 210.7 | 268.4 | +5.7% | 18.75 | **`18.85`** | 17.90 | -0.5% |
+| Inkling-2-Mini | `f16` | 8K | **`249.3`** | 184.6 | 239.6 | +4.1% | **`16.93`** | 15.73 | 16.46 | +2.9% |
+| Inkling-2-Mini | `f16` | 32K | **`194.6`** | 122.5 | 193.3 | +0.7% | **`15.14`** | 11.80 | 14.51 | +4.3% |
+| Inkling-2-Mini | `q8_0` | 0 | **`304.2`** | 213.3 | 267.8 | +13.6% | **`19.09`** | 18.53 | 17.79 | +3.0% |
+| Inkling-2-Mini | `q8_0` | 8K | **`264.5`** | 183.7 | 238.7 | +10.8% | **`17.78`** | 16.20 | 16.45 | +8.1% |
+| Inkling-2-Mini | `q8_0` | 32K | **`201.9`** | 121.8 | 192.8 | +4.7% | **`15.86`** | 13.46 | 14.65 | +8.3% |
+| Gemma-4-31B | `f16` | 0 | **`134.7`** | 81.9 | 100.4 | +34.1% | 4.52 | 4.16 | **`4.93`** | -8.3% |
+| Gemma-4-31B | `f16` | 8K | **`109.8`** | 60.8 | 84.4 | +30.1% | 4.28 | 4.00 | **`4.60`** | -7.0% |
+| Gemma-4-31B | `f16` | 32K | **`74.6`** | 46.4 | 57.2 | +30.4% | 4.08 | 3.78 | **`4.20`** | -2.9% |
+| Gemma-4-31B | `q8_0` | 0 | **`136.9`** | 85.9 | 99.3 | +37.9% | 4.86 | 4.17 | **`4.90`** | -0.8% |
+| Gemma-4-31B | `q8_0` | 8K | **`113.7`** | 64.7 | 83.4 | +36.3% | **`4.66`** | 4.08 | 4.59 | +1.5% |
+| Gemma-4-31B | `q8_0` | 32K | **`76.3`** | 44.5 | 57.5 | +32.8% | **`4.43`** | 3.93 | 4.13 | +7.3% |
+| Qwen4-35B-A3B | `f16` | 0 | **`583.1`** | 445.5 | 550.3 | +6.0% | 23.48 | 22.84 | **`23.74`** | -1.1% |
+| Qwen4-35B-A3B | `f16` | 8K | **`506.1`** | 381.9 | 451.4 | +12.1% | 22.71 | 20.02 | **`23.00`** | -1.3% |
+| Qwen4-35B-A3B | `f16` | 32K | **`476.4`** | 380.1 | 395.9 | +20.3% | 21.47 | 21.17 | **`22.06`** | -2.7% |
+| Qwen4-35B-A3B | `q8_0` | 0 | **`587.5`** | 482.7 | 548.6 | +7.1% | 23.40 | 22.58 | **`24.03`** | -2.6% |
+| Qwen4-35B-A3B | `q8_0` | 8K | **`543.2`** | 411.9 | 455.8 | +19.2% | 22.73 | 21.37 | **`23.33`** | -2.6% |
+| Qwen4-35B-A3B | `q8_0` | 32K | **`525.3`** | 378.0 | 397.8 | +32.0% | 21.74 | 18.57 | **`22.61`** | -3.8% |
 
 ### Plain vs. Speculative Decoding (`llama-server`, `-c 32768`, `--temp 0`, `n=256`)
 
