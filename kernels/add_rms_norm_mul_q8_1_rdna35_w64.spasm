@@ -1,10 +1,10 @@
-; RDNA 3.5 (gfx1150) Wave64 Fused ADD + [MUL(scalar)] + RMS_NORM + MUL + Q8_1 Quantizer (F32, nrows=1)
-; add_out[i]  = (a[i] + b[i]) * (ptr_scale ? *ptr_scale : 1.0f)
-; norm_out[i] = rms_norm(add_out)[i] * w[i]
-; Simultaneously emits SoA Q8_1 (ptr_qs: int8[ne00], ptr_ds: {f32 d, i16 s0, i16 s1}[ne00/32])
+; RDNA 3.5 (gfx1150) Wave64 Fused ADD + [MUL(scalar)] + RMS_NORM + MUL + Q8_1 Quantizer (F32, multi-row)
+; add_out[r,i]  = (a[r,i] + b[r,i]) * (ptr_scale ? *ptr_scale : 1.0f)
+; norm_out[r,i] = rms_norm(add_out[r])[i] * w[i]
+; Simultaneously emits SoA Q8_1 (ptr_qs: int8[nrows][ne00], ptr_ds: {f32 d, i16 s0, i16 s1}[nrows][ne00/32])
 ; directly from in-register normalized floats (8 lanes x 4 floats = 32-elem Q8_1 block, pure DPP!).
 ; Eliminates the subsequent quantize_q8_1 dispatch + GPU barrier + global re-read!
-; Launch: grid = (256, 1, 1), wg = (256, 1, 1)  (4 Wave64s, 16 B LDS)
+; Launch: grid = (256, nrows, 1), wg = (256, 1, 1)  (4 Wave64s per row, 16 B LDS)
 ; Kernarg (s[0:1], 96 bytes, ka_add_rms_norm_mul_q8_1):
 ;   [0x00] ptr_a        : u64 (s[16:17])
 ;   [0x08] ptr_b        : u64 (s[18:19])
@@ -23,12 +23,35 @@
 
 .arch gfx1150
 .wave64
-.wg_dims 1
+.wg_dims 2
 .lds 16
 
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b256        s[32:39], s[0:1], 0x40
     s_waitcnt          lgkmcnt(0)
+
+    ; Row pointer offsets (row = s3 = wgid_y)
+    s_mul_i32          s6, s3, s29         ; lo(row * nb1)
+    s_mul_hi_u32       s7, s3, s29         ; hi(row * nb1)
+    s_add_u32          s16, s16, s6
+    s_addc_u32         s17, s17, s7
+    s_add_u32          s18, s18, s6
+    s_addc_u32         s19, s19, s7
+    s_add_u32          s20, s20, s6
+    s_addc_u32         s21, s21, s7
+    s_add_u32          s24, s24, s6
+    s_addc_u32         s25, s25, s7
+
+    s_mul_i32          s6, s3, s26         ; lo(row * ne00)
+    s_mul_hi_u32       s7, s3, s26         ; hi(row * ne00)
+    s_add_u32          s34, s34, s6
+    s_addc_u32         s35, s35, s7
+
+    s_lshr_b32         s10, s26, 2         ; n_vec4 = ne00 / 4 == (ne00/32)*8
+    s_mul_i32          s6, s3, s10         ; lo(row * ds_row_bytes)
+    s_mul_hi_u32       s7, s3, s10         ; hi(row * ds_row_bytes)
+    s_add_u32          s36, s36, s6
+    s_addc_u32         s37, s37, s7
 
     s_mov_b32          s38, 0x3f800000     ; scale = 1.0f
     s_or_b32           s39, s32, s33
@@ -38,7 +61,6 @@
     s_waitcnt          lgkmcnt(0)
 no_scale:
 
-    s_lshr_b32         s10, s26, 2         ; n_vec4 = ne00 / 4 (multiple of 8)
     v_mov_b32          v1, 0               ; sum_sq = 0.0f
 
     ; === Pass 1: add_out = (a + b) * scale, accumulate sum_sq ===

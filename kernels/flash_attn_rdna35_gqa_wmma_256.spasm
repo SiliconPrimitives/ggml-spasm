@@ -7990,6 +7990,32 @@ kv_tile_done:
     v_max_f32          v40, v32, v34
     v_max_f32          v41, v36, v38
     v_max_f32          v49, v40, v41            ; m_max
+    ; Fast exit for 100%-masked empty splits in split-KV mode (skips 4-wave LDS O-merge + 1 KB O store!)
+    s_and_b32          s58, s27, 64
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc1     mrg_not_empty
+    v_cmp_ne_u32       vcc_lo, 0xff800000, v49
+    s_cbranch_vccnz    mrg_not_empty
+    s_cmp_eq_u32       s48, 0
+    s_cbranch_scc0     epilogue_exit
+    v_and_b32          v43, 0xffff, v0          ; iq1
+    v_lshrrev_b32      v44, 16, v0              ; iq2
+    s_mul_i32          s58, s51, s20            ; iq3 * hq
+    v_add_nc_u32       v48, s58, v44            ; iq3*hq + iq2
+    v_mul_lo_u32       v48, v48, s18
+    v_add_nc_u32       v48, v48, v43            ; (iq3*hq + iq2)*nq + iq1
+    v_mul_lo_u32       v48, v48, s88            ; * n_splits
+    v_add_nc_u32       v48, s96, v48            ; + split_id
+    v_mul_lo_u32       v48, v48, s90            ; * partial_bytes
+    v_mov_b32          v4, 0xff800000
+    v_mov_b32          v5, 0
+    v_cmp_eq_u32       vcc_lo, 0, v3
+    s_and_b32          s58, vcc_lo, s52
+    s_and_saveexec_b32 s65, s58
+    global_store_b64   v48, v[4:5], s[14:15] offset:0
+    s_mov_b32          exec_lo, s65
+    s_branch           split_store_done
+mrg_not_empty:
     v_mov_b32          v52, 0
     v_sub_f32          v50, v4, v49
     v_mul_f32          v50, s72, v50

@@ -1,13 +1,13 @@
-; RDNA 3.5 (gfx1150) Wave64 In-Register Fused RMS_NORM_MUL + ADD + [MUL(scalar)] + RMS_NORM_MUL + Q8_1 (F32, nrows=1, ne00<=6144)
+; RDNA 3.5 (gfx1150) Wave64 In-Register Fused RMS_NORM_MUL + ADD + [MUL(scalar)] + RMS_NORM_MUL + Q8_1 (F32, multi-row, ne00<=6144)
 ; Computes:
-;   add_out[i] = (res[i] + rms_norm(x, eps1)[i] * w1[i]) * (ptr_scale ? *ptr_scale : 1.0f)
-;   norm2[i]   = rms_norm(add_out, eps2)[i] * w2[i]
+;   add_out[r,i] = (res[r,i] + rms_norm(x[r], eps1)[i] * w1[i]) * (ptr_scale ? *ptr_scale : 1.0f)
+;   norm2[r,i]   = rms_norm(add_out[r], eps2)[i] * w2[i]
 ;   Q8_1(norm2) -> (ptr_qs, ptr_ds) directly in registers via 8-lane DPP!
 ; Keeps x and add_out in VGPRs v[20:43] (up to 6 vec4s/thread x 256 threads = 6144 floats):
 ;   - ZERO global store/reload of post_norm
 ;   - ZERO Pass-2 global reload of x or add_out
-;   - Eliminates 120 dispatches & 120 GPU barriers per token on Gemma-4-31B!
-; Launch: grid = (256, 1, 1), wg = (256, 1, 1)  (4 Wave64s, 16 B LDS)
+;   - Eliminates 120 dispatches & 120 GPU barriers per token/verify step on Gemma-4-31B!
+; Launch: grid = (256, nrows, 1), wg = (256, 1, 1)  (4 Wave64s per row, 16 B LDS)
 ; Kernarg (s[0:1], 96 bytes, ka_rms_add_rms_q8_1):
 ;   [0x00] ptr_x       : u64 (s[16:17])
 ;   [0x08] ptr_w1      : u64 (s[18:19])
@@ -26,12 +26,36 @@
 .arch gfx1150
 .wave64
 .wgp_mode
-.wg_dims 1
+.wg_dims 2
 .lds 16
 
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b256        s[32:39], s[0:1], 0x40
     s_waitcnt          lgkmcnt(0)
+
+    ; Row pointer offsets (row = s3 = wgid_y, contiguous rows -> nb1 = ne00 * 4)
+    s_lshl_b32         s11, s34, 2         ; nb1 = ne00 * 4
+    s_mul_i32          s6, s3, s11         ; lo(row * nb1)
+    s_mul_hi_u32       s7, s3, s11         ; hi(row * nb1)
+    s_add_u32          s16, s16, s6
+    s_addc_u32         s17, s17, s7
+    s_add_u32          s20, s20, s6
+    s_addc_u32         s21, s21, s7
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, s7
+    s_add_u32          s26, s26, s6
+    s_addc_u32         s27, s27, s7
+
+    s_mul_i32          s6, s3, s34         ; lo(row * ne00)
+    s_mul_hi_u32       s7, s3, s34         ; hi(row * ne00)
+    s_add_u32          s30, s30, s6
+    s_addc_u32         s31, s31, s7
+
+    s_lshr_b32         s10, s34, 2         ; n_vec4 = ne00 / 4 == (ne00/32)*8
+    s_mul_i32          s6, s3, s10         ; lo(row * ds_row_bytes)
+    s_mul_hi_u32       s7, s3, s10         ; hi(row * ds_row_bytes)
+    s_add_u32          s32, s32, s6
+    s_addc_u32         s33, s33, s7
 
     s_mov_b32          s38, 0x3f800000     ; scale = 1.0f
     s_or_b32           s39, s28, s29
@@ -41,7 +65,6 @@
     s_waitcnt          lgkmcnt(0)
 no_scale:
 
-    s_lshr_b32         s10, s34, 2         ; n_vec4 = ne00 / 4 (<= 1536, multiple of 8)
     v_mov_b32          v1, 0               ; sum_sq1 = 0.0f
 
     ; === Phase 1: Load all active chunks of x into v[20:43] in parallel ===

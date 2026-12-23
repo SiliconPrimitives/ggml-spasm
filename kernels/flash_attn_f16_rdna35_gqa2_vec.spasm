@@ -251,6 +251,36 @@ map_done:
     s_cmp_eq_u32       s16, 256
     s_cbranch_scc1     d256_entry
 d128_entry:
+    ; Fast scalar -INF mask skip (8 KV rows = 2 iters per s_load_b128 -> zero K/V DRAM reads on SWA masked prefix!)
+    s_and_b32          s76, s27, 1
+    s_cmp_eq_u32       s76, 0
+    s_cbranch_scc1     d128_start
+d128_skip_loop:
+    s_cmp_ge_u32       s67, 2
+    s_cbranch_scc0     d128_start
+    s_load_b128        s[88:91], s[10:11], 0x0
+    s_waitcnt          lgkmcnt(0)
+    s_mov_b32          s76, 0xfc00fc00
+    s_xor_b32          s88, s88, s76
+    s_xor_b32          s89, s89, s76
+    s_xor_b32          s90, s90, s76
+    s_xor_b32          s91, s91, s76
+    s_or_b32           s88, s88, s89
+    s_or_b32           s90, s90, s91
+    s_or_b32           s88, s88, s90
+    s_cmp_eq_u32       s88, 0
+    s_cbranch_scc0     d128_start
+    s_sub_u32          s67, s67, 2
+    s_add_u32          s10, s10, 16
+    s_addc_u32         s11, s11, 0
+    s_lshl_b32         s88, s84, 1
+    s_add_u32          s6, s6, s88
+    s_addc_u32         s7, s7, 0
+    s_lshl_b32         s89, s85, 1
+    s_add_u32          s8, s8, s89
+    s_addc_u32         s9, s9, 0
+    s_branch           d128_skip_loop
+d128_start:
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     d128_tail
     s_clause           0x1
@@ -520,7 +550,16 @@ d128_bb_skip_h0:
 d128_bb_skip_h1:
     s_sub_u32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
-    s_cbranch_scc0     d128_loop
+    s_cbranch_scc1     d128_epi_a
+    s_and_b32          s76, s27, 1
+    s_cmp_eq_u32       s76, 0
+    s_cbranch_scc1     d128_loop
+    v_cmp_ne_u32       vcc, 0xfc00, v49
+    s_cbranch_vccnz    d128_loop
+    s_waitcnt          vmcnt(0)
+    v_cmp_ne_u32       vcc, 0xfc00, v40
+    s_cbranch_vccnz    d128_loop
+    s_branch           d128_skip_loop
 d128_epi_a:
     s_waitcnt          vmcnt(0)
     ; --- Compute d128_ea (K=v[32:35], V=v[36:39], mask=v40) ---
@@ -1032,6 +1071,36 @@ d128_merge:
     s_mov_b64          exec, -1
     s_branch           out_store
 d256_entry:
+    ; Fast scalar -INF mask skip (8 KV rows = 4 iters per s_load_b128 -> zero K/V DRAM reads on SWA masked prefix!)
+    s_and_b32          s76, s27, 1
+    s_cmp_eq_u32       s76, 0
+    s_cbranch_scc1     d256_start
+d256_skip_loop:
+    s_cmp_ge_u32       s67, 4
+    s_cbranch_scc0     d256_start
+    s_load_b128        s[88:91], s[10:11], 0x0
+    s_waitcnt          lgkmcnt(0)
+    s_mov_b32          s76, 0xfc00fc00
+    s_xor_b32          s88, s88, s76
+    s_xor_b32          s89, s89, s76
+    s_xor_b32          s90, s90, s76
+    s_xor_b32          s91, s91, s76
+    s_or_b32           s88, s88, s89
+    s_or_b32           s90, s90, s91
+    s_or_b32           s88, s88, s90
+    s_cmp_eq_u32       s88, 0
+    s_cbranch_scc0     d256_start
+    s_sub_u32          s67, s67, 4
+    s_add_u32          s10, s10, 16
+    s_addc_u32         s11, s11, 0
+    s_lshl_b32         s88, s84, 2
+    s_add_u32          s6, s6, s88
+    s_addc_u32         s7, s7, 0
+    s_lshl_b32         s89, s85, 2
+    s_add_u32          s8, s8, s89
+    s_addc_u32         s9, s9, 0
+    s_branch           d256_skip_loop
+d256_start:
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     d256_tail
     s_clause           0x1
@@ -1309,7 +1378,16 @@ d256_bb_skip_h0:
 d256_bb_skip_h1:
     s_sub_u32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
-    s_cbranch_scc0     d256_loop
+    s_cbranch_scc1     d256_epi_a
+    s_and_b32          s76, s27, 1
+    s_cmp_eq_u32       s76, 0
+    s_cbranch_scc1     d256_loop
+    v_cmp_ne_u32       vcc, 0xfc00, v49
+    s_cbranch_vccnz    d256_loop
+    s_waitcnt          vmcnt(0)
+    v_cmp_ne_u32       vcc, 0xfc00, v40
+    s_cbranch_vccnz    d256_loop
+    s_branch           d256_skip_loop
 d256_epi_a:
     s_waitcnt          vmcnt(0)
     ; --- Compute d256_ea (K=v[32:35], V=v[36:39], mask=v40) ---
@@ -1759,24 +1837,30 @@ out_store:
     s_and_b32          s76, s27, 64
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     out_nosplit
-    ; Split-KV store head 0
-    s_mov_b32          exec_lo, s78
-    s_mov_b32          exec_hi, 0
-    global_store_b128  v32, v[8:11], s[14:15] offset:8
-    global_store_b128  v32, v[12:15], s[14:15] offset:24
+    ; Split-KV store head 0 (skip O store when empty split l==0)
     s_mov_b32          exec_lo, 1
+    s_mov_b32          exec_hi, 0
     v_mov_b32          v33, 0
     global_store_b64   v33, v[24:25], s[14:15] offset:0
+    v_cmp_lt_f32       vcc, 0, v25
+    s_cbranch_vccz     sp_skip_o0
+    s_mov_b32          exec_lo, s78
+    global_store_b128  v32, v[8:11], s[14:15] offset:8
+    global_store_b128  v32, v[12:15], s[14:15] offset:24
+sp_skip_o0:
     s_add_u32          s14, s14, s58
     s_addc_u32         s15, s15, 0
-    ; Split-KV store head 1
-    s_mov_b32          exec_lo, s78
-    s_mov_b32          exec_hi, 0
-    global_store_b128  v32, v[16:19], s[14:15] offset:8
-    global_store_b128  v32, v[20:23], s[14:15] offset:24
+    ; Split-KV store head 1 (skip O store when empty split l==0)
     s_mov_b32          exec_lo, 1
+    s_mov_b32          exec_hi, 0
     v_mov_b32          v33, 0
     global_store_b64   v33, v[26:27], s[14:15] offset:0
+    v_cmp_lt_f32       vcc, 0, v27
+    s_cbranch_vccz     sp_skip_o1
+    s_mov_b32          exec_lo, s78
+    global_store_b128  v32, v[16:19], s[14:15] offset:8
+    global_store_b128  v32, v[20:23], s[14:15] offset:24
+sp_skip_o1:
     s_endpgm
 
 out_nosplit:

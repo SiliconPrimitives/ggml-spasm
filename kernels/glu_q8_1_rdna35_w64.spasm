@@ -1,10 +1,10 @@
-; RDNA 3.5 (gfx1150) Wave64 Vectorized Fused GLU (GEGLU / SWIGLU) + Q8_1 Quantizer (F32, nrows=1)
-; Computes c[i] = act(a[i]) * b[i] (op_id: 1=GEGLU, 2=SWIGLU) using global_load_b128/store_b128
+; RDNA 3.5 (gfx1150) Wave64 Vectorized Fused GLU (GEGLU / SWIGLU) + Q8_1 Quantizer (F32, multi-row)
+; Computes c[r,i] = act(a[r,i]) * b[r,i] (op_id: 1=GEGLU, 2=SWIGLU) using global_load_b128/store_b128
 ; AND simultaneously emits SoA Q8_1 (ptr_qs, ptr_ds) directly from in-register outputs!
 ; - 1 Wave64 = 256 elements (8 Q8_1 blocks of 32 elems, 8 lanes/block x 4 floats/lane)
 ; - ZERO LDS, ZERO barriers, ~22 VGPRs -> max occupancy!
 ; - Eliminates the subsequent quantize_q8_1 dispatch + GPU barrier + FFN intermediate global re-read!
-; Launch: grid = (((nc / 4 + 63) / 64) * 64, 1, 1), wg = (64, 1, 1)
+; Launch: grid = (((nc / 4 + 63) / 64) * 64, total_rows, 1), wg = (64, 1, 1)
 ; Kernarg (s[0:1], 64 bytes, ka_glu_q8_1):
 ;   [0x00] ptr_a  : u64 (s[4:5])
 ;   [0x08] ptr_b  : u64 (s[6:7])
@@ -13,16 +13,46 @@
 ;   [0x20] ptr_ds : u64 (s[12:13])
 ;   [0x28] nc     : u32 (s14, multiple of 32)
 ;   [0x2c] op_id  : u32 (s15: 1=GEGLU, 2=SWIGLU)
+;   [0x30] nb1_a  : u32 (s16)
+;   [0x34] nb1_b  : u32 (s17)
+;   [0x38] nb1_c  : u32 (s18)
 
 .arch gfx1150
 .wave64
-.wg_dims 1
+.wg_dims 2
 
     s_mov_b32          s20, s2             ; wgid_x
+    s_mov_b32          s21, s3             ; row = wgid_y
     s_load_b512        s[4:19], s[0:1], 0x00
     s_waitcnt          lgkmcnt(0)
 
-    s_lshr_b32         s16, s14, 2         ; n_vec4 = nc / 4 (multiple of 8)
+    ; Row pointer offsets (row = s21)
+    s_mul_i32          s22, s21, s16       ; lo(row * nb1_a)
+    s_mul_hi_u32       s23, s21, s16       ; hi(row * nb1_a)
+    s_add_u32          s4,  s4,  s22
+    s_addc_u32         s5,  s5,  s23
+
+    s_mul_i32          s22, s21, s17       ; lo(row * nb1_b)
+    s_mul_hi_u32       s23, s21, s17       ; hi(row * nb1_b)
+    s_add_u32          s6,  s6,  s22
+    s_addc_u32         s7,  s7,  s23
+
+    s_mul_i32          s22, s21, s18       ; lo(row * nb1_c)
+    s_mul_hi_u32       s23, s21, s18       ; hi(row * nb1_c)
+    s_add_u32          s8,  s8,  s22
+    s_addc_u32         s9,  s9,  s23
+
+    s_mul_i32          s22, s21, s14       ; lo(row * nc)
+    s_mul_hi_u32       s23, s21, s14       ; hi(row * nc)
+    s_add_u32          s10, s10, s22
+    s_addc_u32         s11, s11, s23
+
+    s_lshr_b32         s16, s14, 2         ; n_vec4 = nc / 4 == (nc/32)*8
+    s_mul_i32          s22, s21, s16       ; lo(row * ds_row_bytes)
+    s_mul_hi_u32       s23, s21, s16       ; hi(row * ds_row_bytes)
+    s_add_u32          s12, s12, s22
+    s_addc_u32         s13, s13, s23
+
     s_lshl_b32         s20, s20, 6         ; wgid_x * 64
     v_add_nc_u32       v2,  s20, v0        ; idx = wgid_x * 64 + lane
     v_cmp_gt_u32       vcc, s16, v2
@@ -30,13 +60,15 @@
     s_cbranch_execz    done
 
     v_lshlrev_b32      v3, 4, v2           ; idx * 16 bytes
+    s_cmp_eq_u32       s15, 4
+    s_cbranch_scc1     load_silu_only
     s_clause           0x1
     global_load_b128   v[4:7],  v3, s[4:5] offset:0
     global_load_b128   v[8:11], v3, s[6:7] offset:0
     s_waitcnt          vmcnt(0)
 
-    s_cmp_eq_u32       s15, 2
-    s_cbranch_scc1     do_swiglu
+    s_cmp_ge_u32       s15, 2
+    s_cbranch_scc1     do_sig_family
 
     ; === GEGLU (tanh approximation, exact match to geglu_f32/glu_ext) on v4..v7 ===
     s_mov_b32          s24, 0x3d372713
@@ -138,7 +170,11 @@
     v_mul_f32          v7,  v7, v11
     s_branch           store_and_q8
 
-do_swiglu:
+load_silu_only:
+    global_load_b128   v[4:7],  v3, s[4:5] offset:0
+    s_waitcnt          vmcnt(0)
+
+do_sig_family:
     s_mov_b32          s24, 0xbfb8aa3b     ; -log2(e)
     v_mul_f32          v12, s24, v4
     v_mul_f32          v13, s24, v5
@@ -156,14 +192,25 @@ do_swiglu:
     v_rcp_f32          v13, v13
     v_rcp_f32          v14, v14
     v_rcp_f32          v15, v15
+    s_cmp_eq_u32       s15, 3
+    s_cbranch_scc1     do_sig_mul
     v_mul_f32          v4,  v4,  v12
     v_mul_f32          v5,  v5,  v13
     v_mul_f32          v6,  v6,  v14
     v_mul_f32          v7,  v7,  v15
+    s_cmp_eq_u32       s15, 4
+    s_cbranch_scc1     store_and_q8
     v_mul_f32          v4,  v4,  v8
     v_mul_f32          v5,  v5,  v9
     v_mul_f32          v6,  v6,  v10
     v_mul_f32          v7,  v7,  v11
+    s_branch           store_and_q8
+
+do_sig_mul:
+    v_mul_f32          v4,  v12, v8
+    v_mul_f32          v5,  v13, v9
+    v_mul_f32          v6,  v14, v10
+    v_mul_f32          v7,  v15, v11
 
 store_and_q8:
     global_store_b128  v3, v[4:7], s[8:9] offset:0
