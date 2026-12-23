@@ -1,25 +1,21 @@
-; RDNA 3.5 (gfx1150) Wave64 8-SB/Wave 4-Row Shared-Q8_1 + Ping-Pong Prefetched Non-Redundant MUL_MAT Q4_K x Q8_1 -> F32
+; RDNA 3.5 (gfx1150) Wave64 8-SB/Wave 1-Row 32-VGPR (16 waves/SIMD!) MUL_MAT Q4_K x Q8_1 -> F32
 ; - 8 lanes/superblock -> 8 consecutive superblocks (1152 B contiguous/row, 2048 elems!) per iteration
-; - 1.0x NON-REDUNDANT qs loads (each lane processes BOTH lo & hi nibble sub-blocks of its 16-byte qs!)
-; - 4 rows/Wave64 sharing Q8_1 (v[16:27]) + precomputed ds_sum_lo/hi; ping-pong Bank A/B weight prefetch!
-; - 41 VGPRs (<= 48) -> 16 Wave64s/SIMD (100% max occupancy on RDNA 3.5!), ZERO LDS, ZERO barriers
-; - Handles ANY M >= 1 and ANY K >= 256 && K % 256 == 0 (including K % 2048 != 0 via exec-masked tail)
-; Launch: grid = (((M + 3) / 4) * 64, N, ne12), wg = (64, 1, 1)
+; - 1.0x NON-REDUNDANT qs loads, 1 linear memory stream/wave, 29 VGPRs (<= 32 -> 16 Wave64s/SIMD!)
+; Launch: grid = (M * 64, N, ne12), wg = (64, 1, 1)
 ; Kernarg: ka_mul_mat_q8_1 (64 bytes)
 
 .arch gfx1150
 .wave64
+.wgp_mode
 .wg_dims 3
 
     s_mov_b32          s38, s4             ; head = wgid_z
     s_mov_b32          s37, s3             ; col  = wgid_y
-    s_lshl_b32         s36, s2, 2          ; row0 = wgid_x * 4
+    s_mov_b32          s36, s2             ; row  = wgid_x
 
     s_load_b512        s[16:31], s[0:1], 0x0
     s_waitcnt          lgkmcnt(0)
 
-    ; s[16:17]=ptr_a, s[18:19]=ptr_qs, s[20:21]=ptr_ds, s[22:23]=ptr_c
-    ; s24=K, s25=nb01, s26=nb02, s27=nb1, s28=nb2, s29=r2_mul, s30=M, s31=N
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
     s_cmp_ge_u32       s37, s31
@@ -31,11 +27,6 @@
     s_mul_hi_u32       s39, s38, s29
 head_a_done:
 
-    ; n_valid = min(4, M - row0) -> s50
-    s_sub_u32          s50, s30, s36
-    s_min_u32          s50, s50, 4
-
-    ; ptr_a0 (s[16:17]) += row0 * nb01 + head_a * nb02
     s_mul_i32          s14, s36, s25
     s_mul_hi_u32       s15, s36, s25
     s_add_u32          s16, s16, s14
@@ -45,40 +36,20 @@ head_a_done:
     s_add_u32          s16, s16, s14
     s_addc_u32         s17, s17, s15
 
-    ; ptr_a1 (s[42:43]), ptr_a2 (s[54:55]), ptr_a3 (s[56:57]) clamped for tail M
-    s_cmp_gt_u32       s50, 1
-    s_cselect_b32      s14, s25, 0
-    s_add_u32          s42, s16, s14
-    s_addc_u32         s43, s17, 0
-
-    s_cmp_gt_u32       s50, 2
-    s_cselect_b32      s14, s25, 0
-    s_add_u32          s54, s42, s14
-    s_addc_u32         s55, s43, 0
-
-    s_cmp_gt_u32       s50, 3
-    s_cselect_b32      s14, s25, 0
-    s_add_u32          s56, s54, s14
-    s_addc_u32         s57, s55, 0
-
-    ; col_idx = head * N + col
     s_mul_i32          s8,  s38, s31
     s_add_u32          s8,  s8,  s37
 
-    ; ptr_qs += col_idx * K
     s_mul_i32          s14, s8,  s24
     s_mul_hi_u32       s15, s8,  s24
     s_add_u32          s18, s18, s14
     s_addc_u32         s19, s19, s15
 
-    ; ptr_ds += col_idx * (K / 4)
     s_lshr_b32         s9,  s24, 2
     s_mul_i32          s14, s8,  s9
     s_mul_hi_u32       s15, s8,  s9
     s_add_u32          s20, s20, s14
     s_addc_u32         s21, s21, s15
 
-    ; ptr_c += col * nb1 + head * nb2 + row0 * 4
     s_mul_i32          s14, s37, s27
     s_mul_hi_u32       s15, s37, s27
     s_add_u32          s22, s22, s14
@@ -91,57 +62,44 @@ head_a_done:
     s_add_u32          s22, s22, s14
     s_addc_u32         s23, s23, 0
 
-    ; Lane mapping (64 lanes = 8 consecutive superblocks, 8 lanes/sb):
-    ;   sb   = lane >> 3       (0..7)
-    ;   g    = (lane >> 1) & 3 (0..3)
-    ;   q16  = lane & 1        (0..1)
-    v_lshrrev_b32      v8,  3, v0          ; sb (0..7)
-    v_bfe_u32          v9,  v0, 1, 2       ; g (0..3)
-    v_and_b32          v10, 1, v0          ; q16 (0..1)
+    v_lshrrev_b32      v8,  3, v0
+    v_bfe_u32          v9,  v0, 1, 2
+    v_and_b32          v10, 1, v0
 
-    ; v4 = hdr_off = sb * 144
     v_mul_lo_u32       v4,  v8, 144
-    ; v5 = qs_off = hdr_off + 16 + g * 32 + q16 * 16
     v_lshlrev_b32      v5,  5, v9
     v_lshlrev_b32      v11, 4, v10
     v_add_nc_u32       v5,  v5, v11
     v_add_nc_u32       v5,  16, v5
     v_add_nc_u32       v5,  v4, v5
-    ; v6 = x_qs_off = sb * 256 + g * 64 + q16 * 16 (q8_lo at +0, q8_hi at +32; sb = v6 >> 8!)
     v_lshlrev_b32      v6,  8, v8
     v_lshlrev_b32      v12, 6, v9
     v_add_nc_u32       v6,  v6, v12
     v_add_nc_u32       v6,  v6, v11
-    ; v7 = x_ds_off = sb * 64 + g * 16
     v_lshlrev_b32      v7,  6, v8
     v_lshlrev_b32      v12, 4, v9
     v_add_nc_u32       v7,  v7, v12
 
-    ; Constant 64-bit lane masks & bitmasks
-    s_mov_b32          s34, 0xf0f0f0f0     ; g >= 2 mask lo
-    s_mov_b32          s35, 0xf0f0f0f0     ; g >= 2 mask hi
-    s_mov_b32          s46, 0xaaaaaaaa     ; q16 == 1 mask lo
-    s_mov_b32          s47, 0xaaaaaaaa     ; q16 == 1 mask hi
-    s_mov_b32          s48, 0xcccccccc     ; (g & 1) == 1 mask lo
-    s_mov_b32          s49, 0xcccccccc     ; (g & 1) == 1 mask hi
+    s_mov_b32          s34, 0xf0f0f0f0
+    s_mov_b32          s35, 0xf0f0f0f0
+    s_mov_b32          s46, 0xaaaaaaaa
+    s_mov_b32          s47, 0xaaaaaaaa
+    s_mov_b32          s48, 0xcccccccc
+    s_mov_b32          s49, 0xcccccccc
     s_mov_b32          s40, 0x0f0f0f0f
     s_mov_b32          s41, 0x3f3f3f3f
     s_mov_b32          s44, 0x30303030
 
-    s_lshr_b32         s14, s24, 8         ; n_sb = K / 256
-    s_lshr_b32         s33, s14, 3         ; n_full = n_sb / 8
-    s_and_b32          s51, s14, 7         ; rem_sb = n_sb % 8 (0..7)
+    s_lshr_b32         s14, s24, 8
+    s_lshr_b32         s33, s14, 3
+    s_and_b32          s51, s14, 7
 
-    v_mov_b32          v0,  0              ; acc0
-    v_mov_b32          v1,  0              ; acc1
-    v_mov_b32          v2,  0              ; acc2
-    v_mov_b32          v3,  0              ; acc3
+    v_mov_b32          v0,  0
 
     s_cmp_eq_u32       s33, 0
     s_cbranch_scc1     do_tail
 
 k_loop:
-    ; Bank A: Row 0 weights + Shared Q8_1 + Bank B: Row 1 weights
     s_clause           0x1
     global_load_b128   v[8:11],  v4, s[16:17] offset:0
     global_load_b128   v[12:15], v5, s[16:17] offset:0
@@ -149,269 +107,78 @@ k_loop:
     global_load_b128   v[16:19], v6, s[18:19] offset:0
     global_load_b128   v[20:23], v6, s[18:19] offset:32
     global_load_b128   v[24:27], v7, s[20:21] offset:0
-    s_clause           0x1
-    global_load_b128   v[28:31], v4, s[42:43] offset:0
-    global_load_b128   v[32:35], v5, s[42:43] offset:0
 
-    ; Advance Row 0, Row 1, Q8_1 pointers while loads are in flight
     s_add_u32          s16, s16, 1152
     s_addc_u32         s17, s17, 0
-    s_add_u32          s42, s42, 1152
-    s_addc_u32         s43, s43, 0
     s_add_u32          s18, s18, 2048
     s_addc_u32         s19, s19, 0
     s_add_u32          s20, s20, 512
     s_addc_u32         s21, s21, 0
 
-    ; Wait for Row 0 + Q8_1 (Row 1 = 2 loads in flight!)
-    s_waitcnt          vmcnt(2)
+    s_waitcnt          vmcnt(0)
 
-    ; Precompute shared ds_sum_lo -> v25, ds_sum_hi -> v27 (reused for all 4 rows!)
-    v_ashrrev_i32      v36, 16, v25
-    v_bfe_i32          v37, v25, 0, 16
-    v_cndmask_b32_e64  v25, v37, v36, s[46:47]
+    v_ashrrev_i32      v28, 16, v25
+    v_bfe_i32          v29, v25, 0, 16
+    v_cndmask_b32_e64  v25, v29, v28, s[46:47]
     v_cvt_f32_i32      v25, v25
     v_mul_f32          v25, v25, v24
-    v_ashrrev_i32      v36, 16, v27
-    v_bfe_i32          v37, v27, 0, 16
-    v_cndmask_b32_e64  v27, v37, v36, s[46:47]
+    v_ashrrev_i32      v28, 16, v27
+    v_bfe_i32          v29, v27, 0, 16
+    v_cndmask_b32_e64  v27, v29, v28, s[46:47]
     v_cvt_f32_i32      v27, v27
     v_mul_f32          v27, v27, v26
 
-    ; === Row 0 (Bank A: v[8:15]) -> acc0 (v0) ===
-    v_and_b32          v38, s40, v12
-    v_dot4_i32_i8      v36, v38, v16, 0
-    v_and_b32          v38, s40, v13
-    v_dot4_i32_i8      v36, v38, v17, v36
-    v_and_b32          v38, s40, v14
-    v_dot4_i32_i8      v36, v38, v18, v36
-    v_and_b32          v38, s40, v15
-    v_dot4_i32_i8      v36, v38, v19, v36
-    v_lshrrev_b32      v38, 4,   v12
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v20, 0
-    v_lshrrev_b32      v38, 4,   v13
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v21, v37
-    v_lshrrev_b32      v38, 4,   v14
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v22, v37
-    v_lshrrev_b32      v38, 4,   v15
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v23, v37
+    v_and_b32          v30, s40, v12
+    v_dot4_i32_i8      v28, v30, v16, 0
+    v_and_b32          v30, s40, v13
+    v_dot4_i32_i8      v28, v30, v17, v28
+    v_and_b32          v30, s40, v14
+    v_dot4_i32_i8      v28, v30, v18, v28
+    v_and_b32          v30, s40, v15
+    v_dot4_i32_i8      v28, v30, v19, v28
+    v_lshrrev_b32      v30, 4,   v12
+    v_and_b32          v30, s40, v30
+    v_dot4_i32_i8      v29, v30, v20, 0
+    v_lshrrev_b32      v30, 4,   v13
+    v_and_b32          v30, s40, v30
+    v_dot4_i32_i8      v29, v30, v21, v29
+    v_lshrrev_b32      v30, 4,   v14
+    v_and_b32          v30, s40, v30
+    v_dot4_i32_i8      v29, v30, v22, v29
+    v_lshrrev_b32      v30, 4,   v15
+    v_and_b32          v30, s40, v30
+    v_dot4_i32_i8      v29, v30, v23, v29
 
-    v_and_b32          v38, s41, v9
-    v_and_b32          v39, s40, v11
-    v_lshrrev_b32      v40, 2,   v9
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v9,  v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v9
-    v_cndmask_b32_e64  v9,  v9,  v38, s[48:49]
-    v_and_b32          v38, s41, v10
-    v_lshrrev_b32      v39, 4,   v11
-    v_and_b32          v39, s40, v39
-    v_lshrrev_b32      v40, 2,   v10
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v10, v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v10
-    v_cndmask_b32_e64  v10, v10, v38, s[48:49]
+    v_and_b32          v30, s41, v9
+    v_and_b32          v31, s40, v11
+    v_lshrrev_b32      v9,  2,   v9
+    v_and_or_b32       v31, v9,  s44, v31
+    v_cndmask_b32_e64  v9,  v30, v31, s[34:35]
+    v_lshrrev_b32      v30, 16,  v9
+    v_cndmask_b32_e64  v9,  v9,  v30, s[48:49]
+    v_and_b32          v30, s41, v10
+    v_lshrrev_b32      v31, 4,   v11
+    v_and_b32          v31, s40, v31
+    v_lshrrev_b32      v10, 2,   v10
+    v_and_or_b32       v31, v10, s44, v31
+    v_cndmask_b32_e64  v10, v30, v31, s[34:35]
+    v_lshrrev_b32      v30, 16,  v10
+    v_cndmask_b32_e64  v10, v10, v30, s[48:49]
 
-    v_cvt_f32_i32      v36, v36
-    v_cvt_f32_i32      v37, v37
-    v_cvt_f32_ubyte0   v38, v9
-    v_cvt_f32_ubyte1   v39, v9
-    v_mul_f32          v38, v38, v24
-    v_mul_f32          v39, v39, v26
-    v_mul_f32          v36, v36, v38
-    v_fma_f32          v36, v37, v39, v36
-    v_cvt_f32_ubyte0   v38, v10
-    v_cvt_f32_ubyte1   v39, v10
-    v_mul_f32          v38, v38, v25
-    v_fma_f32          v38, v39, v27, v38
-    v_fma_mix_f32      v0,  v8,  v36, v0  op_sel:[0,0,0] op_sel_hi:[1,0,0]
-    v_fma_mix_f32      v0,  v8, -v38, v0  op_sel:[1,0,0] op_sel_hi:[1,0,0]
-
-    ; Bank A is FREE -> Prefetch Row 2 into Bank A (v[8:15])!
-    s_clause           0x1
-    global_load_b128   v[8:11],  v4, s[54:55] offset:0
-    global_load_b128   v[12:15], v5, s[54:55] offset:0
-    s_add_u32          s54, s54, 1152
-    s_addc_u32         s55, s55, 0
-
-    ; Wait for Row 1 (Row 2 = 2 loads in flight!)
-    s_waitcnt          vmcnt(2)
-
-    ; === Row 1 (Bank B: v[28:35]) -> acc1 (v1) ===
-    v_and_b32          v38, s40, v32
-    v_dot4_i32_i8      v36, v38, v16, 0
-    v_and_b32          v38, s40, v33
-    v_dot4_i32_i8      v36, v38, v17, v36
-    v_and_b32          v38, s40, v34
-    v_dot4_i32_i8      v36, v38, v18, v36
-    v_and_b32          v38, s40, v35
-    v_dot4_i32_i8      v36, v38, v19, v36
-    v_lshrrev_b32      v38, 4,   v32
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v20, 0
-    v_lshrrev_b32      v38, 4,   v33
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v21, v37
-    v_lshrrev_b32      v38, 4,   v34
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v22, v37
-    v_lshrrev_b32      v38, 4,   v35
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v23, v37
-
-    v_and_b32          v38, s41, v29
-    v_and_b32          v39, s40, v31
-    v_lshrrev_b32      v40, 2,   v29
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v29, v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v29
-    v_cndmask_b32_e64  v29, v29, v38, s[48:49]
-    v_and_b32          v38, s41, v30
-    v_lshrrev_b32      v39, 4,   v31
-    v_and_b32          v39, s40, v39
-    v_lshrrev_b32      v40, 2,   v30
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v30, v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v30
-    v_cndmask_b32_e64  v30, v30, v38, s[48:49]
-
-    v_cvt_f32_i32      v36, v36
-    v_cvt_f32_i32      v37, v37
-    v_cvt_f32_ubyte0   v38, v29
-    v_cvt_f32_ubyte1   v39, v29
-    v_mul_f32          v38, v38, v24
-    v_mul_f32          v39, v39, v26
-    v_mul_f32          v36, v36, v38
-    v_fma_f32          v36, v37, v39, v36
-    v_cvt_f32_ubyte0   v38, v30
-    v_cvt_f32_ubyte1   v39, v30
-    v_mul_f32          v38, v38, v25
-    v_fma_f32          v38, v39, v27, v38
-    v_fma_mix_f32      v1,  v28,  v36, v1  op_sel:[0,0,0] op_sel_hi:[1,0,0]
-    v_fma_mix_f32      v1,  v28, -v38, v1  op_sel:[1,0,0] op_sel_hi:[1,0,0]
-
-    ; Bank B is FREE -> Prefetch Row 3 into Bank B (v[28:35])!
-    s_clause           0x1
-    global_load_b128   v[28:31], v4, s[56:57] offset:0
-    global_load_b128   v[32:35], v5, s[56:57] offset:0
-    s_add_u32          s56, s56, 1152
-    s_addc_u32         s57, s57, 0
-
-    ; Wait for Row 2 (Row 3 = 2 loads in flight!)
-    s_waitcnt          vmcnt(2)
-
-    ; === Row 2 (Bank A: v[8:15]) -> acc2 (v2) ===
-    v_and_b32          v38, s40, v12
-    v_dot4_i32_i8      v36, v38, v16, 0
-    v_and_b32          v38, s40, v13
-    v_dot4_i32_i8      v36, v38, v17, v36
-    v_and_b32          v38, s40, v14
-    v_dot4_i32_i8      v36, v38, v18, v36
-    v_and_b32          v38, s40, v15
-    v_dot4_i32_i8      v36, v38, v19, v36
-    v_lshrrev_b32      v38, 4,   v12
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v20, 0
-    v_lshrrev_b32      v38, 4,   v13
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v21, v37
-    v_lshrrev_b32      v38, 4,   v14
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v22, v37
-    v_lshrrev_b32      v38, 4,   v15
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v23, v37
-
-    v_and_b32          v38, s41, v9
-    v_and_b32          v39, s40, v11
-    v_lshrrev_b32      v40, 2,   v9
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v9,  v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v9
-    v_cndmask_b32_e64  v9,  v9,  v38, s[48:49]
-    v_and_b32          v38, s41, v10
-    v_lshrrev_b32      v39, 4,   v11
-    v_and_b32          v39, s40, v39
-    v_lshrrev_b32      v40, 2,   v10
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v10, v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v10
-    v_cndmask_b32_e64  v10, v10, v38, s[48:49]
-
-    v_cvt_f32_i32      v36, v36
-    v_cvt_f32_i32      v37, v37
-    v_cvt_f32_ubyte0   v38, v9
-    v_cvt_f32_ubyte1   v39, v9
-    v_mul_f32          v38, v38, v24
-    v_mul_f32          v39, v39, v26
-    v_mul_f32          v36, v36, v38
-    v_fma_f32          v36, v37, v39, v36
-    v_cvt_f32_ubyte0   v38, v10
-    v_cvt_f32_ubyte1   v39, v10
-    v_mul_f32          v38, v38, v25
-    v_fma_f32          v38, v39, v27, v38
-    v_fma_mix_f32      v2,  v8,  v36, v2  op_sel:[0,0,0] op_sel_hi:[1,0,0]
-    v_fma_mix_f32      v2,  v8, -v38, v2  op_sel:[1,0,0] op_sel_hi:[1,0,0]
-
-    ; Wait for Row 3!
-    s_waitcnt          vmcnt(0)
-
-    ; === Row 3 (Bank B: v[28:35]) -> acc3 (v3) ===
-    v_and_b32          v38, s40, v32
-    v_dot4_i32_i8      v36, v38, v16, 0
-    v_and_b32          v38, s40, v33
-    v_dot4_i32_i8      v36, v38, v17, v36
-    v_and_b32          v38, s40, v34
-    v_dot4_i32_i8      v36, v38, v18, v36
-    v_and_b32          v38, s40, v35
-    v_dot4_i32_i8      v36, v38, v19, v36
-    v_lshrrev_b32      v38, 4,   v32
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v20, 0
-    v_lshrrev_b32      v38, 4,   v33
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v21, v37
-    v_lshrrev_b32      v38, 4,   v34
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v22, v37
-    v_lshrrev_b32      v38, 4,   v35
-    v_and_b32          v38, s40, v38
-    v_dot4_i32_i8      v37, v38, v23, v37
-
-    v_and_b32          v38, s41, v29
-    v_and_b32          v39, s40, v31
-    v_lshrrev_b32      v40, 2,   v29
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v29, v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v29
-    v_cndmask_b32_e64  v29, v29, v38, s[48:49]
-    v_and_b32          v38, s41, v30
-    v_lshrrev_b32      v39, 4,   v31
-    v_and_b32          v39, s40, v39
-    v_lshrrev_b32      v40, 2,   v30
-    v_and_or_b32       v39, v40, s44, v39
-    v_cndmask_b32_e64  v30, v38, v39, s[34:35]
-    v_lshrrev_b32      v38, 16,  v30
-    v_cndmask_b32_e64  v30, v30, v38, s[48:49]
-
-    v_cvt_f32_i32      v36, v36
-    v_cvt_f32_i32      v37, v37
-    v_cvt_f32_ubyte0   v38, v29
-    v_cvt_f32_ubyte1   v39, v29
-    v_mul_f32          v38, v38, v24
-    v_mul_f32          v39, v39, v26
-    v_mul_f32          v36, v36, v38
-    v_fma_f32          v36, v37, v39, v36
-    v_cvt_f32_ubyte0   v38, v30
-    v_cvt_f32_ubyte1   v39, v30
-    v_mul_f32          v38, v38, v25
-    v_fma_f32          v38, v39, v27, v38
-    v_fma_mix_f32      v3,  v28,  v36, v3  op_sel:[0,0,0] op_sel_hi:[1,0,0]
-    v_fma_mix_f32      v3,  v28, -v38, v3  op_sel:[1,0,0] op_sel_hi:[1,0,0]
+    v_cvt_f32_i32      v28, v28
+    v_cvt_f32_i32      v29, v29
+    v_cvt_f32_ubyte0   v30, v9
+    v_cvt_f32_ubyte1   v31, v9
+    v_mul_f32          v30, v30, v24
+    v_mul_f32          v31, v31, v26
+    v_mul_f32          v28, v28, v30
+    v_fma_f32          v28, v29, v31, v28
+    v_cvt_f32_ubyte0   v30, v10
+    v_cvt_f32_ubyte1   v31, v10
+    v_mul_f32          v30, v30, v25
+    v_fma_f32          v30, v31, v27, v30
+    v_fma_mix_f32      v0,  v8,  v28, v0  op_sel:[0,0,0] op_sel_hi:[1,0,0]
+    v_fma_mix_f32      v0,  v8, -v30, v0  op_sel:[1,0,0] op_sel_hi:[1,0,0]
 
     s_sub_u32          s33, s33, 1
     s_cmp_eq_u32       s33, 0
@@ -420,8 +187,8 @@ k_loop:
 do_tail:
     s_cmp_eq_u32       s51, 0
     s_cbranch_scc1     reduce
-    v_lshrrev_b32      v36, 8, v6          ; sb = x_qs_off >> 8
-    v_cmp_gt_u32       vcc, s51, v36       ; active if sb < rem_sb
+    v_lshrrev_b32      v28, 8, v6
+    v_cmp_gt_u32       vcc, s51, v28
     s_mov_b64          exec, vcc
     s_mov_b32          s51, 0
     s_mov_b32          s33, 1
@@ -429,66 +196,19 @@ do_tail:
 
 reduce:
     s_mov_b64          exec, -1
-    ; Full 64-lane reduction of v0..v3, zero LDS
     v_add_f32_dpp      v0, v0, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v2, v2, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v3, v3, v3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
     v_add_f32_dpp      v0, v0, v0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v2, v2, v2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v3, v3, v3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
     v_add_f32_dpp      v0, v0, v0 row_half_mirror row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v2, v2, v2 row_half_mirror row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v3, v3, v3 row_half_mirror row_mask:0xf bank_mask:0xf
     v_add_f32_dpp      v0, v0, v0 row_mirror row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v2, v2, v2 row_mirror row_mask:0xf bank_mask:0xf
-    v_add_f32_dpp      v3, v3, v3 row_mirror row_mask:0xf bank_mask:0xf
     v_permlanex16_b32  v4, v0, 0, 0
-    v_permlanex16_b32  v5, v1, 0, 0
-    v_permlanex16_b32  v6, v2, 0, 0
-    v_permlanex16_b32  v7, v3, 0, 0
     v_add_f32          v0, v0, v4
-    v_add_f32          v1, v1, v5
-    v_add_f32          v2, v2, v6
-    v_add_f32          v3, v3, v7
-
     v_readlane_b32     s12, v0, 0
     v_readlane_b32     s8,  v0, 32
     s_add_f32          s12, s12, s8
-    v_readlane_b32     s13, v1, 0
-    v_readlane_b32     s8,  v1, 32
-    s_add_f32          s13, s13, s8
-    v_readlane_b32     s14, v2, 0
-    v_readlane_b32     s8,  v2, 32
-    s_add_f32          s14, s14, s8
-    v_readlane_b32     s15, v3, 0
-    v_readlane_b32     s8,  v3, 32
-    s_add_f32          s15, s15, s8
 
     s_mov_b64          exec, 1
     v_mov_b32          v4, 0
     v_mov_b32          v0, s12
-    v_mov_b32          v1, s13
-    v_mov_b32          v2, s14
-    v_mov_b32          v3, s15
-
-    s_cmp_eq_u32       s50, 4
-    s_cbranch_scc0     store_tail
-    global_store_b128  v4, v[0:3], s[22:23] offset:0
-    s_endpgm
-
-store_tail:
-    s_cmp_eq_u32       s50, 1
-    s_cbranch_scc1     store_1
-    global_store_b64   v4, v[0:1], s[22:23] offset:0
-    s_cmp_eq_u32       s50, 2
-    s_cbranch_scc1     done
-    global_store_b32   v4, v2, s[22:23] offset:8
-    s_endpgm
-store_1:
     global_store_b32   v4, v0, s[22:23] offset:0
 done:
     s_endpgm

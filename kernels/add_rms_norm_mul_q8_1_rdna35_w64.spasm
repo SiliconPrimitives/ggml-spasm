@@ -1,0 +1,194 @@
+; RDNA 3.5 (gfx1150) Wave64 Fused ADD + [MUL(scalar)] + RMS_NORM + MUL + Q8_1 Quantizer (F32, nrows=1)
+; add_out[i]  = (a[i] + b[i]) * (ptr_scale ? *ptr_scale : 1.0f)
+; norm_out[i] = rms_norm(add_out)[i] * w[i]
+; Simultaneously emits SoA Q8_1 (ptr_qs: int8[ne00], ptr_ds: {f32 d, i16 s0, i16 s1}[ne00/32])
+; directly from in-register normalized floats (8 lanes x 4 floats = 32-elem Q8_1 block, pure DPP!).
+; Eliminates the subsequent quantize_q8_1 dispatch + GPU barrier + global re-read!
+; Launch: grid = (256, 1, 1), wg = (256, 1, 1)  (4 Wave64s, 16 B LDS)
+; Kernarg (s[0:1], 96 bytes, ka_add_rms_norm_mul_q8_1):
+;   [0x00] ptr_a        : u64 (s[16:17])
+;   [0x08] ptr_b        : u64 (s[18:19])
+;   [0x10] ptr_add_out  : u64 (s[20:21])
+;   [0x18] ptr_w        : u64 (s[22:23])
+;   [0x20] ptr_norm_out : u64 (s[24:25])
+;   [0x28] ne00         : u32 (s26, multiple of 32)
+;   [0x2c] eps          : f32 (s27)
+;   [0x30] inv_ne00     : f32 (s28)
+;   [0x34] nb1          : u32 (s29)
+;   [0x38] nb2          : u32 (s30)
+;   [0x3c] pad          : u32 (s31)
+;   [0x40] ptr_scale    : u64 (s[32:33], optional 1-float scalar, 0 = none)
+;   [0x48] ptr_qs       : u64 (s[34:35])
+;   [0x50] ptr_ds       : u64 (s[36:37])
+
+.arch gfx1150
+.wave64
+.wg_dims 1
+.lds 16
+
+    s_load_b512        s[16:31], s[0:1], 0x00
+    s_load_b256        s[32:39], s[0:1], 0x40
+    s_waitcnt          lgkmcnt(0)
+
+    s_mov_b32          s38, 0x3f800000     ; scale = 1.0f
+    s_or_b32           s39, s32, s33
+    s_cmp_eq_u32       s39, 0
+    s_cbranch_scc1     no_scale
+    s_load_b32         s38, s[32:33], 0x0
+    s_waitcnt          lgkmcnt(0)
+no_scale:
+
+    s_lshr_b32         s10, s26, 2         ; n_vec4 = ne00 / 4 (multiple of 8)
+    v_mov_b32          v1, 0               ; sum_sq = 0.0f
+
+    ; === Pass 1: add_out = (a + b) * scale, accumulate sum_sq ===
+    s_mov_b32          s8, 0
+sum_loop:
+    v_add_nc_u32       v2, s8, v0          ; idx = s8 + tid (0..255)
+    v_cmp_gt_u32       vcc, s10, v2
+    s_and_saveexec_b64 s[48:49], vcc
+    s_cbranch_execz    sum_skip
+    v_lshlrev_b32      v3, 4, v2
+    s_clause           0x1
+    global_load_b128   v[4:7],  v3, s[16:17] offset:0
+    global_load_b128   v[8:11], v3, s[18:19] offset:0
+    s_waitcnt          vmcnt(0)
+    v_add_f32          v4, v4, v8
+    v_add_f32          v5, v5, v9
+    v_add_f32          v6, v6, v10
+    v_add_f32          v7, v7, v11
+    v_mul_f32          v4, s38, v4
+    v_mul_f32          v5, s38, v5
+    v_mul_f32          v6, s38, v6
+    v_mul_f32          v7, s38, v7
+    global_store_b128  v3, v[4:7], s[20:21] offset:0
+    v_fma_f32          v1, v4, v4, v1
+    v_fma_f32          v1, v5, v5, v1
+    v_fma_f32          v1, v6, v6, v1
+    v_fma_f32          v1, v7, v7, v1
+sum_skip:
+    s_mov_b64          exec, s[48:49]
+    s_add_u32          s8, s8, 256
+    s_cmp_lt_u32       s8, s10
+    s_cbranch_scc1     sum_loop
+
+    ; === Reduce sum_sq across 4 Wave64s (16 B LDS) ===
+    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf
+    v_permlanex16_b32  v4, v1, 0, 0
+    v_add_f32          v1, v1, v4
+    v_readlane_b32     s4, v1, 0
+    v_readlane_b32     s5, v1, 32
+    s_add_f32          s4, s4, s5
+
+    v_lshrrev_b32      v2, 6, v0           ; wave_id (0..3)
+    v_and_b32          v3, 63, v0          ; lane (0..63)
+    v_cmp_eq_u32       vcc, 0, v3
+    s_and_saveexec_b64 s[48:49], vcc
+    v_lshlrev_b32      v4, 2, v2
+    v_mov_b32          v5, s4
+    ds_store_b32       v4, v5
+    s_mov_b64          exec, s[48:49]
+    s_waitcnt          lgkmcnt(0) vmcnt(0)
+    s_barrier
+
+    v_mov_b32          v2, 0
+    ds_load_b128       v[4:7], v2 offset:0
+    s_waitcnt          lgkmcnt(0)
+    v_add_f32          v4, v4, v5
+    v_add_f32          v6, v6, v7
+    v_add_f32          v1, v4, v6
+    v_mov_b32          v6, s27             ; eps
+    v_fma_f32          v1, v1, s28, v6     ; mean_sq + eps
+    v_rsq_f32          v1, v1              ; rsqrt
+
+    ; Constants for in-register Q8_1 quantization
+    s_mov_b32          s40, 0x3c010204     ; 1/127.0f
+    s_mov_b32          s41, 0x42fe0000     ; +127.0f
+    s_mov_b32          s43, 0x00000400     ; perm lo2
+    s_mov_b32          s44, 0x05040100     ; perm pack4 / pack2x16
+    s_mov_b32          s45, 0x01010101     ; dot4 sum mask
+    s_mov_b32          s46, 0x01010101     ; sub == 0 mask lo
+    s_mov_b32          s47, 0x01010101     ; sub == 0 mask hi
+    v_mov_b32          v16, 0xc2fe0000     ; -127.0f
+
+    ; === Pass 2: norm_out = add_out * rsqrt * w + fused Q8_1 quantize ===
+    s_mov_b32          s8, 0
+out_loop:
+    v_add_nc_u32       v2, s8, v0          ; idx = s8 + tid (multiple-of-8 aligned)
+    v_cmp_gt_u32       vcc, s10, v2
+    s_and_saveexec_b64 s[48:49], vcc
+    s_cbranch_execz    out_skip
+    v_lshlrev_b32      v3, 4, v2           ; idx * 16 bytes
+    s_clause           0x1
+    global_load_b128   v[4:7],  v3, s[20:21] offset:0
+    global_load_b128   v[8:11], v3, s[22:23] offset:0
+    s_waitcnt          vmcnt(0)
+
+    v_mul_f32          v4, v4, v1
+    v_mul_f32          v5, v5, v1
+    v_mul_f32          v6, v6, v1
+    v_mul_f32          v7, v7, v1
+    v_mul_f32          v4, v4, v8
+    v_mul_f32          v5, v5, v9
+    v_mul_f32          v6, v6, v10
+    v_mul_f32          v7, v7, v11
+    global_store_b128  v3, v[4:7], s[24:25] offset:0
+
+    ; In-register Q8_1 quantization (8 lanes x 4 floats = 32-elem block)
+    v_max3_f32         v12, |v4|, |v5|, |v6|
+    v_max_f32          v12, v12,  |v7|
+    v_max_f32_dpp      v12, v12, v12 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_max_f32_dpp      v12, v12, v12 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_max_f32_dpp      v12, v12, v12 row_half_mirror row_mask:0xf bank_mask:0xf
+
+    v_mul_f32          v13, s40, v12       ; d = amax / 127.0f
+    v_rcp_f32          v14, v12
+    v_mul_f32          v14, s41, v14       ; inv_d = 127.0f / amax
+    v_cmp_lt_f32       vcc, 0, v12
+    v_cndmask_b32      v14, 0, v14, vcc
+
+    v_mul_f32          v4, v4, v14
+    v_mul_f32          v5, v5, v14
+    v_mul_f32          v6, v6, v14
+    v_mul_f32          v7, v7, v14
+    v_med3_f32         v4, v4, v16, s41
+    v_med3_f32         v5, v5, v16, s41
+    v_med3_f32         v6, v6, v16, s41
+    v_med3_f32         v7, v7, v16, s41
+    v_rndne_f32        v4, v4
+    v_rndne_f32        v5, v5
+    v_rndne_f32        v6, v6
+    v_rndne_f32        v7, v7
+    v_cvt_i32_f32      v4, v4
+    v_cvt_i32_f32      v5, v5
+    v_cvt_i32_f32      v6, v6
+    v_cvt_i32_f32      v7, v7
+
+    v_perm_b32         v15, v5,  v4,  s43
+    v_perm_b32         v14, v7,  v6,  s43
+    v_perm_b32         v12, v14, v15, s44  ; 4 packed int8s
+
+    v_lshlrev_b32      v3, 2, v2           ; qs_off = idx * 4
+    global_store_b32   v3, v12, s[34:35] offset:0
+
+    ; Sum int8s per 16-elem half: sub 0..3 -> sum_lo16, sub 4..7 -> sum_hi16
+    v_dot4_i32_i8      v15, v12, s45, 0
+    v_add_nc_u32_dpp   v15, v15, v15 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_nc_u32_dpp   v15, v15, v15 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_mov_b32_dpp      v14, v15 row_half_mirror row_mask:0xf bank_mask:0xf
+    v_perm_b32         v14, v14, v15, s44  ; {i16 sum_lo16, i16 sum_hi16}
+
+    ; Store {d, sum_lo16, sum_hi16} from sub == 0 lanes (v2 == blk * 8!)
+    s_and_saveexec_b64 s[50:51], s[46:47]
+    global_store_b64   v2, v[13:14], s[36:37] offset:0
+    s_mov_b64          exec, s[50:51]
+out_skip:
+    s_mov_b64          exec, s[48:49]
+    s_add_u32          s8, s8, 256
+    s_cmp_lt_u32       s8, s10
+    s_cbranch_scc1     out_loop
+
+    s_endpgm

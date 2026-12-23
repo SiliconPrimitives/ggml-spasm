@@ -288,6 +288,52 @@ struct ka_add_rms_norm_mul {
     uint32_t pad2[2];
 };
 
+struct ka_add_rms_norm_mul_q8_1 {
+    uint64_t ptr_a;
+    uint64_t ptr_b;
+    uint64_t ptr_add_out;
+    uint64_t ptr_w;
+    uint64_t ptr_norm_out;
+    uint32_t ne00;
+    float    eps;
+    float    inv_ne00;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t pad;
+    uint64_t ptr_scale;
+    uint64_t ptr_qs;
+    uint64_t ptr_ds;
+    uint32_t pad2[2];
+};
+
+struct ka_rms_add_rms_q8_1 {
+    uint64_t ptr_x;
+    uint64_t ptr_w1;
+    uint64_t ptr_res;
+    uint64_t ptr_add_out;
+    uint64_t ptr_w2;
+    uint64_t ptr_norm2;
+    uint64_t ptr_scale;
+    uint64_t ptr_qs;
+    uint64_t ptr_ds;
+    uint32_t ne00;
+    float    eps1;
+    float    eps2;
+    float    inv_ne00;
+    uint32_t pad[2];
+};
+
+struct ka_glu_q8_1 {
+    uint64_t ptr_a;
+    uint64_t ptr_b;
+    uint64_t ptr_c;
+    uint64_t ptr_qs;
+    uint64_t ptr_ds;
+    uint32_t nc;
+    uint32_t op_id;
+    uint32_t pad[4];
+};
+
 struct ka_soft_max {
     uint64_t ptr_src;
     uint64_t ptr_mask;
@@ -1905,6 +1951,9 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_rms_norm_f32_w32;
     spasm_kernel * k_rms_norm_mul_f32;
     spasm_kernel * k_add_rms_norm_mul_f32;
+    spasm_kernel * k_add_rms_norm_mul_q8_1_rdna35_w64;
+    spasm_kernel * k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64;
+    spasm_kernel * k_glu_q8_1_rdna35_w64;
     spasm_kernel * k_l2_norm_f32;
     spasm_kernel * k_norm_f32;
     spasm_kernel * k_unary_ext;
@@ -1948,6 +1997,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_flash_attn_rdna35_sparse_wmma_512;
     spasm_kernel * k_flash_attn_f16_rdna35_vec;
     spasm_kernel * k_flash_attn_f16_rdna35_gqa4_vec;
+    spasm_kernel * k_flash_attn_f16_rdna35_gqa2_vec;
     spasm_kernel * k_mul_mat_q4_k_rdna35_w64;
     spasm_kernel * k_mul_mat_q5_k_rdna35_w64;
     spasm_kernel * k_mul_mat_q6_k_rdna35_w64;
@@ -2005,6 +2055,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_lightning_indexer;
     spasm_kernel * k_lightning_indexer_wmma;
     spasm_kernel * k_lightning_indexer_rdna35_wmma;
+    spasm_kernel * k_lightning_indexer_rdna35_vec;
     spasm_kernel * k_im2col;
     spasm_kernel * k_im2col_1d_flat;
     spasm_kernel * k_col2im_1d;
@@ -3168,8 +3219,9 @@ static void spasm_buf_get_tensor(
     const int pmode = spasm_profile_mode();
     double pt0 = (pmode == 1) ? now_us() : 0.0;
 
-    /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM by copying VRAM -> coherent GTT via hardware SDMA. */
-    if (size >= 256u && ensure_dma_staging(bctx->dev_ctx)) {
+    /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM by copying VRAM -> coherent GTT via hardware SDMA.
+     * On RDNA 3.5 APUs, buffers live in CPU-cached GTT system RAM so direct memcpy is much faster. */
+    if (!arch_is_rdna35(bctx->dev_ctx->arch) && size >= 256u && ensure_dma_staging(bctx->dev_ctx)) {
         struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
         const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
         const void * staging_host = spasm_buffer_host_ptr(dctx->dma_staging);
@@ -3197,8 +3249,8 @@ static void spasm_buf_get_tensor(
         }
     }
 
-    /* Fallback to compute-queue DMA copy if SDMA is unavailable. */
-    if (size >= 256u && ((buf_off & 3u) == 0u) && ensure_dma_ready(bctx->dev_ctx)) {
+    /* Fallback to compute-queue DMA copy if SDMA is unavailable (discrete VRAM only). */
+    if (!arch_is_rdna35(bctx->dev_ctx->arch) && size >= 256u && ((buf_off & 3u) == 0u) && ensure_dma_ready(bctx->dev_ctx)) {
         struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
         const size_t aligned = size & ~(size_t)3u;
         const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
@@ -3504,6 +3556,12 @@ static size_t spasm_buft_get_alignment(ggml_backend_buffer_type_t buft) {
 static size_t spasm_buft_get_max_size(ggml_backend_buffer_type_t buft) {
     struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)buft->context;
     size_t half = (size_t)(dctx->vram_total / 2u);
+    /* On APUs (unified VRAM carveout + GTT spillover), cap per-buffer size so
+     * multi-GiB models pack the fast VRAM carveout first before spilling only
+     * the tail into GTT, rather than spilling 100% of a >16 GiB allocation. */
+    if (arch_is_rdna35(dctx->arch) && half > ((size_t)1u << 30)) {
+        return (size_t)1u << 30;
+    }
     return half > 0 ? half : ((size_t)1u << 30);
 }
 
@@ -4189,13 +4247,10 @@ static enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* RDNA 3.5 Wave64 1-row/wave direct-F32 Q6_K / Q8_0 GEMV (N=1, zero quantize_q8_1) */
+    /* RDNA 3.5 Wave64 1-row/wave direct-F32 Q8_0 GEMV (N=1, zero quantize_q8_1) */
     if (can_3d && N == 1 && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX &&
-        ((src0->type == GGML_TYPE_Q6_K && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_q6_k_rdna35_w64 != NULL) ||
-         (src0->type == GGML_TYPE_Q8_0 && K >= 1024 && (K % 32) == 0 && bctx->k_mul_mat_q8_0_rdna35_w64 != NULL))) {
-        spasm_kernel * r35_f32_kern = (src0->type == GGML_TYPE_Q8_0)
-            ? bctx->k_mul_mat_q8_0_rdna35_w64
-            : bctx->k_mul_mat_q6_k_rdna35_w64;
+        src0->type == GGML_TYPE_Q8_0 && K >= 1024 && (K % 32) == 0 && bctx->k_mul_mat_q8_0_rdna35_w64 != NULL) {
+        spasm_kernel * r35_f32_kern = bctx->k_mul_mat_q8_0_rdna35_w64;
         for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
             const int64_t i03 = i3 / r3;
             struct ka_mul_mat ka = {
@@ -4311,7 +4366,9 @@ static enum ggml_status op_mul_mat_ex(
                     ? bctx->k_mul_mat_q4_k_q8_1_v1
                     : (bctx->has_wmma_rdna4 ? bctx->k_mul_mat_q4_k_q8_1_mc : bctx->k_mul_mat_q4_k_q8_1));
         } else if (src0->type == GGML_TYPE_Q6_K && (N <= 15 || !bctx->has_wmma_mm)) {
-            q8_1_kern = (N == 1 || K < 256 || (K % 256) != 0) ? bctx->k_mul_mat_q6_k_q8_1_v1 : bctx->k_mul_mat_q6_k_q8_1;
+            q8_1_kern = (N == 1 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_q6_k_rdna35_w64 != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_q6_k_rdna35_w64
+                : ((N == 1 || K < 256 || (K % 256) != 0) ? bctx->k_mul_mat_q6_k_q8_1_v1 : bctx->k_mul_mat_q6_k_q8_1);
         } else if (src0->type == GGML_TYPE_Q4_0 && (N <= 15 || !bctx->has_wmma_mm) && K >= 1024 && (K % 1024) == 0) {
             q8_1_kern = (N == 1) ? bctx->k_mul_mat_q4_0_q8_1_v1 : bctx->k_mul_mat_q4_0_q8_1;
         } else if (src0->type == GGML_TYPE_Q8_0 && (N >= 2 || !bctx->has_wmma_rdna4) && (N <= 15 || !bctx->has_wmma_mm) && K >= 64 && (K % 64) == 0) {
@@ -4411,13 +4468,12 @@ static enum ggml_status op_mul_mat_ex(
                     q8_1_kern == bctx->k_mul_mat_q5_k_q8_1_v8 ||
                     q8_1_kern == bctx->k_mul_mat_iq4_xs_q8_1_v8
                 );
-                const bool is_rdna35_w64_4row = (
-                    q8_1_kern == bctx->k_mul_mat_q4_k_rdna35_w64
-                );
-                const bool is_rdna35_w64_2row = (
-                    q8_1_kern == bctx->k_mul_mat_q5_k_rdna35_w64
-                );
+                const bool is_rdna35_w64_4row = false;
+                const bool is_rdna35_w64_2row = false;
                 const bool is_rdna35_w64_1row = (
+                    q8_1_kern == bctx->k_mul_mat_q4_k_rdna35_w64 ||
+                    q8_1_kern == bctx->k_mul_mat_q5_k_rdna35_w64 ||
+                    q8_1_kern == bctx->k_mul_mat_q6_k_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_iq4_xs_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_q2_k_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_q3_k_rdna35_w64 ||
@@ -6132,6 +6188,57 @@ static enum ggml_status op_add_rms_norm_mul(
         add_node->ne[2] <= 65535 &&
         add_node->nb[2] <= (size_t)UINT32_MAX;
 
+    /* RDNA 3.5 decode fast path: emit SoA Q8_1 directly into q8_1_scratch so subsequent
+     * MUL_MAT skips the separate quantize_q8_1 dispatch + GPU barrier + global re-read. */
+    if (bctx->k_add_rms_norm_mul_q8_1_rdna35_w64 != NULL &&
+        !bctx->next_no_barrier &&
+        nrows == 1u && add_node->ne[2] == 1 && add_node->ne[3] == 1 &&
+        ne00 >= 256u && (ne00 % 32u) == 0u) {
+        const size_t qs_bytes   = (size_t)ne00;
+        const size_t ds_off     = (qs_bytes + 255u) & ~(size_t)255u;
+        const size_t ds_bytes   = (size_t)(ne00 / 32u) * 8u;
+        const size_t need_bytes = ds_off + ds_bytes;
+        if (ensure_q8_1_scratch(bctx, need_bytes)) {
+            bctx->moe_tiles_valid = false;
+            struct ka_add_rms_norm_mul_q8_1 ka = {
+                .ptr_a        = base_a,
+                .ptr_b        = base_b,
+                .ptr_add_out  = base_ao,
+                .ptr_w        = base_w,
+                .ptr_norm_out = base_no,
+                .ne00         = ne00,
+                .eps          = eps,
+                .inv_ne00     = inv_ne00,
+                .nb1          = (uint32_t)add_node->nb[1],
+                .nb2          = (uint32_t)add_node->nb[2],
+                .pad          = 0u,
+                .ptr_scale    = base_sc,
+                .ptr_qs       = bctx->q8_1_scratch_va,
+                .ptr_ds       = bctx->q8_1_scratch_va + (uint64_t)ds_off,
+                .pad2         = {0u, 0u},
+            };
+            enum ggml_status st = dispatch_async(
+                bctx, bctx->k_add_rms_norm_mul_q8_1_rdna35_w64,
+                256u, 1u, 1u,
+                256u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+            if (st != GGML_STATUS_SUCCESS) {
+                bctx->q8_1_valid = false;
+                return st;
+            }
+            bctx->q8_1_valid  = true;
+            bctx->q8_1_src_lo = base_no;
+            bctx->q8_1_src_hi = base_no + (uint64_t)ggml_nbytes(norm_dst);
+            bctx->q8_1_k      = ne00;
+            bctx->q8_1_n      = 1u;
+            bctx->q8_1_ne12   = 1u;
+            bctx->q8_1_nb11   = (uint32_t)norm_dst->nb[1];
+            bctx->q8_1_nb12   = (uint32_t)norm_dst->nb[2];
+            return GGML_STATUS_SUCCESS;
+        }
+    }
+
     for (int64_t i3 = 0; i3 < add_node->ne[3]; i3++) {
         const uint64_t off3 = (uint64_t)i3 * add_node->nb[3];
         if (can_2d) {
@@ -6702,6 +6809,62 @@ static enum ggml_status op_glu_2d(
     return GGML_STATUS_SUCCESS;
 }
 
+static enum ggml_status op_glu_q8_1_r35(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst,
+    uint32_t op_id
+) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const uint32_t nc      = (uint32_t)dst->ne[0];
+    const int32_t  swapped = ((const int32_t *)dst->op_params)[1];
+    const uint64_t base_a  = tensor_va(src0);
+    const uint64_t base_b  = src1 ? tensor_va(src1) : base_a;
+    const uint64_t base_c  = tensor_va(dst);
+    const uint64_t off_a   = (!src1 && swapped)  ? (uint64_t)nc * sizeof(float) : 0u;
+    const uint64_t off_b   = (!src1 && !swapped) ? (uint64_t)nc * sizeof(float) : 0u;
+
+    const size_t qs_bytes   = (size_t)nc;
+    const size_t ds_off     = (qs_bytes + 255u) & ~(size_t)255u;
+    const size_t ds_bytes   = (size_t)(nc / 32u) * 8u;
+    const size_t need_bytes = ds_off + ds_bytes;
+    if (!ensure_q8_1_scratch(bctx, need_bytes)) {
+        return GGML_STATUS_FAILED;
+    }
+    bctx->moe_tiles_valid = false;
+    struct ka_glu_q8_1 ka = {
+        .ptr_a  = base_a + off_a,
+        .ptr_b  = base_b + off_b,
+        .ptr_c  = base_c,
+        .ptr_qs = bctx->q8_1_scratch_va,
+        .ptr_ds = bctx->q8_1_scratch_va + (uint64_t)ds_off,
+        .nc     = nc,
+        .op_id  = op_id,
+        .pad    = {0u, 0u, 0u, 0u},
+    };
+    const uint32_t n_vec4 = nc / 4u;
+    const uint32_t grid_x = ((n_vec4 + 63u) / 64u) * 64u;
+    enum ggml_status st = dispatch_async(
+        bctx, bctx->k_glu_q8_1_rdna35_w64,
+        grid_x, 1u, 1u,
+        64u, 1u, 1u,
+        0u, &ka, sizeof(ka)
+    );
+    if (st != GGML_STATUS_SUCCESS) {
+        bctx->q8_1_valid = false;
+        return st;
+    }
+    bctx->q8_1_valid  = true;
+    bctx->q8_1_src_lo = base_c;
+    bctx->q8_1_src_hi = base_c + (uint64_t)ggml_nbytes(dst);
+    bctx->q8_1_k      = nc;
+    bctx->q8_1_n      = 1u;
+    bctx->q8_1_ne12   = 1u;
+    bctx->q8_1_nb11   = (uint32_t)dst->nb[1];
+    bctx->q8_1_nb12   = (uint32_t)dst->nb[2];
+    return GGML_STATUS_SUCCESS;
+}
+
 static enum ggml_status op_glu_ext(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst,
@@ -6865,9 +7028,10 @@ static enum ggml_status op_fill(
     return GGML_STATUS_SUCCESS;
 }
 
-static enum ggml_status op_gated_delta_net(
+static enum ggml_status op_gated_delta_net_ex(
     struct spasm_ggml_backend_ctx * bctx,
-    struct ggml_tensor * dst
+    struct ggml_tensor * dst,
+    uint64_t state_out_override
 ) {
     const struct ggml_tensor * src_q     = dst->src[0];
     const struct ggml_tensor * src_k     = dst->src[1];
@@ -6904,7 +7068,9 @@ static enum ggml_status op_gated_delta_net(
     const uint64_t base_b = tensor_va(src_beta);
     const uint64_t base_s = tensor_va(src_state);
     const uint64_t base_d = tensor_va(dst);
-    const uint64_t state_out_base = base_d + (uint64_t)(S_v * H * n_tokens * n_seqs) * sizeof(float);
+    const uint64_t state_out_base = state_out_override
+        ? state_out_override
+        : (base_d + (uint64_t)(S_v * H * n_tokens * n_seqs) * sizeof(float));
 
     const bool use_prefill = (K == 1 && S_v == 128 && !kda && keep == 0 && n_tokens >= 16);
 
@@ -7395,6 +7561,90 @@ static enum ggml_status op_flash_attn_ext(
                 0u, &ka_sp, sizeof(ka_sp)
             );
         }
+    }
+
+    /* RDNA 3.5 native Wave64 GQA-2 2x-pipelined F16 split-KV decode (nq=1, D=128/256, rk2=2) */
+    const bool can_fa_f16_r35_gqa2 =
+        bctx->k_flash_attn_f16_rdna35_gqa2_vec != NULL &&
+        !any_ext && !has_bias && !q_f16 &&
+        nq == 1u &&
+        rk2 == 2u && rv2 == 2u &&
+        ((flags & 8u) == 0u) &&
+        (!mask || mask->ne[2] == 1) &&
+        ((dk == 128u && dv == 128u) || (dk == 256u && dv == 256u)) &&
+        hkv > 0u && hkv <= 65535u && b <= 65535u &&
+        ((uint64_t)k->nb[1] * 4u + 512u <= (uint64_t)UINT32_MAX) &&
+        ((uint64_t)v->nb[1] * 4u + 512u <= (uint64_t)UINT32_MAX);
+
+    if (can_fa_f16_r35_gqa2) {
+        struct ka_flash_attn ka_g2 = ka;
+        if (mask && mask->ne[1] == 1) {
+            ka_g2.m_nb1 = 0u;
+        }
+        const uint64_t base_wgs = (uint64_t)hkv * (uint64_t)b;
+        const uint32_t min_kv_split = 64u;
+        uint32_t g2_splits = 1u;
+        if (nkv >= min_kv_split * 2u && base_wgs < 64u) {
+            const uint32_t target_wgs = 64u;
+            uint32_t max_by_kv = nkv / min_kv_split;
+            if (max_by_kv > 64u) max_by_kv = 64u;
+            g2_splits = (uint32_t)((target_wgs + base_wgs - 1u) / base_wgs);
+            if (g2_splits > max_by_kv) g2_splits = max_by_kv;
+            if (g2_splits < 2u) g2_splits = 1u;
+        }
+        if (g2_splits > 1u && (uint64_t)g2_splits * 64u <= (uint64_t)UINT32_MAX) {
+            const uint32_t split_kv = (((nkv + g2_splits - 1u) / g2_splits) + 3u) & ~3u;
+            g2_splits = (nkv + split_kv - 1u) / split_kv;
+            const uint32_t partial_bytes = 1040u;
+            const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)g2_splits * (size_t)partial_bytes;
+            if (g2_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                ka_g2.ptr_dst       = bctx->q8_1_scratch_va;
+                ka_g2.flags        |= 64u;
+                ka_g2.n_splits      = g2_splits;
+                ka_g2.split_kv      = split_kv;
+                ka_g2.partial_bytes = partial_bytes;
+
+                enum ggml_status st = dispatch_async(
+                    bctx, bctx->k_flash_attn_f16_rdna35_gqa2_vec,
+                    g2_splits * 64u, hkv, b,
+                    64u, 1u, 1u,
+                    0u, &ka_g2, sizeof(ka_g2)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+
+                struct ka_flash_attn_reduce ka_red = {
+                    .ptr_partials  = bctx->q8_1_scratch_va,
+                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
+                    .ptr_dst       = tensor_va(dst),
+                    .dv            = dv,
+                    .nq            = nq,
+                    .hq            = hq,
+                    .n_splits      = g2_splits,
+                    .partial_bytes = partial_bytes,
+                    .flags         = flags,
+                    .dst_nb1       = (uint32_t)dst->nb[1],
+                    .dst_nb2       = (uint32_t)dst->nb[2],
+                    .dst_nb3       = (uint32_t)dst->nb[3],
+                    .pad           = 0u,
+                };
+                return dispatch_async(
+                    bctx, bctx->k_flash_attn_split_reduce,
+                    nq * 32u, hq, b,
+                    32u, 1u, 1u,
+                    0u, &ka_red, sizeof(ka_red)
+                );
+            }
+        }
+        return dispatch_async(
+            bctx, bctx->k_flash_attn_f16_rdna35_gqa2_vec,
+            64u, hkv, b,
+            64u, 1u, 1u,
+            0u, &ka_g2, sizeof(ka_g2)
+        );
     }
 
     /* RDNA 3.5 native Wave64 Zero-LDS GQA-4 2x-pipelined F16 split-KV decode (nq=1, D=128/256, rk2=4/8) */
@@ -10031,6 +10281,85 @@ static enum ggml_status op_lightning_indexer(
                     .pad0     = 0u,
                 };
                 enum ggml_status st = dispatch_async(bctx, li_wmma, gx, gy, 1u, 128u, 1u, 1u, 8720u, &ka, sizeof(ka));
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    /* RDNA 3.5 native Wave64 Zero-LDS decode/verify path (n_embd == 128, n_head <= 4, F32/F16/BF16/Q8_0) */
+    if (bctx->k_lightning_indexer_rdna35_vec != NULL &&
+        n_embd == 128 && n_head >= 1 && n_head <= 4 &&
+        (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16 || k->type == GGML_TYPE_Q8_0) &&
+        n_kv <= (int64_t)UINT32_MAX &&
+        ((uint64_t)(n_kv + 31) / 32u) * 64u <= (uint64_t)UINT32_MAX) {
+        const uint32_t gx = (uint32_t)(((n_kv + 31) / 32) * 64);
+        if (m->ne[3] == 1 || m->ne[3] >= n_stream) {
+            const uint32_t m_s_mod = (m->ne[3] == 1) ? 1u : 0u;
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535) {
+                int64_t chunk = n_tokens - t0;
+                if (chunk > 65535) chunk = 65535;
+                struct ka_lightning_indexer ka = {
+                    .ptr_q    = base_q + (uint64_t)t0 * q->nb[2],
+                    .ptr_k    = base_k,
+                    .ptr_w    = base_w + (uint64_t)t0 * w->nb[1],
+                    .ptr_m    = base_m + (uint64_t)t0 * m->nb[1],
+                    .ptr_dst  = base_d + (uint64_t)t0 * dst->nb[1],
+                    .n_embd   = (uint32_t)n_embd,
+                    .n_head   = (uint32_t)n_head,
+                    .k_type   = (uint32_t)kt,
+                    .m_s_mod  = m_s_mod,
+                    .nbq1     = (uint32_t)q->nb[1],
+                    .nbq2     = (uint32_t)q->nb[2],
+                    .nbq3     = (uint32_t)q->nb[3],
+                    .nbk2     = (uint32_t)k->nb[2],
+                    .nbk3     = (uint32_t)k->nb[3],
+                    .nbw1     = (uint32_t)w->nb[1],
+                    .nbw3     = (uint32_t)w->nb[3],
+                    .nbm1     = (uint32_t)m->nb[1],
+                    .nbm3     = (uint32_t)m->nb[3],
+                    .nbd1     = (uint32_t)dst->nb[1],
+                    .nbd3     = (uint32_t)dst->nb[3],
+                    .n_kv     = (uint32_t)n_kv,
+                    .n_tokens = (uint32_t)chunk,
+                    .pad0     = 0u,
+                };
+                enum ggml_status st = dispatch_async(bctx, bctx->k_lightning_indexer_rdna35_vec, gx, (uint32_t)chunk, (uint32_t)n_stream, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+        for (int64_t s = 0; s < n_stream; s++) {
+            int64_t sm = s % m->ne[3];
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535) {
+                int64_t chunk = n_tokens - t0;
+                if (chunk > 65535) chunk = 65535;
+                struct ka_lightning_indexer ka = {
+                    .ptr_q    = base_q + (uint64_t)t0 * q->nb[2] + (uint64_t)s  * q->nb[3],
+                    .ptr_k    = base_k +                           (uint64_t)s  * k->nb[3],
+                    .ptr_w    = base_w + (uint64_t)t0 * w->nb[1] + (uint64_t)s  * w->nb[3],
+                    .ptr_m    = base_m + (uint64_t)t0 * m->nb[1] + (uint64_t)sm * m->nb[3],
+                    .ptr_dst  = base_d + (uint64_t)t0 * dst->nb[1] + (uint64_t)s * dst->nb[3],
+                    .n_embd   = (uint32_t)n_embd,
+                    .n_head   = (uint32_t)n_head,
+                    .k_type   = (uint32_t)kt,
+                    .m_s_mod  = 0u,
+                    .nbq1     = (uint32_t)q->nb[1],
+                    .nbq2     = (uint32_t)q->nb[2],
+                    .nbq3     = (uint32_t)q->nb[3],
+                    .nbk2     = (uint32_t)k->nb[2],
+                    .nbk3     = (uint32_t)k->nb[3],
+                    .nbw1     = (uint32_t)w->nb[1],
+                    .nbw3     = (uint32_t)w->nb[3],
+                    .nbm1     = (uint32_t)m->nb[1],
+                    .nbm3     = (uint32_t)m->nb[3],
+                    .nbd1     = (uint32_t)dst->nb[1],
+                    .nbd3     = (uint32_t)dst->nb[3],
+                    .n_kv     = (uint32_t)n_kv,
+                    .n_tokens = (uint32_t)chunk,
+                    .pad0     = 0u,
+                };
+                enum ggml_status st = dispatch_async(bctx, bctx->k_lightning_indexer_rdna35_vec, gx, (uint32_t)chunk, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
         }
@@ -12831,6 +13160,9 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_rms_norm_f32_w32);
         spasm_kernel_unload(bctx->k_rms_norm_mul_f32);
         spasm_kernel_unload(bctx->k_add_rms_norm_mul_f32);
+        spasm_kernel_unload(bctx->k_add_rms_norm_mul_q8_1_rdna35_w64);
+        spasm_kernel_unload(bctx->k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64);
+        spasm_kernel_unload(bctx->k_glu_q8_1_rdna35_w64);
         spasm_kernel_unload(bctx->k_l2_norm_f32);
         spasm_kernel_unload(bctx->k_norm_f32);
         spasm_kernel_unload(bctx->k_unary_ext);
@@ -12874,6 +13206,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_sparse_wmma_512);
         spasm_kernel_unload(bctx->k_flash_attn_f16_rdna35_vec);
         spasm_kernel_unload(bctx->k_flash_attn_f16_rdna35_gqa4_vec);
+        spasm_kernel_unload(bctx->k_flash_attn_f16_rdna35_gqa2_vec);
         spasm_kernel_unload(bctx->k_mul_mat_q4_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q5_k_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_q6_k_rdna35_w64);
@@ -12931,6 +13264,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_lightning_indexer);
         spasm_kernel_unload(bctx->k_lightning_indexer_wmma);
         spasm_kernel_unload(bctx->k_lightning_indexer_rdna35_wmma);
+        spasm_kernel_unload(bctx->k_lightning_indexer_rdna35_vec);
         spasm_kernel_unload(bctx->k_im2col);
         spasm_kernel_unload(bctx->k_im2col_1d_flat);
         spasm_kernel_unload(bctx->k_col2im_1d);
@@ -13245,8 +13579,15 @@ static void spasm_backend_set_tensor_2d_async(
     bctx->q8_1_valid = false;
     bctx->moe_tiles_valid = false;
 
-    /* Fast path when GPU is idle and upload is small: direct WC BAR write without SDMA overhead. */
-    if (bctx->pending_dispatches == 0 && !bctx->dma_pending && total <= 65536u) {
+    /* Fast path: on RDNA 3.5 APUs all GPU buffers live in CPU-cached GTT system RAM,
+     * so waiting for idle once and doing direct CPU memcpy avoids SDMA + event-wait
+     * roundtrips and never bumps pending_dispatches on host->device input copies.
+     * On discrete GPUs, use direct upload when idle for small transfers (<= 64 KB). */
+    if (arch_is_rdna35(dctx->arch) ||
+        (bctx->pending_dispatches == 0 && !bctx->dma_pending && total <= 65536u)) {
+        if (bctx->pending_dispatches > 0 || bctx->dma_pending) {
+            spasm_backend_synchronize(backend);
+        }
         struct spasm_ggml_buffer_ctx * buf_ctx = (struct spasm_ggml_buffer_ctx *)tensor->buffer->context;
         const size_t base_off = ((size_t)(uintptr_t)tensor->data - (size_t)buf_ctx->gpu_va) + offset;
         if (n_copies == 1u || (size == stride_tensor && size == stride_data)) {
@@ -13367,7 +13708,7 @@ static void spasm_backend_get_tensor_2d_async(
     }
 
     const size_t total = size * n_copies;
-    if (total > SPASM_ASYNC_STAGING_BYTES || !ensure_async_dma_resources(bctx)) {
+    if (arch_is_rdna35(dctx->arch) || total > SPASM_ASYNC_STAGING_BYTES || !ensure_async_dma_resources(bctx)) {
         spasm_backend_synchronize(backend);
         if (n_copies == 1u || (size == stride_tensor && size == stride_data)) {
             spasm_buf_get_tensor(tensor->buffer, tensor, data, offset, total);
@@ -13918,6 +14259,159 @@ static bool can_fuse_add_rms_norm_mul(
     *out_w        = w;
     *out_last_idx = mul_idx;
     return true;
+}
+
+static bool can_fuse_rms_add_rms(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const struct ggml_tensor * rms1_node,
+    const struct ggml_tensor ** out_w1,
+    const struct ggml_tensor ** out_res,
+    struct ggml_tensor ** out_add_out,
+    const struct ggml_tensor ** out_scale_t,
+    struct ggml_tensor ** out_norm2,
+    struct ggml_tensor ** out_mul2,
+    const struct ggml_tensor ** out_w2,
+    int * out_last_idx
+) {
+    if (!bctx->k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64) {
+        return false;
+    }
+    const struct ggml_tensor * x = rms1_node->src[0];
+    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+        rms1_node->ne[1] != 1 || rms1_node->ne[2] != 1 || rms1_node->ne[3] != 1 ||
+        rms1_node->ne[0] < 256 || rms1_node->ne[0] > 6144 || (rms1_node->ne[0] % 32) != 0) {
+        return false;
+    }
+    struct ggml_tensor * mul1 = NULL;
+    const struct ggml_tensor * w1 = NULL;
+    float sc1 = 1.0f;
+    int mul1_idx = i;
+    if (!can_fuse_rms_norm_mul(bctx, cgraph, i, n_nodes, rms1_node, &mul1, &w1, &sc1, &mul1_idx) ||
+        sc1 != 1.0f || w1->ne[1] != 1 ||
+        (mul1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, mul1) != 1u) {
+        return false;
+    }
+    int add_idx = next_compute_node_idx(cgraph, mul1_idx, n_nodes);
+    if (add_idx < 0) {
+        return false;
+    }
+    struct ggml_tensor * add_node = ggml_graph_node((struct ggml_cgraph *)cgraph, add_idx);
+    if (add_node->op != GGML_OP_ADD) {
+        return false;
+    }
+    const struct ggml_tensor * res = NULL;
+    if (add_node->src[0] == mul1 && add_node->src[1] != mul1) {
+        res = add_node->src[1];
+    } else if (add_node->src[1] == mul1 && add_node->src[0] != mul1) {
+        res = add_node->src[0];
+    } else {
+        return false;
+    }
+    struct ggml_tensor * add_out = NULL;
+    const struct ggml_tensor * scale_t = NULL;
+    struct ggml_tensor * norm2 = NULL;
+    struct ggml_tensor * mul2 = NULL;
+    const struct ggml_tensor * w2 = NULL;
+    int last_idx = add_idx;
+    if (!can_fuse_add_rms_norm_mul(bctx, cgraph, add_idx, n_nodes, add_node,
+                                   &add_out, &scale_t, &norm2, &mul2, &w2, &last_idx)) {
+        return false;
+    }
+    /* Phase 1 reads x completely into registers before Phase 2 writes add_out, and
+     * Phase 2 reads w1/res/scale_t completely before Phase 3 writes mul2 (norm2),
+     * so add_out or mul2 aliasing x (or mul2 aliasing res) is completely safe. */
+    struct spasm_va_range r_ao, r_m2, r_s;
+    if (tensor_va_range(add_out, &r_ao)) {
+        if ((tensor_va_range(w1, &r_s) && va_overlaps(&r_ao, &r_s)) ||
+            (tensor_va_range(w2, &r_s) && va_overlaps(&r_ao, &r_s)) ||
+            (scale_t && tensor_va_range(scale_t, &r_s) && va_overlaps(&r_ao, &r_s)) ||
+            (tensor_va_range(res, &r_s) && va_overlaps(&r_ao, &r_s) && add_out->data != res->data)) {
+            return false;
+        }
+    }
+    if (tensor_va_range(mul2, &r_m2)) {
+        if ((tensor_va_range(w2, &r_s) && va_overlaps(&r_m2, &r_s)) ||
+            (tensor_va_range(add_out, &r_s) && va_overlaps(&r_m2, &r_s))) {
+            return false;
+        }
+    }
+    *out_w1       = w1;
+    *out_res      = res;
+    *out_add_out  = add_out;
+    *out_scale_t  = scale_t;
+    *out_norm2    = norm2;
+    *out_mul2     = mul2;
+    *out_w2       = w2;
+    *out_last_idx = last_idx;
+    return true;
+}
+
+static enum ggml_status op_rms_add_rms_q8_1_r35(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * rms1_node,
+    const struct ggml_tensor * w1,
+    const struct ggml_tensor * res,
+    struct ggml_tensor * add_out,
+    const struct ggml_tensor * scale_t,
+    const struct ggml_tensor * norm2_node,
+    const struct ggml_tensor * w2,
+    struct ggml_tensor * mul2
+) {
+    const uint32_t ne00 = (uint32_t)rms1_node->ne[0];
+    float eps1 = 0.0f, eps2 = 0.0f;
+    memcpy(&eps1, rms1_node->op_params, sizeof(float));
+    memcpy(&eps2, norm2_node->op_params, sizeof(float));
+
+    const size_t qs_bytes   = (size_t)ne00;
+    const size_t ds_off     = (qs_bytes + 255u) & ~(size_t)255u;
+    const size_t ds_bytes   = (size_t)(ne00 / 32u) * 8u;
+    const size_t need_bytes = ds_off + ds_bytes;
+    if (!ensure_q8_1_scratch(bctx, need_bytes)) {
+        return GGML_STATUS_FAILED;
+    }
+    bctx->next_no_barrier = false;
+    bctx->moe_tiles_valid = false;
+
+    const uint64_t base_m2 = tensor_va(mul2);
+    struct ka_rms_add_rms_q8_1 ka = {
+        .ptr_x       = tensor_va(rms1_node->src[0]),
+        .ptr_w1      = tensor_va(w1),
+        .ptr_res     = tensor_va(res),
+        .ptr_add_out = tensor_va(add_out),
+        .ptr_w2      = tensor_va(w2),
+        .ptr_norm2   = base_m2,
+        .ptr_scale   = scale_t ? tensor_va(scale_t) : 0u,
+        .ptr_qs      = bctx->q8_1_scratch_va,
+        .ptr_ds      = bctx->q8_1_scratch_va + (uint64_t)ds_off,
+        .ne00        = ne00,
+        .eps1        = eps1,
+        .eps2        = eps2,
+        .inv_ne00    = 1.0f / (float)ne00,
+        .pad         = {0u, 0u},
+    };
+    enum ggml_status st = dispatch_async(
+        bctx, bctx->k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64,
+        256u, 1u, 1u,
+        256u, 1u, 1u,
+        0u, &ka, sizeof(ka)
+    );
+    if (st != GGML_STATUS_SUCCESS) {
+        bctx->q8_1_valid = false;
+        return st;
+    }
+    bctx->q8_1_valid  = true;
+    bctx->q8_1_src_lo = base_m2;
+    bctx->q8_1_src_hi = base_m2 + (uint64_t)ggml_nbytes(mul2);
+    bctx->q8_1_k      = ne00;
+    bctx->q8_1_n      = 1u;
+    bctx->q8_1_ne12   = 1u;
+    bctx->q8_1_nb11   = (uint32_t)mul2->nb[1];
+    bctx->q8_1_nb12   = (uint32_t)mul2->nb[2];
+    return GGML_STATUS_SUCCESS;
 }
 
 static bool can_fuse_add_chain(
@@ -15689,6 +16183,151 @@ static bool can_fuse_rope_set_rows(
     return true;
 }
 
+/* Fuse GATED_DELTA_NET + CPY(new_state -> state_dst) by writing the final recurrent state
+ * directly to state_dst, eliminating the 3.14 MB/layer temp write + CPY read/write roundtrip. */
+static bool can_fuse_gdn_cpy(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const uint8_t * node_done,
+    const struct ggml_tensor * gdn_node,
+    struct ggml_tensor ** out_cpy_dst,
+    int * out_skip_idx
+) {
+    if (!gdn_node || (gdn_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+    const int32_t K = ((const int32_t *)gdn_node->op_params)[0];
+    if (K != 1) {
+        return false;
+    }
+    const struct ggml_tensor * src_v = gdn_node->src[2];
+    const struct ggml_tensor * src_s = gdn_node->src[5];
+    if (!src_v || !src_s) {
+        return false;
+    }
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+    if (S_v <= 0 || H <= 0 || n_tokens <= 0 || n_seqs != 1) {
+        return false;
+    }
+    const size_t attn_bytes  = (size_t)(S_v * H * n_tokens * n_seqs) * sizeof(float);
+    const size_t state_elems = (size_t)(S_v * S_v * H * n_seqs);
+    const size_t state_bytes = state_elems * sizeof(float);
+
+    /* Find the CPY node copying new_state (view of gdn_node at attn_bytes) to state_dst */
+    int cpy_idx = -1;
+    int scan_idx = i;
+    struct ggml_tensor * cpy = NULL;
+    for (int step = 0; step < 6; step++) {
+        int cand_idx = next_compute_node_idx_skip(cgraph, scan_idx, n_nodes, node_done);
+        if (cand_idx < 0) {
+            break;
+        }
+        struct ggml_tensor * cand = ggml_graph_node((struct ggml_cgraph *)cgraph, cand_idx);
+        if (cand->op == GGML_OP_CPY && cand->src[0] && cand->src[0]->view_src == gdn_node &&
+            cand->src[0]->view_offs == attn_bytes) {
+            cpy_idx = cand_idx;
+            cpy = cand;
+            break;
+        }
+        scan_idx = cand_idx;
+    }
+    if (cpy == NULL) {
+        return false;
+    }
+    const struct ggml_tensor * ns = cpy->src[0];
+    if (ns->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(ns) ||
+        (size_t)ggml_nelements(ns) != state_elems ||
+        (ns->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, ns) != 1u ||
+        cpy->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(cpy) ||
+        (size_t)ggml_nelements(cpy) != state_elems) {
+        return false;
+    }
+    /* Ensure gdn_node has only two consumers: attn_out (offset 0, size attn_bytes) and ns */
+    if (ref_table_get(bctx, gdn_node) != 2u) {
+        return false;
+    }
+    /* Verify the other view of gdn_node does not read into [attn_bytes, attn_bytes + state_bytes) */
+    bool found_other = false;
+    for (int m = i + 1; m < n_nodes; m++) {
+        const struct ggml_tensor * t = ggml_graph_node((struct ggml_cgraph *)cgraph, m);
+        if (t == ns) {
+            continue;
+        }
+        if (t->view_src == gdn_node) {
+            if (t->view_offs + ggml_nbytes(t) > attn_bytes) {
+                return false;
+            }
+            found_other = true;
+            break;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (t->src[s] == gdn_node) {
+                return false;
+            }
+        }
+    }
+    if (!found_other) {
+        return false;
+    }
+
+    struct spasm_va_range r_d, r_s;
+    if (!tensor_va_range(cpy, &r_d)) {
+        return false;
+    }
+    /* cpy dst must not overlap attn_out or any input except possibly src_state (exact same layout) */
+    struct spasm_va_range r_attn = { tensor_va(gdn_node), tensor_va(gdn_node) + (uint64_t)attn_bytes };
+    if (va_overlaps(&r_d, &r_attn)) {
+        return false;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        if (!gdn_node->src[s]) {
+            continue;
+        }
+        if (tensor_va_range(gdn_node->src[s], &r_s) && va_overlaps(&r_d, &r_s)) {
+            if (s == 5 &&
+                tensor_va(cpy) == tensor_va(src_s) &&
+                src_s->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(src_s) &&
+                ggml_nbytes(src_s) == state_bytes) {
+                continue; /* exact in-place recurrent state update */
+            }
+            return false;
+        }
+    }
+    /* Ensure no intervening compute node between i and cpy_idx reads or writes cpy dst */
+    for (int m = i + 1; m < cpy_idx; m++) {
+        if (node_done && node_done[m]) {
+            continue;
+        }
+        const struct ggml_tensor * mid = ggml_graph_node((struct ggml_cgraph *)cgraph, m);
+        if ((mid->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            mid->op == GGML_OP_NONE || mid->op == GGML_OP_RESHAPE ||
+            mid->op == GGML_OP_VIEW || mid->op == GGML_OP_PERMUTE ||
+            mid->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (tensor_va_range(mid, &r_s) && va_overlaps(&r_d, &r_s)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (mid->src[s] && tensor_va_range(mid->src[s], &r_s) && va_overlaps(&r_d, &r_s)) {
+                return false;
+            }
+        }
+    }
+    *out_cpy_dst  = cpy;
+    *out_skip_idx = cpy_idx;
+    return true;
+}
+
 static enum ggml_status spasm_backend_graph_compute(
     ggml_backend_t backend,
     struct ggml_cgraph * cgraph
@@ -15806,9 +16445,11 @@ static enum ggml_status spasm_backend_graph_compute(
             can_fuse_add_chain(bctx, cgraph, i, n_nodes, node, add_chain_srcs, &add_chain_count, &add_chain_dst, &add_chain_last_idx);
         const bool fuse_rms_rope = (node->op == GGML_OP_RMS_NORM) &&
             can_fuse_rms_rope_set_rows(bctx, cgraph, i, n_nodes, node_done, node, &fused_w, &fused_rope, &fused_idx, &fused_next, &fused_last_idx, &fused_skip_idx);
-        const bool fuse_rms = (!fuse_rms_rope) && (node->op == GGML_OP_RMS_NORM) &&
+        const bool fuse_rms_add_rms = (!fuse_rms_rope) && (node->op == GGML_OP_RMS_NORM) &&
+            can_fuse_rms_add_rms(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_b, &fused_add_out, &fused_c, &fused_norm, &fused_next, &fused_w, &fused_last_idx);
+        const bool fuse_rms = (!fuse_rms_rope) && (!fuse_rms_add_rms) && (node->op == GGML_OP_RMS_NORM) &&
             can_fuse_rms_norm_mul(bctx, cgraph, i, n_nodes, node, &fused_next, &fused_w, &fused_scale, &fused_last_idx);
-        const bool fuse_rms_scale = (!fuse_rms_rope) && (!fuse_rms) && (node->op == GGML_OP_RMS_NORM) &&
+        const bool fuse_rms_scale = (!fuse_rms_rope) && (!fuse_rms_add_rms) && (!fuse_rms) && (node->op == GGML_OP_RMS_NORM) &&
             can_fuse_rms_norm_scale(bctx, cgraph, i, n_nodes, node, &fused_next, &fused_scale, &fused_last_idx);
         const bool fuse_rope_sr = (node->op == GGML_OP_ROPE) &&
             can_fuse_rope_set_rows(bctx, cgraph, i, n_nodes, node_done, node, &fused_idx, &fused_next, &fused_skip_idx);
@@ -15828,6 +16469,8 @@ static enum ggml_status spasm_backend_graph_compute(
             can_fuse_mul_mat_id_add_id(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
         const bool fuse_mmid_mul = (!fuse_mmid_add_id) && (node->op == GGML_OP_MUL_MAT_ID) &&
             can_fuse_mul_mat_id_mul(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
+        const bool fuse_gdn_cpy = (node->op == GGML_OP_GATED_DELTA_NET) &&
+            can_fuse_gdn_cpy(bctx, cgraph, i, n_nodes, node_done, node, &fused_next, &fused_skip_idx);
 
         if (!prof) {
             if (fuse_add_rms) {
@@ -15862,6 +16505,10 @@ static enum ggml_status spasm_backend_graph_compute(
                 if (node->src[2]) fsrcs[n_fsrcs++] = node->src[2];
                 fsrcs[n_fsrcs++] = fused_idx;
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, n_fsrcs);
+            } else if (fuse_rms_add_rms) {
+                const struct ggml_tensor * fdsts[2] = { fused_add_out, fused_next };
+                const struct ggml_tensor * fsrcs[5] = { node->src[0], fused_a, fused_b, fused_w, fused_c };
+                bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, fused_c ? 5 : 4);
             } else if (fuse_rms) {
                 const struct ggml_tensor * fsrcs[2] = { node->src[0], fused_w };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 2);
@@ -15889,6 +16536,16 @@ static enum ggml_status spasm_backend_graph_compute(
             } else if (fuse_mmid_add_id || fuse_mmid_mul) {
                 const struct ggml_tensor * fsrcs[4] = { node->src[0], node->src[1], node->src[2], fused_b };
                 bctx->next_no_barrier = hazard_prepare(&haz, fused_next, fsrcs, 4);
+            } else if (fuse_gdn_cpy) {
+                const struct ggml_tensor * fdsts[2] = { node, fused_next };
+                const struct ggml_tensor * fsrcs[GGML_MAX_SRC];
+                int n_fsrcs = 0;
+                for (int s = 0; s < GGML_MAX_SRC; s++) {
+                    if (node->src[s]) {
+                        fsrcs[n_fsrcs++] = node->src[s];
+                    }
+                }
+                bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, n_fsrcs);
             } else {
                 const struct ggml_tensor * srcs[GGML_MAX_SRC];
                 int n_srcs = 0;
@@ -15915,14 +16572,14 @@ static enum ggml_status spasm_backend_graph_compute(
             struct spasm_va_range d_rng;
             const struct ggml_tensor * primary_dst =
                 fuse_add_n ? add_chain_dst :
-                fuse_add_rms ? fused_add_out :
+                (fuse_add_rms || fuse_rms_add_rms) ? fused_add_out :
                 (fused_next != NULL) ? fused_next : node;
             if (bctx->q8_1_valid) {
                 struct spasm_va_range q_rng = { bctx->q8_1_src_lo, bctx->q8_1_src_hi };
                 if (tensor_va_range(primary_dst, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
                     bctx->q8_1_valid = false;
                 }
-                if (fuse_add_rms && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
+                if ((fuse_add_rms || fuse_rms_add_rms) && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
                     bctx->q8_1_valid = false;
                 }
                 if ((fuse_topk_presm || fuse_topk_postsm) && tensor_va_range(fused_ids, &d_rng) && va_overlaps(&d_rng, &q_rng)) {
@@ -15934,7 +16591,7 @@ static enum ggml_status spasm_backend_graph_compute(
                 if (tensor_va_range(primary_dst, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
                     bctx->moe_tiles_valid = false;
                 }
-                if (fuse_add_rms && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
+                if ((fuse_add_rms || fuse_rms_add_rms) && tensor_va_range(fused_next, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
                     bctx->moe_tiles_valid = false;
                 }
                 if ((fuse_topk_presm || fuse_topk_postsm) && tensor_va_range(fused_ids, &d_rng) && va_overlaps(&d_rng, &m_rng)) {
@@ -16171,6 +16828,9 @@ static enum ggml_status spasm_backend_graph_compute(
                         node_done[fused_skip_idx] = 1u;
                     }
                     i = fused_last_idx;
+                } else if (fuse_rms_add_rms) {
+                    st = op_rms_add_rms_q8_1_r35(bctx, node, fused_a, fused_b, fused_add_out, fused_c, fused_norm, fused_w, fused_next);
+                    i = fused_last_idx;
                 } else if (fuse_rms) {
                     st = op_rms_norm_mul(bctx, node, fused_w, fused_next, fused_scale);
                     i = fused_last_idx;
@@ -16210,7 +16870,16 @@ static enum ggml_status spasm_backend_graph_compute(
             case GGML_OP_GLU: {
                 enum ggml_glu_op gop = ggml_get_glu_op(node);
                 const bool all_f32 = (node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32);
-                if (all_f32 && gop == GGML_GLU_OP_SWIGLU) {
+                const bool can_glu_q8_r35 =
+                    bctx->k_glu_q8_1_rdna35_w64 != NULL &&
+                    !bctx->next_no_barrier &&
+                    all_f32 &&
+                    (gop == GGML_GLU_OP_GEGLU || gop == GGML_GLU_OP_SWIGLU) &&
+                    node->ne[0] >= 256 && (node->ne[0] % 32) == 0 &&
+                    node->ne[1] == 1 && node->ne[2] == 1 && node->ne[3] == 1;
+                if (can_glu_q8_r35) {
+                    st = op_glu_q8_1_r35(bctx, node, (gop == GGML_GLU_OP_SWIGLU) ? 2u : 1u);
+                } else if (all_f32 && gop == GGML_GLU_OP_SWIGLU) {
                     st = op_swiglu(bctx, node);
                 } else if (all_f32 && gop == GGML_GLU_OP_GEGLU) {
                     st = op_glu_2d(bctx, node, bctx->k_geglu_f32, 0.0f, 0.0f);
@@ -16414,7 +17083,14 @@ static enum ggml_status spasm_backend_graph_compute(
                 break;
 
             case GGML_OP_GATED_DELTA_NET:
-                st = op_gated_delta_net(bctx, node);
+                if (fuse_gdn_cpy) {
+                    st = op_gated_delta_net_ex(bctx, node, tensor_va(fused_next));
+                    if (node_done && fused_skip_idx >= 0) {
+                        node_done[fused_skip_idx] = 1;
+                    }
+                } else {
+                    st = op_gated_delta_net_ex(bctx, node, 0u);
+                }
                 break;
 
             case GGML_OP_FLASH_ATTN_EXT:
@@ -17172,6 +17848,15 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_rms_norm_f32_w32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_F32_W32,     SPASM_KLEN_RMS_NORM_F32_W32,     "rms_norm_f32_w32");
     bctx->k_rms_norm_mul_f32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_MUL_F32,     SPASM_KLEN_RMS_NORM_MUL_F32,     "rms_norm_mul_f32");
     bctx->k_add_rms_norm_mul_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ADD_RMS_NORM_MUL_F32, SPASM_KLEN_ADD_RMS_NORM_MUL_F32, "add_rms_norm_mul_f32");
+    bctx->k_add_rms_norm_mul_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ADD_RMS_NORM_MUL_Q8_1_RDNA35_W64, SPASM_KLEN_ADD_RMS_NORM_MUL_Q8_1_RDNA35_W64, "add_rms_norm_mul_q8_1_rdna35_w64")
+        : NULL;
+    bctx->k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_RMS_NORM_MUL_ADD_RMS_NORM_MUL_Q8_1_RDNA35_W64, SPASM_KLEN_RMS_NORM_MUL_ADD_RMS_NORM_MUL_Q8_1_RDNA35_W64, "rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64")
+        : NULL;
+    bctx->k_glu_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GLU_Q8_1_RDNA35_W64, SPASM_KLEN_GLU_Q8_1_RDNA35_W64, "glu_q8_1_rdna35_w64")
+        : NULL;
     bctx->k_l2_norm_f32      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_L2_NORM_F32,      SPASM_KLEN_L2_NORM_F32,      "l2_norm_f32");
     bctx->k_norm_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_NORM_F32,         SPASM_KLEN_NORM_F32,         "norm_f32");
     bctx->k_unary_ext        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_UNARY_EXT,        SPASM_KLEN_UNARY_EXT,        "unary_ext");
@@ -17233,6 +17918,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa4_vec = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_RDNA35_GQA4_VEC, SPASM_KLEN_FLASH_ATTN_F16_RDNA35_GQA4_VEC, "flash_attn_f16_rdna35_gqa4_vec")
+        : NULL;
+    bctx->k_flash_attn_f16_rdna35_gqa2_vec = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_F16_RDNA35_GQA2_VEC, SPASM_KLEN_FLASH_ATTN_F16_RDNA35_GQA2_VEC, "flash_attn_f16_rdna35_gqa2_vec")
         : NULL;
     bctx->k_mul_mat_q4_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_Q4_K_RDNA35_W64, SPASM_KLEN_MUL_MAT_Q4_K_RDNA35_W64, "mul_mat_q4_k_rdna35_w64")
@@ -17309,6 +17997,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_lightning_indexer_wmma    = load_wmma_r4_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER_WMMA,    SPASM_KLEN_LIGHTNING_INDEXER_WMMA,    "lightning_indexer_wmma");
     bctx->k_lightning_indexer_rdna35_wmma = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER_RDNA35_WMMA, SPASM_KLEN_LIGHTNING_INDEXER_RDNA35_WMMA, "lightning_indexer_rdna35_wmma")
+        : NULL;
+    bctx->k_lightning_indexer_rdna35_vec = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER_RDNA35_VEC, SPASM_KLEN_LIGHTNING_INDEXER_RDNA35_VEC, "lightning_indexer_rdna35_vec")
         : NULL;
     bctx->k_im2col                    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL,                    SPASM_KLEN_IM2COL,                    "im2col");
     bctx->k_im2col_1d_flat            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL_1D_FLAT,            SPASM_KLEN_IM2COL_1D_FLAT,            "im2col_1d_flat");
@@ -17562,7 +18253,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     const bool missing_wmma_r35 = arch_is_rdna35(dctx->arch) && (
         !bctx->k_flash_attn_rdna35_wmma_256 || !bctx->k_flash_attn_rdna35_wmma_512 ||
         !bctx->k_flash_attn_rdna35_sparse_wmma_256 || !bctx->k_flash_attn_rdna35_sparse_wmma_512 ||
-        !bctx->k_flash_attn_f16_rdna35_vec || !bctx->k_flash_attn_f16_rdna35_gqa4_vec ||
+        !bctx->k_flash_attn_f16_rdna35_vec || !bctx->k_flash_attn_f16_rdna35_gqa4_vec || !bctx->k_flash_attn_f16_rdna35_gqa2_vec ||
         !bctx->k_mul_mat_q4_k_rdna35_w64 || !bctx->k_mul_mat_q5_k_rdna35_w64 || !bctx->k_mul_mat_q6_k_rdna35_w64 ||
         !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
         !bctx->k_mul_mat_f32_rdna35_w64 || !bctx->k_mul_mat_bf16_rdna35_w64 || !bctx->k_mul_mat_q3_k_rdna35_w64 || !bctx->k_mul_mat_iq4_nl_rdna35_w64 || !bctx->k_mul_mat_q5_0_rdna35_w64 ||
@@ -17571,7 +18262,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_id_q4_k_k512_rdna35_w64 || !bctx->k_mul_mat_id_q5_k_k512_rdna35_w64 ||
         !bctx->k_mul_mat_id_q6_k_k512_rdna35_w64 || !bctx->k_mul_mat_id_iq4_xs_k512_rdna35_w64 || !bctx->k_mul_mat_id_nvfp4_rdna35_w64 ||
         !bctx->k_cpy_f32_transpose2d_rdna35_w64 ||
-        !bctx->k_lightning_indexer_rdna35_wmma
+        !bctx->k_lightning_indexer_rdna35_wmma || !bctx->k_lightning_indexer_rdna35_vec ||
+        !bctx->k_add_rms_norm_mul_q8_1_rdna35_w64 || !bctx->k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64 || !bctx->k_glu_q8_1_rdna35_w64
     );
 
     if (missing_wmma_mm || missing_wmma_r4 || missing_wmma_r35 ||
