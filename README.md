@@ -51,13 +51,18 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 | Qwen4-35B-A3B | Prefill (`pp2048`, `d=32K`) | 381.3 | 411.6 | **`532.9`** | +29.5% |
 | Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`25.41`** | +3.7% |
 | Qwen4-35B-A3B | Speculative (`MTP n=2`, long, `q8_0`) | 27.31 | 31.84 | **`32.91`** | +3.4% |
+| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`182.1`** | +51.4% |
+| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=32K`) | 109.4 | 105.3 | **`152.5`** | +39.5% |
+| Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 5.86 | 6.17 | **`6.25`** | +1.3% |
+| Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 52.32 | 40.95 | **`64.99`** | +24.2% |
+| Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`, latency) | 17,540 ms | 13,481 ms | **`10,728 ms`** | +25.7% |
 
-On RDNA 3.5, SPASM wins **80 / 80 (100%)** test cells overall (**48 / 48** `llama-bench` and **32 / 32** `llama-server`). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–32K depths, short/long speculative runs) and full OS/hardware specifications.
+On RDNA 3.5, SPASM wins **98 / 98 (100%)** test cells overall (**60 / 60** `llama-bench`, **36 / 36** `llama-server`, and **2 / 2** multimodal vision). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–32K depths, short/long speculative runs, and vision benchmarks) and full OS/hardware specifications.
 
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 404 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 413 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
 

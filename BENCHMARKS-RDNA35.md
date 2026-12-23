@@ -1,8 +1,8 @@
 # Benchmarks — RDNA 3.5 APU (`AMD Radeon 890M`, `gfx1150`)
 
-Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) using the exact same 4 models and quantization files as the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md) (all models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory).
+Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 5 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md) plus `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder). All models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory.
 
-SPASM wins **80 / 80 (100%)** cells overall: **48 / 48** `llama-bench` cells (`24 / 24` prefill `pp2048` and `24 / 24` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches) and **32 / 32** `llama-server` cells (`16 / 16` plain and `16 / 16` speculative `MTP` / `DFlash2` across short and ~11K–13K long prompts).
+SPASM wins **98 / 98 (100%)** cells overall: **60 / 60** `llama-bench` cells (`30 / 30` prefill `pp2048` and `30 / 30` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches), **36 / 36** `llama-server` cells (`16 / 16` plain and `20 / 20` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), and **2 / 2** multimodal vision cells (`448×448` and `896×896`).
 
 ## Test Environment
 
@@ -14,7 +14,7 @@ SPASM wins **80 / 80 (100%)** cells overall: **48 / 48** `llama-bench` cells (`2
 | OS | Fedora Linux 45 (Workstation Edition) |
 | Kernel | `7.3.10-300.fc45.x86_64` |
 | `llama.cpp` | commit `ca717f305` (SPASM, ROCm/HIP, and Vulkan all built from the same commit) |
-| `ggml-spasm` | `404` kernels (RDNA 4->3.5 lowering + native RDNA 3.5 WMMA FA `128`/`256`/`512` prefill, GQA decode/verify `256`/`512` including F16-direct `256`, single-pass `b128` sparse-KV compacted gather, & Wave64 sub-group `b128` F16/Q8_0 FA GQA decode `gqa2`/`gqa3`/`gqa4`/`gqa6`, WMMA `LIGHTNING_INDEXER`, Wave64 `N=1` & multi-column `Q8_1` decode `F32`/`F16`/`BF16`/`Q8_0`/`Q5_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`, Wave64 `MUL_MAT_ID` decode & expert-grouped `grp8` `Q4_K`/`Q5_K`/`Q5_K K=512`/`Q8_0`/`Q6_K`/`IQ4_XS`/`Q2_K`, multi-row fused `Q8_1` producers with 2-slot Q8_1 caching, batched `b128` `CPY` transpose, single-pass register-cached `RMS_NORM`/`RMS_NORM_MUL`, and vectorized `SOFT_MAX`) |
+| `ggml-spasm` | `413` kernels (RDNA 4->3.5 lowering including `Q4_1` FP16 WMMA `64×64`/`128×128`/`64×128`/`128×64` + native RDNA 3.5 WMMA FA `128`/`256`/`512` prefill, GQA decode/verify `128`/`256`/`512` including 1-wave zero-barrier `128` & F16-direct `256`, single-pass `b128` sparse-KV compacted gather, & Wave64 sub-group `b128` F16/Q8_0 FA GQA decode `gqa2`/`gqa3`/`gqa4`/`gqa6`/`gqa8`, WMMA `LIGHTNING_INDEXER`, 32×16 INT8 WMMA `Q4_K×Q8_1` & zero-LDS 32×16 `BF16` WMMA for small-N / speculative verify, Wave64 `N=1` & multi-column `Q8_1` decode `F32`/`F16`/`BF16`/`Q8_0`/`Q5_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`, Wave64 `MUL_MAT_ID` decode & expert-grouped `grp8` `Q4_K`/`Q5_K`/`Q5_K K=512`/`Q8_0`/`Q6_K`/`IQ4_XS`/`Q2_K`, multi-row fused `Q8_1` producers up to `ne00 <= 8192` with 2-slot Q8_1 caching, batched `b128` `CPY` transpose, single-pass register-cached `RMS_NORM`/`RMS_NORM_MUL`, and vectorized `SOFT_MAX`) |
 | `spasm` | RDNA 3.5 (`gfx1150`) assembler/lowering, native GFX11.5 PM4 compute queue with 2 MiB GPUVM VA alignment, KFD hardware-interrupt sync (`AMDKFD_IOC_WAIT_EVENTS`), and APU `GttCached` unified memory spillover |
 | ROCm / HIP | HIP `7.2.53211-9999` (`clang 22.0.0.rocm`) |
 | Vulkan | Mesa `26.3.2` RADV STRIX1 (`Vulkan API 1.4.363`) |
@@ -28,8 +28,9 @@ SPASM wins **80 / 80 (100%)** cells overall: **48 / 48** `llama-bench` cells (`2
   - `Inkling-2-Mini`: `Inkling-2-Mini-UD-Q4_K_M.gguf` + `Inkling-2-Mini-DFlash2-Q8_0.gguf`
   - `Gemma-4-31B`: `gemma-4-31B-it-Q4_K_M.gguf` + `mtp-gemma-4-31B-it.gguf`
   - `Qwen4-35B-A3B`: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards with lazy-loaded 20B PLE table + built-in `blk.40` MTP head)
+  - `Muse-Glimmer-1.5-30B`: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`--spec-type draft-dflash2 --spec-draft-n-max 15`) + `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`50`-layer `Q4_1`/`Q8_0` ViT)
 
-Note: KFD interrupt-driven sync reduces host CPU usage during decode from 99% to ~0.7%, freeing APU power budget within the ~28 W STAPM envelope while 2 MiB GPUVM VA alignment eliminates TLB miss stalls across large unified-memory models. Native RDNA 3.5 Wave64 `N=1` and multi-column `Q8_1` decode (`Q8_0`, `Q4_K`), expert-grouped `grp8` `MUL_MAT_ID` (`Q4_K`, `Q5_K`, `Q5_K K=512`), multi-row fused `Q8_1` producers with 2-slot caching, WMMA `128`/`256`/`512` prefill, and sub-group `b128` F16/Q8_0 GQA FlashAttention decode push prefill up to **+43.9%** over the fastest competing backend (`171.3 t/s` on `Qwen3.8-27B`, `672.7 t/s` on `Qwen4-35B-A3B`), plain decode up to **+6.8%** (`25.41 t/s` on `Qwen4-35B-A3B`, `19.74 t/s` on `Inkling-2-Mini`), and speculative decoding up to **+23.6%** (`19.60 t/s` on `Qwen3.8-27B`, `20.92 t/s` on `Inkling-2-Mini`, `17.63 t/s` on `Gemma-4-31B`, and `32.91 t/s` on `Qwen4-35B-A3B`).
+Note: KFD interrupt-driven sync reduces host CPU usage during decode from 99% to ~0.7%, freeing APU power budget within the ~28 W STAPM envelope while 2 MiB GPUVM VA alignment eliminates TLB miss stalls across large unified-memory models. Native RDNA 3.5 Wave64 `N=1` and multi-column `Q8_1` decode (`Q8_0`, `Q4_K`), 32×16 INT8 WMMA `Q4_K×Q8_1` and zero-LDS `BF16` WMMA small-batch kernels, expert-grouped `grp8` `MUL_MAT_ID` (`Q4_K`, `Q5_K`, `Q5_K K=512`), multi-row fused `Q8_1` producers (`ne00 <= 8192`) with 2-slot caching, WMMA `128`/`256`/`512` prefill, 1-wave GQA-folded WMMA `128` + sub-group `b128` F16/Q8_0 GQA FlashAttention decode, and `Q4_1` FP16 WMMA vision kernels push prefill up to **+51.4%** over the fastest competing backend (`184.7 t/s` on `Muse-Glimmer-1.5-30B`, `171.3 t/s` on `Qwen3.8-27B`, `672.7 t/s` on `Qwen4-35B-A3B`), plain decode up to **+6.8%** (`25.41 t/s` on `Qwen4-35B-A3B`, `19.74 t/s` on `Inkling-2-Mini`, `6.25 t/s` on `Muse-Glimmer-1.5-30B`), speculative decoding up to **+26.0%** (`64.99 t/s` on `Muse-Glimmer-1.5-30B` `DFlash2 n=15` — **10.4×** plain 30B decode, `19.60 t/s` on `Qwen3.8-27B`, `20.92 t/s` on `Inkling-2-Mini`, `17.63 t/s` on `Gemma-4-31B`, and `32.91 t/s` on `Qwen4-35B-A3B`), and multimodal vision prompt eval up to **+25.7%** faster (`10.73 s` vs `13.48 s` Vulkan / `17.54 s` ROCm at `896×896`).
 
 ## Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`)
 
@@ -59,6 +60,12 @@ Note: KFD interrupt-driven sync reduces host CPU usage during decode from 99% to
 | Qwen4-35B-A3B | `q8_0` | 0 | 463.5 | 552.1 | **`669.6`** | +21.3% | 22.96 | 24.85 | **`25.36`** | +2.1% |
 | Qwen4-35B-A3B | `q8_0` | 8K | 362.6 | 465.4 | **`615.9`** | +32.3% | 19.86 | 24.16 | **`24.71`** | +2.3% |
 | Qwen4-35B-A3B | `q8_0` | 32K | 382.7 | 412.8 | **`585.9`** | +41.9% | 16.57 | 23.32 | **`24.06`** | +3.2% |
+| Muse-Glimmer-1.5-30B | `f16` | 0 | 120.3 | 119.0 | **`182.1`** | +51.4% | 5.86 | 6.17 | **`6.25`** | +1.3% |
+| Muse-Glimmer-1.5-30B | `f16` | 8K | 104.5 | 121.0 | **`174.5`** | +44.2% | 5.67 | 6.13 | **`6.15`** | +0.3% |
+| Muse-Glimmer-1.5-30B | `f16` | 32K | 109.4 | 105.3 | **`152.5`** | +39.5% | 4.65 | 6.00 | **`6.02`** | +0.3% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 0 | 121.8 | 129.8 | **`184.7`** | +42.3% | 5.83 | 6.21 | **`6.23`** | +0.3% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 8K | 103.7 | 120.0 | **`173.0`** | +44.2% | 5.07 | 6.09 | **`6.16`** | +1.1% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 32K | 110.8 | 106.6 | **`145.6`** | +31.4% | 5.58 | 6.05 | **`6.08`** | +0.5% |
 
 ## Plain vs. Speculative Decoding (`llama-server`, `-c 32768`, `--temp 0`, `n=256`)
 
@@ -96,3 +103,16 @@ Note: KFD interrupt-driven sync reduces host CPU usage during decode from 99% to
 | Qwen4-35B-A3B | `q8_0` | plain | 11,448 | 19.84 | 23.79 | **`24.34`** | +2.3% | - |
 | Qwen4-35B-A3B | `q8_0` | MTP (n=2) | 307 | 26.98 | 30.37 | **`30.82`** | +1.5% | 56.2% / 66.5% / 65.2% |
 | Qwen4-35B-A3B | `q8_0` | MTP (n=2) | 11,420 | 27.31 | 31.84 | **`32.91`** | +3.4% | 68.4% / 71.4% / 69.2% |
+| Muse-Glimmer-1.5-30B | `f16` | DFlash2 (n=15) | 424 | 52.32 | 40.95 | **`64.99`** | +24.2% | 99.6% / 99.6% / 99.6% |
+| Muse-Glimmer-1.5-30B | `f16` | DFlash2 (n=15) | 9,167 | 10.12 | 7.44 | **`11.71`** | +15.7% | 16.7% / 13.8% / 14.3% |
+| Muse-Glimmer-1.5-30B | `q8_0` | DFlash2 (n=15) | 424 | 51.78 | 40.71 | **`64.67`** | +24.9% | 99.6% / 99.6% / 99.6% |
+| Muse-Glimmer-1.5-30B | `q8_0` | DFlash2 (n=15) | 9,167 | 9.29 | 8.10 | **`11.71`** | +26.0% | 15.4% / 15.6% / 14.6% |
+
+## Multimodal Vision (`llama-server`, `mmproj`, `f16` KV)
+
+End-to-end multimodal prompt evaluation latency (ViT image encode + LLM prefill, lower is better; `vs Best` = `min(ROCm, Vulkan) / SPASM - 1`) using `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`50`-layer `Q4_1`/`Q8_0` ViT, `-mmdev SPASM0`):
+
+| Model | Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Muse-Glimmer-1.5-30B | `448×448` (424 tok) | 5,275.7 ms | 4,943.5 ms | **`3,968.1 ms`** | +24.6% |
+| Muse-Glimmer-1.5-30B | `896×896` (1,192 tok) | 17,540.1 ms | 13,480.6 ms | **`10,728.3 ms`** | +25.7% |
