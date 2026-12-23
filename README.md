@@ -54,10 +54,12 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`182.1`** | +51.4% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=32K`) | 109.4 | 105.3 | **`152.5`** | +39.5% |
 | Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 5.86 | 6.17 | **`6.25`** | +1.3% |
+| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=256K`, `q8_0`) | 47.4 | 56.1 | **`71.5`** | +27.4% |
+| Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=256K`, `q8_0`) | 4.48 | 5.32 | **`5.39`** | +1.3% |
 | Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 52.32 | 40.95 | **`64.99`** | +24.2% |
 | Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`, latency) | 17,540 ms | 13,481 ms | **`10,728 ms`** | +25.7% |
 
-On RDNA 3.5, SPASM wins **98 / 98 (100%)** test cells overall (**60 / 60** `llama-bench`, **36 / 36** `llama-server`, and **2 / 2** multimodal vision). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–32K depths, short/long speculative runs, and vision benchmarks) and full OS/hardware specifications.
+On RDNA 3.5, SPASM wins **110 / 110 (100%)** test cells overall (**60 / 60** `llama-bench`, **12 / 12** `64K`–`256K` deep-context, **36 / 36** `llama-server`, and **2 / 2** multimodal vision). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–256K depths, short/long speculative runs, and vision benchmarks) and full OS/hardware specifications.
 
 ## Repository Layout
 

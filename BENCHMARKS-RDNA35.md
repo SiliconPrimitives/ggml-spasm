@@ -2,7 +2,7 @@
 
 Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 5 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md) plus `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder). All models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory.
 
-SPASM wins **98 / 98 (100%)** cells overall: **60 / 60** `llama-bench` cells (`30 / 30` prefill `pp2048` and `30 / 30` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches), **36 / 36** `llama-server` cells (`16 / 16` plain and `20 / 20` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), and **2 / 2** multimodal vision cells (`448×448` and `896×896`).
+SPASM wins **110 / 110 (100%)** cells overall: **60 / 60** `llama-bench` cells (`30 / 30` prefill `pp2048` and `30 / 30` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches), **12 / 12** deep-context cells (`64K`, `128K`, and `256K` on `Muse-Glimmer-1.5-30B`), **36 / 36** `llama-server` cells (`16 / 16` plain and `20 / 20` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), and **2 / 2** multimodal vision cells (`448×448` and `896×896`).
 
 ## Test Environment
 
@@ -116,3 +116,16 @@ End-to-end multimodal prompt evaluation latency (ViT image encode + LLM prefill,
 | --- | --- | ---: | ---: | ---: | ---: |
 | Muse-Glimmer-1.5-30B | `448×448` (424 tok) | 5,275.7 ms | 4,943.5 ms | **`3,968.1 ms`** | +24.6% |
 | Muse-Glimmer-1.5-30B | `896×896` (1,192 tok) | 17,540.1 ms | 13,480.6 ms | **`10,728.3 ms`** | +25.7% |
+
+## Deep-Context Sweep (`64K` / `128K` / `256K`, `pp2048` / `tg128`)
+
+Measured on `Muse-Glimmer-1.5-30B` (`-ngl 99 -fa on -b 2048 -ub 1024`) using a `libllama` KV-state expansion harness (prefilling 2,048 real tokens and expanding the 13 full-attention layers + shifting the 39 SWA-2K layers via `llama_state_seq_{get,set}_data`, validated within <1% of `llama-bench` at `d=32K` so the full `64K`–`256K` KV cache is live in GPU memory with real finite values):
+
+| Model | KV | Depth | KV State | ROCm pp | Vulkan pp | SPASM pp | vs Best pp | ROCm tg | Vulkan tg | SPASM tg | vs Best tg |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Muse-Glimmer-1.5-30B | `f16` | 64K | 0.89 GiB | 87.3 | 94.9 | **`131.0`** | +38.0% | 5.56 | 5.82 | **`5.86`** | +0.7% |
+| Muse-Glimmer-1.5-30B | `f16` | 128K | 1.70 GiB | 68.1 | 77.4 | **`102.4`** | +32.3% | 5.24 | 5.53 | **`5.57`** | +0.7% |
+| Muse-Glimmer-1.5-30B | `f16` | 256K | 3.33 GiB | 47.5 | 55.4 | **`71.0`** | +28.1% | 4.83 | 5.00 | **`5.04`** | +0.8% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 64K | 0.47 GiB | 87.9 | 95.0 | **`131.1`** | +38.0% | 5.48 | 5.94 | **`5.97`** | +0.5% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 128K | 0.91 GiB | 68.0 | 77.0 | **`102.4`** | +33.0% | 5.10 | 5.74 | **`5.76`** | +0.3% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 256K | 1.77 GiB | 47.4 | 56.1 | **`71.5`** | +27.4% | 4.48 | 5.32 | **`5.39`** | +1.3% |
