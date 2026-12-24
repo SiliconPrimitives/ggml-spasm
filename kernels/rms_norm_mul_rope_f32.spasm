@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 2D-Batched Fused [RMS_NORM + [MUL]] + ROPE -> F32
+; Single-pass register-cached fast paths for ne0 in {128,256,512}, n_offs==0, n_dims==0 or NEOX {64,128,256}.
 ; Launch: grid = (ne1 * 32, ne2, 1), wg = (32, 1, 1)
 ; Kernarg (s[0:1], 128 bytes, ka_rope_fused):
 ;   [0x00] ptr_src (s[16:17]), [0x08] ptr_dst (s[18:19]), [0x10] ptr_pos (s[20:21]), [0x18] ptr_ff (s[22:23])
@@ -49,6 +50,521 @@
     s_add_co_u32       s18, s18, s4
     s_add_co_ci_u32    s19, s19, s5
 
+    ; --- Fast single-pass register-cached dispatch check ---
+    s_cmp_eq_u32       s30, 0
+    s_cbranch_scc0     general_path
+    s_cmp_eq_u32       s28, 128
+    s_cbranch_scc1     fast_chk_dims
+    s_cmp_eq_u32       s28, 256
+    s_cbranch_scc1     fast_chk_dims
+    s_cmp_eq_u32       s28, 512
+    s_cbranch_scc0     general_path
+fast_chk_dims:
+    s_cmp_eq_u32       s29, 0
+    s_cbranch_scc1     fast_enter
+    s_and_b32          s55, s31, 1         ; NEOX required
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     general_path
+    s_cmp_le_u32       s29, s28
+    s_cbranch_scc0     general_path
+    s_cmp_eq_u32       s29, 64
+    s_cbranch_scc1     fast_enter
+    s_cmp_eq_u32       s29, 128
+    s_cbranch_scc1     fast_enter
+    s_cmp_eq_u32       s29, 256
+    s_cbranch_scc0     general_path
+
+fast_enter:
+    v_lshlrev_b32      v3, 2, v0           ; lane * 4 (0..124 -> coalesced 128B lines)
+    global_load_b32    v16, v3, s[16:17] offset:0    scope:SCOPE_CU
+    global_load_b32    v17, v3, s[16:17] offset:128  scope:SCOPE_CU
+    global_load_b32    v18, v3, s[16:17] offset:256  scope:SCOPE_CU
+    global_load_b32    v19, v3, s[16:17] offset:384  scope:SCOPE_CU
+    s_cmp_eq_u32       s28, 128
+    s_cbranch_scc1     fast_loaded
+    global_load_b32    v20, v3, s[16:17] offset:512  scope:SCOPE_CU
+    global_load_b32    v21, v3, s[16:17] offset:640  scope:SCOPE_CU
+    global_load_b32    v22, v3, s[16:17] offset:768  scope:SCOPE_CU
+    global_load_b32    v23, v3, s[16:17] offset:896  scope:SCOPE_CU
+    s_cmp_eq_u32       s28, 256
+    s_cbranch_scc1     fast_loaded
+    global_load_b32    v24, v3, s[16:17] offset:1024 scope:SCOPE_CU
+    global_load_b32    v25, v3, s[16:17] offset:1152 scope:SCOPE_CU
+    global_load_b32    v26, v3, s[16:17] offset:1280 scope:SCOPE_CU
+    global_load_b32    v27, v3, s[16:17] offset:1408 scope:SCOPE_CU
+    global_load_b32    v28, v3, s[16:17] offset:1536 scope:SCOPE_CU
+    global_load_b32    v29, v3, s[16:17] offset:1664 scope:SCOPE_CU
+    global_load_b32    v30, v3, s[16:17] offset:1792 scope:SCOPE_CU
+    global_load_b32    v31, v3, s[16:17] offset:1920 scope:SCOPE_CU
+fast_loaded:
+    s_wait_loadcnt     0
+
+    ; Optional RMS_NORM in registers (ZERO second DRAM read!)
+    s_mov_b32          s49, 0x3f800000
+    s_and_b32          s55, s31, 8
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fast_rms_done
+    v_mul_f32          v1, v16, v16
+    v_mul_f32          v2, v17, v17
+    v_fma_f32          v1, v18, v18, v1
+    v_fma_f32          v2, v19, v19, v2
+    s_cmp_eq_u32       s28, 128
+    s_cbranch_scc1     fast_rms_reduce
+    v_fma_f32          v1, v20, v20, v1
+    v_fma_f32          v2, v21, v21, v2
+    v_fma_f32          v1, v22, v22, v1
+    v_fma_f32          v2, v23, v23, v2
+    s_cmp_eq_u32       s28, 256
+    s_cbranch_scc1     fast_rms_reduce
+    v_fma_f32          v1, v24, v24, v1
+    v_fma_f32          v2, v25, v25, v2
+    v_fma_f32          v1, v26, v26, v1
+    v_fma_f32          v2, v27, v27, v2
+    v_fma_f32          v1, v28, v28, v1
+    v_fma_f32          v2, v29, v29, v2
+    v_fma_f32          v1, v30, v30, v1
+    v_fma_f32          v2, v31, v31, v2
+fast_rms_reduce:
+    v_add_f32          v1, v1, v2
+    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v1, v1, v1 row_xmask:4
+    v_add_f32_dpp      v1, v1, v1 row_xmask:8
+    s_mov_b32          s4, 0x76543210
+    s_mov_b32          s5, 0xfedcba98
+    v_permlanex16_b32  v2, v1, s4, s5
+    v_add_f32          v1, v1, v2
+    v_mov_b32          v4, s40             ; eps
+    v_fma_f32          v1, v1, s41, v4     ; sum_sq * inv_ne0 + eps
+    v_rsq_f32          v1, v1
+    v_readfirstlane_b32 s49, v1
+fast_rms_done:
+
+    ; Multiply cached values by rsqrt (and optional weight w)
+    s_and_b32          s55, s31, 16
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fast_no_w
+    global_load_b32    v32, v3, s[24:25] offset:0    scope:SCOPE_CU
+    global_load_b32    v33, v3, s[24:25] offset:128  scope:SCOPE_CU
+    global_load_b32    v34, v3, s[24:25] offset:256  scope:SCOPE_CU
+    global_load_b32    v35, v3, s[24:25] offset:384  scope:SCOPE_CU
+    v_mul_f32          v16, s49, v16
+    v_mul_f32          v17, s49, v17
+    v_mul_f32          v18, s49, v18
+    v_mul_f32          v19, s49, v19
+    s_cmp_eq_u32       s28, 128
+    s_cbranch_scc1     fast_w_128
+    global_load_b32    v36, v3, s[24:25] offset:512  scope:SCOPE_CU
+    global_load_b32    v37, v3, s[24:25] offset:640  scope:SCOPE_CU
+    global_load_b32    v38, v3, s[24:25] offset:768  scope:SCOPE_CU
+    global_load_b32    v39, v3, s[24:25] offset:896  scope:SCOPE_CU
+    v_mul_f32          v20, s49, v20
+    v_mul_f32          v21, s49, v21
+    v_mul_f32          v22, s49, v22
+    v_mul_f32          v23, s49, v23
+    s_wait_loadcnt     0
+    v_mul_f32          v16, v16, v32
+    v_mul_f32          v17, v17, v33
+    v_mul_f32          v18, v18, v34
+    v_mul_f32          v19, v19, v35
+    v_mul_f32          v20, v20, v36
+    v_mul_f32          v21, v21, v37
+    v_mul_f32          v22, v22, v38
+    v_mul_f32          v23, v23, v39
+    s_cmp_eq_u32       s28, 256
+    s_cbranch_scc1     fast_scale_done
+    global_load_b32    v32, v3, s[24:25] offset:1024 scope:SCOPE_CU
+    global_load_b32    v33, v3, s[24:25] offset:1152 scope:SCOPE_CU
+    global_load_b32    v34, v3, s[24:25] offset:1280 scope:SCOPE_CU
+    global_load_b32    v35, v3, s[24:25] offset:1408 scope:SCOPE_CU
+    global_load_b32    v36, v3, s[24:25] offset:1536 scope:SCOPE_CU
+    global_load_b32    v37, v3, s[24:25] offset:1664 scope:SCOPE_CU
+    global_load_b32    v38, v3, s[24:25] offset:1792 scope:SCOPE_CU
+    global_load_b32    v39, v3, s[24:25] offset:1920 scope:SCOPE_CU
+    v_mul_f32          v24, s49, v24
+    v_mul_f32          v25, s49, v25
+    v_mul_f32          v26, s49, v26
+    v_mul_f32          v27, s49, v27
+    v_mul_f32          v28, s49, v28
+    v_mul_f32          v29, s49, v29
+    v_mul_f32          v30, s49, v30
+    v_mul_f32          v31, s49, v31
+    s_wait_loadcnt     0
+    v_mul_f32          v24, v24, v32
+    v_mul_f32          v25, v25, v33
+    v_mul_f32          v26, v26, v34
+    v_mul_f32          v27, v27, v35
+    v_mul_f32          v28, v28, v36
+    v_mul_f32          v29, v29, v37
+    v_mul_f32          v30, v30, v38
+    v_mul_f32          v31, v31, v39
+    s_branch           fast_scale_done
+fast_w_128:
+    s_wait_loadcnt     0
+    v_mul_f32          v16, v16, v32
+    v_mul_f32          v17, v17, v33
+    v_mul_f32          v18, v18, v34
+    v_mul_f32          v19, v19, v35
+    s_branch           fast_scale_done
+
+fast_no_w:
+    s_and_b32          s55, s31, 8
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fast_scale_done
+    v_mul_f32          v16, s49, v16
+    v_mul_f32          v17, s49, v17
+    v_mul_f32          v18, s49, v18
+    v_mul_f32          v19, s49, v19
+    s_cmp_eq_u32       s28, 128
+    s_cbranch_scc1     fast_scale_done
+    v_mul_f32          v20, s49, v20
+    v_mul_f32          v21, s49, v21
+    v_mul_f32          v22, s49, v22
+    v_mul_f32          v23, s49, v23
+    s_cmp_eq_u32       s28, 256
+    s_cbranch_scc1     fast_scale_done
+    v_mul_f32          v24, s49, v24
+    v_mul_f32          v25, s49, v25
+    v_mul_f32          v26, s49, v26
+    v_mul_f32          v27, s49, v27
+    v_mul_f32          v28, s49, v28
+    v_mul_f32          v29, s49, v29
+    v_mul_f32          v30, s49, v30
+    v_mul_f32          v31, s49, v31
+
+fast_scale_done:
+    s_cmp_eq_u32       s29, 0
+    s_cbranch_scc1     fast_store
+
+    ; Load pos[tok]
+    s_mul_i32          s4, s48, s36
+    s_add_co_u32       s20, s20, s4
+    s_add_co_ci_u32    s21, s21, 0
+    s_load_b32         s4, s[20:21], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    v_cvt_f32_i32      v15, s4             ; pos
+
+    s_cmp_eq_u32       s29, 64
+    s_cbranch_scc1     fast_rot_64
+    s_cmp_eq_u32       s29, 128
+    s_cbranch_scc1     fast_rot_128
+
+    ; NEOX n_dims == 256 (half_dims == 128): (v16,v20), (v17,v21), (v18,v22), (v19,v23)
+    v_mov_b32          v1, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_0_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr256_0_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_0_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr256_0_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v16, v5
+    v_mul_f32          v8, v20, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v16, v6
+    v_fma_f32          v20, v20, v5, v8
+    v_mov_b32          v16, v7
+    v_add_nc_u32       v1, 32, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_1_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr256_1_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_1_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr256_1_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v17, v5
+    v_mul_f32          v8, v21, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v17, v6
+    v_fma_f32          v21, v21, v5, v8
+    v_mov_b32          v17, v7
+    v_add_nc_u32       v1, 64, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_2_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr256_2_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_2_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr256_2_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v18, v5
+    v_mul_f32          v8, v22, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v18, v6
+    v_fma_f32          v22, v22, v5, v8
+    v_mov_b32          v18, v7
+    v_add_nc_u32       v1, 96, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_3_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr256_3_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr256_3_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr256_3_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v19, v5
+    v_mul_f32          v8, v23, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v19, v6
+    v_fma_f32          v23, v23, v5, v8
+    v_mov_b32          v19, v7
+    s_branch           fast_store
+
+fast_rot_128:
+    ; NEOX n_dims == 128 (half_dims == 64): (v16,v18), (v17,v19)
+    v_mov_b32          v1, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr128_0_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr128_0_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr128_0_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr128_0_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v16, v5
+    v_mul_f32          v8, v18, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v16, v6
+    v_fma_f32          v18, v18, v5, v8
+    v_mov_b32          v16, v7
+    v_add_nc_u32       v1, 32, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr128_1_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr128_1_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr128_1_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr128_1_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v17, v5
+    v_mul_f32          v8, v19, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v17, v6
+    v_fma_f32          v19, v19, v5, v8
+    v_mov_b32          v17, v7
+    s_branch           fast_store
+
+fast_rot_64:
+    ; NEOX n_dims == 64 (half_dims == 32): (v16,v17)
+    v_mov_b32          v1, v0
+    v_cvt_f32_u32      v14, v1
+    v_mul_f32          v2, s39, v14
+    v_exp_f32          v2, v2
+    v_mul_f32          v2, v15, v2         ; theta_extrap
+    s_and_b32          s55, s31, 2
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr64_0_noff
+    v_lshlrev_b32      v4, 2, v1
+    global_load_b32    v5, v4, s[22:23] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_rcp_f32          v5, v5
+    v_mul_f32          v2, v2, v5
+fr64_0_noff:
+    v_mul_f32          v4, s38, v2         ; theta_interp
+    s_and_b32          s55, s31, 4
+    s_cmp_eq_u32       s55, 0
+    s_cbranch_scc1     fr64_0_noyarn
+    v_subrev_f32       v5, s44, v14
+    v_mul_f32          v5, s45, v5
+    v_med3_num_f32     v5, v5, 0, 1.0
+    v_sub_f32          v5, 1.0, v5
+    v_mul_f32          v5, s42, v5
+    v_sub_f32          v2, v2, v4
+    v_fma_f32          v4, v5, v2, v4
+fr64_0_noyarn:
+    v_mul_f32          v2, 0x3e22f983, v4
+    v_cvt_i32_f32      v4, v2
+    v_cvt_f32_i32      v4, v4
+    v_sub_f32          v2, v2, v4
+    v_cos_f32          v5, v2
+    v_sin_f32          v6, v2
+    v_mul_f32          v5, s43, v5         ; cos * mscale_eff
+    v_mul_f32          v6, s43, v6         ; sin * mscale_eff
+    v_mul_f32          v7, v16, v5
+    v_mul_f32          v8, v17, v6
+    v_sub_f32          v7, v7, v8
+    v_mul_f32          v8, v16, v6
+    v_fma_f32          v17, v17, v5, v8
+    v_mov_b32          v16, v7
+
+fast_store:
+    global_store_b32   v3, v16, s[18:19] offset:0 scope:SCOPE_CU
+    global_store_b32   v3, v17, s[18:19] offset:128 scope:SCOPE_CU
+    global_store_b32   v3, v18, s[18:19] offset:256 scope:SCOPE_CU
+    global_store_b32   v3, v19, s[18:19] offset:384 scope:SCOPE_CU
+    s_cmp_eq_u32       s28, 128
+    s_cbranch_scc1     fast_end
+    global_store_b32   v3, v20, s[18:19] offset:512 scope:SCOPE_CU
+    global_store_b32   v3, v21, s[18:19] offset:640 scope:SCOPE_CU
+    global_store_b32   v3, v22, s[18:19] offset:768 scope:SCOPE_CU
+    global_store_b32   v3, v23, s[18:19] offset:896 scope:SCOPE_CU
+    s_cmp_eq_u32       s28, 256
+    s_cbranch_scc1     fast_end
+    global_store_b32   v3, v24, s[18:19] offset:1024 scope:SCOPE_CU
+    global_store_b32   v3, v25, s[18:19] offset:1152 scope:SCOPE_CU
+    global_store_b32   v3, v26, s[18:19] offset:1280 scope:SCOPE_CU
+    global_store_b32   v3, v27, s[18:19] offset:1408 scope:SCOPE_CU
+    global_store_b32   v3, v28, s[18:19] offset:1536 scope:SCOPE_CU
+    global_store_b32   v3, v29, s[18:19] offset:1664 scope:SCOPE_CU
+    global_store_b32   v3, v30, s[18:19] offset:1792 scope:SCOPE_CU
+    global_store_b32   v3, v31, s[18:19] offset:1920 scope:SCOPE_CU
+fast_end:
+    s_wait_storecnt    0
+    s_endpgm
+
+general_path:
     ; Optional RMS_NORM pass (flags bit 3 = has_rms)
     s_mov_b32          s49, 0x3f800000     ; rsqrt = 1.0f
     s_and_b32          s55, s31, 8
@@ -176,7 +692,6 @@ rot_apply:
     v_sub_f32          v13, v13, v14
     v_mul_f32          v14, v3, v6
     v_fma_f32          v14, v4, v5, v14
-
     global_store_b32   v7, v13, s[18:19] scope:SCOPE_CU
     global_store_b32   v8, v14, s[18:19] scope:SCOPE_CU
 
@@ -187,6 +702,12 @@ rot_skip:
     s_cbranch_scc1     rot_loop
 rot_done:
 
+    ; Skip pass_loop entirely when n_offs == 0 && n_dims == ne0
+    s_cmp_eq_u32       s30, 0
+    s_cbranch_scc0     do_pass
+    s_cmp_eq_u32       s29, s28
+    s_cbranch_scc1     gen_done
+do_pass:
     s_add_co_u32       s54, s30, s29       ; n_offs + n_dims
     s_mov_b32          s51, 0
 pass_loop:
@@ -226,5 +747,6 @@ pass_skip:
     s_cmp_lt_u32       s51, s28
     s_cbranch_scc1     pass_loop
 
+gen_done:
     s_wait_storecnt    0
     s_endpgm
