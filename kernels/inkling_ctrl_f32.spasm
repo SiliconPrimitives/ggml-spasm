@@ -1,0 +1,63 @@
+; RDNA 4 / RDNA 3.5 Fused Inkling2 Loop Control Gate Tail F32:
+;   dst[i] = (cur[i] - tanh(f[i]) * cur[i]) + tanh(g[i]) * msg[i]
+; Replaces 6 dispatches: TANH(f), MUL(f, cur), SUB(cur, fc), TANH(g), MUL(g, msg), ADD
+; Launch: grid = (align_up(n_elem, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_inkling_ctrl):
+;   [0x00] ptr_cur : u64
+;   [0x08] ptr_msg : u64
+;   [0x10] ptr_f   : u64 (raw forget logit)
+;   [0x18] ptr_g   : u64 (raw gain logit)
+;   [0x20] ptr_dst : u64
+;   [0x28] n_elem  : u32
+
+.arch gfx1201
+.wg_dims 1
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    ; s[16:17]=ptr_cur, s[18:19]=ptr_msg, s[20:21]=ptr_f, s[22:23]=ptr_g
+    ; s[24:25]=ptr_dst, s26=n_elem
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s26, v1
+    s_and_saveexec_b32 s4, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU ; cur
+    global_load_b32    v4, v2, s[18:19] scope:SCOPE_CU ; msg
+    global_load_b32    v5, v2, s[20:21] scope:SCOPE_CU ; f_raw
+    global_load_b32    v6, v2, s[22:23] scope:SCOPE_CU ; g_raw
+    s_wait_loadcnt     0
+
+    ; tanh(f_raw) -> v5
+    v_and_b32          v7, 0x80000000, v5
+    v_and_b32          v8, 0x7fffffff, v5
+    v_mul_f32          v8, 0xc038aa3b, v8
+    v_exp_f32          v8, v8
+    v_sub_f32          v9, 1.0, v8
+    v_add_f32          v8, 1.0, v8
+    v_rcp_f32          v8, v8
+    v_mul_f32          v8, v9, v8
+    v_or_b32           v5, v8, v7
+
+    ; tanh(g_raw) -> v6
+    v_and_b32          v7, 0x80000000, v6
+    v_and_b32          v8, 0x7fffffff, v6
+    v_mul_f32          v8, 0xc038aa3b, v8
+    v_exp_f32          v8, v8
+    v_sub_f32          v9, 1.0, v8
+    v_add_f32          v8, 1.0, v8
+    v_rcp_f32          v8, v8
+    v_mul_f32          v8, v9, v8
+    v_or_b32           v6, v8, v7
+
+    ; dst = (cur - forget * cur) + gain * msg
+    v_mul_f32          v5, v5, v3
+    v_sub_f32          v3, v3, v5
+    v_fma_f32          v3, v6, v4, v3
+    global_store_b32   v2, v3, s[24:25] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

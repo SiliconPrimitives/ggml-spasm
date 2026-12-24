@@ -1,0 +1,106 @@
+; RDNA 4 / RDNA 3.5 Fused Inkling2 Decode Short Convolution (n_conv == 4, n_tokens == 1, n_seqs == 1)
+; Replaces up to 18 separate dispatches:
+;   CONCAT(past, cur) -> CPY(state) -> SSM_CONV(x, w)
+;   [-> 4x dynamic tap (CONT+MUL+ADD)] -> ADD(cur, out) -> SCALE(inv_sqrt) [-> ADD(res, out)]
+; Safe even if ptr_cell == ptr_past (in-place shift per disjoint channel c).
+; Launch: grid = (align_up(n_ch, 64), 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 80 bytes, ka_inkling_conv):
+;   [0x00] ptr_past   : u64 ([3, n_ch], stride past_nb1)
+;   [0x08] ptr_cur    : u64 ([n_ch])
+;   [0x10] ptr_cell   : u64 ([3 * n_ch], state store destination)
+;   [0x18] ptr_w      : u64 ([4, n_ch], stride w_nb1)
+;   [0x20] ptr_dyn    : u64 ([4, n_heads], or 0 if static)
+;   [0x28] ptr_res    : u64 ([n_ch], or 0 if no trailing residual add)
+;   [0x30] ptr_dst    : u64 ([n_ch])
+;   [0x38] n_ch       : u32
+;   [0x3c] inv_sqrt   : f32
+;   [0x40] head_shift : u32 (log2(n_ch / n_heads))
+;   [0x44] past_nb1   : u32 (bytes between channels in past, typically 12)
+;   [0x48] w_nb1      : u32 (bytes between channels in w, typically 16)
+;   [0x4c] pad        : u32
+
+.arch gfx1201
+.wg_dims 1
+
+    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    ; s[16:17]=ptr_past, s[18:19]=ptr_cur, s[20:21]=ptr_cell, s[22:23]=ptr_w
+    ; s[24:25]=ptr_dyn, s[26:27]=ptr_res, s[28:29]=ptr_dst
+    ; s30=n_ch, s31=inv_sqrt, s32=head_shift, s33=past_nb1, s34=w_nb1
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; c = wgid * 64 + tid
+    v_cmp_gt_u32       vcc_lo, s30, v1
+    s_and_saveexec_b32 s4, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1           ; c * 4
+    v_mul_lo_u32       v3, v1, s33         ; c * past_nb1
+    v_mul_lo_u32       v16, v1, s34        ; c * w_nb1
+
+    ; Load past x0, x1, x2 and cur x3, plus weights w0..w3
+    global_load_b32    v4, v3, s[16:17] offset:0 scope:SCOPE_CU
+    global_load_b32    v5, v3, s[16:17] offset:4 scope:SCOPE_CU
+    global_load_b32    v6, v3, s[16:17] offset:8 scope:SCOPE_CU
+    global_load_b32    v7, v2, s[18:19] offset:0 scope:SCOPE_CU
+    global_load_b32    v8,  v16, s[22:23] offset:0  scope:SCOPE_CU
+    global_load_b32    v9,  v16, s[22:23] offset:4  scope:SCOPE_CU
+    global_load_b32    v10, v16, s[22:23] offset:8  scope:SCOPE_CU
+    global_load_b32    v11, v16, s[22:23] offset:12 scope:SCOPE_CU
+
+    ; Optional dynamic taps (d0..d3) and residual (v17) overlapped with loads above
+    s_or_b32           s6, s24, s25        ; has_dyn
+    s_cmp_eq_u32       s6, 0
+    s_cbranch_scc1     skip_dyn_ld
+    v_lshrrev_b32      v18, s32, v1        ; h = c >> head_shift
+    v_lshlrev_b32      v18, 4, v18         ; h * 16
+    global_load_b32    v12, v18, s[24:25] offset:0  scope:SCOPE_CU
+    global_load_b32    v13, v18, s[24:25] offset:4  scope:SCOPE_CU
+    global_load_b32    v14, v18, s[24:25] offset:8  scope:SCOPE_CU
+    global_load_b32    v15, v18, s[24:25] offset:12 scope:SCOPE_CU
+skip_dyn_ld:
+
+    s_or_b32           s7, s26, s27        ; has_res
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     skip_res_ld
+    global_load_b32    v17, v2, s[26:27] offset:0 scope:SCOPE_CU
+skip_res_ld:
+
+    s_wait_loadcnt     0
+
+    ; Write updated state (x1, x2, x3) to ptr_cell + c * 12
+    v_mul_lo_u32       v18, v1, 12
+    global_store_b32   v18, v5, s[20:21] offset:0 scope:SCOPE_CU
+    global_store_b32   v18, v6, s[20:21] offset:4 scope:SCOPE_CU
+    global_store_b32   v18, v7, s[20:21] offset:8 scope:SCOPE_CU
+
+    ; Static conv: acc = x0*w0 + x1*w1 + x2*w2 + x3*w3
+    v_mul_f32          v8, v4, v8
+    v_fma_f32          v8, v5, v9,  v8
+    v_fma_f32          v8, v6, v10, v8
+    v_fma_f32          v8, v7, v11, v8
+
+    ; Dynamic taps (lag 0..3 -> x3*d0 + x2*d1 + x1*d2 + x0*d3)
+    s_cmp_eq_u32       s6, 0
+    s_cbranch_scc1     skip_dyn_acc
+    v_fma_f32          v8, v7, v12, v8
+    v_fma_f32          v8, v6, v13, v8
+    v_fma_f32          v8, v5, v14, v8
+    v_fma_f32          v8, v4, v15, v8
+skip_dyn_acc:
+
+    ; out = (cur + acc) * inv_sqrt
+    v_add_f32          v8, v7, v8
+    v_mul_f32          v8, s31, v8
+
+    ; Optional residual add: out += res
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     skip_res_acc
+    v_add_f32          v8, v17, v8
+skip_res_acc:
+
+    global_store_b32   v2, v8, s[28:29] offset:0 scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

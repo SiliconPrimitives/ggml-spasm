@@ -1,0 +1,131 @@
+; RDNA 4 / RDNA 3.5 Fused SITU Activation F32 (Inkling2 MoE):
+;   dst = (beta * tanh(gate * inv_beta) * sigmoid(gate)) * ((lb != 0) ? (lb * tanh(up * inv_lb)) : up)
+; Replaces 9 dispatches (4x SCALE + 2x TANH + 1x SIGMOID + 2x MUL) with 1 dispatch.
+; Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 80 bytes, ka_situ):
+;   [0x00] ptr_gate : u64
+;   [0x08] ptr_up   : u64
+;   [0x10] ptr_dst  : u64
+;   [0x18] ne0      : u32
+;   [0x1c] inv_beta : f32
+;   [0x20] beta     : f32
+;   [0x24] inv_lb   : f32
+;   [0x28] lb       : f32
+;   [0x2c] g_nb1    : u32
+;   [0x30] g_nb2    : u32
+;   [0x34] u_nb1    : u32
+;   [0x38] u_nb2    : u32
+;   [0x3c] d_nb1    : u32
+;   [0x40] d_nb2    : u32
+;   [0x44..0x4c] pad[3]
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    ; s[16:17]=ptr_gate, s[18:19]=ptr_up, s[20:21]=ptr_dst
+    ; s22=ne0, s23=inv_beta, s24=beta, s25=inv_lb, s26=lb
+    ; s27=g_nb1, s28=g_nb2, s29=u_nb1, s30=u_nb2, s31=d_nb1, s32=d_nb2
+
+    s_and_b32          s4, ttmp7, 0xffff   ; i1
+    s_lshr_b32         s5, ttmp7, 16       ; i2
+
+    v_mov_b32          v8, s4
+    v_mov_b32          v9, s5
+
+    ; ptr_gate += i1 * g_nb1 + i2 * g_nb2
+    v_mul_lo_u32       v10, v8, s27
+    v_mul_hi_u32       v11, v8, s27
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+    v_mul_lo_u32       v10, v9, s28
+    v_mul_hi_u32       v11, v9, s28
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s16, s16, s6
+    s_add_co_ci_u32    s17, s17, s7
+
+    ; ptr_up += i1 * u_nb1 + i2 * u_nb2
+    v_mul_lo_u32       v10, v8, s29
+    v_mul_hi_u32       v11, v8, s29
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+    v_mul_lo_u32       v10, v9, s30
+    v_mul_hi_u32       v11, v9, s30
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    ; ptr_dst += i1 * d_nb1 + i2 * d_nb2
+    v_mul_lo_u32       v10, v8, s31
+    v_mul_hi_u32       v11, v8, s31
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s20, s20, s6
+    s_add_co_ci_u32    s21, s21, s7
+    v_mul_lo_u32       v10, v9, s32
+    v_mul_hi_u32       v11, v9, s32
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s20, s20, s6
+    s_add_co_ci_u32    s21, s21, s7
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_cmp_gt_u32       vcc_lo, s22, v1
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU ; gate
+    global_load_b32    v4, v2, s[18:19] scope:SCOPE_CU ; up
+    s_wait_loadcnt     0
+
+    ; beta * tanh(gate * inv_beta) -> v5
+    v_mul_f32          v5, s23, v3
+    v_and_b32          v6, 0x80000000, v5
+    v_and_b32          v7, 0x7fffffff, v5
+    v_mul_f32          v7, 0xc038aa3b, v7
+    v_exp_f32          v7, v7
+    v_sub_f32          v8, 1.0, v7
+    v_add_f32          v7, 1.0, v7
+    v_rcp_f32          v7, v7
+    v_mul_f32          v7, v8, v7
+    v_or_b32           v5, v7, v6
+    v_mul_f32          v5, s24, v5
+
+    ; sigmoid(gate) = 1 / (1 + exp(-gate)) -> v6
+    v_mul_f32          v6, 0xbfb8aa3b, v3
+    v_exp_f32          v6, v6
+    v_add_f32          v6, 1.0, v6
+    v_rcp_f32          v6, v6
+    v_mul_f32          v5, v5, v6
+
+    ; if (lb != 0) up = lb * tanh(up * inv_lb)
+    s_cmp_eq_u32       s26, 0
+    s_cbranch_scc1     skip_lb
+    v_mul_f32          v4, s25, v4
+    v_and_b32          v6, 0x80000000, v4
+    v_and_b32          v7, 0x7fffffff, v4
+    v_mul_f32          v7, 0xc038aa3b, v7
+    v_exp_f32          v7, v7
+    v_sub_f32          v8, 1.0, v7
+    v_add_f32          v7, 1.0, v7
+    v_rcp_f32          v7, v7
+    v_mul_f32          v7, v8, v7
+    v_or_b32           v4, v7, v6
+    v_mul_f32          v4, s26, v4
+skip_lb:
+
+    v_mul_f32          v5, v5, v4
+    global_store_b32   v2, v5, s[20:21] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

@@ -1,0 +1,172 @@
+; RDNA 4 / RDNA 3.5 Multi-WG Parallel TOP_K Pass 3: Parallel Filter & Emit
+; Each of n_wg workgroups streams its slice [start, end) once:
+;   - Elements with descending 11-bit bin < bin0 are emitted directly to ptr_dst[gt_off + ...]
+;   - Elements with descending 11-bit bin == bin0 are compacted as (key, idx) pairs into ptr_cand[eq_off + ...]
+; Preserves strict ascending index order across both outputs.
+; Launch: grid = (n_wg * 256, 1, 1), wg = (256, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_top_k_mwg):
+;   [0x00] ptr_src  : u64
+;   [0x08] ptr_dst  : u64
+;   [0x18] ptr_meta : u64 ([0]=bin0, [4..35]=wg_gt_off, [36..67]=wg_eq_off)
+;   [0x20] ptr_cand : u64 (u32[ne0 * 2]: (key, idx))
+;   [0x28] ne0      : u32
+;   [0x34] chunk    : u32
+
+.arch gfx1201
+.wg_dims 3
+.lds 32
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+    ; s[16:17]=ptr_src, s[18:19]=ptr_dst, s[22:23]=ptr_meta, s[24:25]=ptr_cand, s26=ne0, s29=chunk
+
+    s_mov_b32          s4, ttmp9           ; wg_id
+    ; Load bin0 (s40), gt_pos (s41), eq_pos (s42) from ptr_meta
+    s_load_b32         s40, s[22:23], 0x0 scope:SCOPE_CU
+    s_lshl_b32         s5, s4, 2           ; wg_id * 4
+    s_add_co_u32       s6, s22, s5
+    s_add_co_ci_u32    s7, s23, 0
+    s_load_b32         s41, s[6:7], 0x10 scope:SCOPE_CU ; wg_gt_off[wg_id]
+    s_load_b32         s42, s[6:7], 0x90 scope:SCOPE_CU ; wg_eq_off[wg_id]
+    s_wait_kmcnt       0
+
+    ; Slice [start (s32), end (s33))
+    s_mul_i32          s32, s4, s29
+    s_min_u32          s32, s32, s26
+    s_add_co_u32       s33, s32, s29
+    s_min_u32          s33, s33, s26
+
+    s_cmp_lt_u32       s32, s33
+    s_cbranch_scc0     done
+
+    v_and_b32          v23, 31, v0         ; lane (0..31)
+    v_lshrrev_b32      v24, 5, v0
+    v_readfirstlane_b32 s8, v24            ; wid (0..7)
+    s_lshl_b32         s9, s8, 2           ; wid * 4
+    v_mov_b32          v25, 0
+
+filter_loop:
+    v_add_nc_u32       v1, s32, v0         ; idx = base + tid
+    v_cmp_gt_u32       s34, s33, v1        ; valid: idx < end
+    v_mov_b32          v3, 0               ; key
+    v_mov_b32          v4, 0xffffffff      ; bin (invalid)
+    s_and_saveexec_b32 s35, s34
+    s_cbranch_execz    after_load
+    v_lshlrev_b32      v2, 2, v1
+    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cmp_eq_u32       vcc_lo, 0x80000000, v3
+    v_cndmask_b32      v3, v3, v25, vcc_lo
+    v_ashrrev_i32      v5, 31, v3
+    v_or_b32           v5, 0x80000000, v5
+    v_xor_b32          v3, v3, v5          ; key
+    v_lshrrev_b32      v4, 21, v3
+    v_sub_nc_u32       v4, 2047, v4        ; descending 11-bit bin (0..2047)
+after_load:
+    s_mov_b32          exec_lo, s35
+
+    v_cmp_gt_u32       s36, s40, v4        ; bin0 > bin -> strictly greater key
+    s_and_b32          s36, s36, s34       ; m_gt
+    v_cmp_eq_u32       s37, s40, v4        ; bin0 == bin -> candidate
+    s_and_b32          s37, s37, s34       ; m_eq
+
+    v_mbcnt_lo_u32_b32 v5, s36, v25        ; gt_rank
+    s_bcnt1_i32_b32    s38, s36            ; gt_wcnt
+    v_mbcnt_lo_u32_b32 v6, s37, v25        ; eq_rank
+    s_bcnt1_i32_b32    s39, s37            ; eq_wcnt
+
+    s_lshl_b32         s43, s39, 16
+    s_or_b32           s43, s38, s43       ; packed = gt_wcnt | (eq_wcnt << 16)
+    v_cmp_eq_u32       vcc_lo, 0, v23
+    s_and_saveexec_b32 s35, vcc_lo
+    v_mov_b32          v7, s9
+    v_mov_b32          v8, s43
+    ds_store_b32       v7, v8 offset:0
+    s_mov_b32          exec_lo, s35
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ds_load_b128       v[8:11],  v25 offset:0
+    ds_load_b128       v[12:15], v25 offset:16
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    v_readfirstlane_b32 s50, v8
+    v_readfirstlane_b32 s51, v9
+    v_readfirstlane_b32 s52, v10
+    v_readfirstlane_b32 s53, v11
+    v_readfirstlane_b32 s54, v12
+    v_readfirstlane_b32 s55, v13
+    v_readfirstlane_b32 s56, v14
+    v_readfirstlane_b32 s57, v15
+
+    ; Exclusive packed prefix (no carry since wave sums <= 256)
+    s_mov_b32          s44, 0
+    s_mov_b32          s45, 0
+    s_cmp_lt_u32       0, s8
+    s_cselect_b32      s46, s50, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s50
+    s_cmp_lt_u32       1, s8
+    s_cselect_b32      s46, s51, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s51
+    s_cmp_lt_u32       2, s8
+    s_cselect_b32      s46, s52, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s52
+    s_cmp_lt_u32       3, s8
+    s_cselect_b32      s46, s53, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s53
+    s_cmp_lt_u32       4, s8
+    s_cselect_b32      s46, s54, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s54
+    s_cmp_lt_u32       5, s8
+    s_cselect_b32      s46, s55, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s55
+    s_cmp_lt_u32       6, s8
+    s_cselect_b32      s46, s56, 0
+    s_add_co_u32       s44, s44, s46
+    s_add_co_u32       s45, s45, s56
+    s_add_co_u32       s45, s45, s57
+
+    s_and_b32          s46, s44, 0xffff    ; gt_woff
+    s_lshr_b32         s47, s44, 16        ; eq_woff
+    s_and_b32          s48, s45, 0xffff    ; tile_gt
+    s_lshr_b32         s49, s45, 16        ; tile_eq
+
+    ; Store GT indices directly to ptr_dst
+    s_and_saveexec_b32 s35, s36
+    s_cbranch_execz    skip_gt
+    s_add_co_u32       s43, s41, s46
+    v_add_nc_u32       v5, s43, v5
+    v_lshlrev_b32      v5, 2, v5
+    global_store_b32   v5, v1, s[18:19] scope:SCOPE_CU
+skip_gt:
+    s_mov_b32          exec_lo, s35
+
+    ; Store EQ (key, idx) pairs to ptr_cand
+    s_and_saveexec_b32 s35, s37
+    s_cbranch_execz    skip_eq
+    s_add_co_u32       s43, s42, s47
+    v_add_nc_u32       v6, s43, v6
+    v_lshlrev_b32      v6, 3, v6
+    v_mov_b32          v4, v1              ; pair v[3:4] = (key, idx)
+    global_store_b64   v6, v[3:4], s[24:25] scope:SCOPE_CU
+skip_eq:
+    s_mov_b32          exec_lo, s35
+
+    s_add_co_u32       s41, s41, s48       ; gt_pos += tile_gt
+    s_add_co_u32       s42, s42, s49       ; eq_pos += tile_eq
+    s_add_co_u32       s32, s32, 256
+    s_cmp_lt_u32       s32, s33
+    s_cbranch_scc1     filter_loop
+
+done:
+    s_wait_storecnt    0
+    s_endpgm

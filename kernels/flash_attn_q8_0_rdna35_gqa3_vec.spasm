@@ -430,7 +430,14 @@ map_done:
     v_perm_b32         v63, v57, v56, s78
     v_perm_b32         v64, v59, v58, s78
     v_perm_b32         v4, v64, v63, s79
-    ; Load & quantize Q_h2 -> v6, v7, d=v8
+    ; Load & quantize Q_h2 -> v6, v7, d=v8 (skip if rk2 == 2)
+    s_cmp_eq_u32       s21, 2
+    s_cbranch_scc0     load_q_h2
+    v_mov_b32          v6, 0
+    v_mov_b32          v7, 0
+    v_mov_b32          v8, 0
+    s_branch           q_h2_done
+load_q_h2:
     s_clause           0x1
     global_load_b128   v[52:55], v50, s[4:5] offset:0
     global_load_b128   v[56:59], v50, s[4:5] offset:16
@@ -493,6 +500,7 @@ map_done:
     v_perm_b32         v63, v57, v56, s78
     v_perm_b32         v64, v59, v58, s78
     v_perm_b32         v7, v64, v63, s79
+q_h2_done:
     s_cmp_eq_u32       s16, 256
     s_cbranch_scc1     d256_entry
 d128_entry:
@@ -4258,7 +4266,9 @@ out_store:
     global_store_b64   v46, v[35:36], s[14:15] offset:0
     s_add_u32          s14, s14, s58
     s_addc_u32         s15, s15, 0
-    ; Split-KV store head 2
+    ; Split-KV store head 2 (skip if rk2 == 2)
+    s_cmp_eq_u32       s21, 2
+    s_cbranch_scc1     split_h2_skip
     s_mov_b32          exec_lo, s78
     s_mov_b32          exec_hi, 0
     global_store_b128  v45, v[25:28], s[14:15] offset:8
@@ -4266,6 +4276,7 @@ out_store:
     s_mov_b32          exec_lo, 1
     v_mov_b32          v46, 0
     global_store_b64   v46, v[37:38], s[14:15] offset:0
+split_h2_skip:
     s_endpgm
 
 out_nosplit:
@@ -4276,7 +4287,10 @@ out_nosplit:
     s_add_u32          s12, s12, s76
     s_addc_u32         s13, s13, 0
     s_load_b64         s[80:81], s[12:13], 0x0
+    s_cmp_eq_u32       s21, 2
+    s_cbranch_scc1     sink_h2_skip_ld
     s_load_b32         s82, s[12:13], 0x8
+sink_h2_skip_ld:
     s_waitcnt          lgkmcnt(0)
     v_mov_b32          v46, s80
     v_max_f32          v47, v33, v46
@@ -4378,6 +4392,8 @@ out_ns_nosink:
     v_mul_f32          v24, v24, v48
     global_store_b128  v45, v[17:20], s[14:15] offset:0
     global_store_b128  v45, v[21:24], s[14:15] offset:16
+    s_cmp_eq_u32       s21, 2
+    s_cbranch_scc1     out_h2_skip
     s_add_u32          s14, s14, s58
     s_addc_u32         s15, s15, 0
     v_rcp_f32          v48, v38
@@ -4393,4 +4409,5 @@ out_ns_nosink:
     v_mul_f32          v32, v32, v48
     global_store_b128  v45, v[25:28], s[14:15] offset:0
     global_store_b128  v45, v[29:32], s[14:15] offset:16
+out_h2_skip:
     s_endpgm

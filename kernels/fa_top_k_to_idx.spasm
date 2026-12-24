@@ -1,0 +1,490 @@
+; RDNA 4 / RDNA 3.5 Direct TOP_K_MASK -> Sparse FlashAttention Index Compactor
+; Fuses GGML_OP_TOP_K_MASK + fa_sparse_compact in O(n_top * n_blk + n_extra) time,
+; avoiding both the n_kv-wide -INF mask write and the n_kv-wide mask scan!
+;
+; One 8-wave workgroup (256 threads) per row (iq1, im2, im3):
+;   1. For each top_k[j] (j = 0..n_top-1): check 0 <= p < n_pick and (score == 0 || score[p] > -INF),
+;      expand blocks[0..n_blk-1, p] (or p itself if blocks == 0), check c < n_kv and
+;      (keep_all_finite || isfinite(keep_f16[c])), compact into ptr_idx[0..n_kv_max-1].
+;   2. For each extra[j] (j = 0..n_extra-1): check c < n_kv and (keep_all_finite || isfinite(keep_f16[c])),
+;      compact into ptr_idx[pos..n_kv_max-1].
+;   3. Pad ptr_idx[pos..n_kv_max-1] with -1.
+;
+; Launch: grid = (nq * 256, hm, bm), wg = (256, 1, 1)
+; Kernarg (s[0:1], 160 bytes, ka_fa_top_k_to_idx):
+;   [0x00] ptr_mask        : u64 (F16 keep mask)
+;   [0x08] ptr_topk        : u64 (i32)
+;   [0x10] ptr_score       : u64 (f32, 0 if absent)
+;   [0x18] ptr_blocks      : u64 (i32, 0 if absent)
+;   [0x20] ptr_extra       : u64 (i32, 0 if absent)
+;   [0x28] ptr_idx         : u64 (i32 output)
+;   [0x30] n_kv            : u32
+;   [0x34] n_top           : u32
+;   [0x38] n_blk           : u32 (>= 1)
+;   [0x3c] n_pick          : u32
+;   [0x40] n_extra         : u32
+;   [0x44] n_kv_max        : u32
+;   [0x48] nq              : u32
+;   [0x4c] hm              : u32
+;   [0x50] mask_nb1        : u32 (0 if broadcast)
+;   [0x54] mask_nb2        : u32 (0 if broadcast)
+;   [0x58] mask_nb3        : u32 (0 if broadcast)
+;   [0x5c] keep_all_finite : u32 (1 if keep is guaranteed finite everywhere)
+;   [0x60] topk_nb0        : u32
+;   [0x64] topk_nb1        : u32
+;   [0x68] topk_nb2        : u32
+;   [0x6c] topk_nb3        : u32
+;   [0x70] score_nb0       : u32
+;   [0x74] score_nb1       : u32
+;   [0x78] score_nb2       : u32
+;   [0x7c] score_nb3       : u32
+;   [0x80] blk_nb0         : u32
+;   [0x84] blk_nb1         : u32
+;   [0x88] extra_nb0       : u32
+;   [0x8c] extra_nb1       : u32
+;   [0x90] extra_nb2       : u32
+;   [0x94] extra_nb3       : u32
+;   [0x98] pad[2]
+
+.arch gfx1201
+.wg_dims 3
+.lds 32
+
+    ; Load core pointers and dims
+    s_load_b128        s[4:7],   s[0:1], 0x00 scope:SCOPE_CU ; mask, topk
+    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; score, blocks
+    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; extra, idx
+    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; n_kv, n_top, n_blk, n_pick
+    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; n_extra, n_kv_max, nq, hm
+    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; mask_nb1, mask_nb2, mask_nb3, keep_all_finite
+    s_wait_kmcnt       0
+
+    ; Row coords: iq1 = ttmp9, im2 = ttmp7 & 0xffff, im3 = ttmp7 >> 16
+    s_mov_b32          s50, ttmp9          ; iq1
+    s_and_b32          s51, ttmp7, 0xffff  ; im2
+    s_lshr_b32         s52, ttmp7, 16      ; im3
+    s_mov_b32          s53, s27            ; keep_all_finite
+
+    v_mov_b32          v20, s50            ; iq1
+    v_mov_b32          v21, s51            ; im2
+    v_mov_b32          v22, s52            ; im3
+    v_and_b32          v23, 31, v0         ; lane (0..31)
+    v_lshrrev_b32      v24, 5, v0
+    v_readfirstlane_b32 s54, v24           ; wid (0..7)
+    s_lshl_b32         s55, s54, 2         ; wid * 4 (LDS offset)
+    v_mov_b32          v25, 0              ; zero VGPR
+
+    ; Advance ptr_mask (s[4:5]) by iq1*mask_nb1 + im2*mask_nb2 + im3*mask_nb3
+    v_mul_lo_u32       v8, v20, s24
+    v_mul_hi_u32       v9, v20, s24
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s4, s4, s30
+    s_add_co_ci_u32    s5, s5, s31
+    v_mul_lo_u32       v8, v21, s25
+    v_mul_hi_u32       v9, v21, s25
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s4, s4, s30
+    s_add_co_ci_u32    s5, s5, s31
+    v_mul_lo_u32       v8, v22, s26
+    v_mul_hi_u32       v9, v22, s26
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s4, s4, s30
+    s_add_co_ci_u32    s5, s5, s31
+
+    ; Advance ptr_idx (s[14:15]) by ((im3 * hm + im2) * nq + iq1) * (n_kv_max * 4)
+    s_mul_i32          s30, s52, s23       ; im3 * hm
+    s_add_co_u32       s30, s30, s51       ; + im2
+    s_mul_i32          s30, s30, s22       ; * nq
+    s_add_co_u32       s30, s30, s50       ; + iq1
+    s_lshl_b32         s31, s21, 2         ; n_kv_max * 4
+    v_mov_b32          v8, s30
+    v_mul_lo_u32       v9, v8, s31
+    v_mul_hi_u32       v10, v8, s31
+    v_readfirstlane_b32 s30, v9
+    v_readfirstlane_b32 s31, v10
+    s_add_co_u32       s14, s14, s30
+    s_add_co_ci_u32    s15, s15, s31
+
+    ; Advance ptr_topk (s[6:7])
+    s_load_b128        s[24:27], s[0:1], 0x60 scope:SCOPE_CU ; topk_nb0..3
+    s_wait_kmcnt       0
+    s_mov_b32          s36, s24            ; topk_nb0
+    v_mul_lo_u32       v8, v20, s25
+    v_mul_hi_u32       v9, v20, s25
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s6, s6, s30
+    s_add_co_ci_u32    s7, s7, s31
+    v_mul_lo_u32       v8, v21, s26
+    v_mul_hi_u32       v9, v21, s26
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s6, s6, s30
+    s_add_co_ci_u32    s7, s7, s31
+    v_mul_lo_u32       v8, v22, s27
+    v_mul_hi_u32       v9, v22, s27
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s6, s6, s30
+    s_add_co_ci_u32    s7, s7, s31
+
+    ; Advance ptr_score (s[8:9]) if non-null
+    s_or_b32           s44, s8, s9         ; has_score
+    s_cmp_eq_u32       s44, 0
+    s_cbranch_scc1     skip_score_adv
+    s_load_b128        s[24:27], s[0:1], 0x70 scope:SCOPE_CU ; score_nb0..3
+    s_wait_kmcnt       0
+    s_mov_b32          s37, s24            ; score_nb0
+    v_mul_lo_u32       v8, v20, s25
+    v_mul_hi_u32       v9, v20, s25
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s8, s8, s30
+    s_add_co_ci_u32    s9, s9, s31
+    v_mul_lo_u32       v8, v21, s26
+    v_mul_hi_u32       v9, v21, s26
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s8, s8, s30
+    s_add_co_ci_u32    s9, s9, s31
+    v_mul_lo_u32       v8, v22, s27
+    v_mul_hi_u32       v9, v22, s27
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s8, s8, s30
+    s_add_co_ci_u32    s9, s9, s31
+skip_score_adv:
+
+    ; Load blk_nb0..1 (s38, s39) and extra_nb0..3
+    s_load_b128        s[24:27], s[0:1], 0x80 scope:SCOPE_CU ; blk_nb0, blk_nb1, extra_nb0, extra_nb1
+    s_load_b64         s[28:29], s[0:1], 0x90 scope:SCOPE_CU ; extra_nb2, extra_nb3
+    s_wait_kmcnt       0
+    s_mov_b32          s38, s24            ; blk_nb0
+    s_mov_b32          s39, s25            ; blk_nb1
+    s_mov_b32          s40, s26            ; extra_nb0
+
+    ; Advance ptr_extra (s[12:13]) if non-null
+    s_or_b32           s30, s12, s13
+    s_cmp_eq_u32       s30, 0
+    s_cbranch_scc1     skip_extra_adv
+    v_mul_lo_u32       v8, v20, s27
+    v_mul_hi_u32       v9, v20, s27
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s12, s12, s30
+    s_add_co_ci_u32    s13, s13, s31
+    v_mul_lo_u32       v8, v21, s28
+    v_mul_hi_u32       v9, v21, s28
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s12, s12, s30
+    s_add_co_ci_u32    s13, s13, s31
+    v_mul_lo_u32       v8, v22, s29
+    v_mul_hi_u32       v9, v22, s29
+    v_readfirstlane_b32 s30, v8
+    v_readfirstlane_b32 s31, v9
+    s_add_co_u32       s12, s12, s30
+    s_add_co_ci_u32    s13, s13, s31
+skip_extra_adv:
+
+    s_or_b32           s45, s10, s11       ; has_blocks
+    s_mov_b32          s56, 0              ; s_pos = 0 (total emitted so far)
+    s_mov_b32          s57, 0x7c00         ; FP16 exp mask
+
+    ; ================================================================
+    ; Step 1: Compact live cells from top_k[0..n_top-1]
+    ; ================================================================
+    s_cmp_eq_u32       s17, 0
+    s_cbranch_scc1     step2_extra
+
+    s_mov_b32          s32, 0              ; j0 = 0
+topk_loop:
+    ; Uniform loop over 256-wide chunks of top_k
+    v_add_nc_u32       v1, s32, v0         ; j = j0 + tid
+    v_cmp_gt_u32       s33, s17, v1        ; m_valid = (j < n_top)
+    v_mov_b32          v3, 0xffffffff      ; p = invalid
+    s_and_saveexec_b32 s34, s33
+    s_cbranch_execz    topk_after_p
+    v_mul_lo_u32       v2, v1, s36
+    global_load_b32    v3, v2, s[6:7] scope:SCOPE_CU ; p = top_k[j]
+    s_wait_loadcnt     0
+topk_after_p:
+    s_mov_b32          exec_lo, s34
+
+    ; Check 0 <= p < n_pick
+    v_cmp_gt_u32       s41, s19, v3
+    s_and_b32          s33, s33, s41       ; s33 = m_p_ok
+
+    ; If has_score, check score[p] > -INF
+    s_cmp_eq_u32       s44, 0
+    s_cbranch_scc1     topk_score_done
+    s_and_saveexec_b32 s34, s33
+    s_cbranch_execz    topk_after_score
+    v_mul_lo_u32       v4, v3, s37
+    global_load_b32    v5, v4, s[8:9] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_cmp_lt_f32       vcc_lo, 0xff800000, v5
+    s_and_b32          s33, s33, vcc_lo
+topk_after_score:
+    s_mov_b32          exec_lo, s34
+topk_score_done:
+
+    v_mul_lo_u32       v6, v3, s39         ; p * blk_nb1 (for has_blocks)
+    s_mov_b32          s35, 0              ; b = 0
+blk_loop:
+    ; Load c = has_blocks ? blocks[b, p] : p
+    v_mov_b32          v4, v3              ; default c = p
+    s_cmp_eq_u32       s45, 0
+    s_cbranch_scc1     blk_got_c
+    s_and_saveexec_b32 s34, s33
+    s_cbranch_execz    blk_after_c
+    v_mov_b32          v7, s35
+    v_mul_lo_u32       v7, v7, s38
+    v_add_nc_u32       v7, v6, v7
+    global_load_b32    v4, v7, s[10:11] scope:SCOPE_CU
+    s_wait_loadcnt     0
+blk_after_c:
+    s_mov_b32          exec_lo, s34
+blk_got_c:
+
+    ; Check c < n_kv
+    v_cmp_gt_u32       s41, s16, v4
+    s_and_b32          s41, s33, s41       ; s41 = m_emit
+
+    ; If !keep_all_finite, check isfinite(keep_f16[c])
+    s_cmp_eq_u32       s53, 0
+    s_cbranch_scc0     blk_keep_ok
+    s_and_saveexec_b32 s34, s41
+    s_cbranch_execz    blk_after_keep
+    v_lshlrev_b32      v7, 1, v4
+    global_load_u16    v5, v7, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_and_b32          v5, s57, v5
+    v_cmp_ne_u32       vcc_lo, s57, v5
+    s_and_b32          s41, s41, vcc_lo
+blk_after_keep:
+    s_mov_b32          exec_lo, s34
+blk_keep_ok:
+
+    ; Compact valid lanes (s41) across all 8 waves
+    v_mbcnt_lo_u32_b32 v5, s41, v25        ; rank within wave
+    s_bcnt1_i32_b32    s42, s41            ; wave_cnt
+    v_cmp_eq_u32       vcc_lo, 0, v23
+    s_and_saveexec_b32 s34, vcc_lo
+    v_mov_b32          v7, s55
+    v_mov_b32          v8, s42
+    ds_store_b32       v7, v8 offset:0
+    s_mov_b32          exec_lo, s34
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ds_load_b128       v[8:11],  v25 offset:0
+    ds_load_b128       v[12:15], v25 offset:16
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    v_readfirstlane_b32 s60, v8
+    v_readfirstlane_b32 s61, v9
+    v_readfirstlane_b32 s62, v10
+    v_readfirstlane_b32 s63, v11
+    v_readfirstlane_b32 s64, v12
+    v_readfirstlane_b32 s65, v13
+    v_readfirstlane_b32 s66, v14
+    v_readfirstlane_b32 s67, v15
+
+    s_mov_b32          s43, 0              ; w_off
+    s_mov_b32          s46, 0              ; tot
+    s_cmp_lt_u32       0, s54
+    s_cselect_b32      s47, s60, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s60
+    s_cmp_lt_u32       1, s54
+    s_cselect_b32      s47, s61, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s61
+    s_cmp_lt_u32       2, s54
+    s_cselect_b32      s47, s62, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s62
+    s_cmp_lt_u32       3, s54
+    s_cselect_b32      s47, s63, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s63
+    s_cmp_lt_u32       4, s54
+    s_cselect_b32      s47, s64, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s64
+    s_cmp_lt_u32       5, s54
+    s_cselect_b32      s47, s65, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s65
+    s_cmp_lt_u32       6, s54
+    s_cselect_b32      s47, s66, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s66
+    s_add_co_u32       s46, s46, s67
+
+    ; Store c at ptr_idx[s_pos + w_off + rank] if < n_kv_max
+    s_add_co_u32       s43, s56, s43       ; base_pos = s_pos + w_off
+    v_add_nc_u32       v5, s43, v5         ; pos
+    v_cmp_gt_u32       s47, s21, v5        ; pos < n_kv_max
+    s_and_b32          s41, s41, s47
+    s_and_saveexec_b32 s34, s41
+    s_cbranch_execz    blk_after_st
+    v_lshlrev_b32      v7, 2, v5
+    global_store_b32   v7, v4, s[14:15] scope:SCOPE_CU
+blk_after_st:
+    s_mov_b32          exec_lo, s34
+    s_add_co_u32       s56, s56, s46       ; s_pos += tot
+
+    s_add_co_u32       s35, s35, 1
+    s_cmp_lt_u32       s35, s18
+    s_cbranch_scc1     blk_loop
+
+    s_add_co_u32       s32, s32, 256
+    s_cmp_lt_u32       s32, s17
+    s_cbranch_scc1     topk_loop
+
+    ; ================================================================
+    ; Step 2: Compact live cells from extra[0..n_extra-1]
+    ; ================================================================
+step2_extra:
+    s_cmp_eq_u32       s20, 0
+    s_cbranch_scc1     step3_pad
+    s_or_b32           s30, s12, s13
+    s_cmp_eq_u32       s30, 0
+    s_cbranch_scc1     step3_pad
+
+    s_mov_b32          s32, 0              ; j0 = 0
+extra_loop:
+    v_add_nc_u32       v1, s32, v0
+    v_cmp_gt_u32       s41, s20, v1        ; j < n_extra
+    v_mov_b32          v4, 0xffffffff
+    s_and_saveexec_b32 s34, s41
+    s_cbranch_execz    extra_after_load
+    v_mul_lo_u32       v2, v1, s40
+    global_load_b32    v4, v2, s[12:13] scope:SCOPE_CU ; c = extra[j]
+    s_wait_loadcnt     0
+extra_after_load:
+    s_mov_b32          exec_lo, s34
+
+    v_cmp_gt_u32       s42, s16, v4        ; c < n_kv
+    s_and_b32          s41, s41, s42
+
+    s_cmp_eq_u32       s53, 0
+    s_cbranch_scc0     extra_keep_ok
+    s_and_saveexec_b32 s34, s41
+    s_cbranch_execz    extra_after_keep
+    v_lshlrev_b32      v7, 1, v4
+    global_load_u16    v5, v7, s[4:5] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_and_b32          v5, s57, v5
+    v_cmp_ne_u32       vcc_lo, s57, v5
+    s_and_b32          s41, s41, vcc_lo
+extra_after_keep:
+    s_mov_b32          exec_lo, s34
+extra_keep_ok:
+
+    v_mbcnt_lo_u32_b32 v5, s41, v25
+    s_bcnt1_i32_b32    s42, s41
+    v_cmp_eq_u32       vcc_lo, 0, v23
+    s_and_saveexec_b32 s34, vcc_lo
+    v_mov_b32          v7, s55
+    v_mov_b32          v8, s42
+    ds_store_b32       v7, v8 offset:0
+    s_mov_b32          exec_lo, s34
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    ds_load_b128       v[8:11],  v25 offset:0
+    ds_load_b128       v[12:15], v25 offset:16
+    s_wait_dscnt       0
+    s_barrier_signal   -1
+    s_barrier_wait     -1
+
+    v_readfirstlane_b32 s60, v8
+    v_readfirstlane_b32 s61, v9
+    v_readfirstlane_b32 s62, v10
+    v_readfirstlane_b32 s63, v11
+    v_readfirstlane_b32 s64, v12
+    v_readfirstlane_b32 s65, v13
+    v_readfirstlane_b32 s66, v14
+    v_readfirstlane_b32 s67, v15
+
+    s_mov_b32          s43, 0
+    s_mov_b32          s46, 0
+    s_cmp_lt_u32       0, s54
+    s_cselect_b32      s47, s60, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s60
+    s_cmp_lt_u32       1, s54
+    s_cselect_b32      s47, s61, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s61
+    s_cmp_lt_u32       2, s54
+    s_cselect_b32      s47, s62, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s62
+    s_cmp_lt_u32       3, s54
+    s_cselect_b32      s47, s63, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s63
+    s_cmp_lt_u32       4, s54
+    s_cselect_b32      s47, s64, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s64
+    s_cmp_lt_u32       5, s54
+    s_cselect_b32      s47, s65, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s65
+    s_cmp_lt_u32       6, s54
+    s_cselect_b32      s47, s66, 0
+    s_add_co_u32       s43, s43, s47
+    s_add_co_u32       s46, s46, s66
+    s_add_co_u32       s46, s46, s67
+
+    s_add_co_u32       s43, s56, s43
+    v_add_nc_u32       v5, s43, v5
+    v_cmp_gt_u32       s47, s21, v5
+    s_and_b32          s41, s41, s47
+    s_and_saveexec_b32 s34, s41
+    s_cbranch_execz    extra_after_st
+    v_lshlrev_b32      v7, 2, v5
+    global_store_b32   v7, v4, s[14:15] scope:SCOPE_CU
+extra_after_st:
+    s_mov_b32          exec_lo, s34
+    s_add_co_u32       s56, s56, s46
+
+    s_add_co_u32       s32, s32, 256
+    s_cmp_lt_u32       s32, s20
+    s_cbranch_scc1     extra_loop
+
+    ; ================================================================
+    ; Step 3: Pad [s_pos .. n_kv_max) with -1
+    ; ================================================================
+step3_pad:
+    s_cmp_lt_u32       s56, s21
+    s_cbranch_scc0     done
+    v_add_nc_u32       v3, s56, v0
+    v_mov_b32          v4, -1
+pad_loop:
+    v_cmp_gt_u32       vcc_lo, s21, v3
+    s_and_saveexec_b32 s34, vcc_lo
+    s_cbranch_execz    pad_restore
+    v_lshlrev_b32      v5, 2, v3
+    global_store_b32   v5, v4, s[14:15] scope:SCOPE_CU
+    s_mov_b32          exec_lo, s34
+    v_add_nc_u32       v3, 256, v3
+    s_branch           pad_loop
+pad_restore:
+    s_mov_b32          exec_lo, s34
+
+done:
+    s_wait_storecnt    0
+    s_endpgm

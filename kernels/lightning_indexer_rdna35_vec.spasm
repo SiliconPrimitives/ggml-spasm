@@ -28,6 +28,9 @@
 ;   [0x5c] nbd1    : u32
 ;   [0x60] nbd3    : u32
 ;   [0x64] n_kv    : u32
+;   [0x68] n_tokens: u32
+;   [0x6c] pad0    : u32
+;   [0x70] ptr_ids : u64 (0 = contiguous, != 0 = i32[n_kv] row gather indices into ptr_k)
 
 .arch gfx1150
 .wave64
@@ -40,11 +43,13 @@
     s_load_b512        s[4:19],  s[0:1], 0x00
     s_load_b256        s[20:27], s[0:1], 0x40
     s_load_b64         s[28:29], s[0:1], 0x60
+    s_load_b64         s[50:51], s[0:1], 0x70 ; ptr_ids (0 if contiguous)
     s_waitcnt          lgkmcnt(0)
 
     ; Bounds check ik_base < n_kv (s29)
     s_cmp_ge_u32       s30, s29
     s_cbranch_scc1     done
+    s_or_b32           s52, s50, s51       ; is_indexed = (ptr_ids != 0)
 
     ; ptr_q (s[4:5]) += t * nbq2 (s19) + s * nbq3 (s20)
     s_mul_i32          s34, s31, s19
@@ -56,11 +61,21 @@
     s_add_u32          s4,  s4,  s34
     s_addc_u32         s5,  s5,  s35
 
-    ; ptr_k (s[6:7]) += ik_base * nbk2 (s21) + s * nbk3 (s22)
+    ; ptr_k (s[6:7]) += (is_indexed ? 0 : ik_base * nbk2) + s * nbk3 (s22)
+    ; ptr_ids (s[50:51]) += ik_base * 4 (when indexed)
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc0     k_ptr_indexed
     s_mul_i32          s34, s30, s21
     s_mul_hi_u32       s35, s30, s21
     s_add_u32          s6,  s6,  s34
     s_addc_u32         s7,  s7,  s35
+    s_branch           k_ptr_stream
+k_ptr_indexed:
+    s_lshl_b32         s34, s30, 2
+    s_lshr_b32         s35, s30, 30
+    s_add_u32          s50, s50, s34
+    s_addc_u32         s51, s51, s35
+k_ptr_stream:
     s_mul_i32          s34, s32, s22
     s_mul_hi_u32       s35, s32, s22
     s_add_u32          s6,  s6,  s34
@@ -191,33 +206,34 @@ q_zero_3:
     v_mov_b32          v39, 0
 q_done:
 
-    ; Compute k_off (v4) and qs_off (v5 for Q8_0) based on k_type (s16)
+    ; Compute k_off (v4), qs_off (v5 for Q8_0), and row-relative offsets (v1=d_off, v3=qs_in_row for indexed mode)
     v_mul_lo_u32       v4, v2, s21         ; g * nbk2
     s_cmp_eq_u32       s16, 0
     s_cbranch_scc1     koff_f32
     s_cmp_eq_u32       s16, 3
     s_cbranch_scc1     koff_q8
-    ; F16 / BF16: + d_lane * 16
-    v_lshlrev_b32      v5, 4, v1
-    v_add_nc_u32       v4, v4, v5
+    ; F16 / BF16: row-relative d_off = d_lane * 16 -> v1
+    v_lshlrev_b32      v1, 4, v1
+    v_add_nc_u32       v4, v4, v1
     s_branch           koff_done
 koff_f32:
-    v_add_nc_u32       v4, v4, v3          ; + d_lane * 32
+    v_mov_b32          v1, v3              ; row-relative d_off = d_lane * 32 -> v1
+    v_add_nc_u32       v4, v4, v1
     s_branch           koff_done
 koff_q8:
     ; Q8_0: blk = d_lane >> 2 (0..3), in_blk = (d_lane & 3) * 8 (0,8,16,24)
-    ; v4 = g * nbk2 + blk * 34 (d f16 offset), v5 = v4 + 2 + in_blk (8 i8 qs offset)
+    ; v1 = blk * 34 (d_off in row), v3 = v1 + 2 + in_blk (qs_off in row)
+    ; v4 = g * nbk2 + v1, v5 = g * nbk2 + v3
     v_lshrrev_b32      v0, 2, v1           ; blk
-    v_mul_lo_u32       v0, v0, 34
-    v_add_nc_u32       v4, v4, v0
-    v_and_b32          v0, 3, v1
-    v_lshlrev_b32      v0, 3, v0
-    v_add_nc_u32       v5, 2, v0
-    v_add_nc_u32       v5, v4, v5
+    v_mul_lo_u32       v0, v0, 34          ; blk * 34
+    v_and_b32          v3, 3, v1
+    v_lshlrev_b32      v3, 3, v3           ; in_blk
+    v_add_nc_u32       v3, 2, v3
+    v_add_nc_u32       v3, v0, v3          ; qs_in_row
+    v_mov_b32          v1, v0              ; d_in_row
+    v_add_nc_u32       v5, v4, v3          ; g * nbk2 + qs_in_row
+    v_add_nc_u32       v4, v4, v1          ; g * nbk2 + d_in_row
 koff_done:
-
-    ; Wait for Q and w loads
-    s_waitcnt          vmcnt(0) lgkmcnt(0)
 
     ; Loop setup: rem = min(32, n_kv - ik_base) -> s33
     s_sub_u32          s33, s29, s30
@@ -225,6 +241,27 @@ koff_done:
     s_lshl_b32         s44, s21, 2         ; 4 * nbk2
     s_mov_b32          s46, 0x00010001     ; rep lanes 0, 16, 32, 48 mask lo
     s_mov_b32          s47, 0x00010001     ; rep lanes 0, 16, 32, 48 mask hi
+
+    ; Precomputed Wave64 group masks for SMEM row_id muxing (g=1, g=2, g=3)
+    s_mov_b32          s60, 0xffff0000
+    s_mov_b32          s61, 0
+    s_mov_b32          s62, 0
+    s_mov_b32          s63, 0x0000ffff
+    s_mov_b32          s64, 0
+    s_mov_b32          s65, 0xffff0000
+
+    ; Prefetch iter-0 row_ids via SMEM overlapped with Q & w loads (when indexed and rem >= 4)
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc1     skip_id_pref0
+    s_cmp_ge_u32       s33, 4
+    s_cbranch_scc0     skip_id_pref0
+    s_load_b128        s[56:59], s[50:51], 0x0
+    s_add_u32          s50, s50, 16
+    s_addc_u32         s51, s51, 0
+skip_id_pref0:
+
+    ; Wait for Q, w, and iter-0 row_ids loads
+    s_waitcnt          vmcnt(0) lgkmcnt(0)
 
     ; Dispatch to type-specialized loop
     s_cmp_eq_u32       s16, 1
@@ -236,7 +273,7 @@ koff_done:
     s_branch           loop_bf16
 
 ; ============================================================================
-; F16 K path: 1 x global_load_b128 + v_fma_mix_f32 (full FP32 Q precision)
+; F16 K path: 1 x global_load_b128 + overlapped mask load + SMEM row_ids
 ; ============================================================================
 loop_f16:
     s_cmp_lt_u32       s33, 4
@@ -244,10 +281,46 @@ loop_f16:
     v_cmp_gt_u32       vcc, s33, v2
     s_mov_b64          exec, vcc
 f16_active_ok:
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc1     f16_contig_load
+    s_cmp_ge_u32       s33, 4
+    s_cbranch_scc0     f16_idx_tail
+    s_waitcnt          lgkmcnt(0)
+    s_mul_i32          s56, s56, s21
+    s_mul_i32          s57, s57, s21
+    s_mul_i32          s58, s58, s21
+    s_mul_i32          s59, s59, s21
+    v_mov_b32          v4,  s56
+    v_mov_b32          v0,  s57
+    v_cndmask_b32_e64  v4,  v4, v0, s[60:61]
+    v_mov_b32          v0,  s58
+    v_cndmask_b32_e64  v4,  v4, v0, s[62:63]
+    v_mov_b32          v0,  s59
+    v_cndmask_b32_e64  v4,  v4, v0, s[64:65]
+    v_add_nc_u32       v4,  v4, v1
     global_load_b128   v[40:43], v4, s[6:7] offset:0
+    global_load_u16    v5,       v6, s[10:11] offset:0
+    s_cmp_ge_u32       s33, 8
+    s_cbranch_scc0     f16_load_done
+    s_load_b128        s[56:59], s[50:51], 0x0
+    s_add_u32          s50, s50, 16
+    s_addc_u32         s51, s51, 0
+    s_branch           f16_load_done
+f16_idx_tail:
+    global_load_b32    v4, v7, s[50:51] offset:0
+    s_waitcnt          vmcnt(0)
+    v_mul_lo_u32       v4, v4, s21
+    v_add_nc_u32       v4, v4, v1
+    global_load_b128   v[40:43], v4, s[6:7] offset:0
+    global_load_u16    v5,       v6, s[10:11] offset:0
+    s_branch           f16_load_done
+f16_contig_load:
+    global_load_b128   v[40:43], v4, s[6:7] offset:0
+    global_load_u16    v5,       v6, s[10:11] offset:0
     s_add_u32          s6, s6, s44
     s_addc_u32         s7, s7, 0
-    s_waitcnt          vmcnt(0)
+f16_load_done:
+    s_waitcnt          vmcnt(1)
 
     ; Head 0 -> v44
     v_fma_mix_f32      v44, v8,  v40, 0   op_sel:[0,0,0] op_sel_hi:[0,1,0]
@@ -313,10 +386,9 @@ f16_active_ok:
     v_fma_f32          v44, s42, v46, v44
     v_fma_f32          v44, s43, v47, v44
 
-    s_and_saveexec_b64 s[48:49], s[46:47]
-    global_load_u16    v45, v6, s[10:11] offset:0
     s_waitcnt          vmcnt(0)
-    v_cvt_f32_f16      v45, v45
+    s_and_saveexec_b64 s[48:49], s[46:47]
+    v_cvt_f32_f16      v45, v5
     v_add_f32          v44, v44, v45
     global_store_b32   v7, v44, s[12:13] offset:0
     s_mov_b64          exec, s[48:49]
@@ -331,7 +403,7 @@ f16_active_ok:
     s_branch           done
 
 ; ============================================================================
-; Q8_0 K path: 1 x global_load_u16 (d) + 1 x global_load_b64 (8 x i8 qs)
+; Q8_0 K path: 1 x global_load_u16 (d) + 1 x global_load_b64 (qs) + overlapped mask + SMEM row_ids
 ; ============================================================================
 loop_q8:
     s_cmp_lt_u32       s33, 4
@@ -339,12 +411,54 @@ loop_q8:
     v_cmp_gt_u32       vcc, s33, v2
     s_mov_b64          exec, vcc
 q8_active_ok:
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc1     q8_contig_load
+    s_cmp_ge_u32       s33, 4
+    s_cbranch_scc0     q8_idx_tail
+    s_waitcnt          lgkmcnt(0)
+    s_mul_i32          s56, s56, s21
+    s_mul_i32          s57, s57, s21
+    s_mul_i32          s58, s58, s21
+    s_mul_i32          s59, s59, s21
+    v_mov_b32          v4,  s56
+    v_mov_b32          v0,  s57
+    v_cndmask_b32_e64  v4,  v4, v0, s[60:61]
+    v_mov_b32          v0,  s58
+    v_cndmask_b32_e64  v4,  v4, v0, s[62:63]
+    v_mov_b32          v0,  s59
+    v_cndmask_b32_e64  v4,  v4, v0, s[64:65]
+    v_add_nc_u32       v5,  v4, v3
+    v_add_nc_u32       v4,  v4, v1
     s_clause           0x1
     global_load_u16    v0,       v4, s[6:7] offset:0
     global_load_b64    v[40:41], v5, s[6:7] offset:0
+    global_load_u16    v43,      v6, s[10:11] offset:0
+    s_cmp_ge_u32       s33, 8
+    s_cbranch_scc0     q8_load_done
+    s_load_b128        s[56:59], s[50:51], 0x0
+    s_add_u32          s50, s50, 16
+    s_addc_u32         s51, s51, 0
+    s_branch           q8_load_done
+q8_idx_tail:
+    global_load_b32    v4, v7, s[50:51] offset:0
+    s_waitcnt          vmcnt(0)
+    v_mul_lo_u32       v4, v4, s21
+    v_add_nc_u32       v5, v4, v3
+    v_add_nc_u32       v4, v4, v1
+    s_clause           0x1
+    global_load_u16    v0,       v4, s[6:7] offset:0
+    global_load_b64    v[40:41], v5, s[6:7] offset:0
+    global_load_u16    v43,      v6, s[10:11] offset:0
+    s_branch           q8_load_done
+q8_contig_load:
+    s_clause           0x1
+    global_load_u16    v0,       v4, s[6:7] offset:0
+    global_load_b64    v[40:41], v5, s[6:7] offset:0
+    global_load_u16    v43,      v6, s[10:11] offset:0
     s_add_u32          s6, s6, s44
     s_addc_u32         s7, s7, 0
-    s_waitcnt          vmcnt(0)
+q8_load_done:
+    s_waitcnt          vmcnt(1)
 
     v_cvt_f32_f16      v0, v0              ; scale d
 
@@ -438,10 +552,9 @@ q8_active_ok:
     v_fma_f32          v44, s42, v46, v44
     v_fma_f32          v44, s43, v47, v44
 
-    s_and_saveexec_b64 s[48:49], s[46:47]
-    global_load_u16    v45, v6, s[10:11] offset:0
     s_waitcnt          vmcnt(0)
-    v_cvt_f32_f16      v45, v45
+    s_and_saveexec_b64 s[48:49], s[46:47]
+    v_cvt_f32_f16      v45, v43
     v_add_f32          v44, v44, v45
     global_store_b32   v7, v44, s[12:13] offset:0
     s_mov_b64          exec, s[48:49]
@@ -456,7 +569,7 @@ q8_active_ok:
     s_branch           done
 
 ; ============================================================================
-; F32 K path: 2 x global_load_b128
+; F32 K path: 2 x global_load_b128 + overlapped mask + SMEM row_ids
 ; ============================================================================
 loop_f32:
     s_cmp_lt_u32       s33, 4
@@ -464,6 +577,35 @@ loop_f32:
     v_cmp_gt_u32       vcc, s33, v2
     s_mov_b64          exec, vcc
 f32_active_ok:
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc1     f32_contig_load1
+    s_cmp_ge_u32       s33, 4
+    s_cbranch_scc0     f32_idx_tail
+    s_waitcnt          lgkmcnt(0)
+    s_mul_i32          s56, s56, s21
+    s_mul_i32          s57, s57, s21
+    s_mul_i32          s58, s58, s21
+    s_mul_i32          s59, s59, s21
+    v_mov_b32          v4,  s56
+    v_mov_b32          v0,  s57
+    v_cndmask_b32_e64  v4,  v4, v0, s[60:61]
+    v_mov_b32          v0,  s58
+    v_cndmask_b32_e64  v4,  v4, v0, s[62:63]
+    v_mov_b32          v0,  s59
+    v_cndmask_b32_e64  v4,  v4, v0, s[64:65]
+    v_add_nc_u32       v4,  v4, v1
+    s_cmp_ge_u32       s33, 8
+    s_cbranch_scc0     f32_contig_load1
+    s_load_b128        s[56:59], s[50:51], 0x0
+    s_add_u32          s50, s50, 16
+    s_addc_u32         s51, s51, 0
+    s_branch           f32_contig_load1
+f32_idx_tail:
+    global_load_b32    v4, v7, s[50:51] offset:0
+    s_waitcnt          vmcnt(0)
+    v_mul_lo_u32       v4, v4, s21
+    v_add_nc_u32       v4, v4, v1
+f32_contig_load1:
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     s_waitcnt          vmcnt(0)
 
@@ -485,9 +627,13 @@ f32_active_ok:
     v_fma_f32          v47, v35, v43, v47
 
     global_load_b128   v[40:43], v4, s[6:7] offset:16
+    global_load_u16    v5,       v6, s[10:11] offset:0
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc0     f32_load2_done
     s_add_u32          s6, s6, s44
     s_addc_u32         s7, s7, 0
-    s_waitcnt          vmcnt(0)
+f32_load2_done:
+    s_waitcnt          vmcnt(1)
 
     v_fma_f32          v44, v12, v40, v44
     v_fma_f32          v44, v13, v41, v44
@@ -533,10 +679,9 @@ f32_active_ok:
     v_fma_f32          v44, s42, v46, v44
     v_fma_f32          v44, s43, v47, v44
 
-    s_and_saveexec_b64 s[48:49], s[46:47]
-    global_load_u16    v45, v6, s[10:11] offset:0
     s_waitcnt          vmcnt(0)
-    v_cvt_f32_f16      v45, v45
+    s_and_saveexec_b64 s[48:49], s[46:47]
+    v_cvt_f32_f16      v45, v5
     v_add_f32          v44, v44, v45
     global_store_b32   v7, v44, s[12:13] offset:0
     s_mov_b64          exec, s[48:49]
@@ -551,7 +696,7 @@ f32_active_ok:
     s_branch           done
 
 ; ============================================================================
-; BF16 K path: 1 x global_load_b128 (8 x bf16)
+; BF16 K path: 1 x global_load_b128 (8 x bf16) + overlapped mask + SMEM row_ids
 ; ============================================================================
 loop_bf16:
     s_cmp_lt_u32       s33, 4
@@ -559,10 +704,46 @@ loop_bf16:
     v_cmp_gt_u32       vcc, s33, v2
     s_mov_b64          exec, vcc
 bf16_active_ok:
+    s_cmp_eq_u32       s52, 0
+    s_cbranch_scc1     bf16_contig_load
+    s_cmp_ge_u32       s33, 4
+    s_cbranch_scc0     bf16_idx_tail
+    s_waitcnt          lgkmcnt(0)
+    s_mul_i32          s56, s56, s21
+    s_mul_i32          s57, s57, s21
+    s_mul_i32          s58, s58, s21
+    s_mul_i32          s59, s59, s21
+    v_mov_b32          v4,  s56
+    v_mov_b32          v0,  s57
+    v_cndmask_b32_e64  v4,  v4, v0, s[60:61]
+    v_mov_b32          v0,  s58
+    v_cndmask_b32_e64  v4,  v4, v0, s[62:63]
+    v_mov_b32          v0,  s59
+    v_cndmask_b32_e64  v4,  v4, v0, s[64:65]
+    v_add_nc_u32       v4,  v4, v1
     global_load_b128   v[40:43], v4, s[6:7] offset:0
+    global_load_u16    v5,       v6, s[10:11] offset:0
+    s_cmp_ge_u32       s33, 8
+    s_cbranch_scc0     bf16_load_done
+    s_load_b128        s[56:59], s[50:51], 0x0
+    s_add_u32          s50, s50, 16
+    s_addc_u32         s51, s51, 0
+    s_branch           bf16_load_done
+bf16_idx_tail:
+    global_load_b32    v4, v7, s[50:51] offset:0
+    s_waitcnt          vmcnt(0)
+    v_mul_lo_u32       v4, v4, s21
+    v_add_nc_u32       v4, v4, v1
+    global_load_b128   v[40:43], v4, s[6:7] offset:0
+    global_load_u16    v5,       v6, s[10:11] offset:0
+    s_branch           bf16_load_done
+bf16_contig_load:
+    global_load_b128   v[40:43], v4, s[6:7] offset:0
+    global_load_u16    v5,       v6, s[10:11] offset:0
     s_add_u32          s6, s6, s44
     s_addc_u32         s7, s7, 0
-    s_waitcnt          vmcnt(0)
+bf16_load_done:
+    s_waitcnt          vmcnt(1)
 
     v_lshlrev_b32      v0, 16, v40
     v_and_b32          v3, 0xffff0000, v40
@@ -635,10 +816,9 @@ bf16_active_ok:
     v_fma_f32          v44, s42, v46, v44
     v_fma_f32          v44, s43, v47, v44
 
-    s_and_saveexec_b64 s[48:49], s[46:47]
-    global_load_u16    v45, v6, s[10:11] offset:0
     s_waitcnt          vmcnt(0)
-    v_cvt_f32_f16      v45, v45
+    s_and_saveexec_b64 s[48:49], s[46:47]
+    v_cvt_f32_f16      v45, v5
     v_add_f32          v44, v44, v45
     global_store_b32   v7, v44, s[12:13] offset:0
     s_mov_b64          exec, s[48:49]
