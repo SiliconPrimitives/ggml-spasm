@@ -58,7 +58,7 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 | Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 52.32 | 40.95 | **`64.99`** | +24.2% |
 | Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`, latency) | 17,540 ms | 13,481 ms | **`10,728 ms`** | +25.7% |
 
-On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `llama-bench`, **44 / 44** `64K`–`256K` deep-context across all 5 models, **36 / 36** `llama-server`, and **2 / 2** multimodal vision). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–256K depths, short/long speculative runs, and vision benchmarks) and full OS/hardware specifications.
+On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `llama-bench`, **44 / 44** `64K`–`256K` deep-context across all 5 models, **36 / 36** `llama-server`, and **2 / 2** multimodal vision), while matching or beating ROCm (`15 / 22`) and Vulkan (`14 / 22`) in CPU-referenced KL divergence across prefill and single-token decode (`f16` & `q8_0` KV). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–256K depths, short/long speculative runs, vision benchmarks, and PPL/KLD fidelity verification) and full OS/hardware specifications.
 
 ## Repository Layout
 
@@ -68,6 +68,7 @@ On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `ll
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `tools/bench_deep_ctx.cpp` - Deep-context (`64K`/`128K`/`256K`+) benchmark harness using `libllama` KV-state expansion (`make bench-deep-ctx`).
 - `tools/calc_roofline.py` - Exact GGUF memory-bandwidth decode roofline calculator (`Theo tg` and `% Theo` in the benchmark docs).
+- `tools/check_kld.py` - Perplexity & KL divergence regression checker (`ROCm` / `Vulkan` / `SPASM` vs. cached CPU `f16`-KV baseline across prefill and single-token decode).
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` and `bench-deep-ctx` targets.
 
 ## Requirements
@@ -116,6 +117,9 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
 make bench-deep-ctx
 GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
     ./build/bench_deep_ctx /path/to/model.gguf q8_0 131072 SPASM0 1
+
+# Numerical fidelity check (PPL & KL divergence vs. cached CPU baseline)
+python3 tools/check_kld.py --models qwen38,inkling,gemma4,qwen4,glimmer
 ```
 
 ## Supported Features

@@ -171,3 +171,36 @@ Measured across all 5 models (`-ngl 99 -fa on -b 2048 -ub 1024`, `swa_full = fal
 | Muse-Glimmer-1.5-30B | `q8_0` | 256K | 1.77 GiB | 47.4 | 56.1 | **`71.5`** | +27.4% | 4.48 | 5.32 | **`5.39`** | +1.3% | 7.14 | 75.5% |
 
 † On `Gemma-4-31B q8_0 128K` (`d=512` global attention), Vulkan/RADV hit a GPU TDR (`device lost`) during `pp2048`, so `vs Best` compares SPASM against ROCm.
+
+## Numerical Fidelity (Perplexity & KL Divergence vs. CPU)
+
+Measured with [`tools/check_kld.py`](tools/check_kld.py) using `llama-perplexity`'s built-in `--save-all-logits` / `--kl-divergence` against a single cached **CPU `f16`-KV baseline** (`-dev none -ngl 0 -fa on -ctk f16 -ctv f16`) on `wikitext-2-raw/wiki.test.raw`. Every model is tested in both **prefill** (`-b 512 -ub 512`, `2` chunks = `510` scored tokens) and **single-token decode** (`-b 1 -ub 1`, `1` chunk = `255` scored tokens, forcing every token through `N=1` decode GEMV, `MUL_MAT_ID`, fused graph ops, and decode FlashAttention) across both `f16` and `q8_0` KV caches, plus a `4K`-context prefill check on `Qwen4-35B-A3B` (`2,047` scored tokens) so QSA `LIGHTNING_INDEXER` + `TOP_K` actively prunes 50% of the KV cache. Lower KLD is closer to CPU.
+
+| Model | Mode | KV | CPU PPL | ROCm KLD | Vulkan KLD | SPASM KLD | PPL (R / V / S) | Same Top-1 (R / V / S) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| Qwen3.8-27B | prefill | `f16` | 6.131 | 0.00196 | 0.00194 | **`0.00176`** | 6.137 / 6.137 / 6.140 | 98.4% / 98.0% / 98.2% |
+| Qwen3.8-27B | prefill | `q8_0` | 6.131 | 0.00197 | 0.00179 | **`0.00177`** | 6.130 / 6.140 / 6.138 | 98.2% / 98.6% / 98.4% |
+| Qwen3.8-27B | decode | `f16` | 4.330 | 0.00164 | 0.00146 | `0.00152` | 4.322 / 4.323 / 4.315 | 99.2% / 99.2% / 98.8% |
+| Qwen3.8-27B | decode | `q8_0` | 4.330 | 0.00157 | 0.00139 | `0.00152` | 4.324 / 4.327 / 4.318 | 98.8% / 99.2% / 99.6% |
+| Inkling-2-Mini | prefill | `f16` | 6.466 | 0.00236 | 0.00185 | **`0.00154`** | 6.442 / 6.457 / 6.463 | 97.1% / 98.0% / 98.8% |
+| Inkling-2-Mini | prefill | `q8_0` | 6.466 | 0.00172 | 0.00206 | `0.00186` | 6.476 / 6.478 / 6.459 | 98.2% / 97.5% / 97.8% |
+| Inkling-2-Mini | decode | `f16` | 5.274 | 0.00150 | 0.00149 | **`0.00140`** | 5.260 / 5.240 / 5.267 | 98.4% / 99.2% / 98.4% |
+| Inkling-2-Mini | decode | `q8_0` | 5.274 | 0.00132 | 0.00174 | `0.00171` | 5.245 / 5.271 / 5.201 | 98.4% / 98.4% / 98.8% |
+| Gemma-4-31B‡ | prefill | `f16` | 14.466 | 0.01207 | 0.00802 | `0.00966` | 16.636 / 16.543 / 16.702 | 96.5% / 97.6% / 97.6% |
+| Gemma-4-31B‡ | prefill | `q8_0` | 14.466 | 0.01039 | 0.00935 | `0.00965` | 16.772 / 16.671 / 16.737 | 96.5% / 98.4% / 98.0% |
+| Gemma-4-31B‡ | decode | `f16` | 14.466 | 0.00944 | 0.01117 | **`0.00751`** | 16.425 / 16.600 / 16.469 | 97.6% / 97.6% / 97.6% |
+| Gemma-4-31B‡ | decode | `q8_0` | 14.466 | 0.00826 | 0.01156 | `0.00953` | 16.530 / 16.796 / 16.702 | 97.6% / 97.6% / 97.6% |
+| Qwen4-35B-A3B | prefill | `f16` | 4.749 | 0.02059 | 0.01914 | `0.02049` | 4.742 / 4.758 / 4.733 | 94.7% / 94.9% / 93.5% |
+| Qwen4-35B-A3B | prefill | `q8_0` | 4.749 | 0.02251 | 0.02216 | `0.02662` | 4.741 / 4.742 / 4.739 | 94.5% / 93.5% / 93.9% |
+| Qwen4-35B-A3B | decode | `f16` | 3.711 | 0.02258 | 0.02585 | **`0.01864`** | 3.769 / 3.672 / 3.715 | 94.9% / 93.7% / 94.5% |
+| Qwen4-35B-A3B | decode | `q8_0` | 3.711 | 0.02178 | 0.02425 | `0.02220` | 3.713 / 3.667 / 3.722 | 95.7% / 94.5% / 94.9% |
+| Qwen4-35B-A3B (`4K` QSA) | prefill | `f16` | 7.817 | 0.02073 | 0.01870 | `0.02199` | 7.803 / 7.831 / 7.792 | 93.8% / 93.5% / 93.5% |
+| Qwen4-35B-A3B (`4K` QSA) | prefill | `q8_0` | 7.817 | 0.02019 | 0.02066 | `0.02143` | 7.812 / 7.887 / 7.837 | 93.8% / 93.0% / 93.1% |
+| Muse-Glimmer-1.5-30B | prefill | `f16` | 5.632 | 0.00175 | 0.00164 | **`0.00152`** | 5.626 / 5.623 / 5.616 | 98.0% / 97.8% / 98.0% |
+| Muse-Glimmer-1.5-30B | prefill | `q8_0` | 5.632 | 0.00180 | 0.00169 | **`0.00158`** | 5.628 / 5.628 / 5.614 | 97.6% / 98.0% / 97.8% |
+| Muse-Glimmer-1.5-30B | decode | `f16` | 4.801 | 0.00138 | 0.00139 | **`0.00138`** | 4.785 / 4.778 / 4.780 | 98.4% / 98.4% / 98.8% |
+| Muse-Glimmer-1.5-30B | decode | `q8_0` | 4.801 | 0.00144 | 0.00144 | **`0.00137`** | 4.787 / 4.787 / 4.768 | 98.8% / 98.4% / 98.4% |
+
+Across all **22 configurations (66 runs)**, SPASM achieves the **lowest (or tied lowest) KLD vs. CPU in 10 / 22 configs** — beating or matching ROCm in `15 / 22` and Vulkan in `14 / 22` — with `0.0014–0.0019` mean KLD on dense/hybrid models (`Qwen3.8-27B`, `Inkling-2-Mini`, `Muse-Glimmer-1.5-30B`), `0.0075–0.0097` on `Gemma-4-31B`, and `0.0186–0.0266` on `Qwen4-35B-A3B` (where discrete `top-k` MoE routing flips set an identical `~0.02` GPU-vs-CPU floor across all three backends).
+
+‡ `Gemma-4-31B-it` is evaluated on `1` chunk (`c=512`, `255` scored tokens) wrapped in Gemma 4's `<|turn>user...<turn|>\n<|turn>model\n<|channel>thought\n<channel|>` header (raw WikiText-2 without turn tags is out-of-distribution for the `-it` checkpoint on all backends including CPU). Because `llama-perplexity`'s `--save-all-logits` quantizes reference log-probs to `uint16` clamped at `NLL <= 16.0` (`9 / 255` rare tokens exceed `16.0`), the stored `CPU PPL` reads `14.466` while ROCm, Vulkan, and SPASM all agree closely at `16.43–16.80`.
