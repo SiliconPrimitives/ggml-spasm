@@ -1,0 +1,126 @@
+; RDNA 4 / RDNA 3.5 (gfx1201) Fused Conv State Update + 4-Tap SSM_CONV [+ SiLU] (N == 1, k_conv == 4, D % 4 == 0)
+; Replaces 3-4 dispatches:
+;   CONCAT(past[3, D], cur[1, D], dim=0) -> CPY(last[3, D], state_dst) -> SSM_CONV(., w[4, D]) [-> SILU]
+; Processes 4 consecutive channels per thread -> 100% 128-bit coalesced loads & stores on every tensor!
+; Safe even when state_dst == past (in-place): all 12 floats of past are loaded into VGPRs before any store.
+; Launch: grid = (((D / 4) + 63) / 64 * 64, 1, 1), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_past  : u64 (s[16:17], [3, D] F32 contiguous)
+;   [0x08] ptr_cur   : u64 (s[18:19], [D] F32 contiguous)
+;   [0x10] ptr_w     : u64 (s[20:21], [4, D] F32 contiguous)
+;   [0x18] ptr_state : u64 (s[22:23], [3, D] F32 contiguous, may alias ptr_past)
+;   [0x20] ptr_dst   : u64 (s[24:25], [D] F32 contiguous)
+;   [0x28] n_vec4    : u32 (s26 = D / 4)
+;   [0x2c] do_silu   : u32 (s27: 1 = apply SiLU, 0 = raw SSM_CONV)
+;   [0x30] pad[4]    : u32 (s[28:31])
+
+.arch gfx1201
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_lshl_b32         s4, ttmp9, 6        ; wgid_x * 64
+    v_add_nc_u32       v1, s4, v0          ; idx = global thread id (0..n_vec4-1)
+    v_cmp_gt_u32       vcc_lo, s26, v1
+    s_and_saveexec_b32 s5, vcc_lo
+    s_cbranch_execz    done
+
+    ; Byte offsets for 4 channels:
+    ;   off_cur  = idx * 16   (v2)
+    ;   off_past = idx * 48   (v3)
+    ;   off_w    = idx * 64   (v36)
+    v_lshlrev_b32      v2,  4, v1          ; idx * 16
+    v_mul_lo_u32       v3,  v1, 48         ; idx * 48
+    v_lshlrev_b32      v36, 6, v1          ; idx * 64
+
+    ; Load past (3 x b128 = 12 floats), cur (1 x b128 = 4 floats), w (4 x b128 = 16 floats)
+    ; past layout:
+    ;   v4=h0[0], v5=h1[0], v6=h2[0], v7=h0[1]
+    ;   v8=h1[1], v9=h2[1], v10=h0[2], v11=h1[2]
+    ;   v12=h2[2], v13=h0[3], v14=h1[3], v15=h2[3]
+    global_load_b128   v[4:7],   v3,  s[16:17] offset:0  scope:SCOPE_CU
+    global_load_b128   v[8:11],  v3,  s[16:17] offset:16 scope:SCOPE_CU
+    global_load_b128   v[12:15], v3,  s[16:17] offset:32 scope:SCOPE_CU
+    global_load_b128   v[16:19], v2,  s[18:19] offset:0  scope:SCOPE_CU
+    global_load_b128   v[20:23], v36, s[20:21] offset:0  scope:SCOPE_CU
+    global_load_b128   v[24:27], v36, s[20:21] offset:16 scope:SCOPE_CU
+    global_load_b128   v[28:31], v36, s[20:21] offset:32 scope:SCOPE_CU
+    global_load_b128   v[32:35], v36, s[20:21] offset:48 scope:SCOPE_CU
+
+    s_wait_loadcnt     0
+
+    ; Compute 4-tap dot products for channels 0..3 -> v37..v40
+    ; ch 0: w[20:23] . (v4, v5, v6, v16)
+    v_mul_f32          v37, v20, v4
+    v_fma_f32          v37, v21, v5,  v37
+    v_fma_f32          v37, v22, v6,  v37
+    v_fma_f32          v37, v23, v16, v37
+    ; ch 1: w[24:27] . (v7, v8, v9, v17)
+    v_mul_f32          v38, v24, v7
+    v_fma_f32          v38, v25, v8,  v38
+    v_fma_f32          v38, v26, v9,  v38
+    v_fma_f32          v38, v27, v17, v38
+    ; ch 2: w[28:31] . (v10, v11, v12, v18)
+    v_mul_f32          v39, v28, v10
+    v_fma_f32          v39, v29, v11, v39
+    v_fma_f32          v39, v30, v12, v39
+    v_fma_f32          v39, v31, v18, v39
+    ; ch 3: w[32:35] . (v13, v14, v15, v19)
+    v_mul_f32          v40, v32, v13
+    v_fma_f32          v40, v33, v14, v40
+    v_fma_f32          v40, v34, v15, v40
+    v_fma_f32          v40, v35, v19, v40
+
+    ; Pack & store updated conv state (3 x b128) into ptr_state (reusing v[20:31]):
+    ;   new_state = { h1[0], h2[0], x0, h1[1],  h2[1], x1, h1[2], h2[2],  x2, h1[3], h2[3], x3 }
+    v_mov_b32          v20, v5
+    v_mov_b32          v21, v6
+    v_mov_b32          v22, v16
+    v_mov_b32          v23, v8
+    v_mov_b32          v24, v9
+    v_mov_b32          v25, v17
+    v_mov_b32          v26, v11
+    v_mov_b32          v27, v12
+    v_mov_b32          v28, v18
+    v_mov_b32          v29, v14
+    v_mov_b32          v30, v15
+    v_mov_b32          v31, v19
+    global_store_b128  v3, v[20:23], s[22:23] offset:0  scope:SCOPE_CU
+    global_store_b128  v3, v[24:27], s[22:23] offset:16 scope:SCOPE_CU
+    global_store_b128  v3, v[28:31], s[22:23] offset:32 scope:SCOPE_CU
+
+    ; Optional SiLU on v[37:40]
+    s_cmp_eq_u32       s27, 0
+    s_cbranch_scc1     store_dst
+
+    v_mul_f32          v4,  0xbfb8aa3b, v37
+    v_exp_f32          v4,  v4
+    v_add_f32          v4,  1.0, v4
+    v_rcp_f32          v4,  v4
+    v_mul_f32          v37, v37, v4
+
+    v_mul_f32          v5,  0xbfb8aa3b, v38
+    v_exp_f32          v5,  v5
+    v_add_f32          v5,  1.0, v5
+    v_rcp_f32          v5,  v5
+    v_mul_f32          v38, v38, v5
+
+    v_mul_f32          v6,  0xbfb8aa3b, v39
+    v_exp_f32          v6,  v6
+    v_add_f32          v6,  1.0, v6
+    v_rcp_f32          v6,  v6
+    v_mul_f32          v39, v39, v6
+
+    v_mul_f32          v7,  0xbfb8aa3b, v40
+    v_exp_f32          v7,  v7
+    v_add_f32          v7,  1.0, v7
+    v_rcp_f32          v7,  v7
+    v_mul_f32          v40, v40, v7
+
+store_dst:
+    ; Align output to v[4:7] for global_store_b128 (or directly v[37:40]!)
+    global_store_b128  v2, v[37:40], s[24:25] offset:0 scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm
