@@ -38,6 +38,18 @@ The following optimizations just landed as native `gfx1201` kernels and graph fu
    - `rms_norm_mul_rope_f32.spasm`, `rope_set_rows_f16.spasm`, `rope_set_rows_q8_0.spasm`: single-pass register-cached coalesced fast paths (`ne0 in {128, 256, 512}`, `n_dims == 0` or NEOX `{64, 128, 256}`) plus skipping `pass_loop` when `n_offs == 0 && n_dims == ne0`.
    - `binop_vec_f32.spasm` (`ADD`/`SUB`/`MUL`/`SCALE`), `binop_bcast0_vec_f32.spasm` (dim0-broadcast `ADD`/`SUB`/`MUL`), and `glu_vec_f32.spasm` (`SWIGLU`/`GEGLU`): 4×/2× coalesced `b128` `wg=256` vectorization — particularly high-impact on RDNA 4's `640 GB/s` GDDR6 where scalar `b32` `wg=64` leaves bandwidth on the table.
 
+7. **Inkling-2-Mini End-to-End `control()`, `rel_bias`, and Sigmoid+Bias `topk_moe` Fusions (`-1,111` more dispatches/token: `3,121 → 2,010`)**
+   - `inkling_ctrl_down_f32.spasm`: single-pass fused `CONCAT([cur, msg], dim=1) -> RMS_NORM(eps) -> MUL_MAT(W_down[4608, 64])` (`N <= 8`, matches `96/96` calls, `-192` dispatches/token).
+   - `inkling_ctrl_apply_f32.spasm`: zero-LDS 16-lane half-wave DPP fused `W_gain + W_forget` GEMV + `2× TANH` + gate apply (`R == 64, N <= 8`), symmetric across BFS branch order (`96/96` matched, `-672` dispatches/token).
+   - `inkling_rel_bias_f32.spasm`: fused `PAD(0,1,0,0) -> MUL_MAT(Rcur) -> SUB(sinks)` (`K == 16`, with safe 2-op `PAD -> MUL_MAT` fallback when `Rcur` is clobbered before `SUB`; eliminates all `48/48` `PAD`s and saves ~19 GB DRAM traffic in `pp2048`).
+   - `topk_moe_f32.spasm` + BFS-interleaved matcher: pre-sigmoid, unbiased selection-bias, eps-renorm, and `w_scale` support, fusing all `48/48` Inkling2 MoE routers (and any DeepSeek-V3 / GLM-4.5/4.7 sigmoid+bias MoE router) from `8 → 1` dispatch (`-336` dispatches/token).
+   - Expected RDNA 4 impact: massive additional decode boost on `Inkling-2-Mini` (`5,466 → 2,010` dispatches/token total — **63% of all dispatches eliminated!**).
+
+8. **Coalesced `b128` GDN Conv-State + `SSM_CONV` + `SiLU` (`ssm_conv_state_silu_f32.spasm`) & Fused Shared-Expert Gate (`shared_expert_gate_f32.spasm`)**
+   - `ssm_conv_state_silu_f32.spasm`: 4-channel/thread 100% `b128`-coalesced fusion of `CONCAT(past[3, D], cur[1, D]) -> CPY(state_dst) -> SSM_CONV(w[4, D]) [-> SILU]` (`N == 1`, safe in-place when `state_dst == past`), matching `30/30` GDN layers in `Qwen4-35B-A3B` (`-90` dispatches, `-1.40 ms/tok` on RDNA 3.5) and `48/48` GDN layers in `Qwen3.8-27B` (`-144` dispatches).
+   - `shared_expert_gate_f32.spasm`: fused `MUL_MAT(w_gate[D, 1], cur) -> SIGMOID -> MUL(shexp, .) -> ADD(moe, .)` (`4 → 1` dispatch, matches `40/40` layers in `Qwen4-35B-A3B` for both decode and prefill, `-120` dispatches/token).
+   - Combined with #4, cuts `Qwen4-35B-A3B` decode dispatches from `1,954 → 1,667` (`-287`/tok) automatically on RDNA 4 as well!
+
 ---
 
 ## High-Impact RDNA 4 (`gfx1201`) Follow-Up Targets
@@ -54,12 +66,10 @@ Ordered by estimated decode speedup on `gfx1201`:
 - **Fix:** Add native `gfx1201` sparse-gather WMMA FA kernels (`256` & `512` head dim, mirroring `flash_attn_rdna35_sparse_wmma_{256,512}`), and enable `can_fuse_top_k_mask_fa` on RDNA 4. `kernels/fa_top_k_to_idx.spasm` is **already written in `gfx1201`** and ready to reuse directly!
 - **Expected win:** Eliminates `TOP_K_MASK` writes + `64K–128K` mask scan in FA; together with #1 should lift `Qwen4-35B-A3B` 64K decode from `~85 t/s (45%)` toward `115–130+ t/s (60–68%)`.
 
-### 3. `Inkling-2-Mini` Remaining Small-Op & `F32` Control-Matmul Fusions (`43.8%–55.1%` Theo)
-- **Remaining dispatch hotspots** even after the `-1,850` fusion win (`3,616` dispatches still remain per token):
-  - **Catch remaining `control()` calls (`56/96`):** When `tanh(g)` appears before `tanh(f)` in `ggml_cgraph`'s BFS order, `can_fuse_inkling_ctrl_def` currently skips it. Matching symmetrically from either `tanh(f)` or `tanh(g)` eliminates another ~`280` dispatches/token.
-  - **Fuse `control()` head (`CONCAT(cur, msg) -> RMS_NORM` + paired `ctrl_gain`/`ctrl_forget` `F32` matmuls):** `96` calls/token of `CONCAT + RMS_NORM` (`-96` dispatches) and `96` pairs of `F32 [64, 2304]` matmuls sharing the exact same 64-element input `gate` (fusing `gain` + `forget` matmul + `inkling_ctrl_f32` tail into 1 kernel eliminates `288` dispatches + reads `gate`/`cur`/`msg` once!). (`mix()` depth-attention is already fused `113/113` via `inkling_mix_f32.spasm` above.)
-  - **Fuse `PAD(rel_bias) -> MUL_MAT(Rcur) -> SUB(sinks)` (`48` calls/token):** Explicitly noted in `llama.cpp/src/models/inkling2.cpp:382` as consecutive for backend fusion (`-96` dispatches).
+### 3. `Inkling-2-Mini` Remaining Grouped-Projection & `CONT` Opportunities
+- With `clip()`, `convolve()`, `control()` (down + apply `96/96`), `rel_bias` (`48/48`), `mix()` (`113/113`), `SITU -> Q8_1` (`48/48`), and sigmoid+bias `topk_moe` (`48/48`) all now fused on `gfx1201` (`5,466 → 2,010` dispatches/token!), the remaining small-op targets on `Inkling-2-Mini` are:
   - **Fuse `MUL_MAT(wq/wk/wv/wqkv_gate/attn_rel)` sharing the same `RMS_NORM` input** on SWA layers (`36` layers × 4–5 matmuls sharing `inputs[0]`).
+  - **Fuse strided `CONT(view_3d(messages, ...))` (`96` calls/token)** directly into `inkling_ctrl_down_f32` / `inkling_ctrl_apply_f32` via a channel stride arg (eliminates `96` tiny 9 KB `CONT` dispatches/token).
 
 ### 4. Native `gfx1201` GQA-2 `Q8_0` & `F16` Decode Kernel (`Gemma-4-31B` `q8_0` `82.5%` vs `f16` `87.4%` Theo)
 - **Bottleneck:** `Gemma-4-31B`'s 50 SWA layers (`D=256, hq=32, hkv=16, rk2=2, n_swa=1024`) miss both `can_gqa_wmma` (only triggers for higher `nq * rk2`) and `can_gqa8` (`rk2 >= 4`), falling back to GQA-1 (`flash_attn_q8_0_vec` / `flash_attn_f16_vec`) and reading the 50 SWA KV caches **2.0×** per token!
@@ -67,12 +77,11 @@ Ordered by estimated decode speedup on `gfx1201`:
 - **Expected win:** Cuts SWA KV traffic in half across all 50 SWA layers on `Gemma-4-31B`, closing most of the ~4.5 percentage-point gap between `q8_0` (`82.5%`) and `f16` (`87.4%`) across all depths (`0..64K`) and lifting `Gemma-4-31B` `f16` too.
 
 ### 5. `Qwen4-35B-A3B` Base Decode (`d=0`, `55.5%` Theo = `107 t/s` vs `192.9 t/s`)
-- **Bottleneck:** `Qwen4-35B-A3B` has `1,932` dispatches (`1,477` serial barriers) per token for only `3.32 GB` of active weights (`5.2 ms` theoretical at `640 GB/s`, vs `9.3 ms` actual -> `~4.1 ms` is small-op/barrier overhead + low-CU utilization on small `dsv4` / `GDN` / `MoE` projections!).
+- **Bottleneck:** Even after the shared `ssm_conv_state_silu_f32` and `shared_expert_gate_f32` fusions (`1,954 → 1,667` dispatches/token), `Qwen4-35B-A3B` streams only `3.32 GB` of active weights per token (`5.2 ms` theoretical at `640 GB/s`), so small-op/barrier overhead and `MUL_MAT_ID` occupancy dominate on RDNA 4.
 - **Fix:**
   - Fuse `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SwiGLU` (or `GLU -> Q8_1` quantize, already done for RDNA 3.5 via `k_glu_q8_1_rdna35_w64` — port to `gfx1201`!) across the 40 MoE layers (`-80` dispatches + eliminates intermediate write/read).
   - Port `k_rms_norm_mul_q8_1_rdna35_w64`, `k_add_rms_norm_mul_q8_1_rdna35_w64`, and `k_dsv4_hc_pre_q8_1_rdna35_w64` fused `Q8_1` activation quantizers to `gfx1201` (`-200+` dispatches/token and eliminates separate `quantize_q8_1` barriers!).
-  - Investigate `GATED_DELTA_NET` (`30` calls/token) + `UNARY` (`306` calls/token) fusion opportunities on `qwen4exp`.
-  - Port `mul_mat_q8_0_q8_1_smallk_rdna35_w64` (multi-row small-K `K=256/512` `Q8_0` GEMV for Qwen4's 30 GDN projections) and 2× pipelined `rem==32` fast path in `lightning_indexer` to `gfx1201`.
+  - Port the 4-row/2-row `Q4_K`/`Q5_K` `MUL_MAT_ID` `Q8_1` `v_dot4` design (`mul_mat_id_q4_k_rdna35_w64` / `mul_mat_id_q5_k_rdna35_w64`, which cut Qwen4 `Q4_K` MoE gate+up by `-14.7%` on RDNA 3.5) and `mul_mat_q8_0_q8_1_smallk_rdna35_w64` to `gfx1201`.
 
 ### 6. Speculative Verification (`N = 9..16`) INT8 WMMA & Small-N MoE Bypass
 - **Finding from RDNA 3.5:** Adding 32×16 INT8 WMMA small-batch kernels (`N = 9..16`, `1×` weight reads) for `Q5_K`, `IQ4_XS`, and `Q6_K` boosted `Qwen3.8-27B pp16` by **`+71.5%`** and `Gemma-4-31B pp16` by **`+11.4%`**, while bypassing `moe_group_ids` + `mul_mat_id_scale_f32` for `n_tok <= 3` boosted `Inkling-2-Mini pp2` by **`+10.9%`**.
