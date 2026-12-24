@@ -64,7 +64,8 @@ On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `ll
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
 - `kernels/` - 413 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
-- `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` verification.
+- `tools/bench_deep_ctx.cpp` - Deep-context (`64K`/`128K`/`256K`+) benchmark harness using `libllama` KV-state expansion (`make bench-deep-ctx`).
+- `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` and `bench-deep-ctx` targets.
 
 ## Requirements
 
@@ -107,6 +108,11 @@ GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
 # Backend operator test suite
 GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
     test-backend-ops test -b SPASM0
+
+# Deep-context benchmark (64K / 128K / 256K+ via KV-state expansion)
+make bench-deep-ctx
+GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
+    ./build/bench_deep_ctx /path/to/model.gguf q8_0 131072 SPASM0 1
 ```
 
 ## Supported Features

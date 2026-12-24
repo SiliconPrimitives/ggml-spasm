@@ -5,6 +5,7 @@ SPASM_LIB_DIR   ?= $(abspath $(SPASM_ROOT)/target/release)
 SPASM_CLI       ?= $(SPASM_LIB_DIR)/spasm
 
 CC      ?= gcc
+CXX     ?= g++
 CFLAGS  := -O2 -std=c11 -fPIC -Wall -Wextra -Werror \
            -DGGML_BACKEND_DL -DGGML_BACKEND_SHARED -DGGML_BACKEND_BUILD \
            -I$(SPASM_ROOT)/include \
@@ -18,8 +19,9 @@ LDFLAGS := -shared \
 
 KERNELS := $(wildcard kernels/*.spasm)
 TARGET  := build/libggml-spasm.so
+BENCH_DEEP_CTX := build/bench_deep_ctx
 
-.PHONY: all clean check-kernels
+.PHONY: all clean check-kernels bench-deep-ctx
 
 all: $(TARGET)
 
@@ -30,6 +32,17 @@ build/kernels_embed.h: $(KERNELS) embed_kernels.py
 $(TARGET): ggml-spasm.c build/kernels_embed.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) ggml-spasm.c $(LDFLAGS) -o $@
+
+bench-deep-ctx: $(BENCH_DEEP_CTX)
+
+$(BENCH_DEEP_CTX): tools/bench_deep_ctx.cpp
+	@mkdir -p build
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Wno-deprecated-declarations \
+		-DBACKEND_DIR='"$(abspath $(LLAMA_BUILD_DIR)/bin)"' \
+		-I$(LLAMA_DIR)/include -I$(LLAMA_DIR)/ggml/include \
+		tools/bench_deep_ctx.cpp \
+		-L$(abspath $(LLAMA_BUILD_DIR)/bin) -Wl,-rpath,$(abspath $(LLAMA_BUILD_DIR)/bin) \
+		-lllama -lggml -lggml-base -lggml-cpu -o $@
 
 check-kernels:
 	@for k in $(KERNELS); do \
