@@ -1,8 +1,9 @@
-; RDNA 4 / RDNA 3.5 Fused SITU Activation F32 (Inkling2 MoE):
+; RDNA 4 / RDNA 3.5 Fused SITU Activation F32 [+ optional SoA Q8_1 Quantizer] (Inkling2 MoE):
 ;   dst = (beta * tanh(gate * inv_beta) * sigmoid(gate)) * ((lb != 0) ? (lb * tanh(up * inv_lb)) : up)
-; Replaces 9 dispatches (4x SCALE + 2x TANH + 1x SIGMOID + 2x MUL) with 1 dispatch.
+; When ptr_qs != 0 (requires ne0 % 32 == 0), also quantizes dst directly into SoA Q8_1 (ptr_qs, ptr_ds),
+; eliminating 48 quantize_q8_1 dispatches + 48 barriers per token before NVFP4 MUL_MAT_ID!
 ; Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
-; Kernarg (s[0:1], 80 bytes, ka_situ):
+; Kernarg (s[0:1], 96 bytes, ka_situ):
 ;   [0x00] ptr_gate : u64
 ;   [0x08] ptr_up   : u64
 ;   [0x10] ptr_dst  : u64
@@ -17,17 +18,21 @@
 ;   [0x38] u_nb2    : u32
 ;   [0x3c] d_nb1    : u32
 ;   [0x40] d_nb2    : u32
-;   [0x44..0x4c] pad[3]
+;   [0x44] ne1      : u32
+;   [0x48] ptr_qs   : u64 (0 = skip Q8_1)
+;   [0x50] ptr_ds   : u64
+;   [0x58] pad[2]
 
 .arch gfx1201
 .wg_dims 3
 
     s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
+    s_load_b256        s[32:39], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
     ; s[16:17]=ptr_gate, s[18:19]=ptr_up, s[20:21]=ptr_dst
     ; s22=ne0, s23=inv_beta, s24=beta, s25=inv_lb, s26=lb
-    ; s27=g_nb1, s28=g_nb2, s29=u_nb1, s30=u_nb2, s31=d_nb1, s32=d_nb2
+    ; s27=g_nb1, s28=g_nb2, s29=u_nb1, s30=u_nb2, s31=d_nb1
+    ; s32=d_nb2, s33=ne1, s[34:35]=ptr_qs, s[36:37]=ptr_ds
 
     s_and_b32          s4, ttmp7, 0xffff   ; i1
     s_lshr_b32         s5, ttmp7, 16       ; i2
@@ -77,6 +82,29 @@
     s_add_co_u32       s20, s20, s6
     s_add_co_ci_u32    s21, s21, s7
 
+    ; Optional Q8_1 pointers: col_idx = i2 * ne1 + i1
+    s_or_b32           s40, s34, s35
+    s_cmp_eq_u32       s40, 0
+    s_cbranch_scc1     skip_q8_ptr
+    v_mul_lo_u32       v10, v9, s33
+    v_readfirstlane_b32 s10, v10
+    s_add_co_u32       s10, s10, s4        ; col_idx
+    v_mov_b32          v10, s10
+    v_mul_lo_u32       v11, v10, s22
+    v_mul_hi_u32       v12, v10, s22
+    v_readfirstlane_b32 s6, v11
+    v_readfirstlane_b32 s7, v12
+    s_add_co_u32       s34, s34, s6
+    s_add_co_ci_u32    s35, s35, s7
+    s_lshr_b32         s11, s22, 2         ; (ne0 / 32) * 8 = ne0 / 4
+    v_mul_lo_u32       v11, v10, s11
+    v_mul_hi_u32       v12, v10, s11
+    v_readfirstlane_b32 s6, v11
+    v_readfirstlane_b32 s7, v12
+    s_add_co_u32       s36, s36, s6
+    s_add_co_ci_u32    s37, s37, s7
+skip_q8_ptr:
+
     v_lshl_add_u32     v1, ttmp9, 6, v0
     v_cmp_gt_u32       vcc_lo, s22, v1
     s_and_saveexec_b32 s8, vcc_lo
@@ -125,6 +153,54 @@ skip_lb:
 
     v_mul_f32          v5, v5, v4
     global_store_b32   v2, v5, s[20:21] scope:SCOPE_CU
+
+    ; Optional fused SoA Q8_1 quantization (each Wave32 = 1 exact 32-elem block)
+    s_cmp_eq_u32       s40, 0
+    s_cbranch_scc1     wait_done
+
+    s_mov_b32          s41, 0x76543210
+    s_mov_b32          s42, 0xfedcba98
+    s_mov_b32          s43, 0x3c010204     ; 1/127.0f
+    s_mov_b32          s44, 0x42fe0000     ; 127.0f
+    s_mov_b32          s45, 0xc2fe0000     ; -127.0f
+    s_mov_b32          s46, 0x05040100     ; pack i16x2
+
+    v_and_b32          v6, 0x7fffffff, v5
+    v_max_num_f32_dpp  v6, v6, v6 quad_perm:[1,0,3,2]
+    v_max_num_f32_dpp  v6, v6, v6 quad_perm:[2,3,0,1]
+    v_max_num_f32_dpp  v6, v6, v6 row_half_mirror
+    v_max_num_f32_dpp  v6, v6, v6 row_mirror
+    v_permlanex16_b32  v7, v6, s41, s42
+    v_max_num_f32      v6, v6, v7          ; amax
+
+    v_mul_f32          v12, s43, v6        ; d = amax / 127.0f
+    v_rcp_f32          v7, v6
+    v_mul_f32          v7, s44, v7         ; inv_d = 127.0f / amax
+    v_cmp_lt_f32       vcc_lo, 0, v6
+    v_cndmask_b32      v7, 0, v7
+    v_mul_f32          v8, v5, v7
+    v_med3_num_f32     v8, v8, s45, s44
+    v_rndne_f32        v8, v8
+    v_cvt_i32_f32      v8, v8
+
+    global_store_b8    v1, v8, s[34:35] scope:SCOPE_CU
+
+    v_add_nc_u32_dpp   v8, v8, v8 quad_perm:[1,0,3,2]
+    v_add_nc_u32_dpp   v8, v8, v8 quad_perm:[2,3,0,1]
+    v_add_nc_u32_dpp   v8, v8, v8 row_half_mirror
+    v_add_nc_u32_dpp   v8, v8, v8 row_mirror
+    v_permlanex16_b32  v9, v8, s41, s42
+    v_perm_b32         v13, v9, v8, s46    ; pack i16(sum_lo16) | (i16(sum_hi16) << 16)
+
+    v_and_b32          v10, 31, v0
+    v_cmp_eq_u32       vcc_lo, 0, v10
+    s_and_saveexec_b32 s9, vcc_lo
+    v_lshrrev_b32      v11, 5, v1          ; blk = idx >> 5
+    v_lshlrev_b32      v11, 3, v11         ; blk * 8
+    global_store_b64   v11, v[12:13], s[36:37] scope:SCOPE_CU
+    s_mov_b32          exec_lo, s9
+
+wait_done:
     s_wait_storecnt    0
 
 done:
