@@ -65,6 +65,7 @@ On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `ll
 - `kernels/` - 413 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA Lightning Indexer, radix `TOP_K`, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `tools/bench_deep_ctx.cpp` - Deep-context (`64K`/`128K`/`256K`+) benchmark harness using `libllama` KV-state expansion (`make bench-deep-ctx`).
+- `tools/calc_roofline.py` - Exact GGUF memory-bandwidth decode roofline calculator (`Theo tg` and `% Theo` in the benchmark docs).
 - `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` and `bench-deep-ctx` targets.
 
 ## Requirements
