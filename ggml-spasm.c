@@ -8459,7 +8459,7 @@ static enum ggml_status op_flash_attn_ext(
         bctx->k_flash_attn_rdna35_wmma_256 != NULL &&
         bctx->k_flash_attn_rdna35_wmma_512 != NULL &&
         dk <= 512u && dv <= 512u &&
-        (!any_ext || can_dequant_q8_kv);
+        !k_bf16 && !v_bf16 && !k_q4 && !v_q4;
 
     const bool can_wmma =
         (bctx->has_wmma_rdna4 || has_fa_wmma_r35) &&
@@ -8493,7 +8493,8 @@ static enum ggml_status op_flash_attn_ext(
             const uint64_t v_off     = (k_bytes + 255u) & ~(uint64_t)255u;
             const uint64_t v_bytes   = (v_q8 && !k_eq_v) ? (v_f16_nb3 * (uint64_t)v->ne[3]) : 0u;
             const uint64_t need_bytes = v_off + v_bytes;
-            if (need_bytes > 0u && need_bytes <= (1536u << 20) &&
+            const uint64_t max_dequant_bytes = bctx->has_wmma_rdna4 ? (640u << 20) : (1280u << 20);
+            if (need_bytes > 0u && need_bytes <= max_dequant_bytes &&
                 (!k_q8 || (k_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
                 (!v_q8 || (v_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
                 ensure_q8_1_scratch(bctx, (size_t)need_bytes)) {
@@ -8582,9 +8583,16 @@ static enum ggml_status op_flash_attn_ext(
             }
         }
         spasm_kernel * kern;
-        if (!use_f16_wmma) {
-            if (!bctx->has_wmma_rdna4 || need_576) {
-                /* Fallback if scratch alloc failed for dk>512 or RDNA3.5 Q8_0 KV */
+        if (!bctx->has_wmma_rdna4) {
+            /* Native RDNA 3.5 WMMA FA kernels handle F16, Q8_0, and mixed F16/Q8_0 KV directly on the fly */
+            kern = need_512
+                ? bctx->k_flash_attn_rdna35_wmma_512
+                : ((dk <= 128u && dv <= 128u)
+                    ? bctx->k_flash_attn_rdna35_wmma_128
+                    : bctx->k_flash_attn_rdna35_wmma_256);
+        } else if (!use_f16_wmma) {
+            if (need_576) {
+                /* Fallback if scratch alloc failed for dk>512 */
                 kern = NULL;
             } else if (need_512) {
                 kern = bctx->k_flash_attn_q8_0_wmma_512;
@@ -8594,13 +8602,7 @@ static enum ggml_status op_flash_attn_ext(
                 kern = bctx->k_flash_attn_q8_0_wmma_256;
             }
         } else {
-            if (!bctx->has_wmma_rdna4) {
-                kern = need_512
-                    ? bctx->k_flash_attn_rdna35_wmma_512
-                    : ((dk <= 128u && dv <= 128u)
-                        ? bctx->k_flash_attn_rdna35_wmma_128
-                        : bctx->k_flash_attn_rdna35_wmma_256);
-            } else if (need_576) {
+            if (need_576) {
                 kern = bctx->k_flash_attn_f16_wmma_576;
             } else if (need_512) {
                 kern = bctx->k_flash_attn_f16_wmma_512;
