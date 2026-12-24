@@ -266,6 +266,20 @@ struct ka_ssm_conv_state {
     uint32_t pad[4];
 };
 
+struct ka_shared_expert_gate {
+    uint64_t ptr_cur;
+    uint64_t ptr_w;
+    uint64_t ptr_shexp;
+    uint64_t ptr_moe;
+    uint64_t ptr_dst;
+    uint32_t n_vec4;
+    uint32_t cur_nb1;
+    uint32_t shexp_nb1;
+    uint32_t moe_nb1;
+    uint32_t dst_nb1;
+    uint32_t pad;
+};
+
 struct ka_situ {
     uint64_t ptr_gate;
     uint64_t ptr_up;
@@ -2274,6 +2288,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_ssm_conv_f32;
     spasm_kernel * k_ssm_conv_f32_tiled;
     spasm_kernel * k_ssm_conv_state_silu_f32;
+    spasm_kernel * k_shared_expert_gate_f32;
     spasm_kernel * k_gdn_128_f32;
     spasm_kernel * k_gdn_128_prefill_f32;
     spasm_kernel * k_gdn_gen_f32;
@@ -6820,6 +6835,40 @@ static enum ggml_status op_ssm_conv_state_silu_f32(
         gx, 1u, 1u,
         64u, 1u, 1u,
         0u, &ka, sizeof(ka)
+    );
+}
+
+static enum ggml_status op_shared_expert_gate_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * cur,
+    const struct ggml_tensor * w,
+    const struct ggml_tensor * shexp,
+    const struct ggml_tensor * moe,
+    struct ggml_tensor * dst
+) {
+    if (ggml_nelements(dst) == 0) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const uint32_t n_vec4 = (uint32_t)(dst->ne[0] / 4);
+    const uint32_t n_tok  = (uint32_t)dst->ne[1];
+    struct ka_shared_expert_gate ka = {
+        .ptr_cur   = tensor_va(cur),
+        .ptr_w     = tensor_va(w),
+        .ptr_shexp = tensor_va(shexp),
+        .ptr_moe   = tensor_va(moe),
+        .ptr_dst   = tensor_va(dst),
+        .n_vec4    = n_vec4,
+        .cur_nb1   = (uint32_t)cur->nb[1],
+        .shexp_nb1 = (uint32_t)shexp->nb[1],
+        .moe_nb1   = (uint32_t)moe->nb[1],
+        .dst_nb1   = (uint32_t)dst->nb[1],
+        .pad       = 0u,
+    };
+    return dispatch_async(
+        bctx, bctx->k_shared_expert_gate_f32,
+        64u, n_tok, 1u,
+        64u, 1u, 1u,
+        8u, &ka, sizeof(ka)
     );
 }
 
@@ -14896,6 +14945,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_ssm_conv_f32);
         spasm_kernel_unload(bctx->k_ssm_conv_f32_tiled);
         spasm_kernel_unload(bctx->k_ssm_conv_state_silu_f32);
+        spasm_kernel_unload(bctx->k_shared_expert_gate_f32);
         spasm_kernel_unload(bctx->k_gdn_128_f32);
         spasm_kernel_unload(bctx->k_gdn_128_prefill_f32);
         spasm_kernel_unload(bctx->k_gdn_gen_f32);
@@ -18616,6 +18666,7 @@ enum spasm_deferred_inkling_kind {
     SPASM_DEF_CTRL_APPLY     = 7,
     SPASM_DEF_REL_BIAS       = 8,
     SPASM_DEF_SSM_CONV_STATE = 9,
+    SPASM_DEF_SHEXP_GATE     = 10,
 };
 
 struct spasm_deferred_inkling {
@@ -19627,6 +19678,101 @@ static bool can_fuse_ssm_conv_state_def(
     return true;
 }
 
+/* Deferred Shared-Expert Gate + Apply + Residual Add (4 ops -> 1 dispatch, D % 4 == 0):
+ *   MUL_MAT(w_gate[D, 1], cur[D, N]) -> SIGMOID -> MUL(shexp[D, N], .) -> ADD(moe[D, N], .) */
+static bool can_fuse_shared_expert_gate_def(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const uint8_t * node_done,
+    const struct ggml_tensor * mm,
+    struct spasm_deferred_inkling * out_def,
+    int out_skip_idxs[2]
+) {
+    if (!bctx->k_shared_expert_gate_f32 || !mm || mm->op != GGML_OP_MUL_MAT ||
+        (mm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
+        mm->ne[0] != 1 || mm->ne[1] <= 0 || mm->ne[1] > 65535 ||
+        mm->ne[2] != 1 || mm->ne[3] != 1 ||
+        ref_table_get(bctx, mm) != 1u) {
+        return false;
+    }
+    const struct ggml_tensor * w   = mm->src[0];
+    const struct ggml_tensor * cur = mm->src[1];
+    if (!w || !cur ||
+        w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+        w->ne[0] <= 0 || (w->ne[0] & 3) != 0 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) ||
+        cur->ne[0] != w->ne[0] || cur->ne[1] != mm->ne[1] || cur->ne[2] != 1 || cur->ne[3] != 1 ||
+        cur->nb[1] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    const int64_t D = w->ne[0];
+    const int64_t N = mm->ne[1];
+
+    int sig_idx = find_compute_consumer(cgraph, i, n_nodes, 64, mm, false);
+    if (sig_idx < 0 || node_done[sig_idx]) return false;
+    const struct ggml_tensor * sig = ggml_graph_node((struct ggml_cgraph *)cgraph, sig_idx);
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+        (sig->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || sig->src[0] != mm ||
+        sig->type != GGML_TYPE_F32 || ref_table_get(bctx, sig) != 1u) {
+        return false;
+    }
+
+    int mul_idx = find_compute_consumer(cgraph, sig_idx, n_nodes, 64, sig, false);
+    if (mul_idx < 0 || node_done[mul_idx]) return false;
+    const struct ggml_tensor * mul_n = ggml_graph_node((struct ggml_cgraph *)cgraph, mul_idx);
+    if (mul_n->op != GGML_OP_MUL || (mul_n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        mul_n->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul_n) ||
+        mul_n->ne[0] != D || mul_n->ne[1] != N || mul_n->ne[2] != 1 || mul_n->ne[3] != 1 ||
+        ref_table_get(bctx, mul_n) != 1u) {
+        return false;
+    }
+    const struct ggml_tensor * shexp = (mul_n->src[0] == sig) ? mul_n->src[1] : mul_n->src[0];
+    if (!shexp || shexp->type != GGML_TYPE_F32 || !ggml_is_contiguous(shexp) ||
+        shexp->ne[0] != D || shexp->ne[1] != N || shexp->ne[2] != 1 || shexp->ne[3] != 1 ||
+        shexp->nb[1] > (size_t)UINT32_MAX) {
+        return false;
+    }
+
+    int add_idx = find_compute_consumer(cgraph, mul_idx, n_nodes, 64, mul_n, false);
+    if (add_idx < 0 || node_done[add_idx]) return false;
+    const struct ggml_tensor * add_n = ggml_graph_node((struct ggml_cgraph *)cgraph, add_idx);
+    if (add_n->op != GGML_OP_ADD || add_n->type != GGML_TYPE_F32 || !ggml_is_contiguous(add_n) ||
+        add_n->ne[0] != D || add_n->ne[1] != N || add_n->ne[2] != 1 || add_n->ne[3] != 1 ||
+        add_n->nb[1] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    const struct ggml_tensor * moe = (add_n->src[0] == mul_n) ? add_n->src[1] : add_n->src[0];
+    if (!moe || moe->type != GGML_TYPE_F32 || !ggml_is_contiguous(moe) ||
+        moe->ne[0] != D || moe->ne[1] != N || moe->ne[2] != 1 || moe->ne[3] != 1 ||
+        moe->nb[1] > (size_t)UINT32_MAX) {
+        return false;
+    }
+
+    int shexp_i = find_node_idx_in_range(cgraph, i + 1, mul_idx, shexp);
+    int moe_i   = find_node_idx_in_range(cgraph, i + 1, add_idx, moe);
+    int skip2[2] = { sig_idx, mul_idx };
+    const struct ggml_tensor * ins[4] = { cur, w, shexp, moe };
+    int in_rdy[4] = { i, i, shexp_i >= 0 ? shexp_i : i, moe_i >= 0 ? moe_i : i };
+    const struct ggml_tensor * forb[3] = { mm, sig, mul_n };
+    if (!deferred_range_safe(cgraph, i, add_idx, skip2, 2, ins, in_rdy, 4, forb, 3, NULL, -1)) {
+        return false;
+    }
+
+    memset(out_def, 0, sizeof(*out_def));
+    out_def->target_idx = add_idx;
+    out_def->kind       = SPASM_DEF_SHEXP_GATE;
+    out_def->t[0]       = cur;
+    out_def->t[1]       = w;
+    out_def->t[2]       = shexp;
+    out_def->t[3]       = moe;
+    out_skip_idxs[0]    = sig_idx;
+    out_skip_idxs[1]    = mul_idx;
+    return true;
+}
+
 /* Fused Pre-Sigmoid [+ selection bias] + Top-K + Renorm [+ w_scale] MoE router (up to 8 ops -> 1 dispatch).
  * Supports BFS-interleaved graphs (e.g. Inkling2 where MUL_MAT_ID(gate_up) runs between GET_ROWS and SUM_ROWS):
  * executes eagerly at SIGMOID node i and marks downstream router nodes in out_skip_idxs[] as node_done[]. */
@@ -20389,6 +20535,10 @@ static enum ggml_status spasm_backend_graph_compute(
                     can_fuse_inkling_ctrl_apply_def(bctx, cgraph, i, n_nodes, node_done, node, &def_e, sk)) {
                     n_sk = 6;
                     matched_def = true;
+                } else if (node->op == GGML_OP_MUL_MAT &&
+                           can_fuse_shared_expert_gate_def(bctx, cgraph, i, n_nodes, node_done, node, &def_e, sk)) {
+                    n_sk = 2;
+                    matched_def = true;
                 } else {
                     matched_def = can_fuse_inkling_mix_def(bctx, cgraph, i, n_nodes, node_done, node, &def_e, sk, &n_sk);
                 }
@@ -20599,7 +20749,7 @@ static enum ggml_status spasm_backend_graph_compute(
                     const struct ggml_tensor * fdsts[2] = { d->t[2], node };
                     const struct ggml_tensor * fsrcs[3] = { d->t[0], d->t[1], d->t[3] };
                     bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, 3);
-                } else if (d->kind == SPASM_DEF_CTRL) {
+                } else if (d->kind == SPASM_DEF_CTRL || d->kind == SPASM_DEF_SHEXP_GATE) {
                     const struct ggml_tensor * fsrcs[4] = { d->t[0], d->t[1], d->t[2], d->t[3] };
                     bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, 4);
                 } else if (d->kind == SPASM_DEF_CTRL_DOWN || d->kind == SPASM_DEF_REL_BIAS) {
@@ -20723,6 +20873,8 @@ static enum ggml_status spasm_backend_graph_compute(
                 st = op_inkling_conv_f32(bctx, d->t[0], d->t[1], d->t[2], d->t[3], d->t[4], d->t[5], node, d->f[0], d->u0);
             } else if (d->kind == SPASM_DEF_SSM_CONV_STATE) {
                 st = op_ssm_conv_state_silu_f32(bctx, d->t[0], d->t[1], d->t[3], (struct ggml_tensor *)d->t[2], node, d->u0);
+            } else if (d->kind == SPASM_DEF_SHEXP_GATE) {
+                st = op_shared_expert_gate_f32(bctx, d->t[0], d->t[1], d->t[2], d->t[3], node);
             } else if (d->kind == SPASM_DEF_CTRL) {
                 st = op_inkling_ctrl_f32(bctx, d->t[0], d->t[1], d->t[2], d->t[3], node);
             } else if (d->kind == SPASM_DEF_CTRL_DOWN) {
@@ -22077,6 +22229,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_ssm_conv_f32            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SSM_CONV_F32,            SPASM_KLEN_SSM_CONV_F32,            "ssm_conv_f32");
     bctx->k_ssm_conv_f32_tiled      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SSM_CONV_F32_TILED,      SPASM_KLEN_SSM_CONV_F32_TILED,      "ssm_conv_f32_tiled");
     bctx->k_ssm_conv_state_silu_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SSM_CONV_STATE_SILU_F32, SPASM_KLEN_SSM_CONV_STATE_SILU_F32, "ssm_conv_state_silu_f32");
+    bctx->k_shared_expert_gate_f32  = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SHARED_EXPERT_GATE_F32,  SPASM_KLEN_SHARED_EXPERT_GATE_F32,  "shared_expert_gate_f32");
     bctx->k_gdn_128_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_128_F32,         SPASM_KLEN_GATED_DELTA_NET_128_F32,         "gated_delta_net_128_f32");
     bctx->k_gdn_128_prefill_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_128_PREFILL_F32, SPASM_KLEN_GATED_DELTA_NET_128_PREFILL_F32, "gated_delta_net_128_prefill_f32");
     bctx->k_gdn_gen_f32         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GATED_DELTA_NET_GEN_F32,         SPASM_KLEN_GATED_DELTA_NET_GEN_F32,         "gated_delta_net_gen_f32");
@@ -22560,7 +22713,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_set_rows_f32_f16 || !bctx->k_set_rows_f32_bf16 || !bctx->k_set_rows_f32_f32 || !bctx->k_set_rows_f32_q8_0 || !bctx->k_set_rows_f32_q4_0 ||
         !bctx->k_set_rows_f32_q4_1 || !bctx->k_set_rows_f32_q5_0 || !bctx->k_set_rows_f32_q5_1 ||
         !bctx->k_swiglu_f32 || !bctx->k_fill_f32 || !bctx->k_fill_f16 || !bctx->k_rope_f32 ||
-        !bctx->k_mrope_f32 || !bctx->k_ssm_conv_f32 || !bctx->k_ssm_conv_f32_tiled || !bctx->k_ssm_conv_state_silu_f32 || !bctx->k_gdn_128_f32 || !bctx->k_gdn_128_prefill_f32 || !bctx->k_gdn_gen_f32 ||
+        !bctx->k_mrope_f32 || !bctx->k_ssm_conv_f32 || !bctx->k_ssm_conv_f32_tiled || !bctx->k_ssm_conv_state_silu_f32 || !bctx->k_shared_expert_gate_f32 || !bctx->k_gdn_128_f32 || !bctx->k_gdn_128_prefill_f32 || !bctx->k_gdn_gen_f32 ||
         !bctx->k_flash_attn_f16_vec ||
         !bctx->k_flash_attn_q8_0_vec ||
         !bctx->k_flash_attn_gen_vec || !bctx->k_flash_attn_large_d ||
