@@ -8137,12 +8137,12 @@ static enum ggml_status op_flash_attn_ext(
     }
 
     /* RDNA 3.5 native Wave64 GQA-3 2x-pipelined F16 & Q8_0 split-KV decode (nq=1, D=128/256, rk2=3/6) */
-    const bool gqa3_f16_kv = !any_ext && bctx->k_flash_attn_f16_rdna35_gqa3_vec != NULL;
+    const bool gqa3_f16_kv = !any_ext && !has_bias && bctx->k_flash_attn_f16_rdna35_gqa3_vec != NULL;
     const bool gqa3_q8_kv  = k_q8 && v_q8 && !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
                              bctx->k_flash_attn_q8_0_rdna35_gqa3_vec != NULL;
     const bool can_fa_r35_gqa3 =
         (gqa3_f16_kv || gqa3_q8_kv) &&
-        !has_bias && !q_f16 &&
+        !q_f16 &&
         nq == 1u &&
         rk2 == rv2 && (rk2 == 3u || (rk2 == 6u && (gqa3_q8_kv || dk == 128u))) &&
         ((flags & 8u) == 0u) &&
@@ -8493,7 +8493,7 @@ static enum ggml_status op_flash_attn_ext(
             const uint64_t v_off     = (k_bytes + 255u) & ~(uint64_t)255u;
             const uint64_t v_bytes   = (v_q8 && !k_eq_v) ? (v_f16_nb3 * (uint64_t)v->ne[3]) : 0u;
             const uint64_t need_bytes = v_off + v_bytes;
-            if (need_bytes > 0u && need_bytes <= (640u << 20) &&
+            if (need_bytes > 0u && need_bytes <= (1536u << 20) &&
                 (!k_q8 || (k_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
                 (!v_q8 || (v_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
                 ensure_q8_1_scratch(bctx, (size_t)need_bytes)) {

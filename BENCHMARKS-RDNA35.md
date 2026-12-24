@@ -2,7 +2,7 @@
 
 Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 5 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md) plus `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder). All models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory.
 
-SPASM wins **110 / 110 (100%)** cells overall: **60 / 60** `llama-bench` cells (`30 / 30` prefill `pp2048` and `30 / 30` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches), **12 / 12** deep-context cells (`64K`, `128K`, and `256K` on `Muse-Glimmer-1.5-30B`), **36 / 36** `llama-server` cells (`16 / 16` plain and `20 / 20` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), and **2 / 2** multimodal vision cells (`448×448` and `896×896`).
+SPASM wins **142 / 142 (100%)** cells overall: **60 / 60** `llama-bench` cells (`30 / 30` prefill `pp2048` and `30 / 30` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches), **44 / 44** deep-context cells (`64K`, `128K`, and `256K` across all 5 models within safe APU RAM headroom), **36 / 36** `llama-server` cells (`16 / 16` plain and `20 / 20` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), and **2 / 2** multimodal vision cells (`448×448` and `896×896`).
 
 ## Test Environment
 
@@ -14,7 +14,7 @@ SPASM wins **110 / 110 (100%)** cells overall: **60 / 60** `llama-bench` cells (
 | OS | Fedora Linux 45 (Workstation Edition) |
 | Kernel | `7.3.10-300.fc45.x86_64` |
 | `llama.cpp` | commit `ca717f305` (SPASM, ROCm/HIP, and Vulkan all built from the same commit) |
-| `ggml-spasm` | `413` kernels (RDNA 4->3.5 lowering including `Q4_1` FP16 WMMA `64×64`/`128×128`/`64×128`/`128×64` + native RDNA 3.5 WMMA FA `128`/`256`/`512` prefill, GQA decode/verify `128`/`256`/`512` including 1-wave zero-barrier `128` & F16-direct `256`, single-pass `b128` sparse-KV compacted gather, & Wave64 sub-group `b128` F16/Q8_0 FA GQA decode `gqa2`/`gqa3`/`gqa4`/`gqa6`/`gqa8`, WMMA `LIGHTNING_INDEXER`, 32×16 INT8 WMMA `Q4_K×Q8_1` & zero-LDS 32×16 `BF16` WMMA for small-N / speculative verify, Wave64 `N=1` & multi-column `Q8_1` decode `F32`/`F16`/`BF16`/`Q8_0`/`Q5_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`, Wave64 `MUL_MAT_ID` decode & expert-grouped `grp8` `Q4_K`/`Q5_K`/`Q5_K K=512`/`Q8_0`/`Q6_K`/`IQ4_XS`/`Q2_K`, multi-row fused `Q8_1` producers up to `ne00 <= 8192` with 2-slot Q8_1 caching, batched `b128` `CPY` transpose, single-pass register-cached `RMS_NORM`/`RMS_NORM_MUL`, and vectorized `SOFT_MAX`) |
+| `ggml-spasm` | `413` kernels (RDNA 4->3.5 lowering including `Q4_1` FP16 WMMA `64×64`/`128×128`/`64×128`/`128×64` + native RDNA 3.5 WMMA FA `128`/`256`/`512` prefill with 1.5 GiB one-shot `Q8_0->F16` scratch dequant, GQA decode/verify `128`/`256`/`512` including 1-wave zero-barrier `128` & F16-direct `256`, single-pass `b128` sparse-KV compacted gather, & Wave64 sub-group `b128`/`b96` F16/Q8_0 FA GQA decode `gqa2`/`gqa3` (with `v_dot4_i32_i8` & relative position bias)/`gqa4`/`gqa6`/`gqa8`, WMMA `LIGHTNING_INDEXER`, 32×16 INT8 WMMA `Q4_K×Q8_1` & zero-LDS 32×16 `BF16` WMMA for small-N / speculative verify, Wave64 `N=1` & multi-column `Q8_1` decode `F32`/`F16`/`BF16`/`Q8_0`/`Q5_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`, Wave64 `MUL_MAT_ID` decode & expert-grouped `grp8` `Q4_K`/`Q5_K`/`Q5_K K=512`/`Q8_0`/`Q6_K`/`IQ4_XS`/`Q2_K`, multi-row fused `Q8_1` producers up to `ne00 <= 8192` with 2-slot Q8_1 caching, batched `b128` `CPY` transpose, single-pass register-cached `RMS_NORM`/`RMS_NORM_MUL`, and vectorized `SOFT_MAX`) |
 | `spasm` | RDNA 3.5 (`gfx1150`) assembler/lowering, native GFX11.5 PM4 compute queue with 2 MiB GPUVM VA alignment, KFD hardware-interrupt sync (`AMDKFD_IOC_WAIT_EVENTS`), and APU `GttCached` unified memory spillover |
 | ROCm / HIP | HIP `7.2.53211-9999` (`clang 22.0.0.rocm`) |
 | Vulkan | Mesa `26.3.2` RADV STRIX1 (`Vulkan API 1.4.363`) |
@@ -119,13 +119,31 @@ End-to-end multimodal prompt evaluation latency (ViT image encode + LLM prefill,
 
 ## Deep-Context Sweep (`64K` / `128K` / `256K`, `pp2048` / `tg128`)
 
-Measured on `Muse-Glimmer-1.5-30B` (`-ngl 99 -fa on -b 2048 -ub 1024`) using a `libllama` KV-state expansion harness (prefilling 2,048 real tokens and expanding the 13 full-attention layers + shifting the 39 SWA-2K layers via `llama_state_seq_{get,set}_data`, validated within <1% of `llama-bench` at `d=32K` so the full `64K`–`256K` KV cache is live in GPU memory with real finite values):
+Measured across all 5 models (`-ngl 99 -fa on -b 2048 -ub 1024`, `swa_full = false`) using a `libllama` KV-state expansion harness (prefilling 2,048 real tokens and expanding all full-attention KV sections + shifting SWA / recurrent cell positions via `llama_state_seq_{get,set}_data`, validated within <1–2% of `llama-bench` at `d=32K` on all 5 models so the full `64K`–`256K` KV cache is live in GPU memory with real finite values). Depths are capped per model to stay comfortably within the 64 GiB unified-memory budget (skipping configurations that risk host OOM on ROCm's `256K` workspace / KV-restore footprint: `Qwen3.8-27B` `256K`, `Inkling-2-Mini` `f16 256K`, `Gemma-4-31B` `f16 128K` / `256K`, and `Qwen4-35B-A3B` `256K`).
 
 | Model | KV | Depth | KV State | ROCm pp | Vulkan pp | SPASM pp | vs Best pp | ROCm tg | Vulkan tg | SPASM tg | vs Best tg |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | `f16` | 64K | 4.15 GiB | 53.2 | 76.5 | **`97.2`** | +27.0% | 3.93 | 4.42 | **`4.45`** | +0.7% |
+| Qwen3.8-27B | `f16` | 128K | 8.15 GiB | 34.8 | 57.5 | **`66.9`** | +16.3% | 3.06 | 3.74 | **`3.77`** | +0.8% |
+| Qwen3.8-27B | `q8_0` | 64K | 2.27 GiB | 53.3 | 77.0 | **`95.8`** | +24.5% | 3.25 | 4.71 | **`4.80`** | +1.9% |
+| Qwen3.8-27B | `q8_0` | 128K | 4.40 GiB | 35.0 | 58.0 | **`64.3`** | +10.8% | 2.02 | 4.15 | **`4.25`** | +2.4% |
+| Inkling-2-Mini | `f16` | 64K | 2.16 GiB | 107.0 | 178.0 | **`234.3`** | +31.7% | 8.35 | 13.04 | **`13.66`** | +4.8% |
+| Inkling-2-Mini | `f16` | 128K | 4.16 GiB | 43.6 | 133.8 | **`185.7`** | +38.8% | 5.17 | 10.17 | **`10.62`** | +4.4% |
+| Inkling-2-Mini | `q8_0` | 64K | 1.15 GiB | 107.8 | 178.0 | **`231.2`** | +29.8% | 11.86 | 14.06 | **`15.07`** | +7.2% |
+| Inkling-2-Mini | `q8_0` | 128K | 2.21 GiB | 72.8 | 135.1 | **`180.6`** | +33.7% | 8.00 | 11.49 | **`12.35`** | +7.5% |
+| Inkling-2-Mini | `q8_0` | 256K | 4.34 GiB | 42.7 | 90.3 | **`126.4`** | +39.9% | 4.46 | 8.22 | **`9.06`** | +10.2% |
+| Gemma-4-31B | `f16` | 64K | 5.78 GiB | 31.4 | 41.9 | **`54.9`** | +31.1% | 3.65 | 3.76 | **`3.85`** | +2.4% |
+| Gemma-4-31B | `q8_0` | 64K | 3.07 GiB | 31.4 | 44.5 | **`53.2`** | +19.7% | 3.82 | 4.01 | **`4.13`** | +3.0% |
+| Gemma-4-31B | `q8_0` | 128K | 5.73 GiB | 18.6 | TDR† | **`32.5`** | +74.5% | 3.24 | TDR† | **`3.62`** | +11.7% |
+| Qwen4-35B-A3B | `f16` | 64K | 1.63 GiB | 341.3 | 389.7 | **`520.0`** | +33.4% | 19.81 | 21.48 | **`22.50`** | +4.7% |
+| Qwen4-35B-A3B | `f16` | 128K | 3.19 GiB | 303.3 | 356.1 | **`467.0`** | +31.1% | 18.15 | 19.76 | **`19.88`** | +0.6% |
+| Qwen4-35B-A3B | `q8_0` | 64K | 0.89 GiB | 320.6 | 389.5 | **`561.3`** | +44.1% | 11.65 | 22.08 | **`22.87`** | +3.6% |
+| Qwen4-35B-A3B | `q8_0` | 128K | 1.73 GiB | 296.0 | 354.8 | **`506.0`** | +42.6% | 6.71 | 20.78 | **`20.88`** | +0.5% |
 | Muse-Glimmer-1.5-30B | `f16` | 64K | 0.89 GiB | 87.3 | 94.9 | **`131.0`** | +38.0% | 5.56 | 5.82 | **`5.86`** | +0.7% |
 | Muse-Glimmer-1.5-30B | `f16` | 128K | 1.70 GiB | 68.1 | 77.4 | **`102.4`** | +32.3% | 5.24 | 5.53 | **`5.57`** | +0.7% |
 | Muse-Glimmer-1.5-30B | `f16` | 256K | 3.33 GiB | 47.5 | 55.4 | **`71.0`** | +28.1% | 4.83 | 5.00 | **`5.04`** | +0.8% |
-| Muse-Glimmer-1.5-30B | `q8_0` | 64K | 0.47 GiB | 87.9 | 95.0 | **`131.1`** | +38.0% | 5.48 | 5.94 | **`5.97`** | +0.5% |
+| Muse-Glimmer-1.5-30B | `q8_0` | 64K | 0.47 GiB | 87.8 | 95.0 | **`131.1`** | +38.0% | 5.48 | 5.94 | **`5.97`** | +0.5% |
 | Muse-Glimmer-1.5-30B | `q8_0` | 128K | 0.91 GiB | 68.0 | 77.0 | **`102.4`** | +33.0% | 5.10 | 5.74 | **`5.76`** | +0.3% |
 | Muse-Glimmer-1.5-30B | `q8_0` | 256K | 1.77 GiB | 47.4 | 56.1 | **`71.5`** | +27.4% | 4.48 | 5.32 | **`5.39`** | +1.3% |
+
+† On `Gemma-4-31B q8_0 128K` (`d=512` global attention), Vulkan/RADV hit a GPU TDR (`device lost`) during `pp2048`, so `vs Best` compares SPASM against ROCm.

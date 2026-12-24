@@ -36,30 +36,28 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 | Model | Workload | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 115.4 | 119.0 | **`171.3`** | +43.9% |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=32K`) | 78.0 | 92.7 | **`125.0`** | +34.9% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=128K`) | 34.8 | 57.5 | **`66.9`** | +16.3% |
 | Qwen3.8-27B | Decode (`tg128`, `d=0`) | 5.31 | 5.42 | **`5.46`** | +0.7% |
 | Qwen3.8-27B | Speculative (`MTP n=6`, short) | 17.92 | 17.40 | **`19.54`** | +9.0% |
 | Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 233.1 | 268.7 | **`326.3`** | +21.4% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=32K`) | 157.0 | 222.5 | **`278.6`** | +25.2% |
-| Inkling-2-Mini | Decode (`tg128`, `d=0`) | 19.50 | 19.03 | **`19.74`** | +1.2% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=256K`, `q8_0`) | 42.7 | 90.3 | **`126.4`** | +39.9% |
+| Inkling-2-Mini | Decode (`tg128`, `d=256K`, `q8_0`) | 4.46 | 8.22 | **`9.06`** | +10.2% |
 | Inkling-2-Mini | Speculative (`DFlash2 n=2`, long) | 14.68 | 16.85 | **`19.57`** | +16.1% |
 | Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 110.1 | 107.5 | **`149.1`** | +35.4% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=32K`) | 50.8 | 61.1 | **`78.1`** | +27.7% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | 31.4 | 41.9 | **`54.9`** | +31.1% |
 | Gemma-4-31B | Decode (`tg128`, `d=0`) | 4.29 | 4.97 | **`5.03`** | +1.2% |
 | Gemma-4-31B | Speculative (`MTP n=6`, long) | 11.73 | 11.65 | **`14.50`** | +23.6% |
 | Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 477.6 | 558.1 | **`672.7`** | +20.5% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=32K`) | 381.3 | 411.6 | **`532.9`** | +29.5% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`, `q8_0`) | 296.0 | 354.8 | **`506.0`** | +42.6% |
 | Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`25.41`** | +3.7% |
 | Qwen4-35B-A3B | Speculative (`MTP n=2`, long, `q8_0`) | 27.31 | 31.84 | **`32.91`** | +3.4% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`182.1`** | +51.4% |
-| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=32K`) | 109.4 | 105.3 | **`152.5`** | +39.5% |
-| Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 5.86 | 6.17 | **`6.25`** | +1.3% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=256K`, `q8_0`) | 47.4 | 56.1 | **`71.5`** | +27.4% |
 | Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=256K`, `q8_0`) | 4.48 | 5.32 | **`5.39`** | +1.3% |
 | Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 52.32 | 40.95 | **`64.99`** | +24.2% |
 | Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`, latency) | 17,540 ms | 13,481 ms | **`10,728 ms`** | +25.7% |
 
-On RDNA 3.5, SPASM wins **110 / 110 (100%)** test cells overall (**60 / 60** `llama-bench`, **12 / 12** `64K`–`256K` deep-context, **36 / 36** `llama-server`, and **2 / 2** multimodal vision). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–256K depths, short/long speculative runs, and vision benchmarks) and full OS/hardware specifications.
+On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `llama-bench`, **44 / 44** `64K`–`256K` deep-context across all 5 models, **36 / 36** `llama-server`, and **2 / 2** multimodal vision). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–256K depths, short/long speculative runs, and vision benchmarks) and full OS/hardware specifications.
 
 ## Repository Layout
 
