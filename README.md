@@ -35,24 +35,24 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 
 | Model | Workload | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 115.4 | 119.0 | **`171.3`** | +43.9% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 115.4 | 119.0 | **`171.9`** | +44.5% |
 | Qwen3.8-27B | Prefill (`pp2048`, `d=128K`) | 34.8 | 57.5 | **`66.9`** | +16.3% |
 | Qwen3.8-27B | Decode (`tg128`, `d=0`) | 5.31 | 5.42 | **`5.46`** | +0.7% |
 | Qwen3.8-27B | Speculative (`MTP n=6`, short) | 17.92 | 17.40 | **`19.54`** | +9.0% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 233.1 | 268.7 | **`379.6`** | +41.3% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 233.1 | 268.7 | **`401.6`** | +49.5% |
 | Inkling-2-Mini | Prefill (`pp2048`, `d=256K`, `q8_0`) | 42.7 | 90.3 | **`137.5`** | +52.3% |
-| Inkling-2-Mini | Decode (`tg128`, `d=256K`, `q8_0`) | 4.46 | 8.22 | **`9.19`** | +11.8% |
+| Inkling-2-Mini | Decode (`tg128`, `d=256K`, `q8_0`) | 4.46 | 8.22 | **`9.21`** | +12.0% |
 | Inkling-2-Mini | Speculative (`DFlash2 n=2`, long) | 14.68 | 16.85 | **`19.57`** | +16.1% |
 | Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 110.1 | 107.5 | **`149.1`** | +35.4% |
 | Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | 31.4 | 41.9 | **`54.9`** | +31.1% |
 | Gemma-4-31B | Decode (`tg128`, `d=0`) | 4.29 | 4.97 | **`5.03`** | +1.2% |
 | Gemma-4-31B | Speculative (`MTP n=6`, long) | 11.73 | 11.65 | **`14.50`** | +23.6% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 477.6 | 558.1 | **`680.9`** | +22.0% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 477.6 | 558.1 | **`683.4`** | +22.5% |
 | Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`, `q8_0`) | 296.0 | 354.8 | **`492.9`** | +38.9% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`25.50`** | +4.1% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`, `q8_0`) | 6.71 | 20.78 | **`23.79`** | +14.5% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`25.61`** | +4.5% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`, `q8_0`) | 6.71 | 20.78 | **`23.98`** | +15.4% |
 | Qwen4-35B-A3B | Speculative (`MTP n=2`, long, `q8_0`) | 27.31 | 31.84 | **`32.91`** | +3.4% |
-| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`182.1`** | +51.4% |
+| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`186.3`** | +54.9% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=256K`, `q8_0`) | 47.4 | 56.1 | **`71.5`** | +27.4% |
 | Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=256K`, `q8_0`) | 4.48 | 5.32 | **`5.39`** | +1.3% |
 | Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 52.32 | 40.95 | **`64.99`** | +24.2% |
@@ -63,7 +63,7 @@ On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `ll
 ## Repository Layout
 
 - `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 422 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, RoPE, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, Inkling2 fused conv/ctrl/clip/SITU, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and elementwise ops).
+- `kernels/` - 432 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/SET_ROWS, norms, activations, SSM/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, Inkling2 fused conv/ctrl/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops).
 - `RDNA4-OPTIMIZATION-IDEAS.md` - Concise roadmap of RDNA 4 (`gfx1201`) decode optimization opportunities identified from the roofline and RDNA 3.5 profiling.
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `tools/bench_deep_ctx.cpp` - Deep-context (`64K`/`128K`/`256K`+) benchmark harness using `libllama` KV-state expansion (`make bench-deep-ctx`).

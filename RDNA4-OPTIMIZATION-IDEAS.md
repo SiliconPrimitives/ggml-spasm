@@ -24,6 +24,20 @@ The following optimizations just landed as native `gfx1201` kernels and graph fu
 3. **Overlapped `fast_q8_0` K+V Load Path in `flash_attn_gqa8_vec_512.spasm`**
    - Issues all 4 `Q8_0` K/V loads back-to-back and overlaps V load latency behind K dequant via `s_wait_loadcnt 2` (was previously serialized with two `s_wait_loadcnt 0` stalls).
 
+4. **Fused `SCALE + SILU -> Q8_1` (`kernels/scale_silu_q8_1.spasm`)**
+   - Replaces separate `SCALE + SILU + quantize_q8_1` with a single `gfx1201` dispatch (`-30` dispatches/token on `Qwen4-35B-A3B` base decode, `-60` with MTP).
+
+5. **Inkling-2-Mini `mix()` Depth-Attention Fusion (`kernels/inkling_mix_f32.spasm`) & Fused `SITU -> Q8_1` (`kernels/situ_f32.spasm`)**
+   - Fuses **100% (`113/113`)** of Inkling-2-Mini's `mix()` depth-attention calls (`SOFT_MAX: 113 → 0`, `REPEAT: 120 → 1`, `CONT` time `-52%`), handling all 3 BFS entry orders (`REPEAT`, `CONT`, `MUL_MAT`), broadcast `REPEAT(weight)`, and safe in-place execution.
+   - `situ_f32.spasm` now emits fused SoA `Q8_1` directly into `q8_1_glu_scratch_va` (`-48` `quantize_q8_1` dispatches/token).
+   - Delivered `+5.1%–7.0%` prefill and `+1%–4%` decode / `DFlash2` on RDNA 3.5; expected an even larger relative decode boost on RDNA 4 (`640 GB/s`) where dispatch/barrier overhead dominates short token times.
+
+6. **Single-Pass Register-Cached Fused `RMS_NORM` / `RoPE` / `SET_ROWS` & Vectorized `b128` Elementwise / `GLU`**
+   - `add_rms_norm_mul_f32.spasm`: single-pass register-cached fast paths (`ne00 <= 4096` and `<= 8192` + DPP), eliminating the redundant second DRAM read of `add_out` (`6× → 4×` DRAM traffic).
+   - `rms_norm_mul_f32_w32.spasm` (new) & `rms_norm_f32_w32.spasm`: 4-row independent-Wave32 zero-LDS single-pass paths for `ne00 == 128 / 256 / 512` (eliminating 50–87.5% idle lanes and LDS barriers on Q/K/V norms).
+   - `rms_norm_mul_rope_f32.spasm`, `rope_set_rows_f16.spasm`, `rope_set_rows_q8_0.spasm`: single-pass register-cached coalesced fast paths (`ne0 in {128, 256, 512}`, `n_dims == 0` or NEOX `{64, 128, 256}`) plus skipping `pass_loop` when `n_offs == 0 && n_dims == ne0`.
+   - `binop_vec_f32.spasm` (`ADD`/`SUB`/`MUL`/`SCALE`), `binop_bcast0_vec_f32.spasm` (dim0-broadcast `ADD`/`SUB`/`MUL`), and `glu_vec_f32.spasm` (`SWIGLU`/`GEGLU`): 4×/2× coalesced `b128` `wg=256` vectorization — particularly high-impact on RDNA 4's `640 GB/s` GDDR6 where scalar `b32` `wg=64` leaves bandwidth on the table.
+
 ---
 
 ## High-Impact RDNA 4 (`gfx1201`) Follow-Up Targets
@@ -43,8 +57,7 @@ Ordered by estimated decode speedup on `gfx1201`:
 ### 3. `Inkling-2-Mini` Remaining Small-Op & `F32` Control-Matmul Fusions (`43.8%–55.1%` Theo)
 - **Remaining dispatch hotspots** even after the `-1,850` fusion win (`3,616` dispatches still remain per token):
   - **Catch remaining `control()` calls (`56/96`):** When `tanh(g)` appears before `tanh(f)` in `ggml_cgraph`'s BFS order, `can_fuse_inkling_ctrl_def` currently skips it. Matching symmetrically from either `tanh(f)` or `tanh(g)` eliminates another ~`280` dispatches/token.
-  - **Fuse `control()` head (`CONCAT(cur, msg) -> RMS_NORM` + paired `ctrl_gain`/`ctrl_forget` `F32` matmuls):** `96` calls/token of `CONCAT + RMS_NORM` (`-96` dispatches) and `96` pairs of `F32 [64, 2304]` matmuls sharing the exact same 64-element input `gate` (fusing `gain` + `forget` matmul + `inkling_ctrl_f32` tail into 1 kernel eliminates `288` dispatches + reads `gate`/`cur`/`msg` once!).
-  - **Fuse `mix()` depth-attention (`RMS_NORM + CONCAT + TRANSPOSE + CONT + 2× small MUL_MAT + SOFT_MAX`):** Runs `~96` times/token (`305 CONT` + `221 CONCAT` + `96 SOFT_MAX` + `192` tiny `MUL_MAT`!).
+  - **Fuse `control()` head (`CONCAT(cur, msg) -> RMS_NORM` + paired `ctrl_gain`/`ctrl_forget` `F32` matmuls):** `96` calls/token of `CONCAT + RMS_NORM` (`-96` dispatches) and `96` pairs of `F32 [64, 2304]` matmuls sharing the exact same 64-element input `gate` (fusing `gain` + `forget` matmul + `inkling_ctrl_f32` tail into 1 kernel eliminates `288` dispatches + reads `gate`/`cur`/`msg` once!). (`mix()` depth-attention is already fused `113/113` via `inkling_mix_f32.spasm` above.)
   - **Fuse `PAD(rel_bias) -> MUL_MAT(Rcur) -> SUB(sinks)` (`48` calls/token):** Explicitly noted in `llama.cpp/src/models/inkling2.cpp:382` as consecutive for backend fusion (`-96` dispatches).
   - **Fuse `MUL_MAT(wq/wk/wv/wqkv_gate/attn_rel)` sharing the same `RMS_NORM` input** on SWA layers (`36` layers × 4–5 matmuls sharing `inputs[0]`).
 
@@ -59,3 +72,12 @@ Ordered by estimated decode speedup on `gfx1201`:
   - Fuse `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SwiGLU` (or `GLU -> Q8_1` quantize, already done for RDNA 3.5 via `k_glu_q8_1_rdna35_w64` — port to `gfx1201`!) across the 40 MoE layers (`-80` dispatches + eliminates intermediate write/read).
   - Port `k_rms_norm_mul_q8_1_rdna35_w64`, `k_add_rms_norm_mul_q8_1_rdna35_w64`, and `k_dsv4_hc_pre_q8_1_rdna35_w64` fused `Q8_1` activation quantizers to `gfx1201` (`-200+` dispatches/token and eliminates separate `quantize_q8_1` barriers!).
   - Investigate `GATED_DELTA_NET` (`30` calls/token) + `UNARY` (`306` calls/token) fusion opportunities on `qwen4exp`.
+  - Port `mul_mat_q8_0_q8_1_smallk_rdna35_w64` (multi-row small-K `K=256/512` `Q8_0` GEMV for Qwen4's 30 GDN projections) and 2× pipelined `rem==32` fast path in `lightning_indexer` to `gfx1201`.
+
+### 6. Speculative Verification (`N = 9..16`) INT8 WMMA & Small-N MoE Bypass
+- **Finding from RDNA 3.5:** Adding 32×16 INT8 WMMA small-batch kernels (`N = 9..16`, `1×` weight reads) for `Q5_K`, `IQ4_XS`, and `Q6_K` boosted `Qwen3.8-27B pp16` by **`+71.5%`** and `Gemma-4-31B pp16` by **`+11.4%`**, while bypassing `moe_group_ids` + `mul_mat_id_scale_f32` for `n_tok <= 3` boosted `Inkling-2-Mini pp2` by **`+10.9%`**.
+- **Fix for RDNA 4:** Verify `N = 9..16` INT8 WMMA coverage across `IQ4_XS` and `Q6_K` (matching `mul_mat_q4_k_q8_1_mc` / `mul_mat_q5_k_q8_1_mc`) and add a direct small-N (`n_tok <= 3`) `MUL_MAT_ID` bypass on `NVFP4`/`IQ4_XS` so `DFlash2 (n=2)` and `MTP (n=2)` skip expert-grouping dispatch overhead on `640 GB/s` GDDR6.
+
+### 7. `D = 512` Deep-Context FlashAttention Prefill Pipelining (`Gemma-4-31B` `64K–128K`)
+- **Bottleneck:** At `64K` depth on `Gemma-4-31B`, the 12 `D = 512` global attention layers account for **`63.2%`** of prefill time (`~3.76 TFLOP/s` on RDNA 3.5 vs `~10 TFLOP/s` GEMM) because `BQ = 16` issues 4 passes of K loads + 4 passes of V loads per `BKV = 32` step with non-overlapped `s_waitcnt vmcnt(0)` stalls and reads `K` and `V` separately even when `ptr_k == ptr_v` (Gemma-4 shared K/V cache).
+- **Fix (both RDNA 4 & RDNA 3.5):** Double-buffer / pipeline K/V global loads behind WMMAs, increase `BQ` from `16 → 32` (4 Wave32s = 2 split-D pairs sharing the same K/V LDS tile for `2×` higher arithmetic intensity and `2×` fewer K/V global loads), and add a `ptr_k == ptr_v` fast path that reuses K directly as V. Expected upside: **1.5–2× faster** `D = 512` deep-context prefill on both architectures.
