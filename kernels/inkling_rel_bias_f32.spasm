@@ -1,0 +1,124 @@
+; RDNA 4 / RDNA 3.5 (gfx1201) Fused Inkling2 Relative Bias (K == 16, F32):
+;   dst[m, h, t] = (m < M_src ? dot(W[m, 0..15], R[0..15, h, t]) : 0.0f) - sink[0, h, t]
+; Replaces 3 consecutive dispatches: PAD(attn_rel_bias, 0, 1, 0, 0) -> MUL_MAT(., Rcur) -> SUB(., sinks)
+; 64 threads/WG = 16 quads of 4 lanes, 1 quad per output row m = wgid_x * 16 + q.
+; Launch: grid = (((M_src + 1 + 15) / 16) * 64, H, N), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_w    : u64 (s[16:17], attn_rel_bias [16, M_src] F32, stride 64B)
+;   [0x08] ptr_r    : u64 (s[18:19], Rcur [16, H, N] F32)
+;   [0x10] ptr_sink : u64 (s[20:21], sinks [1, H, N] F32)
+;   [0x18] ptr_dst  : u64 (s[22:23], bias [M_src+1, H, N] F32)
+;   [0x20] m_src    : u32 (s24, e.g. 1024; output rows = m_src + 1)
+;   [0x24] r_nb1    : u32 (s25)
+;   [0x28] r_nb2    : u32 (s26)
+;   [0x2c] s_nb1    : u32 (s27)
+;   [0x30] s_nb2    : u32 (s28)
+;   [0x34] d_nb1    : u32 (s29)
+;   [0x38] d_nb2    : u32 (s30)
+;   [0x3c] has_sink : u32 (s31: 1 = subtract sink, 0 = PAD+MUL_MAT only)
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s4, ttmp7, 0xffff   ; h (0..H-1)
+    s_lshr_b32         s5, ttmp7, 16       ; tok (0..N-1)
+
+    ; Advance ptr_sink += h * s_nb1 + tok * s_nb2 and load scalar sink (if has_sink != 0)
+    v_mov_b32          v8, s4
+    v_mov_b32          v9, s5
+    s_mov_b32          s12, 0
+    s_cmp_eq_u32       s31, 0
+    s_cbranch_scc1     skip_sink_ld
+    v_mul_lo_u32       v10, v8, s27
+    v_mul_hi_u32       v11, v8, s27
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s20, s20, s6
+    s_add_co_ci_u32    s21, s21, s7
+    v_mul_lo_u32       v10, v9, s28
+    v_mul_hi_u32       v11, v9, s28
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s20, s20, s6
+    s_add_co_ci_u32    s21, s21, s7
+    s_load_b32         s12, s[20:21], 0x0 scope:SCOPE_CU
+skip_sink_ld:
+
+    ; Advance ptr_r += h * r_nb1 + tok * r_nb2
+    v_mul_lo_u32       v10, v8, s25
+    v_mul_hi_u32       v11, v8, s25
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+    v_mul_lo_u32       v10, v9, s26
+    v_mul_hi_u32       v11, v9, s26
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s18, s18, s6
+    s_add_co_ci_u32    s19, s19, s7
+
+    ; Advance ptr_dst += h * d_nb1 + tok * d_nb2
+    v_mul_lo_u32       v10, v8, s29
+    v_mul_hi_u32       v11, v8, s29
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s22, s22, s6
+    s_add_co_ci_u32    s23, s23, s7
+    v_mul_lo_u32       v10, v9, s30
+    v_mul_hi_u32       v11, v9, s30
+    v_readfirstlane_b32 s6, v10
+    v_readfirstlane_b32 s7, v11
+    s_add_co_u32       s22, s22, s6
+    s_add_co_ci_u32    s23, s23, s7
+
+    ; Quad coords: q = v0 >> 2 (0..15), sub = v0 & 3 (0..3), m = wgid_x * 16 + q
+    v_lshrrev_b32      v1, 2, v0           ; q
+    v_and_b32          v2, 3, v0           ; sub
+    s_lshl_b32         s8, ttmp9, 4
+    v_add_nc_u32       v3, s8, v1          ; m
+    s_add_co_u32       s9, s24, 1          ; m_dst = m_src + 1
+    v_cmp_gt_u32       vcc_lo, s9, v3      ; m < m_dst
+    s_and_saveexec_b32 s10, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v16, 4, v2          ; sub * 16 (byte offset in 64B row)
+    global_load_b128   v[12:15], v16, s[18:19] scope:SCOPE_CU ; Rcur[4*sub..4*sub+3]
+
+    v_mov_b32          v4, 0
+    v_mov_b32          v5, 0
+    v_mov_b32          v6, 0
+    v_mov_b32          v7, 0
+    v_cmp_gt_u32       vcc_lo, s24, v3     ; m < m_src
+    s_and_saveexec_b32 s11, vcc_lo
+    v_lshlrev_b32      v17, 6, v3          ; m * 64
+    v_add_nc_u32       v17, v17, v16       ; m * 64 + sub * 16
+    global_load_b128   v[4:7], v17, s[16:17] scope:SCOPE_CU ; W[m, 4*sub..4*sub+3]
+    s_mov_b32          exec_lo, s11
+
+    s_wait_loadcnt     0
+    s_wait_kmcnt       0
+
+    v_mul_f32          v4, v4, v12
+    v_fma_f32          v4, v5, v13, v4
+    v_fma_f32          v4, v6, v14, v4
+    v_fma_f32          v4, v7, v15, v4
+
+    ; 4-lane quad DPP reduction
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v4, v4, v4 quad_perm:[2,3,0,1]
+
+    v_mov_b32          v18, s12            ; sink
+    v_sub_f32          v4, v4, v18
+
+    v_cmp_eq_u32       vcc_lo, 0, v2       ; sub == 0
+    s_and_saveexec_b32 s11, vcc_lo
+    v_lshlrev_b32      v19, 2, v3          ; m * 4
+    global_store_b32   v19, v4, s[22:23] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

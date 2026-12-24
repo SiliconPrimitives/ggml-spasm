@@ -1,7 +1,18 @@
 ; RDNA4 (gfx1201) Fused Top-K MoE Routing F32 (1 Wave32 per token, supports n_exp <= 512, n_used <= 32)
-; Handles both:
-;   - Pre-softmax + Top-K + Renorm (Qwen3/Qwen3.5/Qwen3.6): flags = 2 | 8
-;   - [Optional bias +] Top-K + Post-softmax (gpt-oss):     flags = [1 |] 4
+; Handles:
+;   - Pre-softmax + Top-K + Renorm (Qwen3/Qwen3.5/Qwen3.6/Qwen4): flags = 2 | 8
+;   - [Optional bias +] Top-K + Post-softmax (gpt-oss):           flags = [1 |] 4
+;   - Pre-sigmoid [+ selection bias] + Top-K + Renorm [+ scale] (Inkling2/DSV3/GLM):
+;       flags = 16 | [1 | 32] | (8 or 128) | [64]
+; Flag bits:
+;   1   = add ptr_bias to selection scores
+;   2   = pre-softmax over all n_exp
+;   4   = post-softmax over top-K
+;   8   = renorm via clamp(sum, clamp_min, clamp_max) (upper clamp skipped if flags & 64)
+;   16  = pre-sigmoid on logits before optional bias
+;   32  = unbiased weights (reload logits[idx] + optional sigmoid for top-K weights)
+;   64  = multiply final weights by w_scale (passed in clamp_max / s31)
+;   128 = renorm via (sum + eps) (eps passed in clamp_min / s30)
 ; Launch: grid = (32, n_tok, 1), wg = (32, 1, 1)
 ; Kernarg (s[0:1], 64 bytes, ka_topk_moe):
 ;   [0x00] ptr_logits (s[16:17]), [0x08] ptr_bias (s[18:19])
@@ -44,7 +55,7 @@
     s_mov_b32          s36, 0x76543210
     s_mov_b32          s37, 0xfedcba98
 
-    ; 1. Load logits (+ optional bias) into LDS[0..n_exp*4-1] and track local max in v1
+    ; 1. Load logits (+ optional pre-sigmoid + optional bias) into LDS[0..n_exp*4-1] and track local max in v1
     v_mov_b32          v1, 0xff800000      ; -inf
     s_mov_b32          s5, 0
 load_loop:
@@ -56,16 +67,25 @@ load_loop:
     global_load_b32    v4, v3, s[16:17] scope:SCOPE_CU
     s_and_b32          s7, s29, 1
     s_cmp_eq_u32       s7, 0
-    s_cbranch_scc1     load_no_bias
+    s_cbranch_scc1     load_wait_only
     global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
+load_wait_only:
     s_wait_loadcnt     0
+    s_and_b32          s7, s29, 16
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     load_no_sig
+    v_mul_f32          v4, 0xbfb8aa3b, v4
+    v_exp_f32          v4, v4
+    v_add_f32          v4, 1.0, v4
+    v_rcp_f32          v4, v4
+load_no_sig:
+    s_and_b32          s7, s29, 1
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     load_store_lds
     v_add_f32          v4, v4, v5
-    s_branch           load_store_lds
-load_no_bias:
-    s_wait_loadcnt     0
 load_store_lds:
     ds_store_b32       v3, v4
-    v_max_num_f32          v1, v1, v4
+    v_max_num_f32      v1, v1, v4
 load_skip:
     s_mov_b32          exec_lo, s6
     s_add_co_u32       s5, s5, 32
@@ -210,6 +230,20 @@ scan_skip:
     ds_load_b32        v4, v3 offset:2176
     s_wait_dscnt       0
     global_store_b32   v3, v2, s[20:21] scope:SCOPE_CU
+    s_and_b32          s7, s29, 32
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     unbiased_done
+    v_lshlrev_b32      v9, 2, v2
+    global_load_b32    v4, v9, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    s_and_b32          s7, s29, 16
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     unbiased_done
+    v_mul_f32          v4, 0xbfb8aa3b, v4
+    v_exp_f32          v4, v4
+    v_add_f32          v4, 1.0, v4
+    v_rcp_f32          v4, v4
+unbiased_done:
     v_mov_b32          v5, v4
     s_mov_b32          exec_lo, s6
 
@@ -245,10 +279,10 @@ scan_skip:
     s_branch           store_weights
 
 check_renorm:
-    ; 6. Optional renorm (flags & 8): weights /= clamp(sum(weights), clamp_min, clamp_max)
-    s_and_b32          s7, s29, 8
+    ; 6. Optional renorm (flags & 8 = clamp, flags & 128 = +eps)
+    s_and_b32          s7, s29, 136
     s_cmp_eq_u32       s7, 0
-    s_cbranch_scc1     store_weights
+    s_cbranch_scc1     check_wscale
 
     v_mov_b32          v6, v4
     v_add_f32_dpp      v6, v6, v6 quad_perm:[1,0,3,2]
@@ -257,10 +291,26 @@ check_renorm:
     v_add_f32_dpp      v6, v6, v6 row_xmask:8
     v_permlanex16_b32  v9, v6, s36, s37
     v_add_f32          v6, v6, v9
-    v_max_num_f32          v6, s30, v6
-    v_min_num_f32          v6, s31, v6
+    s_and_b32          s7, s29, 128
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     renorm_clamp
+    v_add_f32          v6, s30, v6
+    s_branch           renorm_div
+renorm_clamp:
+    v_max_num_f32      v6, s30, v6
+    s_and_b32          s7, s29, 64
+    s_cmp_lg_u32       s7, 0
+    s_cbranch_scc1     renorm_div
+    v_min_num_f32      v6, s31, v6
+renorm_div:
     v_rcp_f32          v6, v6
     v_mul_f32          v4, v4, v6
+
+check_wscale:
+    s_and_b32          s7, s29, 64
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     store_weights
+    v_mul_f32          v4, s31, v4
 
 store_weights:
     v_cmp_gt_u32       vcc_lo, s25, v0
