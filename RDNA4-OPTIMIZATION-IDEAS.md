@@ -55,6 +55,9 @@ The following optimizations just landed as native `gfx1201` kernels and graph fu
    - Cut CPU host submit latency **~135–180×** on RDNA 3.5 (`1.1–2.1 ms → 5–16 us`), lifting `tg128` `+2.8%–3.7%` (`Qwen4-35B-A3B`: `25.69 → 26.42 t/s`, `Inkling-2-Mini`: `20.54 → 21.30 t/s`, `Qwen3.6-IQ4_XS`: `40.11 → 41.53 t/s`).
    - **Expected RDNA 4 impact:** **+15–25%** on fast MoE decode (`Qwen4-35B-A3B` and `Inkling-2-Mini`), where `1.5–2.5 ms/tok` of CPU graph construction + 50–67 doorbell writes was a large fraction of a `6–10 ms` GDDR6 decode step!
 
+10. **19 Native `gfx1201` `T16` Prefill & `v8` Kernels Already Embedded (`Q4_K`/`Q5_K`/`IQ4_XS`/`Q6_K`/`Q8_0`)**
+    - All 18 coalesced FP16 WMMA `T16` prefill tiles (`mul_mat_{q4_k,q5_k,iq4_xs,q6_k,q8_0}_t16_wmma{,_64x128,_128x64,_lg}.spasm`) plus `mul_mat_iq4_xs_t16_q8_1_v8.spasm` are written in native `gfx1201` and already embedded in `ggml-spasm.c` (with transparent reversible load-time repacking via `spasm_buf_set_tensor` / `spasm_buf_get_tensor`, `0%` extra VRAM, `+1.09 s` load overhead on 17 GiB). See Follow-Up #8 below to enable `SPASM_REPACK` on RDNA 4!
+
 ---
 
 ## High-Impact RDNA 4 (`gfx1201`) Follow-Up Targets
@@ -95,3 +98,7 @@ Ordered by estimated decode speedup on `gfx1201`:
 ### 7. `D = 512` Deep-Context FlashAttention Prefill Pipelining (`Gemma-4-31B` `64K–128K`)
 - **Bottleneck:** At `64K` depth on `Gemma-4-31B`, the 12 `D = 512` global attention layers account for **`63.2%`** of prefill time (`~3.76 TFLOP/s` on RDNA 3.5 vs `~10 TFLOP/s` GEMM) because `BQ = 16` issues 4 passes of K loads + 4 passes of V loads per `BKV = 32` step with non-overlapped `s_waitcnt vmcnt(0)` stalls and reads `K` and `V` separately even when `ptr_k == ptr_v` (Gemma-4 shared K/V cache).
 - **Fix (both RDNA 4 & RDNA 3.5):** Double-buffer / pipeline K/V global loads behind WMMAs, increase `BQ` from `16 → 32` (4 Wave32s = 2 split-D pairs sharing the same K/V LDS tile for `2×` higher arithmetic intensity and `2×` fewer K/V global loads), and add a `ptr_k == ptr_v` fast path that reuses K directly as V. Expected upside: **1.5–2× faster** `D = 512` deep-context prefill on both architectures.
+
+### 8. Enable 0%-Overhead `T16` Load-Time Weight Repacking on RDNA 4 (`Q4_K`/`Q5_K`/`IQ4_XS`/`Q6_K`/`Q8_0`)
+- **Finding from RDNA 3.5:** Repacking 16-row tiles of `Q4_K`, `Q5_K`, `IQ4_XS`, `Q6_K`, and `Q8_0` in-place during `spasm_buf_set_tensor` eliminates raw `2B`/`8B` block misalignment (`Q6_K` `210 B`, `Q8_0` `34 B`, `IQ4_XS` `136 B`) and turns 16 strided row loads into contiguous 16B-aligned `256 B` cache-line bursts (`0%` extra VRAM, reversible in `spasm_buf_get_tensor`, `+1.09 s` load time on 17 GiB). On RDNA 3.5 this delivered **`+5.5%–9.7%` on `pp16`**, **`+1.8%–2.5%` on `pp2048`** (`+8.6%` micro on `Q8_0` `N=512`, `+4.2%` on `Q6_K` `N=512`), **`+1.9%–5.5%` on `tg128`**, **`+6.2%` on `DFlash2 n=15`**, and **`+92%` on `Q8_0` `N=5..8`**.
+- **Fix for RDNA 4:** All 18 FP16 WMMA `T16` prefill kernels and `mul_mat_iq4_xs_t16_q8_1_v8.spasm` are **already native `gfx1201`**! Currently `SPASM_REPACK` is gated on `arch_is_rdna35(dctx->arch)` only because the `N <= 16` `T16` kernels (`*_t16_q8_1_rdna35_w64` / `*_t16_q8_1_mc_rdna35`) are `.arch gfx1150`. Porting the 5 `w64` (`N=1`) and 5 `mc` (`N=2..16`) `T16` kernels to `gfx1201` (Wave32 `v_wmma_i32_16x16x16_i8` / `v_dot4_i32_i8`) unlocks full `T16` repacking across all 5 quant formats on RDNA 4 as well!
