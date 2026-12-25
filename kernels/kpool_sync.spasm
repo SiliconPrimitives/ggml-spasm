@@ -1,0 +1,403 @@
+; RDNA 4 / RDNA 3.5 (gfx1201) Fast Coalesced b128 Shadow Cache Sync for Sparse Indexer K-Pool
+; Eliminates power-of-2 DRAM/L2 channel-0 banking collapse on strided K_idx gathers (4.6ms -> 1.08ms).
+; Mapping: wg = (256, 1, 1) = 8 Wave32s; each Wave32 scans 128 consecutive pool entries (4/lane via b128).
+; - Fast path (force == 0 && all 128 rows unchanged): 2 coalesced b128 loads + ballot -> exit (~3 us/32K)!
+; - Copy path (only dirty/new rows): all 32 lanes (F16: 32 x b64 = 256B) or 17 lanes (Q8_0: 17 x b64 = 136B)
+;   cooperatively copy each dirty row with 100% coalesced transactions.
+; Launch: grid = (((n_pool + 1023) / 1024) * 256, 1, 1), wg = (256, 1, 1)
+; Kernarg (s[0:1], 80 bytes):
+;   [0x00] ptr_k_src     : u64 (s[16:17], source k_pool [128, n_k_rows])
+;   [0x08] ptr_ids       : u64 (s[18:19], pool_cells i32[n_pool])
+;   [0x10] ptr_shadow_k  : u64 (s[20:21], contiguous shadow [128, n_pool])
+;   [0x18] ptr_shadow_id : u64 (s[22:23], shadow_ids i32[n_pool])
+;   [0x20] ptr_dirty0    : u64 (s[24:25], optional dirty row_id array #0 from SET_ROWS)
+;   [0x28] ptr_dirty1    : u64 (s[26:27], optional dirty row_id array #1 from SET_ROWS)
+;   [0x30] n_pool        : u32 (s28)
+;   [0x34] prev_n_pool   : u32 (s29, rows with j >= prev_n_pool always copy)
+;   [0x38] k_nb1         : u32 (s30, source row stride in bytes: e.g. 512/256 for F16, 272/136 for Q8_0)
+;   [0x3c] row_bytes     : u32 (s31, tight shadow row stride: 256 for F16, 136 for Q8_0)
+;   [0x40] flags         : u32 (s32):
+;            bit 0       = force_refresh
+;            bits 8..11  = n_dirty0 (0..4)
+;            bit 12      = dirty0_is_i64 (0=I32 stride 4, 1=I64 stride 8)
+;            bits 16..19 = n_dirty1 (0..4)
+;            bit 20      = dirty1_is_i64 (0=I32 stride 4, 1=I64 stride 8)
+;   [0x44] pad[3]        : u32 (s[33:35])
+
+.arch gfx1201
+.wg_dims 1
+
+    s_load_b512        s[16:31], s[0:1], 0x00 scope:SCOPE_CU
+    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
+
+    v_and_b32          v1, 31, v0          ; lane32 (0..31)
+    v_lshrrev_b32      v2, 5,  v0          ; wave_in_wg (0..7)
+    v_readfirstlane_b32 s4, v2
+    s_lshl_b32         s5, ttmp9, 3
+    s_add_co_u32          s4, s5, s4          ; wave_id
+    s_lshl_b32         s12, s4, 7          ; j_base = wave_id * 128
+
+    s_wait_kmcnt       0
+
+    s_cmp_ge_u32       s12, s28            ; j_base >= n_pool?
+    s_cbranch_scc1     done
+
+    ; Check if full 128-row wave fits in bounds (j_base + 128 <= n_pool)
+    s_add_co_u32          s5, s12, 128
+    s_cmp_le_u32       s5, s28
+    s_cbranch_scc0     tail_wave
+
+    ; === Full 128-row wave: coalesced b128 loads of pool_cells and shadow_ids ===
+    ; Byte offset = (j_base + lane32 * 4) * 4 = j_base * 4 + lane32 * 16
+    s_lshl_b32         s13, s12, 2         ; j_base * 4
+    v_lshlrev_b32      v3, 4, v1           ; lane32 * 16
+    v_add_nc_u32       v3, s13, v3         ; byte offset into i32[n_pool]
+
+    global_load_b128   v[4:7], v3, s[18:19] scope:SCOPE_CU ; cid[0..3]
+    s_bitcmp1_b32      s32, 0              ; force_refresh?
+    s_cbranch_scc1     full_force_copy
+
+    global_load_b128   v[8:11], v3, s[22:23] scope:SCOPE_CU ; sid[0..3]
+
+    ; Load dirty0[0..3] -> s[36:39] and dirty1[0..3] -> s[40:43] via SMEM while global loads fly
+    s_lshr_b32         s7, s32, 8
+    s_and_b32          s7, s7, 0xf
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     d0_done
+    s_bitcmp1_b32      s32, 12
+    s_cbranch_scc1     d0_i64
+    s_load_b32         s36, s[24:25], 0x00 scope:SCOPE_CU
+    s_cmp_gt_u32       s7, 1
+    s_cbranch_scc0     d0_done
+    s_load_b32         s37, s[24:25], 0x04 scope:SCOPE_CU
+    s_cmp_gt_u32       s7, 2
+    s_cbranch_scc0     d0_done
+    s_load_b32         s38, s[24:25], 0x08 scope:SCOPE_CU
+    s_cmp_gt_u32       s7, 3
+    s_cbranch_scc0     d0_done
+    s_load_b32         s39, s[24:25], 0x0c scope:SCOPE_CU
+    s_branch           d0_done
+d0_i64:
+    s_load_b32         s36, s[24:25], 0x00 scope:SCOPE_CU
+    s_cmp_gt_u32       s7, 1
+    s_cbranch_scc0     d0_done
+    s_load_b32         s37, s[24:25], 0x08 scope:SCOPE_CU
+    s_cmp_gt_u32       s7, 2
+    s_cbranch_scc0     d0_done
+    s_load_b32         s38, s[24:25], 0x10 scope:SCOPE_CU
+    s_cmp_gt_u32       s7, 3
+    s_cbranch_scc0     d0_done
+    s_load_b32         s39, s[24:25], 0x18 scope:SCOPE_CU
+d0_done:
+    s_lshr_b32         s11, s32, 16
+    s_and_b32          s11, s11, 0xf
+    s_cmp_eq_u32       s11, 0
+    s_cbranch_scc1     d1_done
+    s_bitcmp1_b32      s32, 20
+    s_cbranch_scc1     d1_i64
+    s_load_b32         s40, s[26:27], 0x00 scope:SCOPE_CU
+    s_cmp_gt_u32       s11, 1
+    s_cbranch_scc0     d1_done
+    s_load_b32         s41, s[26:27], 0x04 scope:SCOPE_CU
+    s_cmp_gt_u32       s11, 2
+    s_cbranch_scc0     d1_done
+    s_load_b32         s42, s[26:27], 0x08 scope:SCOPE_CU
+    s_cmp_gt_u32       s11, 3
+    s_cbranch_scc0     d1_done
+    s_load_b32         s43, s[26:27], 0x0c scope:SCOPE_CU
+    s_branch           d1_done
+d1_i64:
+    s_load_b32         s40, s[26:27], 0x00 scope:SCOPE_CU
+    s_cmp_gt_u32       s11, 1
+    s_cbranch_scc0     d1_done
+    s_load_b32         s41, s[26:27], 0x08 scope:SCOPE_CU
+    s_cmp_gt_u32       s11, 2
+    s_cbranch_scc0     d1_done
+    s_load_b32         s42, s[26:27], 0x10 scope:SCOPE_CU
+    s_cmp_gt_u32       s11, 3
+    s_cbranch_scc0     d1_done
+    s_load_b32         s43, s[26:27], 0x18 scope:SCOPE_CU
+d1_done:
+    s_wait_loadcnt     0
+    s_wait_kmcnt       0
+
+    ; Build 4 per-slot dirty masks s[44:47] (bit l = lane l's slot k needs copy)
+    v_cmp_ne_u32       vcc_lo, v4, v8
+    s_mov_b32          s44, vcc_lo
+    v_cmp_ne_u32       vcc_lo, v5, v9
+    s_mov_b32          s45, vcc_lo
+    v_cmp_ne_u32       vcc_lo, v6, v10
+    s_mov_b32          s46, vcc_lo
+    v_cmp_ne_u32       vcc_lo, v7, v11
+    s_mov_b32          s47, vcc_lo
+
+    ; If j_base + 128 > prev_n_pool, mark all rows with j >= prev_n_pool
+    s_add_co_u32          s5, s12, 128
+    s_cmp_gt_u32       s5, s29
+    s_cbranch_scc0     chk_dirty0
+    v_lshlrev_b32      v2, 2, v1           ; lane32 * 4
+    v_add_nc_u32       v2, s12, v2         ; j0 = j_base + lane32 * 4
+    v_cmp_le_u32       vcc_lo, s29, v2
+    s_or_b32           s44, s44, vcc_lo
+    v_add_nc_u32       v2, 1, v2
+    v_cmp_le_u32       vcc_lo, s29, v2
+    s_or_b32           s45, s45, vcc_lo
+    v_add_nc_u32       v2, 1, v2
+    v_cmp_le_u32       vcc_lo, s29, v2
+    s_or_b32           s46, s46, vcc_lo
+    v_add_nc_u32       v2, 1, v2
+    v_cmp_le_u32       vcc_lo, s29, v2
+    s_or_b32           s47, s47, vcc_lo
+
+chk_dirty0:
+    s_cmp_eq_u32       s7, 0
+    s_cbranch_scc1     chk_dirty1
+    v_cmp_eq_u32       vcc_lo, s36, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s36, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s36, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s36, v7
+    s_or_b32           s47, s47, vcc_lo
+    s_cmp_gt_u32       s7, 1
+    s_cbranch_scc0     chk_dirty1
+    v_cmp_eq_u32       vcc_lo, s37, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s37, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s37, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s37, v7
+    s_or_b32           s47, s47, vcc_lo
+    s_cmp_gt_u32       s7, 2
+    s_cbranch_scc0     chk_dirty1
+    v_cmp_eq_u32       vcc_lo, s38, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s38, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s38, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s38, v7
+    s_or_b32           s47, s47, vcc_lo
+    s_cmp_gt_u32       s7, 3
+    s_cbranch_scc0     chk_dirty1
+    v_cmp_eq_u32       vcc_lo, s39, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s39, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s39, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s39, v7
+    s_or_b32           s47, s47, vcc_lo
+
+chk_dirty1:
+    s_cmp_eq_u32       s11, 0
+    s_cbranch_scc1     chk_any_dirty
+    v_cmp_eq_u32       vcc_lo, s40, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s40, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s40, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s40, v7
+    s_or_b32           s47, s47, vcc_lo
+    s_cmp_gt_u32       s11, 1
+    s_cbranch_scc0     chk_any_dirty
+    v_cmp_eq_u32       vcc_lo, s41, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s41, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s41, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s41, v7
+    s_or_b32           s47, s47, vcc_lo
+    s_cmp_gt_u32       s11, 2
+    s_cbranch_scc0     chk_any_dirty
+    v_cmp_eq_u32       vcc_lo, s42, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s42, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s42, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s42, v7
+    s_or_b32           s47, s47, vcc_lo
+    s_cmp_gt_u32       s11, 3
+    s_cbranch_scc0     chk_any_dirty
+    v_cmp_eq_u32       vcc_lo, s43, v4
+    s_or_b32           s44, s44, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s43, v5
+    s_or_b32           s45, s45, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s43, v6
+    s_or_b32           s46, s46, vcc_lo
+    v_cmp_eq_u32       vcc_lo, s43, v7
+    s_or_b32           s47, s47, vcc_lo
+
+chk_any_dirty:
+    s_or_b32           s48, s44, s45
+    s_or_b32           s49, s46, s47
+    s_or_b32           s48, s48, s49
+    s_cmp_eq_u32       s48, 0
+    s_cbranch_scc1     done
+    s_branch           copy_masked_4
+
+full_force_copy:
+    s_wait_loadcnt     0
+    s_mov_b32          s44, 0xffffffff
+    s_mov_b32          s45, 0xffffffff
+    s_mov_b32          s46, 0xffffffff
+    s_mov_b32          s47, 0xffffffff
+
+copy_masked_4:
+    ; Cooperatively copy every marked row across slots k = 0, 1, 2, 3
+    ; F16 (256 B): all 32 lanes copy 8 B each (lane32 * 8).
+    ; Q8_0 (136 B): lanes 0..16 copy 8 B each (17 * 8 = 136 B).
+    v_lshlrev_b32      v12, 3, v1          ; lane32 * 8
+    s_mov_b32          s52, 0xffffffff
+    s_cmp_eq_u32       s31, 256
+    s_cbranch_scc1     copy_mask_ready
+    s_mov_b32          s52, 0x0001ffff     ; lanes 0..16 for Q8_0 (136 B)
+copy_mask_ready:
+
+    ; --- Slot 0 (v4, mask s44) ---
+slot0_loop:
+    s_cmp_eq_u32       s44, 0
+    s_cbranch_scc1     slot1_loop
+    s_ctz_i32_b32      s48, s44            ; lane_id
+    s_sub_co_u32          s49, s44, 1
+    s_and_b32          s44, s44, s49
+    s_lshl_b32         s50, s48, 2
+    s_add_co_u32          s50, s12, s50       ; row_j = j_base + lane_id * 4 + 0
+    v_readlane_b32     s51, v4, s48        ; row_cid
+    s_mul_i32          s53, s51, s30       ; cid * k_nb1
+    s_mul_i32          s54, s50, s31       ; j * row_bytes
+    v_add_nc_u32       v13, s53, v12
+    v_add_nc_u32       v14, s54, v12
+    s_mov_b32          exec_lo, s52
+    global_load_b64    v[16:17], v13, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    global_store_b64   v14, v[16:17], s[20:21] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 1
+    v_mov_b32          v15, s50
+    v_lshlrev_b32      v15, 2, v15
+    v_mov_b32          v18, s51
+    global_store_b32   v15, v18, s[22:23] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 0xffffffff
+    s_branch           slot0_loop
+
+    ; --- Slot 1 (v5, mask s45) ---
+slot1_loop:
+    s_cmp_eq_u32       s45, 0
+    s_cbranch_scc1     slot2_loop
+    s_ctz_i32_b32      s48, s45
+    s_sub_co_u32          s49, s45, 1
+    s_and_b32          s45, s45, s49
+    s_lshl_b32         s50, s48, 2
+    s_add_co_u32          s50, s12, s50
+    s_add_co_u32          s50, s50, 1         ; row_j + 1
+    v_readlane_b32     s51, v5, s48
+    s_mul_i32          s53, s51, s30
+    s_mul_i32          s54, s50, s31
+    v_add_nc_u32       v13, s53, v12
+    v_add_nc_u32       v14, s54, v12
+    s_mov_b32          exec_lo, s52
+    global_load_b64    v[16:17], v13, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    global_store_b64   v14, v[16:17], s[20:21] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 1
+    v_mov_b32          v15, s50
+    v_lshlrev_b32      v15, 2, v15
+    v_mov_b32          v18, s51
+    global_store_b32   v15, v18, s[22:23] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 0xffffffff
+    s_branch           slot1_loop
+
+    ; --- Slot 2 (v6, mask s46) ---
+slot2_loop:
+    s_cmp_eq_u32       s46, 0
+    s_cbranch_scc1     slot3_loop
+    s_ctz_i32_b32      s48, s46
+    s_sub_co_u32          s49, s46, 1
+    s_and_b32          s46, s46, s49
+    s_lshl_b32         s50, s48, 2
+    s_add_co_u32          s50, s12, s50
+    s_add_co_u32          s50, s50, 2         ; row_j + 2
+    v_readlane_b32     s51, v6, s48
+    s_mul_i32          s53, s51, s30
+    s_mul_i32          s54, s50, s31
+    v_add_nc_u32       v13, s53, v12
+    v_add_nc_u32       v14, s54, v12
+    s_mov_b32          exec_lo, s52
+    global_load_b64    v[16:17], v13, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    global_store_b64   v14, v[16:17], s[20:21] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 1
+    v_mov_b32          v15, s50
+    v_lshlrev_b32      v15, 2, v15
+    v_mov_b32          v18, s51
+    global_store_b32   v15, v18, s[22:23] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 0xffffffff
+    s_branch           slot2_loop
+
+    ; --- Slot 3 (v7, mask s47) ---
+slot3_loop:
+    s_cmp_eq_u32       s47, 0
+    s_cbranch_scc1     copy_wait_done
+    s_ctz_i32_b32      s48, s47
+    s_sub_co_u32          s49, s47, 1
+    s_and_b32          s47, s47, s49
+    s_lshl_b32         s50, s48, 2
+    s_add_co_u32          s50, s12, s50
+    s_add_co_u32          s50, s50, 3         ; row_j + 3
+    v_readlane_b32     s51, v7, s48
+    s_mul_i32          s53, s51, s30
+    s_mul_i32          s54, s50, s31
+    v_add_nc_u32       v13, s53, v12
+    v_add_nc_u32       v14, s54, v12
+    s_mov_b32          exec_lo, s52
+    global_load_b64    v[16:17], v13, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    global_store_b64   v14, v[16:17], s[20:21] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 1
+    v_mov_b32          v15, s50
+    v_lshlrev_b32      v15, 2, v15
+    v_mov_b32          v18, s51
+    global_store_b32   v15, v18, s[22:23] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 0xffffffff
+    s_branch           slot3_loop
+
+copy_wait_done:
+    s_wait_storecnt    0
+    s_branch           done
+
+    ; === Tail wave (j_base < n_pool < j_base + 128): unconditionally sync remaining <128 rows ===
+tail_wave:
+    v_lshlrev_b32      v12, 3, v1          ; lane32 * 8
+    s_mov_b32          s52, 0xffffffff
+    s_cmp_eq_u32       s31, 256
+    s_cbranch_scc1     tail_loop
+    s_mov_b32          s52, 0x0001ffff
+tail_loop:
+    s_cmp_ge_u32       s12, s28
+    s_cbranch_scc1     copy_wait_done
+    s_lshl_b32         s13, s12, 2         ; j * 4
+    s_load_b32         s51, s[18:19], s13 scope:SCOPE_CU ; cid = pool_cells[j]
+    s_wait_kmcnt       0
+    s_mul_i32          s53, s51, s30
+    s_mul_i32          s54, s12, s31
+    v_add_nc_u32       v13, s53, v12
+    v_add_nc_u32       v14, s54, v12
+    s_mov_b32          exec_lo, s52
+    global_load_b64    v[16:17], v13, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    global_store_b64   v14, v[16:17], s[20:21] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 1
+    v_mov_b32          v15, s13
+    v_mov_b32          v18, s51
+    global_store_b32   v15, v18, s[22:23] scope:SCOPE_CU
+    s_mov_b32          exec_lo, 0xffffffff
+    s_add_co_u32          s12, s12, 1
+    s_branch           tail_loop
+
+done:
+    s_endpgm

@@ -1519,6 +1519,21 @@ struct ka_lightning_indexer {
     uint32_t pad1;
 };
 
+struct ka_kpool_sync {
+    uint64_t ptr_k_src;
+    uint64_t ptr_ids;
+    uint64_t ptr_shadow_k;
+    uint64_t ptr_shadow_id;
+    uint64_t ptr_dirty0;
+    uint64_t ptr_dirty1;
+    uint32_t n_pool;
+    uint32_t prev_n_pool;
+    uint32_t k_nb1;
+    uint32_t row_bytes;
+    uint32_t flags;
+    uint32_t pad[3];
+};
+
 struct ka_im2col {
     uint64_t ptr_src;
     uint64_t ptr_dst;
@@ -2109,6 +2124,12 @@ struct spasm_ggml_device_ctx {
     spasm_arch     arch;
     uint64_t       vram_total;
     uint64_t       buf_free_gen;
+    uint64_t       kpool_inval_gen;
+    struct {
+        uint64_t va_lo;
+        uint64_t va_hi;
+    } kpool_ranges[16];
+    uint32_t       kpool_range_count;
     int            op_offload_min_batch_size;
     struct spasm_repack_entry * repack_entries;
     uint32_t       repack_count;
@@ -2159,11 +2180,38 @@ struct spasm_graph_cache_entry {
     uint64_t       hash_hi;
     uint64_t       scratch_gen;
     uint64_t       buf_free_gen;
+    uint64_t       kpool_inval_gen;
     uint64_t       last_use;
     int            n_nodes;
     spasm_cmdbuf * cmdbuf;
     uint32_t       n_dispatches;
     uint32_t       n_concurrent;
+    bool           inval_kpool;
+};
+
+#define SPASM_KPOOL_SHADOW_MAX_SLOTS 16u
+#define SPASM_KPOOL_SHADOW_MAX_BYTES (192u * 1024u * 1024u)
+
+struct spasm_kpool_shadow {
+    uint64_t       k_va;
+    uint64_t       k_va_hi;
+    uint32_t       k_nb1;
+    uint32_t       row_bytes;
+    enum ggml_type k_type;
+    spasm_buffer * shadow_k;
+    uint64_t       shadow_k_va;
+    spasm_buffer * shadow_ids;
+    uint64_t       shadow_ids_va;
+    uint32_t       cap_n_pool;
+    uint32_t       synced_n_pool;
+    uint64_t       inval_gen;
+    uint64_t       buf_free_gen;
+    uint64_t       last_use;
+    bool           valid;
+    uint64_t       dirty_va[2];
+    uint32_t       dirty_n[2];
+    bool           dirty_i64[2];
+    uint32_t       n_dirty_srcs;
 };
 
 struct spasm_deferred_get {
@@ -2503,6 +2551,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_lightning_indexer_wmma;
     spasm_kernel * k_lightning_indexer_rdna35_wmma;
     spasm_kernel * k_lightning_indexer_rdna35_vec;
+    spasm_kernel * k_kpool_sync;
     spasm_kernel * k_im2col;
     spasm_kernel * k_im2col_1d_flat;
     spasm_kernel * k_col2im_1d;
@@ -2716,7 +2765,134 @@ struct spasm_ggml_backend_ctx {
     struct spasm_ref_slot * ref_table;
     uint32_t ref_cap;
     uint32_t ref_epoch;
+
+    struct spasm_kpool_shadow kpool_shadows[SPASM_KPOOL_SHADOW_MAX_SLOTS];
+    uint32_t kpool_shadow_count;
+    size_t   kpool_shadow_bytes;
+    uint64_t kpool_shadow_clock;
+    bool     graph_skip_replay_capture;
+    bool     graph_inval_kpool;
+    bool     kpool_handled_this_node;
 };
+
+static bool spasm_kpool_shadow_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * env = getenv("SPASM_KPOOL_SHADOW");
+        cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static void spasm_kpool_invalidate_dev_range(
+    struct spasm_ggml_device_ctx * dctx,
+    uint64_t va_lo,
+    uint64_t va_hi
+) {
+    if (!dctx || dctx->kpool_range_count == 0u || va_hi <= va_lo) {
+        return;
+    }
+    for (uint32_t i = 0; i < dctx->kpool_range_count; i++) {
+        if (va_lo < dctx->kpool_ranges[i].va_hi && va_hi > dctx->kpool_ranges[i].va_lo) {
+            dctx->kpool_inval_gen++;
+            return;
+        }
+    }
+}
+
+static bool spasm_kpool_tensor_span(const struct ggml_tensor * t, uint64_t * out_lo, uint64_t * out_hi) {
+    if (!t || !t->data) {
+        return false;
+    }
+    uint64_t base = (uint64_t)(uintptr_t)t->data;
+    size_t blck   = (size_t)ggml_blck_size(t->type);
+    size_t tsize  = ggml_type_size(t->type);
+    uint64_t max_off = (uint64_t)tsize;
+    if (t->ne[0] > 0 && blck > 0) {
+        uint64_t nb0_cnt = ((uint64_t)t->ne[0] + blck - 1u) / blck;
+        if (nb0_cnt > 1u) {
+            max_off += (nb0_cnt - 1u) * (uint64_t)t->nb[0];
+        }
+    }
+    for (int d = 1; d < GGML_MAX_DIMS; d++) {
+        if (t->ne[d] > 1) {
+            max_off += (uint64_t)(t->ne[d] - 1) * (uint64_t)t->nb[d];
+        }
+    }
+    uint64_t nb = (uint64_t)ggml_nbytes(t);
+    if (nb > max_off) {
+        max_off = nb;
+    }
+    *out_lo = base;
+    *out_hi = base + max_off;
+    return true;
+}
+
+static void spasm_kpool_note_write(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * dst
+) {
+    if (!bctx || bctx->kpool_shadow_count == 0u || !dst) {
+        return;
+    }
+    uint64_t lo = 0u, hi = 0u;
+    if (!spasm_kpool_tensor_span(dst, &lo, &hi)) {
+        return;
+    }
+    for (uint32_t s = 0; s < bctx->kpool_shadow_count; s++) {
+        struct spasm_kpool_shadow * sl = &bctx->kpool_shadows[s];
+        if (lo < sl->k_va_hi && hi > sl->k_va) {
+            sl->valid = false;
+            sl->n_dirty_srcs = 0u;
+            bctx->graph_inval_kpool = true;
+            bctx->dev_ctx->kpool_inval_gen++;
+        }
+    }
+}
+
+static void spasm_kpool_note_set_rows(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * dst,
+    const struct ggml_tensor * idx
+) {
+    if (!bctx) {
+        return;
+    }
+    bctx->kpool_handled_this_node = true;
+    if (bctx->kpool_shadow_count == 0u || !dst) {
+        return;
+    }
+    uint64_t lo = 0u, hi = 0u;
+    if (!spasm_kpool_tensor_span(dst, &lo, &hi)) {
+        return;
+    }
+    for (uint32_t s = 0; s < bctx->kpool_shadow_count; s++) {
+        struct spasm_kpool_shadow * sl = &bctx->kpool_shadows[s];
+        if (!(lo < sl->k_va_hi && hi > sl->k_va)) {
+            continue;
+        }
+        const bool aligned_rows =
+            (dst->nb[1] == sl->k_nb1) &&
+            (lo == sl->k_va || (lo < sl->k_va && (sl->k_va - lo) < (uint64_t)sl->k_nb1));
+        const bool small_idx =
+            idx != NULL &&
+            idx->ne[0] >= 1 && idx->ne[0] <= 4 &&
+            idx->ne[1] == 1 && idx->ne[2] == 1 && idx->ne[3] == 1 &&
+            (idx->type == GGML_TYPE_I32 || idx->type == GGML_TYPE_I64) &&
+            ggml_is_contiguous(idx);
+        if (aligned_rows && small_idx && sl->n_dirty_srcs < 2u) {
+            uint32_t di = sl->n_dirty_srcs++;
+            sl->dirty_va[di]  = (uint64_t)(uintptr_t)idx->data;
+            sl->dirty_n[di]   = (uint32_t)idx->ne[0];
+            sl->dirty_i64[di] = (idx->type == GGML_TYPE_I64);
+        } else {
+            sl->valid = false;
+            sl->n_dirty_srcs = 0u;
+            bctx->graph_inval_kpool = true;
+            bctx->dev_ctx->kpool_inval_gen++;
+        }
+    }
+}
 
 struct spasm_ggml_reg_ctx {
     spasm_ctx * ctx;
@@ -3876,6 +4052,7 @@ static void spasm_buf_free(ggml_backend_buffer_t buffer) {
     if (bctx) {
         if (bctx->dev_ctx) {
             spasm_repack_clear_range(bctx->dev_ctx, bctx->gpu_va, bctx->gpu_va + (uint64_t)bctx->size);
+            spasm_kpool_invalidate_dev_range(bctx->dev_ctx, bctx->gpu_va, bctx->gpu_va + (uint64_t)bctx->size);
             bctx->dev_ctx->buf_free_gen++;
         }
         spasm_buffer_free(bctx->buf);
@@ -3899,6 +4076,8 @@ static void spasm_buf_memset_tensor(
     size_t buf_off = ((size_t)(uintptr_t)tensor->data - (size_t)bctx->gpu_va) + offset;
     spasm_repack_clear_range(bctx->dev_ctx, (uint64_t)(uintptr_t)tensor->data + (uint64_t)offset,
                              (uint64_t)(uintptr_t)tensor->data + (uint64_t)(offset + size));
+    spasm_kpool_invalidate_dev_range(bctx->dev_ctx, (uint64_t)(uintptr_t)tensor->data + (uint64_t)offset,
+                                     (uint64_t)(uintptr_t)tensor->data + (uint64_t)(offset + size));
     spasm_status st = spasm_buffer_memset(bctx->buf, buf_off, value, size);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: memset_tensor failed (%d): %s\n",
@@ -3956,6 +4135,7 @@ static void spasm_buf_set_tensor(
     }
 
     spasm_repack_clear_range(dctx, va, va + (uint64_t)size);
+    spasm_kpool_invalidate_dev_range(dctx, va, va + (uint64_t)size);
     spasm_status st = spasm_buffer_upload(bctx->buf, buf_off, data, size);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: set_tensor failed (%d): %s\n",
@@ -4181,6 +4361,7 @@ static bool spasm_buf_cpy_tensor(
         return false;
     }
     const uint64_t dst_va = (uint64_t)(uintptr_t)dst->data;
+    spasm_kpool_invalidate_dev_range(dctx, dst_va, dst_va + (uint64_t)nbytes);
     if (src->buffer->buft == &dctx->buft) {
         const uint64_t src_va = (uint64_t)(uintptr_t)src->data;
         if (spasm_device_dma_copy(dctx->dev, dst_va, src_va, nbytes, SPASM_SYNC_TIMEOUT_MS) == SPASM_OK) {
@@ -4203,6 +4384,7 @@ static bool spasm_buf_cpy_tensor(
 
 static void spasm_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     struct spasm_ggml_buffer_ctx * bctx = (struct spasm_ggml_buffer_ctx *)buffer->context;
+    spasm_kpool_invalidate_dev_range(bctx->dev_ctx, bctx->gpu_va, bctx->gpu_va + (uint64_t)bctx->size);
     spasm_status st = spasm_buffer_memset(bctx->buf, 0, value, bctx->size);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: buffer clear failed (%d): %s\n",
@@ -8330,6 +8512,7 @@ static enum ggml_status op_set_rows(
 ) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
+    spasm_kpool_note_set_rows(bctx, dst, src1);
     if (ggml_nelements(src0) == 0) {
         return GGML_STATUS_SUCCESS;
     }
@@ -10948,6 +11131,12 @@ static enum ggml_status op_rope_fused(
     const uint32_t n_head = (uint32_t)src0->ne[1];
     const uint32_t n_tok  = (uint32_t)src0->ne[2];
     const bool is_set_rows = (idx != NULL);
+    if (is_set_rows) {
+        spasm_kpool_note_set_rows(bctx, dst, idx);
+    } else {
+        spasm_kpool_note_write(bctx, dst);
+        bctx->kpool_handled_this_node = true;
+    }
 
     float eps = 0.0f;
     if (norm_node != NULL) {
@@ -12395,6 +12584,219 @@ static int lightning_indexer_k_type(enum ggml_type t) {
     }
 }
 
+static void spasm_kpool_sync_dev_ranges(struct spasm_ggml_backend_ctx * bctx) {
+    struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
+    dctx->kpool_range_count = 0u;
+    for (uint32_t s = 0; s < bctx->kpool_shadow_count && dctx->kpool_range_count < 16u; s++) {
+        dctx->kpool_ranges[dctx->kpool_range_count].va_lo = bctx->kpool_shadows[s].k_va;
+        dctx->kpool_ranges[dctx->kpool_range_count].va_hi = bctx->kpool_shadows[s].k_va_hi;
+        dctx->kpool_range_count++;
+    }
+}
+
+static bool spasm_kpool_evict_lru(struct spasm_ggml_backend_ctx * bctx, uint32_t protect_idx) {
+    uint32_t victim = UINT32_MAX;
+    for (uint32_t s = 0; s < bctx->kpool_shadow_count; s++) {
+        if (s == protect_idx) {
+            continue;
+        }
+        if (victim == UINT32_MAX || bctx->kpool_shadows[s].last_use < bctx->kpool_shadows[victim].last_use) {
+            victim = s;
+        }
+    }
+    if (victim == UINT32_MAX) {
+        return false;
+    }
+    if (bctx->pending_dispatches > 0) {
+        spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
+        bctx->pending_dispatches = 0;
+    }
+    struct spasm_kpool_shadow * v = &bctx->kpool_shadows[victim];
+    const size_t v_bytes = v->shadow_k ? ((size_t)v->cap_n_pool * ((size_t)v->row_bytes + sizeof(int32_t))) : 0u;
+    if (v->shadow_k)   spasm_buffer_free(v->shadow_k);
+    if (v->shadow_ids) spasm_buffer_free(v->shadow_ids);
+    if (bctx->kpool_shadow_bytes >= v_bytes) {
+        bctx->kpool_shadow_bytes -= v_bytes;
+    } else {
+        bctx->kpool_shadow_bytes = 0u;
+    }
+    if (victim + 1u < bctx->kpool_shadow_count) {
+        memmove(&bctx->kpool_shadows[victim], &bctx->kpool_shadows[victim + 1u],
+                (bctx->kpool_shadow_count - victim - 1u) * sizeof(bctx->kpool_shadows[0]));
+    }
+    bctx->kpool_shadow_count--;
+    bctx->scratch_gen++;
+    spasm_kpool_sync_dev_ranges(bctx);
+    return true;
+}
+
+static bool spasm_kpool_sync_shadow(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * k_override,
+    const struct ggml_tensor * ids_override,
+    uint32_t n_pool,
+    uint64_t * out_shadow_va,
+    uint32_t * out_row_bytes
+) {
+    if (!bctx || !bctx->k_kpool_sync || !spasm_kpool_shadow_enabled() || !k_override || !ids_override) {
+        return false;
+    }
+    const enum ggml_type kt = k_override->type;
+    const uint32_t row_bytes = (kt == GGML_TYPE_F16) ? 256u : (kt == GGML_TYPE_Q8_0) ? 136u : 0u;
+    if (row_bytes == 0u || n_pool < 4096u || k_override->ne[0] != 128) {
+        return false;
+    }
+    /* Only shadow when source rows are strided (k_nb1 > row_bytes) or sparse gather (k_ne1 >= 2 * n_pool) */
+    if (k_override->nb[1] <= (size_t)row_bytes && k_override->ne[1] < (int64_t)n_pool * 2) {
+        return false;
+    }
+
+    struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
+    const uint64_t k_va    = tensor_va(k_override);
+    const uint32_t k_nb1   = (uint32_t)k_override->nb[1];
+    const uint64_t k_va_hi = k_va + (uint64_t)(k_override->ne[1] - 1) * (uint64_t)k_nb1 + (uint64_t)row_bytes;
+
+    uint32_t sl_idx = UINT32_MAX;
+    for (uint32_t s = 0; s < bctx->kpool_shadow_count; s++) {
+        if (bctx->kpool_shadows[s].k_va == k_va) {
+            sl_idx = s;
+            break;
+        }
+    }
+    if (sl_idx == UINT32_MAX) {
+        if (bctx->kpool_shadow_count >= SPASM_KPOOL_SHADOW_MAX_SLOTS) {
+            if (!spasm_kpool_evict_lru(bctx, UINT32_MAX)) {
+                return false;
+            }
+        }
+        sl_idx = bctx->kpool_shadow_count++;
+        struct spasm_kpool_shadow * sl = &bctx->kpool_shadows[sl_idx];
+        memset(sl, 0, sizeof(*sl));
+        sl->k_va      = k_va;
+        sl->k_va_hi   = k_va_hi;
+        sl->k_nb1     = k_nb1;
+        sl->row_bytes = row_bytes;
+        sl->k_type    = kt;
+        spasm_kpool_sync_dev_ranges(bctx);
+    }
+
+    struct spasm_kpool_shadow * sl = &bctx->kpool_shadows[sl_idx];
+    if (sl->k_nb1 != k_nb1 || sl->k_type != kt || sl->k_va_hi != k_va_hi || sl->buf_free_gen != dctx->buf_free_gen) {
+        sl->k_nb1        = k_nb1;
+        sl->k_type       = kt;
+        sl->k_va_hi      = k_va_hi;
+        sl->buf_free_gen = dctx->buf_free_gen;
+        sl->valid        = false;
+        spasm_kpool_sync_dev_ranges(bctx);
+    }
+
+    const uint32_t need_cap = align_up_u32(n_pool, 16384u);
+    const size_t need_k_bytes  = (size_t)need_cap * (size_t)row_bytes;
+    const size_t need_id_bytes = (size_t)need_cap * sizeof(int32_t);
+    const size_t need_slot_bytes = need_k_bytes + need_id_bytes;
+    if (need_slot_bytes > SPASM_KPOOL_SHADOW_MAX_BYTES) {
+        return false;
+    }
+
+    if (sl->shadow_k == NULL || sl->cap_n_pool < n_pool || sl->row_bytes != row_bytes) {
+        const size_t cur_slot_bytes = sl->shadow_k ? ((size_t)sl->cap_n_pool * ((size_t)sl->row_bytes + sizeof(int32_t))) : 0u;
+        while ((bctx->kpool_shadow_bytes - cur_slot_bytes) + need_slot_bytes > SPASM_KPOOL_SHADOW_MAX_BYTES) {
+            if (!spasm_kpool_evict_lru(bctx, sl_idx)) {
+                return false;
+            }
+            /* Re-find sl_idx after memmove */
+            sl_idx = UINT32_MAX;
+            for (uint32_t s = 0; s < bctx->kpool_shadow_count; s++) {
+                if (bctx->kpool_shadows[s].k_va == k_va) {
+                    sl_idx = s;
+                    break;
+                }
+            }
+            if (sl_idx == UINT32_MAX) {
+                return false;
+            }
+            sl = &bctx->kpool_shadows[sl_idx];
+        }
+        if (sl->shadow_k || sl->shadow_ids) {
+            if (bctx->pending_dispatches > 0) {
+                spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
+                bctx->pending_dispatches = 0;
+            }
+            if (sl->shadow_k)   { spasm_buffer_free(sl->shadow_k);   sl->shadow_k = NULL; }
+            if (sl->shadow_ids) { spasm_buffer_free(sl->shadow_ids); sl->shadow_ids = NULL; }
+            bctx->kpool_shadow_bytes -= cur_slot_bytes;
+        }
+        if (spasm_buffer_alloc_ex(dctx->dev, need_k_bytes, SPASM_MEM_VRAM_LOCAL, &sl->shadow_k) != SPASM_OK) {
+            sl->shadow_k = NULL;
+            return false;
+        }
+        if (spasm_buffer_alloc_ex(dctx->dev, need_id_bytes, SPASM_MEM_VRAM_LOCAL, &sl->shadow_ids) != SPASM_OK) {
+            spasm_buffer_free(sl->shadow_k);
+            sl->shadow_k = NULL;
+            sl->shadow_ids = NULL;
+            return false;
+        }
+        sl->shadow_k_va   = spasm_buffer_gpu_va(sl->shadow_k);
+        sl->shadow_ids_va = spasm_buffer_gpu_va(sl->shadow_ids);
+        sl->cap_n_pool    = need_cap;
+        sl->row_bytes     = row_bytes;
+        sl->valid         = false;
+        sl->synced_n_pool = 0u;
+        bctx->kpool_shadow_bytes += need_slot_bytes;
+        bctx->scratch_gen++;
+    }
+    sl->last_use = ++bctx->kpool_shadow_clock;
+
+    const bool force_refresh = (!sl->valid || sl->inval_gen != dctx->kpool_inval_gen);
+    const uint32_t prev_n_pool = force_refresh ? 0u : sl->synced_n_pool;
+    uint32_t flags = force_refresh ? 1u : 0u;
+    uint64_t dirty0_va = 0u, dirty1_va = 0u;
+    if (!force_refresh) {
+        if (sl->n_dirty_srcs >= 1u) {
+            dirty0_va = sl->dirty_va[0];
+            flags |= ((sl->dirty_n[0] & 0xfu) << 8) | (sl->dirty_i64[0] ? (1u << 12) : 0u);
+        }
+        if (sl->n_dirty_srcs >= 2u) {
+            dirty1_va = sl->dirty_va[1];
+            flags |= ((sl->dirty_n[1] & 0xfu) << 16) | (sl->dirty_i64[1] ? (1u << 20) : 0u);
+        }
+    }
+
+    struct ka_kpool_sync ka = {
+        .ptr_k_src     = k_va,
+        .ptr_ids       = tensor_va(ids_override),
+        .ptr_shadow_k  = sl->shadow_k_va,
+        .ptr_shadow_id = sl->shadow_ids_va,
+        .ptr_dirty0    = dirty0_va,
+        .ptr_dirty1    = dirty1_va,
+        .n_pool        = n_pool,
+        .prev_n_pool   = prev_n_pool,
+        .k_nb1         = k_nb1,
+        .row_bytes     = row_bytes,
+        .flags         = flags,
+        .pad           = {0u, 0u, 0u},
+    };
+    const uint32_t gx = ((n_pool + 1023u) / 1024u) * 256u;
+    enum ggml_status st = dispatch_async(bctx, bctx->k_kpool_sync, gx, 1u, 1u, 256u, 1u, 1u, 0u, &ka, sizeof(ka));
+    if (st != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    bctx->next_no_barrier = false;
+    sl->valid         = true;
+    sl->inval_gen     = dctx->kpool_inval_gen;
+    sl->buf_free_gen  = dctx->buf_free_gen;
+    sl->synced_n_pool = n_pool;
+    sl->n_dirty_srcs  = 0u;
+    if (force_refresh) {
+        bctx->graph_skip_replay_capture = true;
+    }
+
+    *out_shadow_va = sl->shadow_k_va;
+    *out_row_bytes = row_bytes;
+    return true;
+}
+
 static enum ggml_status op_lightning_indexer_ex(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst,
@@ -12417,13 +12819,27 @@ static enum ggml_status op_lightning_indexer_ex(
     const enum ggml_type eff_k_type = is_indexed ? k_override->type : k->type;
     const int kt = lightning_indexer_k_type(eff_k_type);
     const uint64_t base_q = tensor_va(q);
-    const uint64_t base_k = is_indexed ? tensor_va(k_override) : tensor_va(k);
-    const uint32_t eff_nbk2 = is_indexed ? (uint32_t)k_override->nb[1] : (uint32_t)k->nb[2];
+    uint64_t base_k   = is_indexed ? tensor_va(k_override) : tensor_va(k);
+    uint32_t eff_nbk2 = is_indexed ? (uint32_t)k_override->nb[1] : (uint32_t)k->nb[2];
     const uint32_t eff_nbk3 = is_indexed ? 0u : (uint32_t)k->nb[3];
-    const uint64_t ptr_ids  = is_indexed ? tensor_va(ids_override) : 0u;
+    uint64_t ptr_ids  = is_indexed ? tensor_va(ids_override) : 0u;
     const uint64_t base_w = tensor_va(w);
     const uint64_t base_m = tensor_va(m);
     const uint64_t base_d = tensor_va(dst);
+
+    /* Compact contiguous shadow cache for strided/pooled indexed K (eliminates DRAM channel-0 banking collapse) */
+    if (is_indexed && bctx->k_lightning_indexer_rdna35_vec != NULL &&
+        n_embd == 128 && n_head >= 1 && n_head <= 4 && n_tokens >= 1 && n_tokens <= 3 && n_stream == 1 &&
+        n_kv >= 4096 && n_kv <= (int64_t)UINT32_MAX &&
+        (eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_Q8_0)) {
+        uint64_t shadow_va = 0u;
+        uint32_t shadow_rb = 0u;
+        if (spasm_kpool_sync_shadow(bctx, k_override, ids_override, (uint32_t)n_kv, &shadow_va, &shadow_rb)) {
+            base_k   = shadow_va;
+            eff_nbk2 = shadow_rb;
+            ptr_ids  = 0u;
+        }
+    }
 
     spasm_kernel * li_wmma = bctx->has_wmma_rdna4
         ? bctx->k_lightning_indexer_wmma
@@ -15983,6 +16399,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_lightning_indexer_wmma);
         spasm_kernel_unload(bctx->k_lightning_indexer_rdna35_wmma);
         spasm_kernel_unload(bctx->k_lightning_indexer_rdna35_vec);
+        spasm_kernel_unload(bctx->k_kpool_sync);
         spasm_kernel_unload(bctx->k_im2col);
         spasm_kernel_unload(bctx->k_im2col_1d_flat);
         spasm_kernel_unload(bctx->k_col2im_1d);
@@ -16196,6 +16613,19 @@ static void spasm_backend_free(ggml_backend_t backend) {
         if (bctx->dflash2_dyn_scratch) {
             spasm_buffer_free(bctx->dflash2_dyn_scratch);
         }
+        for (uint32_t ks = 0; ks < bctx->kpool_shadow_count; ks++) {
+            if (bctx->kpool_shadows[ks].shadow_k) {
+                spasm_buffer_free(bctx->kpool_shadows[ks].shadow_k);
+            }
+            if (bctx->kpool_shadows[ks].shadow_ids) {
+                spasm_buffer_free(bctx->kpool_shadows[ks].shadow_ids);
+            }
+        }
+        bctx->kpool_shadow_count = 0u;
+        bctx->kpool_shadow_bytes = 0u;
+        if (bctx->dev_ctx) {
+            bctx->dev_ctx->kpool_range_count = 0u;
+        }
         if (bctx->pending_dispatches > 0) {
             spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
             bctx->pending_dispatches = 0;
@@ -16321,6 +16751,11 @@ static void spasm_backend_set_tensor_2d_async(
     bctx->q8_1_valid = false;
     bctx->q8_1_glu_valid = false;
     bctx->moe_tiles_valid = false;
+    {
+        const uint64_t inv_lo = (uint64_t)(uintptr_t)tensor->data + (uint64_t)offset;
+        const uint64_t inv_span = (n_copies > 1u) ? ((n_copies - 1u) * (uint64_t)stride_tensor + (uint64_t)size) : (uint64_t)size;
+        spasm_kpool_invalidate_dev_range(dctx, inv_lo, inv_lo + inv_span);
+    }
 
     /* Fast path: on RDNA 3.5 APUs all GPU buffers live in CPU-cached GTT system RAM,
      * so waiting for idle once and doing direct CPU memcpy avoids SDMA + event-wait
@@ -16553,6 +16988,7 @@ static bool spasm_backend_cpy_tensor_async(
     const bool dst_is_vram = (dst->buffer->buft == &dctx->buft);
     if (dst_is_vram) {
         dst_va = (uint64_t)(uintptr_t)dst->data;
+        spasm_kpool_invalidate_dev_range(dctx, dst_va, dst_va + (uint64_t)nbytes);
     } else if (dst->buffer->buft == &dctx->host_buft) {
         struct spasm_ggml_host_buffer_ctx * hctx = (struct spasm_ggml_host_buffer_ctx *)dst->buffer->context;
         if (!hctx || hctx->gpu_va == 0) {
@@ -22243,8 +22679,9 @@ static enum ggml_status spasm_backend_graph_compute(
     bctx->moe_tiles_valid = false;
 
     const bool use_replay = (!prof) && (n_nodes > 0) && spasm_graph_replay_enabled();
-    const uint64_t cur_scratch_gen  = bctx->scratch_gen;
-    const uint64_t cur_buf_free_gen = bctx->dev_ctx->buf_free_gen;
+    const uint64_t cur_scratch_gen    = bctx->scratch_gen;
+    const uint64_t cur_buf_free_gen   = bctx->dev_ctx->buf_free_gen;
+    const uint64_t cur_kpool_inval_gen = bctx->dev_ctx->kpool_inval_gen;
     uint64_t graph_hash_lo = 0ULL;
     uint64_t graph_hash_hi = 0ULL;
     bool     have_graph_hash = false;
@@ -22259,7 +22696,8 @@ static enum ggml_status spasm_backend_graph_compute(
                     e->uid == cgraph->uid &&
                     e->n_nodes == n_nodes &&
                     e->scratch_gen == cur_scratch_gen &&
-                    e->buf_free_gen == cur_buf_free_gen) {
+                    e->buf_free_gen == cur_buf_free_gen &&
+                    e->kpool_inval_gen == cur_kpool_inval_gen) {
                     hit = e;
                     break;
                 }
@@ -22276,7 +22714,8 @@ static enum ggml_status spasm_backend_graph_compute(
                     e->hash_lo == graph_hash_lo &&
                     e->hash_hi == graph_hash_hi &&
                     e->scratch_gen == cur_scratch_gen &&
-                    e->buf_free_gen == cur_buf_free_gen) {
+                    e->buf_free_gen == cur_buf_free_gen &&
+                    e->kpool_inval_gen == cur_kpool_inval_gen) {
                     hit = e;
                     if (cgraph->uid != 0ULL) {
                         e->uid = cgraph->uid;
@@ -22287,6 +22726,12 @@ static enum ggml_status spasm_backend_graph_compute(
         }
         if (hit != NULL) {
             hit->last_use = ++bctx->graph_cache_clock;
+            if (hit->inval_kpool) {
+                bctx->dev_ctx->kpool_inval_gen++;
+                for (uint32_t ks = 0; ks < bctx->kpool_shadow_count; ks++) {
+                    bctx->kpool_shadows[ks].valid = false;
+                }
+            }
             if (bctx->pending_dispatches + hit->n_dispatches >= SPASM_RING_FLUSH_THRESHOLD) {
                 spasm_status sync_st = spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
                 if (sync_st != SPASM_OK) {
@@ -22318,6 +22763,12 @@ static enum ggml_status spasm_backend_graph_compute(
     bool capturing = false;
     if (use_replay && spasm_queue_capture_begin(bctx->queue) == SPASM_OK) {
         capturing = true;
+    }
+
+    bctx->graph_skip_replay_capture = false;
+    bctx->graph_inval_kpool         = false;
+    for (uint32_t ks = 0; ks < bctx->kpool_shadow_count; ks++) {
+        bctx->kpool_shadows[ks].n_dirty_srcs = 0u;
     }
 
     struct spasm_hazard_state haz;
@@ -22758,6 +23209,7 @@ static enum ggml_status spasm_backend_graph_compute(
             bctx->next_no_barrier = false;
         }
 
+        bctx->kpool_handled_this_node = false;
         if (bctx->q8_1_valid || bctx->q8_1_glu_valid || bctx->moe_tiles_valid) {
             struct spasm_va_range d_rng;
             const struct ggml_tensor * primary_dst =
@@ -23385,6 +23837,14 @@ static enum ggml_status spasm_backend_graph_compute(
 
         bctx->next_no_barrier = false;
 
+        if (bctx->kpool_shadow_count > 0u && !bctx->kpool_handled_this_node) {
+            spasm_kpool_note_write(bctx, node);
+            if (fused_next)    spasm_kpool_note_write(bctx, fused_next);
+            if (fused_add_out) spasm_kpool_note_write(bctx, fused_add_out);
+            if (fused_ids)     spasm_kpool_note_write(bctx, fused_ids);
+            if (add_chain_dst) spasm_kpool_note_write(bctx, add_chain_dst);
+        }
+
         if (st != GGML_STATUS_SUCCESS) {
             if (capturing) spasm_queue_capture_end(bctx->queue, NULL);
             if (node_done && node_done != node_done_stack) free(node_done);
@@ -23420,11 +23880,23 @@ static enum ggml_status spasm_backend_graph_compute(
     bctx->batch_doorbell = false;
     spasm_queue_flush(bctx->queue);
 
+    /* Any kpool slot dirtied by SET_ROWS in this graph without a subsequent kpool_sync must refresh next time */
+    for (uint32_t ks = 0; ks < bctx->kpool_shadow_count; ks++) {
+        if (bctx->kpool_shadows[ks].n_dirty_srcs > 0u) {
+            bctx->kpool_shadows[ks].valid = false;
+            bctx->kpool_shadows[ks].n_dirty_srcs = 0u;
+            bctx->graph_inval_kpool = true;
+            bctx->dev_ctx->kpool_inval_gen++;
+        }
+    }
+
     if (capturing) {
         spasm_cmdbuf * cb = NULL;
         if (spasm_queue_capture_end(bctx->queue, &cb) == SPASM_OK && cb != NULL) {
-            if (bctx->scratch_gen == cur_scratch_gen &&
-                bctx->dev_ctx->buf_free_gen == cur_buf_free_gen) {
+            if (!bctx->graph_skip_replay_capture &&
+                bctx->scratch_gen == cur_scratch_gen &&
+                bctx->dev_ctx->buf_free_gen == cur_buf_free_gen &&
+                bctx->dev_ctx->kpool_inval_gen == cur_kpool_inval_gen) {
                 if (!have_graph_hash) {
                     spasm_hash_cgraph(cgraph, &graph_hash_lo, &graph_hash_hi);
                 }
@@ -23448,16 +23920,18 @@ static enum ggml_status spasm_backend_graph_compute(
                     spasm_cmdbuf_destroy(slot->cmdbuf);
                     slot->cmdbuf = NULL;
                 }
-                slot->uid          = cgraph->uid;
-                slot->hash_lo      = graph_hash_lo;
-                slot->hash_hi      = graph_hash_hi;
-                slot->scratch_gen  = cur_scratch_gen;
-                slot->buf_free_gen = cur_buf_free_gen;
-                slot->last_use     = ++bctx->graph_cache_clock;
-                slot->n_nodes      = n_nodes;
-                slot->cmdbuf       = cb;
-                slot->n_dispatches = spasm_cmdbuf_dispatch_count(cb);
-                slot->n_concurrent = bctx->concurrent_dispatches - c_graph_start;
+                slot->uid             = cgraph->uid;
+                slot->hash_lo         = graph_hash_lo;
+                slot->hash_hi         = graph_hash_hi;
+                slot->scratch_gen     = cur_scratch_gen;
+                slot->buf_free_gen    = cur_buf_free_gen;
+                slot->kpool_inval_gen = cur_kpool_inval_gen;
+                slot->last_use        = ++bctx->graph_cache_clock;
+                slot->n_nodes         = n_nodes;
+                slot->cmdbuf          = cb;
+                slot->n_dispatches    = spasm_cmdbuf_dispatch_count(cb);
+                slot->n_concurrent    = bctx->concurrent_dispatches - c_graph_start;
+                slot->inval_kpool     = bctx->graph_inval_kpool;
             } else {
                 spasm_cmdbuf_destroy(cb);
             }
@@ -24475,6 +24949,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_lightning_indexer_rdna35_vec = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_LIGHTNING_INDEXER_RDNA35_VEC, SPASM_KLEN_LIGHTNING_INDEXER_RDNA35_VEC, "lightning_indexer_rdna35_vec")
         : NULL;
+    bctx->k_kpool_sync                = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_KPOOL_SYNC,                SPASM_KLEN_KPOOL_SYNC,                "kpool_sync");
     bctx->k_im2col                    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL,                    SPASM_KLEN_IM2COL,                    "im2col");
     bctx->k_im2col_1d_flat            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_IM2COL_1D_FLAT,            SPASM_KLEN_IM2COL_1D_FLAT,            "im2col_1d_flat");
     bctx->k_col2im_1d                 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_COL2IM_1D,                 SPASM_KLEN_COL2IM_1D,                 "col2im_1d");
@@ -24812,7 +25287,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_diag || !bctx->k_roll_f32 || !bctx->k_out_prod || !bctx->k_ssm_scan_f32 ||
         !bctx->k_tri || !bctx->k_cumsum_f32 || !bctx->k_solve_tri_f32 || !bctx->k_gdn_ext_f32 || !bctx->k_gdn_128_ext_f32 ||
         !bctx->k_rwkv_wkv6_f32 || !bctx->k_gla_f32 || !bctx->k_rwkv_wkv7_f32 ||
-        !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer ||
+        !bctx->k_dsv4_hc_comb_f32 || !bctx->k_dsv4_hc_pre_f32 || !bctx->k_dsv4_hc_post_f32 || !bctx->k_lightning_indexer || !bctx->k_kpool_sync ||
         !bctx->k_im2col || !bctx->k_im2col_1d_flat || !bctx->k_col2im_1d || !bctx->k_conv_nd || !bctx->k_conv_2d_dw || !bctx->k_conv_transpose_nd ||
         !bctx->k_pool_nd || !bctx->k_group_norm_f32 || !bctx->k_upscale_f32 || !bctx->k_pad_reflect_1d_f32 || !bctx->k_timestep_embedding_f32 || !bctx->k_rope_ext ||
         !bctx->k_get_rows_back || !bctx->k_repeat_back_f32 || !bctx->k_silu_back || !bctx->k_rms_norm_back_f32 || !bctx->k_soft_max_back_f32 ||
