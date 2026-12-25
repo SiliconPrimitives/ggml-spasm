@@ -62,6 +62,10 @@ The following optimizations just landed as native `gfx1201` kernels and graph fu
     - Extended `can_gqa_wmma` from `nq <= 8` to `nq <= 16`, eliminating the `nq == 16` speculative-verify (`DFlash2 n=15` / `pp16`) cliff (`3.00×` f16 / `2.86×` q8_0 FlashAttention speedup at `d=8192`, `+8.3%`/`+9.9%` e2e on `Qwen3.8-27B`).
     - Added `claim_q8_1_scratch()` barrier before every non-cached temporary `q8_1_scratch` write, `next_no_barrier = false` before `src1_f32_scratch` writes, and unconditional partial-VA-overlap guards in `can_fuse_add_rms_norm_mul`, `can_fuse_rms_norm_mul`, and `can_fuse_rms_norm_scale` (fixing a cross-WG race when `ggml_gallocr` reuses a dead `ADD` input buffer for downstream `RMS_NORM+MUL` at a shifted row offset, restoring bit-exact determinism across all 5 benchmark models).
 
+12. **Coalesced `b128` Fused `DFlash2` Grouped Dynamic Convolution (`kernels/dflash2_conv_f32.spasm`)**
+    - Collapses `llama.cpp`'s `build_dflash2_conv()` (`CONT(coeffs_side) -> REPEAT_4D(group_size) -> ADD(base_side) -> sum_tap MUL(CONT(VIEW(w_all)), [PAD_EXT(VIEW(blocks))])`) across all `20/20` convs per draft step (`Muse-Glimmer-1.5-30B` and `Inkling-2-Mini` `DFlash2` drafters), using a `256 KiB` `dflash2_dyn_scratch` save for BFS-interleaved `side=1` slices whose `dynamic` tensor is clobbered before attention/FFN finishes.
+    - Eliminates **`~1,330` GPU dispatches per draft round** (`REPEAT: 325 → 0`, `CONT: 668 → 8`, `ADD: 351 → 32`, `MUL: 42 → ~2`, `PAD: 22 → 7`) with **bit-exact IEEE FP32 output** (`0` acceptance-rate drift: `187/989` and `185/1019` exact match on `Muse-Glimmer-1.5-30B`). Cuts `~5.0 ms/round` wall-clock (`-8.5 ms/round` profiled GPU time, `+2.2%–2.4%` e2e on RDNA 3.5); expected **+12–15%** end-to-end `DFlash2` speedup on discrete 640 GB/s RDNA 4 where target verify takes ~35 ms!
+
 ---
 
 ## High-Impact RDNA 4 (`gfx1201`) Follow-Up Targets
@@ -95,9 +99,9 @@ Ordered by estimated decode speedup on `gfx1201`:
   - Port `k_rms_norm_mul_q8_1_rdna35_w64`, `k_add_rms_norm_mul_q8_1_rdna35_w64`, and `k_dsv4_hc_pre_q8_1_rdna35_w64` fused `Q8_1` activation quantizers to `gfx1201` (`-200+` dispatches/token and eliminates separate `quantize_q8_1` barriers!).
   - Port the 4-row/2-row `Q4_K`/`Q5_K` `MUL_MAT_ID` `Q8_1` `v_dot4` design (`mul_mat_id_q4_k_rdna35_w64` / `mul_mat_id_q5_k_rdna35_w64`, which cut Qwen4 `Q4_K` MoE gate+up by `-14.7%` on RDNA 3.5) and `mul_mat_q8_0_q8_1_smallk_rdna35_w64` to `gfx1201`.
 
-### 6. Speculative Verification (`N = 9..16`) INT8 WMMA & Small-N MoE Bypass
+### 6. Speculative Verification (`N = 9..32`) INT8 WMMA & Small-N MoE Bypass
 - **Finding from RDNA 3.5:** Adding 32×16 INT8 WMMA small-batch kernels (`N = 9..16`, `1×` weight reads) for `Q5_K`, `IQ4_XS`, and `Q6_K` boosted `Qwen3.8-27B pp16` by **`+71.5%`** and `Gemma-4-31B pp16` by **`+11.4%`**, while bypassing `moe_group_ids` + `mul_mat_id_scale_f32` for `n_tok <= 3` boosted `Inkling-2-Mini pp2` by **`+10.9%`**.
-- **Fix for RDNA 4:** Verify `N = 9..16` INT8 WMMA coverage across `IQ4_XS` and `Q6_K` (matching `mul_mat_q4_k_q8_1_mc` / `mul_mat_q5_k_q8_1_mc`) and add a direct small-N (`n_tok <= 3`) `MUL_MAT_ID` bypass on `NVFP4`/`IQ4_XS` so `DFlash2 (n=2)` and `MTP (n=2)` skip expert-grouping dispatch overhead on `640 GB/s` GDDR6.
+- **Fix for RDNA 4:** Verify `N = 9..16` INT8 WMMA coverage across `IQ4_XS` and `Q6_K` (matching `mul_mat_q4_k_q8_1_mc` / `mul_mat_q5_k_q8_1_mc`), add a `32×32` INT8 WMMA `T16` tier for `N = 17..32` (future-proofing 24-row DFlash2 tree verification and `--copy-lookup` without jumping to `64×64` FP16 WMMA), and add a direct small-N (`n_tok <= 3`) `MUL_MAT_ID` bypass on `NVFP4`/`IQ4_XS` so `DFlash2 (n=2)` and `MTP (n=2)` skip expert-grouping dispatch overhead on `640 GB/s` GDDR6.
 
 ### 7. `D = 512` Deep-Context FlashAttention Prefill Pipelining (`Gemma-4-31B` `64K–128K`)
 - **Bottleneck:** At `64K` depth on `Gemma-4-31B`, the 12 `D = 512` global attention layers account for **`63.2%`** of prefill time (`~3.76 TFLOP/s` on RDNA 3.5 vs `~10 TFLOP/s` GEMM) because `BQ = 16` issues 4 passes of K loads + 4 passes of V loads per `BKV = 32` step with non-overlapped `s_waitcnt vmcnt(0)` stalls and reads `K` and `V` separately even when `ptr_k == ptr_v` (Gemma-4 shared K/V cache).

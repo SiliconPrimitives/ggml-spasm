@@ -1,0 +1,124 @@
+; RDNA4 (gfx1201) Coalesced b128 Fused DFlash2 2-Tap+ Grouped Dynamic Convolution F32
+; Fuses llama.cpp build_dflash2_conv() (12 ops / ~68 dispatches -> 1 dispatch, 240 -> 20 / round):
+;   out[c, b*B + p] = sum_{tap=0}^{min(n_taps, p+1)-1}
+;       (base_side[c + tap*H] + dyn_side[g + tap*n_groups + (b*B + p)*dyn_nb_tok])
+;       * hidden[c, b*B + p - tap]
+; where g = c / group_size (power-of-2 group_size >= 4, H % 4 == 0).
+; Each thread computes 4 contiguous channels belonging to the same group via b128 loads/stores.
+; Separate v_add_f32 / v_mul_f32 / v_add_f32 preserves bit-exact IEEE FP32 parity with GGML.
+; Launch: grid = (((H/4 + 63) / 64) * 64, block_size, n_blocks), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes):
+;   [0x00] ptr_hidden       : u64 (s[16:17], contiguous hidden [H, n_tokens])
+;   [0x08] ptr_dyn          : u64 (s[18:19], dynamic + side * n_groups * K * 4)
+;   [0x10] ptr_base         : u64 (s[20:21], base + side * base_nb2)
+;   [0x18] ptr_dst          : u64 (s[22:23], contiguous dst [H, n_tokens])
+;   [0x20] H                : u32 (s24, hidden_size, multiple of 4)
+;   [0x24] n_taps           : u32 (s25, min(kernel_size, block_size))
+;   [0x28] block_size       : u32 (s26, n_tokens / n_blocks)
+;   [0x2c] n_blocks         : u32 (s27, n_seqs_unq)
+;   [0x30] group_shift_vec4 : u32 (s28, log2(group_size) - 2, >= 0)
+;   [0x34] dyn_nb_tap       : u32 (s29, n_groups * 4)
+;   [0x38] dyn_nb_tok       : u32 (s30, n_groups * kernel_size * 2 * 4)
+;   [0x3c] h_bytes          : u32 (s31, H * 4)
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s4, ttmp7, 0xffff   ; p = wg_y (0..block_size-1)
+    s_lshr_b32         s7, ttmp7, 16       ; b = wg_z (0..n_blocks-1)
+    s_mul_i32          s5, s7, s26         ; b * block_size
+    s_add_co_u32       s5, s5, s4          ; tok = b * block_size + p
+
+    ; Advance ptr_hidden & ptr_dst by tok * h_bytes (64-bit, all lanes active)
+    v_mov_b32          v5, s5
+    v_mul_lo_u32       v6, v5, s31
+    v_mul_hi_u32       v7, v5, s31
+    v_readfirstlane_b32 s9,  v6
+    v_readfirstlane_b32 s10, v7
+    s_add_co_u32       s16, s16, s9
+    s_add_co_ci_u32    s17, s17, s10
+    s_add_co_u32       s22, s22, s9
+    s_add_co_ci_u32    s23, s23, s10
+
+    ; Advance ptr_dyn by tok * dyn_nb_tok (64-bit)
+    v_mul_lo_u32       v6, v5, s30
+    v_mul_hi_u32       v7, v5, s30
+    v_readfirstlane_b32 s9,  v6
+    v_readfirstlane_b32 s10, v7
+    s_add_co_u32       s18, s18, s9
+    s_add_co_ci_u32    s19, s19, s10
+
+    ; active_taps = min(n_taps, p + 1)
+    s_add_co_u32       s8, s4, 1
+    s_min_u32          s8, s8, s25
+
+    ; Thread vec4 index: c_v4 = wg_x * 64 + tid_x
+    s_lshr_b32         s6, s24, 2          ; n_vec4 = H / 4
+    s_lshl_b32         s11, ttmp9, 6       ; wg_x * 64
+    v_add_nc_u32       v1, s11, v0         ; c_v4
+    v_cmp_gt_u32       vcc_lo, s6, v1      ; c_v4 < n_vec4
+    s_and_saveexec_b32 s32, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 4, v1           ; c_off = c_v4 * 16 (byte offset)
+    v_lshrrev_b32      v3, s28, v1         ; g = c_v4 >> group_shift_vec4
+    v_lshlrev_b32      v3, 2, v3           ; g_off = g * 4
+
+    ; Tap 0 (always active since p >= 0 and n_taps >= 1)
+    global_load_b32    v4,       v3, s[18:19] scope:SCOPE_CU
+    global_load_b128   v[12:15], v2, s[20:21] scope:SCOPE_CU
+    global_load_b128   v[8:11],  v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    v_add_f32          v12, v4, v12
+    v_add_f32          v13, v4, v13
+    v_add_f32          v14, v4, v14
+    v_add_f32          v15, v4, v15
+    v_mul_f32          v8,  v12, v8
+    v_mul_f32          v9,  v13, v9
+    v_mul_f32          v10, v14, v10
+    v_mul_f32          v11, v15, v11
+
+    s_sub_co_u32       s8, s8, 1
+    s_cmp_eq_u32       s8, 0
+    s_cbranch_scc1     store_out
+
+tap_loop:
+    s_add_co_u32       s18, s18, s29       ; ptr_dyn += dyn_nb_tap
+    s_add_co_ci_u32    s19, s19, 0
+    s_add_co_u32       s20, s20, s31       ; ptr_base += h_bytes
+    s_add_co_ci_u32    s21, s21, 0
+    s_sub_co_u32       s16, s16, s31       ; ptr_hidden -= h_bytes
+    s_sub_co_ci_u32    s17, s17, 0
+
+    global_load_b32    v4,       v3, s[18:19] scope:SCOPE_CU
+    global_load_b128   v[12:15], v2, s[20:21] scope:SCOPE_CU
+    global_load_b128   v[16:19], v2, s[16:17] scope:SCOPE_CU
+    s_wait_loadcnt     0
+
+    v_add_f32          v12, v4, v12
+    v_add_f32          v13, v4, v13
+    v_add_f32          v14, v4, v14
+    v_add_f32          v15, v4, v15
+    v_mul_f32          v16, v12, v16
+    v_mul_f32          v17, v13, v17
+    v_mul_f32          v18, v14, v18
+    v_mul_f32          v19, v15, v19
+    v_add_f32          v8,  v8,  v16
+    v_add_f32          v9,  v9,  v17
+    v_add_f32          v10, v10, v18
+    v_add_f32          v11, v11, v19
+
+    s_sub_co_u32       s8, s8, 1
+    s_cmp_eq_u32       s8, 0
+    s_cbranch_scc0     tap_loop
+
+store_out:
+    global_store_b128  v2, v[8:11], s[22:23] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm
