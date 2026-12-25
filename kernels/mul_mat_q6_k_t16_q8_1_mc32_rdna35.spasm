@@ -1,0 +1,1729 @@
+; RDNA 3.5 (gfx1150) 32-Row x 32-Col INT8 WMMA MUL_MAT Q6_K_T16 x Q8_1 -> F32
+; 4 Wave32s/WG = 2 row-pairs (16 rows each) x 2-wave K-split, 4096 B LDS final reduce.
+; 1x weight read + 1x 6-bit unpack across all 32 cols, zero LDS in K-loop, 128 VGPRs.
+; Requires M % 16 == 0, K >= 256 && K % 256 == 0.
+; Launch: grid = (((M + 31) / 32) * 128, (N + 31) / 32, ne12), wg = (128, 1, 1)
+
+.arch gfx1150
+.wg_dims 3
+.lds 4096
+
+    s_mov_b32          s36, s2                      ; wgid_x
+    s_mov_b32          s11, s3                      ; wgid_y
+    s_mov_b32          s12, s4                      ; wgid_z (head)
+    s_load_b512        s[16:31], s[0:1], 0x0
+    s_waitcnt          lgkmcnt(0)
+
+    v_and_b32          v124, 31, v0
+    v_and_b32          v112, 15, v124       ; lane_m (0..15)
+    v_lshrrev_b32      v113, 4, v124          ; half (0..1)
+    v_lshrrev_b32      v125, 5, v0
+    v_readfirstlane_b32 s32, v125                ; wid (0..3)
+    s_lshr_b32         s33, s32, 1                  ; pair_id (0..1)
+    s_and_b32          s34, s32, 1                  ; k_wid (0..1)
+
+    ; WG-level bounds (all 4 waves agree -> safe early exit before s_barrier)
+    s_lshl_b32         s36, s36, 5                  ; wg_row0 = wgid_x * 32
+    s_cmp_ge_u32       s36, s30
+    s_cbranch_scc1     done
+    s_lshl_b32         s11, s11, 5                  ; col0 = wgid_y * 32
+    s_cmp_ge_u32       s11, s31
+    s_cbranch_scc1     done
+
+    s_lshl_b32         s4, s33, 4
+    s_add_u32          s36, s36, s4                 ; row0 = wg_row0 + pair_id * 16
+    s_sub_u32          s37, s31, s11
+    s_min_u32          s37, s37, 32                 ; n_cols (1..32)
+    s_min_u32          s35, s37, 16                 ; n_lo (1..16)
+    s_sub_i32          s39, s37, 16
+    s_max_i32          s39, s39, 0                  ; n_hi (0..16)
+
+    ; Zero accumulators C_lo = v[0:7], C_hi = v[8:15]
+    v_dual_mov_b32     v0, 0 :: v_dual_mov_b32 v1, 0
+    v_dual_mov_b32     v2, 0 :: v_dual_mov_b32 v3, 0
+    v_dual_mov_b32     v4, 0 :: v_dual_mov_b32 v5, 0
+    v_dual_mov_b32     v6, 0 :: v_dual_mov_b32 v7, 0
+    v_dual_mov_b32     v8, 0 :: v_dual_mov_b32 v9, 0
+    v_dual_mov_b32     v10, 0 :: v_dual_mov_b32 v11, 0
+    v_dual_mov_b32     v12, 0 :: v_dual_mov_b32 v13, 0
+    v_dual_mov_b32     v14, 0 :: v_dual_mov_b32 v15, 0
+
+    s_cmp_ge_u32       s36, s30
+    s_cbranch_scc1     k_loop_done
+
+    s_mov_b32          s13, s12
+    s_cmp_eq_u32       s29, 0
+    s_cbranch_scc1     head_a_done
+    s_mul_hi_u32       s13, s12, s29
+head_a_done:
+    ; ptr_a += row0 * nb01 + head_a * nb02
+    s_mul_i32          s4,  s36, s25
+    s_mul_hi_u32       s5,  s36, s25
+    s_add_u32          s16, s16, s4
+    s_addc_u32         s17, s17, s5
+    s_mul_i32          s4,  s13, s26
+    s_mul_hi_u32       s5,  s13, s26
+    s_add_u32          s16, s16, s4
+    s_addc_u32         s17, s17, s5
+    ; ptr_c += col0 * nb1 + head * nb2 + row0 * 4
+    s_mul_i32          s4,  s11, s27
+    s_mul_hi_u32       s5,  s11, s27
+    s_add_u32          s22, s22, s4
+    s_addc_u32         s23, s23, s5
+    s_mul_i32          s4,  s12, s28
+    s_mul_hi_u32       s5,  s12, s28
+    s_add_u32          s22, s22, s4
+    s_addc_u32         s23, s23, s5
+    s_lshl_b32         s4,  s36, 2
+    s_add_u32          s22, s22, s4
+    s_addc_u32         s23, s23, 0
+    ; col_idx0 = head * N + col0; advance ptr_qs and ptr_ds
+    s_mul_i32          s8,  s12, s31
+    s_add_u32          s8,  s8,  s11
+    s_lshr_b32         s10, s24, 2                  ; ds_col_bytes = K / 4
+    s_mul_i32          s4,  s8,  s24
+    s_mul_hi_u32       s5,  s8,  s24
+    s_add_u32          s18, s18, s4
+    s_addc_u32         s19, s19, s5
+    s_mul_i32          s4,  s8,  s10
+    s_mul_hi_u32       s5,  s8,  s10
+    s_add_u32          s20, s20, s4
+    s_addc_u32         s21, s21, s5
+
+    v_lshlrev_b32      v114, 4, v112     ; lane_m * 16
+    ; X_lo.qs offset & mask (s38 = lo mask, s42 = hi mask)
+    v_cmp_gt_u32       vcc_lo, s35, v112
+    s_mov_b32          s38, vcc_lo                  ; s_lo_valid
+    v_mov_b32          v124, 0
+    v_cndmask_b32      v124, v124, v112, vcc_lo
+    v_mul_lo_u32       v116, v124, s24
+    v_cmp_gt_u32       vcc_lo, s39, v112
+    s_mov_b32          s42, vcc_lo                  ; s_hi_valid
+    v_add_nc_u32       v125, 16, v112
+    s_sub_u32          s4, s37, 1                   ; n_cols - 1
+    v_min_u32          v124, s4, v125
+    v_mul_lo_u32       v117, v124, s24
+
+    v_lshrrev_b32      v124, 2, v112        ; j_local (0..3)
+    v_lshl_or_b32      v124, v124, 1, v113 ; 2*j_local + half (0..7)
+    v_and_b32          v126, 3, v112
+    v_lshlrev_b32      v126, 4, v126          ; pair * 16
+    v_min_u32          v125, s4, v124
+    v_mul_lo_u32       v118, v125, s10
+    v_add_nc_u32       v118, v118, v126
+    v_add_nc_u32       v124, 8, v124
+    v_min_u32          v125, s4, v124
+    v_mul_lo_u32       v119, v125, s10
+    v_add_nc_u32       v119, v119, v126
+    v_add_nc_u32       v124, 8, v124
+    v_min_u32          v125, s4, v124
+    v_mul_lo_u32       v120, v125, s10
+    v_add_nc_u32       v120, v120, v126
+    v_add_nc_u32       v124, 8, v124
+    v_min_u32          v125, s4, v124
+    v_mul_lo_u32       v121, v125, s10
+    v_add_nc_u32       v121, v121, v126
+    s_mov_b32          s48, 0x00000000
+    s_mov_b32          s49, 0x11111111
+    s_mov_b32          s50, 0x22222222
+    s_mov_b32          s51, 0x33333333
+    s_mov_b32          s52, 0x44444444
+    s_mov_b32          s53, 0x55555555
+    s_mov_b32          s54, 0x66666666
+    s_mov_b32          s55, 0x77777777
+    s_mov_b32          s56, 0x88888888
+    s_mov_b32          s57, 0x99999999
+    s_mov_b32          s58, 0xaaaaaaaa
+    s_mov_b32          s59, 0xbbbbbbbb
+    s_mov_b32          s60, 0xcccccccc
+    s_mov_b32          s61, 0xdddddddd
+    s_mov_b32          s62, 0xeeeeeeee
+    s_mov_b32          s63, 0xffffffff
+
+    v_lshlrev_b32      v115, 1, v112                ; lane_m * 2 (d_a)
+    s_mov_b32          s44, 0x0f0f0f0f
+    s_mov_b32          s45, 0x03030303
+    s_mov_b32          s46, 0x20202020
+    s_lshr_b32         s40, s24, 8                  ; n_sb = K / 256
+    s_mov_b32          s41, s34                     ; sb_idx = k_wid
+    s_cmp_lt_u32       s41, s40
+    s_cbranch_scc0     k_loop_done
+    s_cmp_eq_u32       s34, 0
+    s_cbranch_scc1     ptr_init_done
+    s_add_u32          s16, s16, 3360
+    s_addc_u32         s17, s17, 0
+    s_add_u32          s18, s18, 256
+    s_addc_u32         s19, s19, 0
+    s_add_u32          s20, s20, 64
+    s_addc_u32         s21, s21, 0
+ptr_init_done:
+
+k_loop:
+    global_load_b128   v[16:19],   v114, s[16:17], offset:3072
+    global_load_u16    v122,       v115, s[16:17], offset:3328
+    global_load_b128   v[20:23],   v114, s[16:17], offset:0
+    global_load_b128   v[24:27],   v114, s[16:17], offset:256
+    global_load_b128   v[28:31],   v114, s[16:17], offset:512
+    global_load_b128   v[32:35],   v114, s[16:17], offset:768
+    global_load_b128   v[104:107], v114, s[16:17], offset:2048
+    global_load_b128   v[108:111], v114, s[16:17], offset:2304
+    global_load_b128   v[72:75],   v118, s[20:21], offset:0
+    global_load_b128   v[76:79],   v119, s[20:21], offset:0
+    global_load_b128   v[80:83],   v120, s[20:21], offset:0
+    global_load_b128   v[84:87],   v121, s[20:21], offset:0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:0
+    global_load_b128   v[40:43], v116, s[18:19], offset:16
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:0
+    global_load_b128   v[48:51], v117, s[18:19], offset:16
+    s_mov_b32          exec_lo, s4
+    s_waitcnt          vmcnt(0)
+    v_cvt_f32_f16      v122, v122                   ; d_a
+    v_and_b32          v52, s44, v20
+    v_and_b32          v124, s45, v104
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v21
+    v_and_b32          v124, s45, v105
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v22
+    v_and_b32          v124, s45, v106
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v23
+    v_and_b32          v124, s45, v107
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v16, 0, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_and_b32          v52, s44, v24
+    v_and_b32          v124, s45, v108
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v25
+    v_and_b32          v124, s45, v109
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v26
+    v_and_b32          v124, s45, v110
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v27
+    v_and_b32          v124, s45, v111
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:32
+    global_load_b128   v[40:43], v116, s[18:19], offset:48
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:32
+    global_load_b128   v[48:51], v117, s[18:19], offset:48
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v16, 8, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v72, s48, s48
+    v_permlane16_b32   v125, v72, s52, s52
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v72, s56, s56
+    v_permlane16_b32   v125, v72, s60, s60
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v76, s48, s48
+    v_permlane16_b32   v125, v76, s52, s52
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v76, s56, s56
+    v_permlane16_b32   v125, v76, s60, s60
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v80, s48, s48
+    v_permlane16_b32   v125, v80, s52, s52
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v80, s56, s56
+    v_permlane16_b32   v125, v80, s60, s60
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v84, s48, s48
+    v_permlane16_b32   v125, v84, s52, s52
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v84, s56, s56
+    v_permlane16_b32   v125, v84, s60, s60
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_and_b32          v52, s44, v28
+    v_lshrrev_b32      v124, 2, v104
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v29
+    v_lshrrev_b32      v124, 2, v105
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v30
+    v_lshrrev_b32      v124, 2, v106
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v31
+    v_lshrrev_b32      v124, 2, v107
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v16, 16, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_and_b32          v52, s44, v32
+    v_lshrrev_b32      v124, 2, v108
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v33
+    v_lshrrev_b32      v124, 2, v109
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v34
+    v_lshrrev_b32      v124, 2, v110
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v35
+    v_lshrrev_b32      v124, 2, v111
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:64
+    global_load_b128   v[40:43], v116, s[18:19], offset:80
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:64
+    global_load_b128   v[48:51], v117, s[18:19], offset:80
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v16, 24, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v74, s48, s48
+    v_permlane16_b32   v125, v74, s52, s52
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v74, s56, s56
+    v_permlane16_b32   v125, v74, s60, s60
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v78, s48, s48
+    v_permlane16_b32   v125, v78, s52, s52
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v78, s56, s56
+    v_permlane16_b32   v125, v78, s60, s60
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v82, s48, s48
+    v_permlane16_b32   v125, v82, s52, s52
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v82, s56, s56
+    v_permlane16_b32   v125, v82, s60, s60
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v86, s48, s48
+    v_permlane16_b32   v125, v86, s52, s52
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v86, s56, s56
+    v_permlane16_b32   v125, v86, s60, s60
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_lshrrev_b32      v52, 4, v20
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 4, v104
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v21
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 4, v105
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v22
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 4, v106
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v23
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 4, v107
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v17, 0, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_lshrrev_b32      v52, 4, v24
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 4, v108
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v25
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 4, v109
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v26
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 4, v110
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v27
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 4, v111
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:96
+    global_load_b128   v[40:43], v116, s[18:19], offset:112
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:96
+    global_load_b128   v[48:51], v117, s[18:19], offset:112
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v17, 8, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v72, s49, s49
+    v_permlane16_b32   v125, v72, s53, s53
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v72, s57, s57
+    v_permlane16_b32   v125, v72, s61, s61
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v76, s49, s49
+    v_permlane16_b32   v125, v76, s53, s53
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v76, s57, s57
+    v_permlane16_b32   v125, v76, s61, s61
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v80, s49, s49
+    v_permlane16_b32   v125, v80, s53, s53
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v80, s57, s57
+    v_permlane16_b32   v125, v80, s61, s61
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v84, s49, s49
+    v_permlane16_b32   v125, v84, s53, s53
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v84, s57, s57
+    v_permlane16_b32   v125, v84, s61, s61
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_lshrrev_b32      v52, 4, v28
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 6, v104
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v29
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 6, v105
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v30
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 6, v106
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v31
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 6, v107
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v17, 16, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_lshrrev_b32      v52, 4, v32
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 6, v108
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v33
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 6, v109
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v34
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 6, v110
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v35
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 6, v111
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    global_load_b128   v[20:23],   v114, s[16:17], offset:1024
+    global_load_b128   v[24:27],   v114, s[16:17], offset:1280
+    global_load_b128   v[28:31],   v114, s[16:17], offset:1536
+    global_load_b128   v[32:35],   v114, s[16:17], offset:1792
+    global_load_b128   v[104:107], v114, s[16:17], offset:2560
+    global_load_b128   v[108:111], v114, s[16:17], offset:2816
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:128
+    global_load_b128   v[40:43], v116, s[18:19], offset:144
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:128
+    global_load_b128   v[48:51], v117, s[18:19], offset:144
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v17, 24, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v74, s49, s49
+    v_permlane16_b32   v125, v74, s53, s53
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v74, s57, s57
+    v_permlane16_b32   v125, v74, s61, s61
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v78, s49, s49
+    v_permlane16_b32   v125, v78, s53, s53
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v78, s57, s57
+    v_permlane16_b32   v125, v78, s61, s61
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v82, s49, s49
+    v_permlane16_b32   v125, v82, s53, s53
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v82, s57, s57
+    v_permlane16_b32   v125, v82, s61, s61
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v86, s49, s49
+    v_permlane16_b32   v125, v86, s53, s53
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v86, s57, s57
+    v_permlane16_b32   v125, v86, s61, s61
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_and_b32          v52, s44, v20
+    v_and_b32          v124, s45, v104
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v21
+    v_and_b32          v124, s45, v105
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v22
+    v_and_b32          v124, s45, v106
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v23
+    v_and_b32          v124, s45, v107
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v18, 0, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_and_b32          v52, s44, v24
+    v_and_b32          v124, s45, v108
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v25
+    v_and_b32          v124, s45, v109
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v26
+    v_and_b32          v124, s45, v110
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v27
+    v_and_b32          v124, s45, v111
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:160
+    global_load_b128   v[40:43], v116, s[18:19], offset:176
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:160
+    global_load_b128   v[48:51], v117, s[18:19], offset:176
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v18, 8, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v72, s50, s50
+    v_permlane16_b32   v125, v72, s54, s54
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v72, s58, s58
+    v_permlane16_b32   v125, v72, s62, s62
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v76, s50, s50
+    v_permlane16_b32   v125, v76, s54, s54
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v76, s58, s58
+    v_permlane16_b32   v125, v76, s62, s62
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v80, s50, s50
+    v_permlane16_b32   v125, v80, s54, s54
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v80, s58, s58
+    v_permlane16_b32   v125, v80, s62, s62
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v84, s50, s50
+    v_permlane16_b32   v125, v84, s54, s54
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v84, s58, s58
+    v_permlane16_b32   v125, v84, s62, s62
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_and_b32          v52, s44, v28
+    v_lshrrev_b32      v124, 2, v104
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v29
+    v_lshrrev_b32      v124, 2, v105
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v30
+    v_lshrrev_b32      v124, 2, v106
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v31
+    v_lshrrev_b32      v124, 2, v107
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v18, 16, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_and_b32          v52, s44, v32
+    v_lshrrev_b32      v124, 2, v108
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_and_b32          v53, s44, v33
+    v_lshrrev_b32      v124, 2, v109
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_and_b32          v54, s44, v34
+    v_lshrrev_b32      v124, 2, v110
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_and_b32          v55, s44, v35
+    v_lshrrev_b32      v124, 2, v111
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:192
+    global_load_b128   v[40:43], v116, s[18:19], offset:208
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:192
+    global_load_b128   v[48:51], v117, s[18:19], offset:208
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v18, 24, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v74, s50, s50
+    v_permlane16_b32   v125, v74, s54, s54
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v74, s58, s58
+    v_permlane16_b32   v125, v74, s62, s62
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v78, s50, s50
+    v_permlane16_b32   v125, v78, s54, s54
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v78, s58, s58
+    v_permlane16_b32   v125, v78, s62, s62
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v82, s50, s50
+    v_permlane16_b32   v125, v82, s54, s54
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v82, s58, s58
+    v_permlane16_b32   v125, v82, s62, s62
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v86, s50, s50
+    v_permlane16_b32   v125, v86, s54, s54
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v86, s58, s58
+    v_permlane16_b32   v125, v86, s62, s62
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_lshrrev_b32      v52, 4, v20
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 4, v104
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v21
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 4, v105
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v22
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 4, v106
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v23
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 4, v107
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v19, 0, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_lshrrev_b32      v52, 4, v24
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 4, v108
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v25
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 4, v109
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v26
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 4, v110
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v27
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 4, v111
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v38, 0 :: v_dual_mov_b32 v39, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32     v42, 0 :: v_dual_mov_b32 v43, 0
+    s_and_saveexec_b32 s4, s38
+    global_load_b128   v[36:39], v116, s[18:19], offset:224
+    global_load_b128   v[40:43], v116, s[18:19], offset:240
+    s_mov_b32          exec_lo, s4
+    v_dual_mov_b32     v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32     v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32     v48, 0 :: v_dual_mov_b32 v49, 0
+    v_dual_mov_b32     v50, 0 :: v_dual_mov_b32 v51, 0
+    s_and_saveexec_b32 s4, s42
+    global_load_b128   v[44:47], v117, s[18:19], offset:224
+    global_load_b128   v[48:51], v117, s[18:19], offset:240
+    s_mov_b32          exec_lo, s4
+    v_bfe_i32          v123, v19, 8, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v72, s51, s51
+    v_permlane16_b32   v125, v72, s55, s55
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v72, s59, s59
+    v_permlane16_b32   v125, v72, s63, s63
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v76, s51, s51
+    v_permlane16_b32   v125, v76, s55, s55
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v76, s59, s59
+    v_permlane16_b32   v125, v76, s63, s63
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v80, s51, s51
+    v_permlane16_b32   v125, v80, s55, s55
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v80, s59, s59
+    v_permlane16_b32   v125, v80, s63, s63
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v84, s51, s51
+    v_permlane16_b32   v125, v84, s55, s55
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v84, s59, s59
+    v_permlane16_b32   v125, v84, s63, s63
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_waitcnt          vmcnt(0)
+    v_lshrrev_b32      v52, 4, v28
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 6, v104
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v29
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 6, v105
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v30
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 6, v106
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v31
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 6, v107
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
+    v_bfe_i32          v123, v19, 16, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_mul_f32     v88, v123, v56 :: v_dual_mul_f32 v89, v126, v57
+    v_dual_mul_f32     v96, v123, v64 :: v_dual_mul_f32 v97, v126, v65
+    v_dual_mul_f32     v90, v123, v58 :: v_dual_mul_f32 v91, v126, v59
+    v_dual_mul_f32     v98, v123, v66 :: v_dual_mul_f32 v99, v126, v67
+    v_dual_mul_f32     v92, v123, v60 :: v_dual_mul_f32 v93, v126, v61
+    v_dual_mul_f32     v100, v123, v68 :: v_dual_mul_f32 v101, v126, v69
+    v_dual_mul_f32     v94, v123, v62 :: v_dual_mul_f32 v95, v126, v63
+    v_dual_mul_f32     v102, v123, v70 :: v_dual_mul_f32 v103, v126, v71
+    v_lshrrev_b32      v52, 4, v32
+    v_and_b32          v52, s44, v52
+    v_lshrrev_b32      v124, 6, v108
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v52, v124, 4, v52
+    v_xor_b32          v124, s46, v52
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v52, v125, 2, v124
+    v_lshrrev_b32      v53, 4, v33
+    v_and_b32          v53, s44, v53
+    v_lshrrev_b32      v124, 6, v109
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v53, v124, 4, v53
+    v_xor_b32          v124, s46, v53
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v53, v125, 2, v124
+    v_lshrrev_b32      v54, 4, v34
+    v_and_b32          v54, s44, v54
+    v_lshrrev_b32      v124, 6, v110
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v54, v124, 4, v54
+    v_xor_b32          v124, s46, v54
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v54, v125, 2, v124
+    v_lshrrev_b32      v55, 4, v35
+    v_and_b32          v55, s44, v55
+    v_lshrrev_b32      v124, 6, v111
+    v_and_b32          v124, s45, v124
+    v_lshl_or_b32      v55, v124, 4, v55
+    v_xor_b32          v124, s46, v55
+    v_and_b32          v125, s46, v124
+    v_lshl_or_b32      v124, v125, 1, v124
+    v_lshl_or_b32      v55, v125, 2, v124
+    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[52:55], 0
+    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[52:55], 0
+    v_bfe_i32          v123, v19, 24, 8
+    v_cvt_f32_i32      v123, v123
+    v_mul_f32          v123, v122, v123
+    v_mov_b32          v126, v123
+    v_cvt_f32_i32      v56, v56
+    v_cvt_f32_i32      v64, v64
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v65, v65
+    v_cvt_f32_i32      v58, v58
+    v_cvt_f32_i32      v66, v66
+    v_cvt_f32_i32      v59, v59
+    v_cvt_f32_i32      v67, v67
+    v_cvt_f32_i32      v60, v60
+    v_cvt_f32_i32      v68, v68
+    v_cvt_f32_i32      v61, v61
+    v_cvt_f32_i32      v69, v69
+    v_cvt_f32_i32      v62, v62
+    v_cvt_f32_i32      v70, v70
+    v_cvt_f32_i32      v63, v63
+    v_cvt_f32_i32      v71, v71
+    v_dual_fmac_f32    v88, v123, v56 :: v_dual_fmac_f32 v89, v126, v57
+    v_dual_fmac_f32    v96, v123, v64 :: v_dual_fmac_f32 v97, v126, v65
+    v_dual_fmac_f32    v90, v123, v58 :: v_dual_fmac_f32 v91, v126, v59
+    v_dual_fmac_f32    v98, v123, v66 :: v_dual_fmac_f32 v99, v126, v67
+    v_dual_fmac_f32    v92, v123, v60 :: v_dual_fmac_f32 v93, v126, v61
+    v_dual_fmac_f32    v100, v123, v68 :: v_dual_fmac_f32 v101, v126, v69
+    v_dual_fmac_f32    v94, v123, v62 :: v_dual_fmac_f32 v95, v126, v63
+    v_dual_fmac_f32    v102, v123, v70 :: v_dual_fmac_f32 v103, v126, v71
+    v_permlane16_b32   v124, v74, s51, s51
+    v_permlane16_b32   v125, v74, s55, s55
+    v_dual_fmac_f32    v0, v124, v88 :: v_dual_fmac_f32 v1, v125, v89
+    v_permlane16_b32   v124, v74, s59, s59
+    v_permlane16_b32   v125, v74, s63, s63
+    v_dual_fmac_f32    v2, v124, v90 :: v_dual_fmac_f32 v3, v125, v91
+    v_permlane16_b32   v124, v78, s51, s51
+    v_permlane16_b32   v125, v78, s55, s55
+    v_dual_fmac_f32    v4, v124, v92 :: v_dual_fmac_f32 v5, v125, v93
+    v_permlane16_b32   v124, v78, s59, s59
+    v_permlane16_b32   v125, v78, s63, s63
+    v_dual_fmac_f32    v6, v124, v94 :: v_dual_fmac_f32 v7, v125, v95
+    v_permlane16_b32   v124, v82, s51, s51
+    v_permlane16_b32   v125, v82, s55, s55
+    v_dual_fmac_f32    v8, v124, v96 :: v_dual_fmac_f32 v9, v125, v97
+    v_permlane16_b32   v124, v82, s59, s59
+    v_permlane16_b32   v125, v82, s63, s63
+    v_dual_fmac_f32    v10, v124, v98 :: v_dual_fmac_f32 v11, v125, v99
+    v_permlane16_b32   v124, v86, s51, s51
+    v_permlane16_b32   v125, v86, s55, s55
+    v_dual_fmac_f32    v12, v124, v100 :: v_dual_fmac_f32 v13, v125, v101
+    v_permlane16_b32   v124, v86, s59, s59
+    v_permlane16_b32   v125, v86, s63, s63
+    v_dual_fmac_f32    v14, v124, v102 :: v_dual_fmac_f32 v15, v125, v103
+    s_add_u32          s41, s41, 2
+    s_add_u32          s16, s16, 6720               ; 2 * 3360 B
+    s_addc_u32         s17, s17, 0
+    s_add_u32          s18, s18, 512                ; 2 * 256 B
+    s_addc_u32         s19, s19, 0
+    s_add_u32          s20, s20, 128                ; 2 * 64 B
+    s_addc_u32         s21, s21, 0
+    s_cmp_lt_u32       s41, s40
+    s_cbranch_scc1     k_loop
+
+k_loop_done:
+    ; 2-wave K-split reduction via 4096 B LDS (base=0, pair_id * 2048 B)
+    v_lshl_or_b32      v124, v113, 4, v112 ; lane (0..31)
+    s_lshl_b32         s4, s33, 11                  ; pair_id * 2048
+    v_lshlrev_b32      v125, 6, v124          ; lane * 64
+    v_add_nc_u32       v125, s4, v125
+    s_cmp_eq_u32       s34, 1
+    s_cbranch_scc0     wait_reduce
+    ds_store_b128      v125, v[0:3],   offset:0
+    ds_store_b128      v125, v[4:7],   offset:16
+    ds_store_b128      v125, v[8:11],  offset:32
+    ds_store_b128      v125, v[12:15], offset:48
+wait_reduce:
+    s_waitcnt          lgkmcnt(0)
+    s_barrier
+    s_cmp_eq_u32       s34, 0
+    s_cbranch_scc0     done
+    s_cmp_ge_u32       s36, s30
+    s_cbranch_scc1     done
+    ds_load_b128       v[16:19], v125, offset:0
+    ds_load_b128       v[20:23], v125, offset:16
+    ds_load_b128       v[24:27], v125, offset:32
+    ds_load_b128       v[28:31], v125, offset:48
+    s_waitcnt          lgkmcnt(0)
+    v_dual_add_f32     v0, v0, v16 :: v_dual_add_f32 v1, v1, v17
+    v_dual_add_f32     v2, v2, v18 :: v_dual_add_f32 v3, v3, v19
+    v_dual_add_f32     v4, v4, v20 :: v_dual_add_f32 v5, v5, v21
+    v_dual_add_f32     v6, v6, v22 :: v_dual_add_f32 v7, v7, v23
+    v_dual_add_f32     v8, v8, v24 :: v_dual_add_f32 v9, v9, v25
+    v_dual_add_f32     v10, v10, v26 :: v_dual_add_f32 v11, v11, v27
+    v_dual_add_f32     v12, v12, v28 :: v_dual_add_f32 v13, v13, v29
+    v_dual_add_f32     v14, v14, v30 :: v_dual_add_f32 v15, v15, v31
+
+    ; Store up to 32 cols x 16 rows
+    v_add_nc_u32       v124, s36, v112
+    v_cmp_gt_u32       vcc_lo, s30, v124
+    s_mov_b32          s38, vcc_lo                  ; row_valid
+    v_lshlrev_b32      v124, 2, v112        ; lane_m * 4
+    v_mul_lo_u32       v125, v113, s27        ; half * nb1
+    v_add_nc_u32       v124, v124, v125
+    s_lshl_b32         s6, s27, 1                   ; 2 * nb1
+    s_add_u32          s39, s37, 1
+    s_lshr_b32         s39, s39, 1                  ; nv = (n_cols + 1) >> 1 (1..16)
+    v_add_nc_u32       v125, 0, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v0, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       1, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 2, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v1, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       2, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 4, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v2, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       3, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 6, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v3, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       4, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 8, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v4, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       5, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 10, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v5, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       6, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 12, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v6, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       7, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 14, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v7, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       8, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 16, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v8, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       9, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 18, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v9, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       10, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 20, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v10, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       11, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 22, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v11, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       12, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 24, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v12, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       13, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 26, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v13, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       14, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 28, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v14, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+    s_cmp_ge_u32       15, s39
+    s_cbranch_scc1     store_done
+    s_add_u32          s22, s22, s6
+    s_addc_u32         s23, s23, 0
+    v_add_nc_u32       v125, 30, v113
+    v_cmp_gt_u32       vcc_lo, s37, v125
+    s_and_b32          s4, vcc_lo, s38
+    s_and_saveexec_b32 s5, s4
+    global_store_b32   v124, v15, s[22:23], offset:0
+    s_mov_b32          exec_lo, s5
+store_done:
+    s_waitcnt          vmcnt(0)
+done:
+    s_endpgm
