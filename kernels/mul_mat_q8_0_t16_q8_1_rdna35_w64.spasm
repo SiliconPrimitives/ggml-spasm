@@ -7,9 +7,7 @@
 
 .arch gfx1150
 .wave64
-.wgp_mode
 .wg_dims 3
-.lds 256
 
     s_mov_b32          s36, s2
     s_mov_b32          s37, s3
@@ -528,20 +526,16 @@ reduce_store:
     v_add_f32          v1, v1, v13
     v_add_f32          v2, v2, v14
     v_add_f32          v3, v3, v15
-    v_and_b32          v11, 15, v40
-    v_lshlrev_b32      v11, 4,  v11
-    s_mov_b32          exec_lo, 0
-    s_mov_b32          exec_hi, 0x0000ffff
-    ds_store_b128      v11, v[0:3], offset:0
-    s_waitcnt          lgkmcnt(0)
-    s_mov_b32          exec_lo, 0x0000ffff
-    s_mov_b32          exec_hi, 0
-    ds_load_b128       v[12:15], v11, offset:0
-    s_waitcnt          lgkmcnt(0)
+    v_permlane64_b32   v12, v0
+    v_permlane64_b32   v13, v1
+    v_permlane64_b32   v14, v2
+    v_permlane64_b32   v15, v3
     v_add_f32          v0, v0, v12
     v_add_f32          v1, v1, v13
     v_add_f32          v2, v2, v14
     v_add_f32          v3, v3, v15
+    s_mov_b32          exec_lo, 0x0000ffff
+    s_mov_b32          exec_hi, 0
     v_lshlrev_b32      v10, 2, v40
     global_store_b32   v10, v0, s[22:23], offset:0
     s_cmp_ge_u32       1, s50

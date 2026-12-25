@@ -3418,6 +3418,18 @@ static bool ensure_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t nee
     return true;
 }
 
+/* Claim q8_1_scratch for a non-cached temporary write: force an inter-op barrier
+ * so no prior concurrent op is still reading or writing q8_1_scratch_va. */
+static bool claim_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes) {
+    if (!ensure_q8_1_scratch(bctx, need_bytes)) {
+        return false;
+    }
+    bctx->next_no_barrier = false;
+    bctx->q8_1_valid      = false;
+    bctx->moe_tiles_valid = false;
+    return true;
+}
+
 static bool ensure_q8_1_glu_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes) {
     if (bctx->q8_1_glu_scratch && bctx->q8_1_glu_scratch_size >= need_bytes) {
         return true;
@@ -6805,7 +6817,7 @@ static enum ggml_status op_cpy(
                 s_nb1, s_nb2, s_nb3, dst->nb[1], dst->nb[2], dst->nb[3]);
         }
         /* Both non-contiguous and different shape: 2-step via contiguous scratch */
-        if (!ensure_q8_1_scratch(bctx, total_bytes)) {
+        if (!claim_q8_1_scratch(bctx, total_bytes)) {
             return GGML_STATUS_FAILED;
         }
         bctx->q8_1_valid = false;
@@ -6832,7 +6844,7 @@ static enum ggml_status op_cpy(
     if ((cpy_is_scalar_float(src0->type) && src0->type != GGML_TYPE_F32 && cpy_is_kv_quant(dst->type)) ||
         (cpy_is_kv_quant(src0->type) && cpy_is_scalar_float(dst->type) && dst->type != GGML_TYPE_F32)) {
         const size_t f32_bytes = (size_t)n_elem * sizeof(float);
-        if (!ensure_q8_1_scratch(bctx, f32_bytes)) {
+        if (!claim_q8_1_scratch(bctx, f32_bytes)) {
             return GGML_STATUS_FAILED;
         }
         bctx->q8_1_valid = false;
@@ -6965,7 +6977,7 @@ static enum ggml_status op_cpy(
     /* General 4D non-contiguous src + non-contiguous dst (different shapes or strided dim0): 2-step via contiguous scratch */
     const enum ggml_type mid_t = is_qblk ? GGML_TYPE_F32 : dst->type;
     const size_t mid_bytes = (size_t)n_elem * ggml_type_size(mid_t);
-    if (!ensure_q8_1_scratch(bctx, mid_bytes)) {
+    if (!claim_q8_1_scratch(bctx, mid_bytes)) {
         return GGML_STATUS_FAILED;
     }
     bctx->q8_1_valid = false;
@@ -7806,6 +7818,7 @@ static enum ggml_status op_add_rms_norm_mul(
         const size_t ds_bytes   = (size_t)nrows * (size_t)(ne00 / 32u) * 8u;
         const size_t need_bytes = ds_off + ds_bytes;
         if (ensure_q8_1_scratch(bctx, need_bytes)) {
+            bctx->next_no_barrier = false;
             bctx->moe_tiles_valid = false;
             struct ka_add_rms_norm_mul_q8_1 ka = {
                 .ptr_a        = base_a,
@@ -8215,7 +8228,7 @@ static enum ggml_status op_set_rows(
     if (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
         const size_t n_elem = (size_t)ggml_nelements(src0);
         const size_t f32_bytes = n_elem * sizeof(float);
-        if (!ensure_q8_1_scratch(bctx, f32_bytes)) {
+        if (!claim_q8_1_scratch(bctx, f32_bytes)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
         bctx->q8_1_valid = false;
@@ -8985,7 +8998,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             (uint64_t)nq * (uint64_t)n_splits * 128u <= (uint64_t)UINT32_MAX) {
             const uint32_t partial_bytes = (dv > 256u) ? 2064u : 1040u;
             const size_t need_bytes = (size_t)base_wgs * (size_t)n_splits * (size_t)partial_bytes;
-            if (need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 const uint32_t split_kv = (nkv + n_splits - 1u) / n_splits;
@@ -9114,7 +9127,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             part_bytes_64 = 0u;
         }
         const uint64_t total_scratch_64 = idx_bytes_64 + part_bytes_64;
-        if (total_scratch_64 <= (64u << 20) && ensure_q8_1_scratch(bctx, (size_t)total_scratch_64)) {
+        if (total_scratch_64 <= (64u << 20) && claim_q8_1_scratch(bctx, (size_t)total_scratch_64)) {
             bctx->q8_1_valid = false;
             bctx->moe_tiles_valid = false;
 
@@ -9303,7 +9316,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             g2_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = 1040u;
             const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)g2_splits * (size_t)partial_bytes;
-            if (g2_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (g2_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 ka_g2.ptr_dst       = bctx->q8_1_scratch_va;
@@ -9394,7 +9407,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             g8_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = 1040u;
             const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)g8_splits * (size_t)partial_bytes;
-            if (g8_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (g8_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 ka_g8.ptr_dst       = bctx->q8_1_scratch_va;
@@ -9484,7 +9497,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             g6_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = 1040u;
             const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)g6_splits * (size_t)partial_bytes;
-            if (g6_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (g6_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 ka_g6.ptr_dst       = bctx->q8_1_scratch_va;
@@ -9575,7 +9588,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             g3_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = 1040u;
             const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)g3_splits * (size_t)partial_bytes;
-            if (g3_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (g3_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 ka_g3.ptr_dst       = bctx->q8_1_scratch_va;
@@ -9661,7 +9674,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             g4_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = 1040u;
             const size_t need_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)g4_splits * (size_t)partial_bytes;
-            if (g4_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (g4_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 ka_g4.ptr_dst       = bctx->q8_1_scratch_va;
@@ -9782,7 +9795,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             n_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = use_r35_128 ? 528u : (need_512 ? 2064u : 1040u);
             const size_t need_bytes = (size_t)((uint64_t)nq * (uint64_t)hq * (uint64_t)b) * (size_t)n_splits * (size_t)partial_bytes;
-            if (n_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (n_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 ka_gqa.ptr_dst       = bctx->q8_1_scratch_va;
@@ -9895,7 +9908,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             if (need_bytes > 0u && need_bytes <= max_dequant_bytes &&
                 (!k_q8 || (k_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
                 (!v_q8 || (v_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
-                ensure_q8_1_scratch(bctx, (size_t)need_bytes)) {
+                claim_q8_1_scratch(bctx, (size_t)need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 const bool saved_nb = bctx->next_no_barrier;
@@ -10072,7 +10085,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             const uint32_t partial_bytes = need_512 ? 2064u : 1040u;
             const size_t slice_bytes = (size_t)((uint64_t)hq * (uint64_t)b) * (size_t)gqa_splits * (size_t)partial_bytes;
             const size_t need_bytes  = slice_bytes * (size_t)nq;
-            if (gqa_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (gqa_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 const bool saved_nb = bctx->next_no_barrier;
@@ -10177,7 +10190,7 @@ static enum ggml_status op_flash_attn_ext_ex(
             r35_splits = (nkv + split_kv - 1u) / split_kv;
             const uint32_t partial_bytes = 1040u;
             const size_t need_bytes = (size_t)r35_base_wgs * (size_t)r35_splits * (size_t)partial_bytes;
-            if (r35_splits > 1u && need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+            if (r35_splits > 1u && need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
                 bctx->q8_1_valid = false;
                 bctx->moe_tiles_valid = false;
                 struct ka_flash_attn ka_sp = ka_r35;
@@ -10244,7 +10257,7 @@ static enum ggml_status op_flash_attn_ext_ex(
         (uint64_t)nq * (uint64_t)n_splits * 128u <= (uint64_t)UINT32_MAX) {
         const uint32_t partial_bytes = need_512 ? 2064u : 1040u;
         const size_t need_bytes = (size_t)base_wgs * (size_t)n_splits * (size_t)partial_bytes;
-        if (need_bytes <= (64u << 20) && ensure_q8_1_scratch(bctx, need_bytes)) {
+        if (need_bytes <= (64u << 20) && claim_q8_1_scratch(bctx, need_bytes)) {
             bctx->q8_1_valid = false;
             bctx->moe_tiles_valid = false;
             const uint32_t split_kv = (nkv + n_splits - 1u) / n_splits;
@@ -13574,7 +13587,7 @@ static enum ggml_status op_cross_entropy_loss_f32(
         return dispatch_async(bctx, bctx->k_ce_loss_row_f32, 256u, 1u, 1u, 256u, 1u, 1u, 32u, &ka, sizeof(ka));
     }
 
-    if (!ensure_q8_1_scratch(bctx, (size_t)nr * sizeof(float))) {
+    if (!claim_q8_1_scratch(bctx, (size_t)nr * sizeof(float))) {
         return GGML_STATUS_ALLOC_FAILED;
     }
     bctx->q8_1_valid = false;
@@ -13811,7 +13824,7 @@ static enum ggml_status op_argsort_f32(
 
     if (ne0 > 4096u) {
         const size_t scratch_bytes = (size_t)n_pad * 8u;
-        if (!ensure_q8_1_scratch(bctx, scratch_bytes)) {
+        if (!claim_q8_1_scratch(bctx, scratch_bytes)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
         bctx->q8_1_valid = false;
@@ -14067,7 +14080,7 @@ static enum ggml_status op_top_k_f32(
             (uint64_t)dst->ne[1] * (uint64_t)part_row_bytes <= (uint64_t)UINT32_MAX &&
             full_slice_bytes <= (64u << 20);
         const size_t need_bytes = can_3d_part ? full_slice_bytes : (size_t)part_row_bytes;
-        if (ensure_q8_1_scratch(bctx, need_bytes)) {
+        if (claim_q8_1_scratch(bctx, need_bytes)) {
             bctx->q8_1_valid = false;
             bctx->moe_tiles_valid = false;
             const uint64_t ptr_part = bctx->q8_1_scratch_va;
@@ -14629,7 +14642,7 @@ static enum ggml_status op_mul_mat_id_ex(
             max_tiles = total_pairs;
         }
         const size_t tiles_bytes = (size_t)max_tiles * tile_bytes;
-        if (ensure_q8_1_scratch(bctx, tiles_bytes)) {
+        if (claim_q8_1_scratch(bctx, tiles_bytes)) {
             bctx->q8_1_valid = false;
             const uint64_t ptr_tiles = bctx->q8_1_scratch_va;
             const bool tiles_hit = bctx->moe_tiles_valid &&
