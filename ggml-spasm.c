@@ -2381,6 +2381,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_flash_attn_rdna35_wmma_128;
     spasm_kernel * k_flash_attn_rdna35_wmma_256;
     spasm_kernel * k_flash_attn_rdna35_wmma_512;
+    spasm_kernel * k_flash_attn_rdna35_wmma_512_bq32;
     spasm_kernel * k_fa_sparse_compact;
     spasm_kernel * k_fa_top_k_to_idx;
     spasm_kernel * k_flash_attn_rdna35_sparse_wmma_256;
@@ -10110,7 +10111,9 @@ static enum ggml_status op_flash_attn_ext_ex(
         if (!bctx->has_wmma_rdna4) {
             /* Native RDNA 3.5 WMMA FA kernels handle F16, Q8_0, and mixed F16/Q8_0 KV directly on the fly */
             kern = need_512
-                ? bctx->k_flash_attn_rdna35_wmma_512
+                ? ((use_f16_wmma && nq >= 32u && bctx->k_flash_attn_rdna35_wmma_512_bq32 != NULL)
+                    ? bctx->k_flash_attn_rdna35_wmma_512_bq32
+                    : bctx->k_flash_attn_rdna35_wmma_512)
                 : ((dk <= 128u && dv <= 128u)
                     ? bctx->k_flash_attn_rdna35_wmma_128
                     : bctx->k_flash_attn_rdna35_wmma_256);
@@ -10142,11 +10145,14 @@ static enum ggml_status op_flash_attn_ext_ex(
             if (kern == bctx->k_flash_attn_f16_wmma_256) {
                 wg_x = 32u;
                 q_tiles = (nq + 15u) / 16u;
+            } else if (kern == bctx->k_flash_attn_rdna35_wmma_512_bq32) {
+                wg_x = 256u;
+                q_tiles = (nq + 31u) / 32u;
             } else if (kern == bctx->k_flash_attn_f16_wmma_512 || kern == bctx->k_flash_attn_rdna35_wmma_512) {
                 wg_x = 64u;
                 q_tiles = (nq + 15u) / 16u;
             }
-            if (kern == bctx->k_flash_attn_rdna35_wmma_128) {
+            if (kern == bctx->k_flash_attn_rdna35_wmma_128 || kern == bctx->k_flash_attn_rdna35_wmma_512_bq32) {
                 return dispatch_async(
                     bctx, kern,
                     hq * wg_x, q_tiles, b,
@@ -15737,6 +15743,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_wmma_128);
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_wmma_256);
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_wmma_512);
+        spasm_kernel_unload(bctx->k_flash_attn_rdna35_wmma_512_bq32);
         spasm_kernel_unload(bctx->k_fa_sparse_compact);
         spasm_kernel_unload(bctx->k_fa_top_k_to_idx);
         spasm_kernel_unload(bctx->k_flash_attn_rdna35_sparse_wmma_256);
@@ -23943,6 +23950,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_flash_attn_rdna35_wmma_512 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_RDNA35_WMMA_512, SPASM_KLEN_FLASH_ATTN_RDNA35_WMMA_512, "flash_attn_rdna35_wmma_512")
         : NULL;
+    bctx->k_flash_attn_rdna35_wmma_512_bq32 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_RDNA35_WMMA_512_BQ32, SPASM_KLEN_FLASH_ATTN_RDNA35_WMMA_512_BQ32, "flash_attn_rdna35_wmma_512_bq32")
+        : NULL;
     bctx->k_flash_attn_q8_0_vec      = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_VEC,      SPASM_KLEN_FLASH_ATTN_Q8_0_VEC,      "flash_attn_q8_0_vec");
     bctx->k_flash_attn_q8_0_wmma_128 = load_wmma_r4_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_128, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_128, "flash_attn_q8_0_wmma_128");
     bctx->k_flash_attn_q8_0_wmma_256 = load_wmma_r4_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FLASH_ATTN_Q8_0_WMMA_256, SPASM_KLEN_FLASH_ATTN_Q8_0_WMMA_256, "flash_attn_q8_0_wmma_256");
@@ -24434,7 +24444,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     );
 
     const bool missing_wmma_r35 = arch_is_rdna35(dctx->arch) && (
-        !bctx->k_flash_attn_rdna35_wmma_128 || !bctx->k_flash_attn_rdna35_wmma_256 || !bctx->k_flash_attn_rdna35_wmma_512 ||
+        !bctx->k_flash_attn_rdna35_wmma_128 || !bctx->k_flash_attn_rdna35_wmma_256 || !bctx->k_flash_attn_rdna35_wmma_512 || !bctx->k_flash_attn_rdna35_wmma_512_bq32 ||
         !bctx->k_flash_attn_rdna35_sparse_wmma_256 || !bctx->k_flash_attn_rdna35_sparse_wmma_512 ||
         !bctx->k_flash_attn_f16_rdna35_vec || !bctx->k_flash_attn_f16_rdna35_gqa4_vec ||
         !bctx->k_flash_attn_f16_rdna35_gqa_wmma_256 || !bctx->k_flash_attn_rdna35_gqa_wmma_128 ||
