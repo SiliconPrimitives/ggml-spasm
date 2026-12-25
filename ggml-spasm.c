@@ -4517,6 +4517,7 @@ static enum ggml_status op_mul_mat_ex(
         if (!ensure_src1_f32_scratch(bctx, n_elem * sizeof(float))) {
             return GGML_STATUS_ALLOC_FAILED;
         }
+        bctx->next_no_barrier = false;
         bctx->q8_1_valid = false;
         spasm_kernel * cvt_k = (src1->type == GGML_TYPE_F16) ? bctx->k_cpy_f16_f32 : bctx->k_cpy_bf16_f32;
         src1_tmp       = *src1;
@@ -14609,6 +14610,7 @@ static enum ggml_status op_mul_mat_id_ex(
         if (!ensure_src1_f32_scratch(bctx, n_elem * sizeof(float))) {
             return GGML_STATUS_ALLOC_FAILED;
         }
+        bctx->next_no_barrier = false;
         bctx->q8_1_valid = false;
         spasm_kernel * cvt_k = (b->type == GGML_TYPE_F16) ? bctx->k_cpy_f16_f32 : bctx->k_cpy_bf16_f32;
         b_tmp       = *b;
@@ -16665,6 +16667,21 @@ static bool can_fuse_rms_norm_mul(
         next->nb[1] > (size_t)UINT32_MAX) {
         return false;
     }
+    {
+        struct spasm_va_range r_d, r_s;
+        if (tensor_va_range(next, &r_d)) {
+            if (tensor_va_range(w, &r_s) && va_overlaps(&r_d, &r_s)) {
+                return false;
+            }
+            if (tensor_va_range(node->src[0], &r_s) && va_overlaps(&r_d, &r_s)) {
+                if (next->data != node->src[0]->data ||
+                    (next->ne[1] > 1 && next->nb[1] != node->src[0]->nb[1]) ||
+                    (next->ne[2] > 1 && next->nb[2] != node->src[0]->nb[2])) {
+                    return false;
+                }
+            }
+        }
+    }
     *out_next     = next;
     *out_w        = w;
     if (out_scale) {
@@ -16743,18 +16760,26 @@ static bool can_fuse_add_rms_norm_mul(
         mul_node->data == add_out->data) {
         return false;
     }
-    if (scale_t != NULL) {
+    /* Guard against cross-WG partial VA overlap: ggml_gallocr may reuse dead
+     * ADD input buffers (a or b) for the downstream norm_out (mul_node) at a
+     * non-zero row offset. Exact same-VA aliasing (e.g. add_out == a or
+     * mul_node == b) is safe because each WG processes one row end-to-end,
+     * whereas shifted overlap lets WG r+k clobber row r before WG r reads it. */
+    {
         struct spasm_va_range r_ao, r_no, r_s;
         if (tensor_va_range(add_out, &r_ao)) {
             if ((tensor_va_range(a, &r_s) && va_overlaps(&r_ao, &r_s) && add_out->data != a->data) ||
                 (tensor_va_range(b, &r_s) && va_overlaps(&r_ao, &r_s) && add_out->data != b->data) ||
-                (tensor_va_range(scale_t, &r_s) && va_overlaps(&r_ao, &r_s)) ||
+                (scale_t != NULL && tensor_va_range(scale_t, &r_s) && va_overlaps(&r_ao, &r_s)) ||
                 (tensor_va_range(w, &r_s) && va_overlaps(&r_ao, &r_s))) {
                 return false;
             }
         }
         if (tensor_va_range(mul_node, &r_no)) {
-            if ((tensor_va_range(scale_t, &r_s) && va_overlaps(&r_no, &r_s)) ||
+            if ((tensor_va_range(a, &r_s) && va_overlaps(&r_no, &r_s) && mul_node->data != a->data) ||
+                (tensor_va_range(b, &r_s) && va_overlaps(&r_no, &r_s) && mul_node->data != b->data) ||
+                (scale_t != NULL && tensor_va_range(scale_t, &r_s) && va_overlaps(&r_no, &r_s)) ||
+                (tensor_va_range(w, &r_s) && va_overlaps(&r_no, &r_s)) ||
                 (tensor_va_range(add_out, &r_s) && va_overlaps(&r_no, &r_s))) {
                 return false;
             }
@@ -17275,6 +17300,17 @@ static bool can_fuse_rms_norm_scale(
     memcpy(&bias,  (const char *)next->op_params + 4, sizeof(float));
     if (bias != 0.0f) {
         return false;
+    }
+    {
+        struct spasm_va_range r_d, r_s;
+        if (tensor_va_range(next, &r_d) &&
+            tensor_va_range(node->src[0], &r_s) && va_overlaps(&r_d, &r_s)) {
+            if (next->data != node->src[0]->data ||
+                (next->ne[1] > 1 && next->nb[1] != node->src[0]->nb[1]) ||
+                (next->ne[2] > 1 && next->nb[2] != node->src[0]->nb[2])) {
+                return false;
+            }
+        }
     }
     *out_next     = next;
     *out_scale    = scale;
