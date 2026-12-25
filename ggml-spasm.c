@@ -242,6 +242,9 @@ struct ka_inkling_ctrl_apply {
     uint32_t cur_nb1;
     uint32_t msg_nb1;
     uint32_t dst_nb1;
+    uint32_t cur_nb0;
+    uint32_t msg_nb0;
+    uint32_t pad[2];
 };
 
 struct ka_inkling_rel_bias {
@@ -7280,9 +7283,13 @@ static enum ggml_status op_inkling_ctrl_down_f32(
     if (ggml_nelements(dst) == 0) {
         return GGML_STATUS_SUCCESS;
     }
-    const uint32_t d = (uint32_t)cur->ne[0];
-    const uint32_t r = (uint32_t)dst->ne[0];
-    const uint32_t n = (uint32_t)dst->ne[1];
+    const bool cur_strided = (cur->op == GGML_OP_VIEW && cur->ne[0] == 1 && cur->ne[1] > 1);
+    const bool msg_strided = (msg->op == GGML_OP_VIEW && msg->ne[0] == 1 && msg->ne[1] > 1);
+    const uint32_t d       = (uint32_t)(cur_strided ? cur->ne[1] : cur->ne[0]);
+    const uint32_t r       = (uint32_t)dst->ne[0];
+    const uint32_t n       = (uint32_t)dst->ne[1];
+    const uint32_t cur_nb0 = cur_strided ? (uint32_t)cur->nb[1] : 4u;
+    const uint32_t msg_nb0 = msg_strided ? (uint32_t)msg->nb[1] : 4u;
     struct ka_inkling_ctrl_down ka = {
         .ptr_cur = tensor_va(cur),
         .ptr_msg = tensor_va(msg),
@@ -7295,7 +7302,7 @@ static enum ggml_status op_inkling_ctrl_down_f32(
         .cur_nb1 = (uint32_t)cur->nb[2],
         .msg_nb1 = (uint32_t)msg->nb[2],
         .dst_nb1 = (uint32_t)dst->nb[1],
-        .pad     = 0u,
+        .pad     = (cur_nb0 & 0xffffu) | ((msg_nb0 & 0xffffu) << 16),
     };
     return dispatch_async(
         bctx, bctx->k_inkling_ctrl_down_f32,
@@ -7317,6 +7324,8 @@ static enum ggml_status op_inkling_ctrl_apply_f32(
     if (ggml_nelements(dst) == 0) {
         return GGML_STATUS_SUCCESS;
     }
+    const bool cur_strided = (cur->op == GGML_OP_VIEW && cur->ne[0] == 1 && cur->ne[1] > 1);
+    const bool msg_strided = (msg->op == GGML_OP_VIEW && msg->ne[0] == 1 && msg->ne[1] > 1);
     const uint32_t d = (uint32_t)dst->ne[0];
     const uint32_t n = (uint32_t)dst->ne[1];
     struct ka_inkling_ctrl_apply ka = {
@@ -7327,9 +7336,12 @@ static enum ggml_status op_inkling_ctrl_apply_f32(
         .ptr_wf   = tensor_va(w_forget),
         .ptr_dst  = tensor_va(dst),
         .d        = d,
-        .cur_nb1  = (uint32_t)cur->nb[1],
-        .msg_nb1  = (uint32_t)msg->nb[1],
+        .cur_nb1  = (uint32_t)(cur_strided ? cur->nb[2] : cur->nb[1]),
+        .msg_nb1  = (uint32_t)(msg_strided ? msg->nb[2] : msg->nb[1]),
         .dst_nb1  = (uint32_t)dst->nb[1],
+        .cur_nb0  = cur_strided ? (uint32_t)cur->nb[1] : 4u,
+        .msg_nb0  = msg_strided ? (uint32_t)msg->nb[1] : 4u,
+        .pad      = { 0u, 0u },
     };
     const uint32_t gx = ((d + 15u) / 16u) * 128u;
     return dispatch_async(
@@ -20316,6 +20328,172 @@ static bool can_fuse_inkling_ctrl_apply_def(
     return true;
 }
 
+static bool is_strided_col_cont_view(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * cont,
+    const struct ggml_tensor ** out_view
+) {
+    if (!cont || cont->op != GGML_OP_CONT ||
+        (cont->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        cont->type != GGML_TYPE_F32 || !ggml_is_contiguous(cont) ||
+        ref_table_get(bctx, cont) != 2u) {
+        return false;
+    }
+    const struct ggml_tensor * v = cont->src[0];
+    if (!v || v->op != GGML_OP_VIEW || v->type != GGML_TYPE_F32 ||
+        v->ne[0] != 1 || v->ne[1] <= 0 || (v->ne[1] & 3) != 0 || v->ne[1] > 65536 ||
+        v->ne[2] <= 0 || v->ne[2] > 8 || v->ne[3] != 1 ||
+        v->nb[0] != 4 || v->nb[1] < 4 || (v->nb[1] & 3) != 0 || v->nb[1] > 65532 ||
+        v->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    *out_view = v;
+    return true;
+}
+
+/* Fold strided CONT(view_3d(messages/mixed, 1, D, N)) directly into inkling_ctrl_down + inkling_ctrl_apply
+ * so all 96 message CONTs (+ 12 looped full-attn mixed CONTs = 108 dispatches/tok) are eliminated! */
+static bool can_fuse_inkling_ctrl_cont_def(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const uint8_t * node_done,
+    const struct ggml_tensor * cont0,
+    struct spasm_deferred_inkling * out_down,
+    struct spasm_deferred_inkling * out_apply,
+    int out_skip_idxs[10],
+    int * out_n_skip
+) {
+    const struct ggml_tensor * v0 = NULL;
+    if (!bctx->k_inkling_ctrl_down_f32 || !bctx->k_inkling_ctrl_apply_f32 ||
+        !is_strided_col_cont_view(bctx, cont0, &v0)) {
+        return false;
+    }
+    /* Find the CONCAT (ctrl_down root) consuming cont0 via reshape */
+    int cat_idx = -1;
+    const int cat_end = (i + 160 < n_nodes) ? (i + 160) : n_nodes;
+    for (int j = i + 1; j < cat_end; j++) {
+        if (node_done[j]) continue;
+        const struct ggml_tensor * t = ggml_graph_node((struct ggml_cgraph *)cgraph, j);
+        if (t->op == GGML_OP_CONCAT &&
+            (unwrap_reshape(t->src[0]) == cont0 || unwrap_reshape(t->src[1]) == cont0)) {
+            cat_idx = j;
+            break;
+        }
+    }
+    if (cat_idx < 0) return false;
+
+    const struct ggml_tensor * cat = ggml_graph_node((struct ggml_cgraph *)cgraph, cat_idx);
+    int sk_down[1] = { -1 };
+    if (!can_fuse_inkling_ctrl_down_def(bctx, cgraph, cat_idx, n_nodes, node_done, cat, out_down, sk_down)) {
+        return false;
+    }
+    const struct ggml_tensor * gate = ggml_graph_node((struct ggml_cgraph *)cgraph, out_down->target_idx);
+
+    /* Find the first MUL_MAT consuming gate (ctrl_apply root) */
+    int mm0_idx = -1;
+    const int mm_end = (out_down->target_idx + 64 < n_nodes) ? (out_down->target_idx + 64) : n_nodes;
+    for (int j = out_down->target_idx + 1; j < mm_end; j++) {
+        if (node_done[j]) continue;
+        const struct ggml_tensor * t = ggml_graph_node((struct ggml_cgraph *)cgraph, j);
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == gate) {
+            mm0_idx = j;
+            break;
+        }
+    }
+    if (mm0_idx < 0) return false;
+
+    const struct ggml_tensor * mm0 = ggml_graph_node((struct ggml_cgraph *)cgraph, mm0_idx);
+    int sk_apply[6];
+    if (!can_fuse_inkling_ctrl_apply_def(bctx, cgraph, mm0_idx, n_nodes, node_done, mm0, out_apply, sk_apply)) {
+        return false;
+    }
+
+    const struct ggml_tensor * cur_3d = out_down->t[0];
+    const struct ggml_tensor * msg_3d = out_down->t[1];
+    const struct ggml_tensor * cur_2d = out_apply->t[0];
+    const struct ggml_tensor * msg_2d = out_apply->t[1];
+    const struct ggml_tensor * cur_c  = unwrap_reshape(cur_3d);
+    const struct ggml_tensor * msg_c  = unwrap_reshape(msg_3d);
+    if (unwrap_reshape(cur_2d) != cur_c || unwrap_reshape(msg_2d) != msg_c) {
+        return false;
+    }
+
+    /* Determine whether cur_c and/or msg_c are exclusively consumed by this ctrl_down + ctrl_apply pair */
+    const struct ggml_tensor * cur_v = NULL;
+    const struct ggml_tensor * msg_v = NULL;
+    const bool fold_cur =
+        is_strided_col_cont_view(bctx, cur_c, &cur_v) &&
+        cur_2d->op == GGML_OP_RESHAPE && cur_2d->src[0] == cur_c &&
+        cur_3d->op == GGML_OP_RESHAPE && cur_3d->src[0] == cur_2d &&
+        ref_table_get(bctx, cur_2d) == 3u && ref_table_get(bctx, cur_3d) == 1u;
+    const bool fold_msg =
+        is_strided_col_cont_view(bctx, msg_c, &msg_v) &&
+        msg_2d->op == GGML_OP_RESHAPE && msg_2d->src[0] == msg_c &&
+        msg_3d->op == GGML_OP_RESHAPE && msg_3d->src[0] == msg_2d &&
+        ref_table_get(bctx, msg_2d) == 2u && ref_table_get(bctx, msg_3d) == 1u;
+
+    if (!((fold_cur && cur_c == cont0) || (fold_msg && msg_c == cont0))) {
+        return false;
+    }
+
+    int other_cont_idx = -1;
+    if (fold_cur && fold_msg) {
+        const struct ggml_tensor * other_c = (cur_c == cont0) ? msg_c : cur_c;
+        other_cont_idx = find_node_idx_in_range(cgraph, i + 1, cat_idx, other_c);
+        if (other_cont_idx < 0 || node_done[other_cont_idx]) {
+            return false;
+        }
+    }
+
+    /* Build full skip list (all nodes in [i+1 .. add_idx-1] that will not execute) */
+    int skip_all[10];
+    int n_sk = 0;
+    skip_all[n_sk++] = cat_idx;
+    skip_all[n_sk++] = sk_down[0];
+    skip_all[n_sk++] = mm0_idx;
+    for (int k = 0; k < 6; k++) skip_all[n_sk++] = sk_apply[k];
+    if (other_cont_idx >= 0) skip_all[n_sk++] = other_cont_idx;
+
+    /* VA-range liveness guard: ensure no executed write in (i .. add_idx] clobbers cur_v / msg_v */
+    struct spasm_va_range r_cur_v, r_msg_v;
+    const bool has_rc = fold_cur && tensor_va_range(cur_v, &r_cur_v);
+    const bool has_rm = fold_msg && tensor_va_range(msg_v, &r_msg_v);
+    if ((fold_cur && !has_rc) || (fold_msg && !has_rm)) {
+        return false;
+    }
+    for (int j = i + 1; j <= out_apply->target_idx; j++) {
+        if (node_done[j]) continue;
+        bool is_sk = false;
+        for (int k = 0; k < n_sk; k++) {
+            if (j == skip_all[k]) { is_sk = true; break; }
+        }
+        if (is_sk) continue;
+        const struct ggml_tensor * t = ggml_graph_node((struct ggml_cgraph *)cgraph, j);
+        if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW ||
+            t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE) {
+            continue;
+        }
+        struct spasm_va_range r_w;
+        if (!tensor_va_range(t, &r_w)) return false;
+        if (has_rc && va_overlaps(&r_w, &r_cur_v)) return false;
+        if (has_rm && va_overlaps(&r_w, &r_msg_v)) return false;
+    }
+
+    if (fold_cur) {
+        out_down->t[0]  = cur_v;
+        out_apply->t[0] = cur_v;
+    }
+    if (fold_msg) {
+        out_down->t[1]  = msg_v;
+        out_apply->t[1] = msg_v;
+    }
+    for (int k = 0; k < n_sk; k++) out_skip_idxs[k] = skip_all[k];
+    *out_n_skip = n_sk;
+    return true;
+}
+
 /* Deferred Inkling2 relative-bias fusion (3->1 or 2->1 dispatch, K == 16):
  *   PAD(attn_rel_bias[16, M_src], 0, 1, 0, 0) -> MUL_MAT(., Rcur[16, H, N]) [-> SUB(., sinks[1, H, N])] */
 static bool can_fuse_inkling_rel_bias_def(
@@ -22154,9 +22332,26 @@ static enum ggml_status spasm_backend_graph_compute(
                            can_fuse_shared_expert_gate_def(bctx, cgraph, i, n_nodes, node_done, node, &def_e, sk)) {
                     n_sk = 2;
                     matched_def = true;
-                } else if (node->op == GGML_OP_CONT &&
-                           can_fuse_dflash2_conv_def(bctx, cgraph, i, n_nodes, node_done, dflash2_scratch_in_use, node, &def_e, sk, &n_sk)) {
-                    matched_def = true;
+                } else if (node->op == GGML_OP_CONT && n_deferred_ink + 2 <= 1536) {
+                    struct spasm_deferred_inkling def_down, def_apply;
+                    int sk_cc[10], n_sk_cc = 0;
+                    if (can_fuse_inkling_ctrl_cont_def(bctx, cgraph, i, n_nodes, node_done, node, &def_down, &def_apply, sk_cc, &n_sk_cc)) {
+                        for (int k = 0; k < n_sk_cc; k++) {
+                            node_done[sk_cc[k]] = 1u;
+                        }
+                        if (deferred_ink_map) {
+                            deferred_ink_map[def_down.target_idx]  = (int16_t)n_deferred_ink;
+                            deferred_ink_map[def_apply.target_idx] = (int16_t)(n_deferred_ink + 1);
+                        }
+                        deferred_ink[n_deferred_ink++] = def_down;
+                        deferred_ink[n_deferred_ink++] = def_apply;
+                        continue;
+                    }
+                    if (can_fuse_dflash2_conv_def(bctx, cgraph, i, n_nodes, node_done, dflash2_scratch_in_use, node, &def_e, sk, &n_sk)) {
+                        matched_def = true;
+                    } else {
+                        matched_def = can_fuse_inkling_mix_def(bctx, cgraph, i, n_nodes, node_done, node, &def_e, sk, &n_sk);
+                    }
                 } else {
                     matched_def = can_fuse_inkling_mix_def(bctx, cgraph, i, n_nodes, node_done, node, &def_e, sk, &n_sk);
                 }
@@ -22396,7 +22591,12 @@ static enum ggml_status spasm_backend_graph_compute(
                     const struct ggml_tensor * fsrcs[3] = { d->t[0], d->t[1], d->t[2] };
                     const bool use_sc = (d->u1 & 0x80000000u) != 0u;
                     bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, 3) && !use_sc;
-                } else if (d->kind == SPASM_DEF_CTRL_DOWN || d->kind == SPASM_DEF_REL_BIAS) {
+                } else if (d->kind == SPASM_DEF_CTRL_DOWN) {
+                    const struct ggml_tensor * fsrcs[3] = { d->t[0], d->t[1], d->t[2] };
+                    bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, 3);
+                } else if (d->kind == SPASM_DEF_REL_BIAS) {
+                    const struct ggml_tensor * fsrcs[3] = { d->t[0], d->t[1], d->t[2] };
+                    bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, d->t[2] ? 3 : 2);
                 } else if (d->kind == SPASM_DEF_CTRL_APPLY) {
                     const struct ggml_tensor * fsrcs[5] = { d->t[0], d->t[1], d->t[2], d->t[3], d->t[4] };
                     bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, 5);

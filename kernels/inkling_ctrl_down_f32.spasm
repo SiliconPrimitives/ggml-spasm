@@ -14,7 +14,7 @@
 ;   [0x30] cur_nb1 : u32 (s28)
 ;   [0x34] msg_nb1 : u32 (s29)
 ;   [0x38] dst_nb1 : u32 (s30)
-;   [0x3c] pad     : u32 (s31)
+;   [0x3c] nb0_pk  : u32 (s31: low16=cur_nb0, high16=msg_nb0; 0 -> 4)
 
 .arch gfx1201
 .wg_dims 2
@@ -66,6 +66,16 @@
     s_add_co_u32       s32, s20, s6
     s_add_co_ci_u32    s33, s21, 0
 
+    ; Decode cur_nb0 -> s36, msg_nb0 -> s37, 4*cur_nb0 -> s38, 4*msg_nb0 -> s39
+    s_and_b32          s36, s31, 0xffff
+    s_cmp_eq_u32       s36, 0
+    s_cselect_b32      s36, 4, s36
+    s_lshr_b32         s37, s31, 16
+    s_cmp_eq_u32       s37, 0
+    s_cselect_b32      s37, 4, s37
+    s_lshl_b32         s38, s36, 2
+    s_lshl_b32         s39, s37, 2
+
     s_lshr_b32         s10, s24, 2         ; n_vec4 = d / 4
     v_mov_b32          v20, 0              ; dot0
     v_mov_b32          v21, 0              ; ss0
@@ -79,10 +89,36 @@ loop_k:
     s_and_saveexec_b32 s9, vcc_lo
     s_cbranch_execz    loop_skip
     v_lshlrev_b32      v2, 4, v1
-    global_load_b128   v[4:7],   v2, s[16:17] scope:SCOPE_CU ; cur
     global_load_b128   v[8:11],  v2, s[20:21] scope:SCOPE_CU ; w0
-    global_load_b128   v[12:15], v2, s[18:19] scope:SCOPE_CU ; msg
     global_load_b128   v[16:19], v2, s[32:33] scope:SCOPE_CU ; w1
+    s_cmp_eq_u32       s36, 4
+    s_cbranch_scc0     load_cur_strided
+    global_load_b128   v[4:7],   v2, s[16:17] scope:SCOPE_CU ; cur (contiguous)
+    s_branch           load_cur_done
+load_cur_strided:
+    v_mul_lo_u32       v3, v1, s38
+    global_load_b32    v4, v3, s[16:17] scope:SCOPE_CU
+    v_add_nc_u32       v3, s36, v3
+    global_load_b32    v5, v3, s[16:17] scope:SCOPE_CU
+    v_add_nc_u32       v3, s36, v3
+    global_load_b32    v6, v3, s[16:17] scope:SCOPE_CU
+    v_add_nc_u32       v3, s36, v3
+    global_load_b32    v7, v3, s[16:17] scope:SCOPE_CU
+load_cur_done:
+    s_cmp_eq_u32       s37, 4
+    s_cbranch_scc0     load_msg_strided
+    global_load_b128   v[12:15], v2, s[18:19] scope:SCOPE_CU ; msg (contiguous)
+    s_branch           load_msg_done
+load_msg_strided:
+    v_mul_lo_u32       v3, v1, s39
+    global_load_b32    v12, v3, s[18:19] scope:SCOPE_CU
+    v_add_nc_u32       v3, s37, v3
+    global_load_b32    v13, v3, s[18:19] scope:SCOPE_CU
+    v_add_nc_u32       v3, s37, v3
+    global_load_b32    v14, v3, s[18:19] scope:SCOPE_CU
+    v_add_nc_u32       v3, s37, v3
+    global_load_b32    v15, v3, s[18:19] scope:SCOPE_CU
+load_msg_done:
     s_wait_loadcnt     0
     v_fma_f32          v20, v4,  v8,  v20
     v_fma_f32          v21, v4,  v4,  v21
