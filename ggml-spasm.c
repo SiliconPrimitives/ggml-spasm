@@ -2473,6 +2473,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_arange_f32;
     spasm_kernel * k_top_k_stage1;
     spasm_kernel * k_top_k_stage2;
+    spasm_kernel * k_top_k_smallk_f32;
     spasm_kernel * k_top_k_radix_f32;
     spasm_kernel * k_top_k_mwg_hist;
     spasm_kernel * k_top_k_mwg_scan;
@@ -14141,6 +14142,114 @@ static enum ggml_status op_top_k_f32(
     const uint64_t base_s = tensor_va(src0);
     const uint64_t base_d = tensor_va(dst);
 
+    /* Fast streaming b128 register-resident Wave32 TOP_K for k <= 32 and large rows (ne0 >= 2048) */
+    if (bctx->k_top_k_smallk_f32 != NULL &&
+        k >= 1u && k <= 32u && ne0 >= 2048u && k <= ne0 &&
+        (uint64_t)ne0 * sizeof(float) <= (uint64_t)UINT32_MAX &&
+        dst->ne[1] <= 65535 && dst->ne[2] <= 65535 &&
+        src0->nb[1] <= (size_t)UINT32_MAX && src0->nb[2] <= (size_t)UINT32_MAX &&
+        dst->nb[1]  <= (size_t)UINT32_MAX && dst->nb[2]  <= (size_t)UINT32_MAX) {
+        const uint64_t total_rows = (uint64_t)dst->ne[1] * (uint64_t)dst->ne[2];
+        const uint32_t target_wgs = (bctx->dev_ctx->cu_count >= 32u) ? 64u : 16u;
+        uint32_t sk_chunks = 1u;
+        if (total_rows < (uint64_t)target_wgs && ne0 >= 8192u) {
+            sk_chunks = (uint32_t)(((uint64_t)target_wgs + total_rows - 1u) / total_rows);
+            uint32_t max_by_ne0 = ne0 / 4096u;
+            uint32_t max_by_s2  = 2048u / k;
+            if (max_by_ne0 < 1u) max_by_ne0 = 1u;
+            if (sk_chunks > max_by_ne0) sk_chunks = max_by_ne0;
+            if (sk_chunks > max_by_s2)  sk_chunks = max_by_s2;
+            if (sk_chunks > 32u)        sk_chunks = 32u;
+        }
+        if (sk_chunks == 1u) {
+            for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+                struct ka_top_k ka = {
+                    .ptr_src  = base_s + (uint64_t)i3 * src0->nb[3],
+                    .ptr_dst  = base_d + (uint64_t)i3 * dst->nb[3],
+                    .ne0      = ne0,
+                    .k        = k,
+                    .n_chunks = 1u,
+                    .src_nb1  = (uint32_t)src0->nb[1],
+                    .src_nb2  = (uint32_t)src0->nb[2],
+                    .dst_nb1  = (uint32_t)dst->nb[1],
+                    .dst_nb2  = (uint32_t)dst->nb[2],
+                    .pad      = {ne0, 0u, 0u, 0u, 0u},
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, bctx->k_top_k_smallk_f32,
+                    256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                    256u, 1u, 1u,
+                    2048u, &ka, sizeof(ka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        } else {
+            const uint32_t chunk_size = (((ne0 + sk_chunks - 1u) / sk_chunks) + 3u) & ~3u;
+            sk_chunks = (ne0 + chunk_size - 1u) / chunk_size;
+            const uint32_t n_cand = sk_chunks * k;
+            const uint32_t part_row_bytes = n_cand * 8u;
+            const size_t full_slice_bytes = (size_t)dst->ne[1] * (size_t)dst->ne[2] * (size_t)part_row_bytes;
+            if ((uint64_t)dst->ne[1] * (uint64_t)part_row_bytes <= (uint64_t)UINT32_MAX &&
+                full_slice_bytes <= (64u << 20) &&
+                claim_q8_1_scratch(bctx, full_slice_bytes)) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                const uint64_t ptr_part = bctx->q8_1_scratch_va;
+                const uint32_t part_nb2 = (uint32_t)dst->ne[1] * part_row_bytes;
+                for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
+                    struct ka_top_k ka1 = {
+                        .ptr_src  = base_s + (uint64_t)i3 * src0->nb[3],
+                        .ptr_dst  = ptr_part,
+                        .ne0      = ne0,
+                        .k        = k,
+                        .n_chunks = sk_chunks,
+                        .src_nb1  = (uint32_t)src0->nb[1],
+                        .src_nb2  = (uint32_t)src0->nb[2],
+                        .dst_nb1  = part_row_bytes,
+                        .dst_nb2  = part_nb2,
+                        .pad      = {chunk_size, 0u, 0u, 0u, 0u},
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, bctx->k_top_k_smallk_f32,
+                        sk_chunks * 256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                        256u, 1u, 1u,
+                        2048u, &ka1, sizeof(ka1)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                    bctx->next_no_barrier = false;
+                    struct ka_top_k ka2 = {
+                        .ptr_src  = ptr_part,
+                        .ptr_dst  = base_d + (uint64_t)i3 * dst->nb[3],
+                        .ne0      = n_cand,
+                        .k        = k,
+                        .n_chunks = 1u,
+                        .src_nb1  = part_row_bytes,
+                        .src_nb2  = part_nb2,
+                        .dst_nb1  = (uint32_t)dst->nb[1],
+                        .dst_nb2  = (uint32_t)dst->nb[2],
+                        .pad      = {0u, 0u, 0u, 0u, 0u},
+                    };
+                    st = dispatch_async(
+                        bctx, bctx->k_top_k_stage2,
+                        256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                        256u, 1u, 1u,
+                        0u, &ka2, sizeof(ka2)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                    bctx->next_no_barrier = false;
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+        }
+    }
+
     /* Fast 1- or 2-stage register/LDS GPU top-k for k <= 32 and <= 2048 stage-2 candidates */
     if (k <= 32u && (uint64_t)n_chunks * (uint64_t)k <= 2048u &&
         (uint64_t)n_chunks * 256u <= (uint64_t)UINT32_MAX) {
@@ -15844,6 +15953,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_arange_f32);
         spasm_kernel_unload(bctx->k_top_k_stage1);
         spasm_kernel_unload(bctx->k_top_k_stage2);
+        spasm_kernel_unload(bctx->k_top_k_smallk_f32);
         spasm_kernel_unload(bctx->k_top_k_radix_f32);
         spasm_kernel_unload(bctx->k_top_k_mwg_hist);
         spasm_kernel_unload(bctx->k_top_k_mwg_scan);
@@ -24329,6 +24439,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_arange_f32                = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ARANGE_F32,                SPASM_KLEN_ARANGE_F32,                "arange_f32");
     bctx->k_top_k_stage1              = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_STAGE1,              SPASM_KLEN_TOP_K_STAGE1,              "top_k_stage1");
     bctx->k_top_k_stage2              = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_STAGE2,              SPASM_KLEN_TOP_K_STAGE2,              "top_k_stage2");
+    bctx->k_top_k_smallk_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_SMALLK_F32,          SPASM_KLEN_TOP_K_SMALLK_F32,          "top_k_smallk_f32");
     bctx->k_top_k_radix_f32           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_RADIX_F32,           SPASM_KLEN_TOP_K_RADIX_F32,           "top_k_radix_f32");
     bctx->k_top_k_mwg_hist            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_MWG_HIST,            SPASM_KLEN_TOP_K_MWG_HIST,            "top_k_mwg_hist");
     bctx->k_top_k_mwg_scan            = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOP_K_MWG_SCAN,            SPASM_KLEN_TOP_K_MWG_SCAN,            "top_k_mwg_scan");
@@ -24695,7 +24806,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_sub_f32 || !bctx->k_div_f32 || !bctx->k_binop_4d || !bctx->k_sqrt_f32 || !bctx->k_clamp_f32 ||
         !bctx->k_repeat_f32 || !bctx->k_repeat_b16 || !bctx->k_sum_rows_f32 || !bctx->k_add_id_f32 ||
         !bctx->k_argsort_f32 || !bctx->k_argsort_bitonic_local4096 || !bctx->k_argsort_bitonic_step ||
-        !bctx->k_arange_f32 || !bctx->k_top_k_stage1 || !bctx->k_top_k_stage2 || !bctx->k_top_k_radix_f32 ||
+        !bctx->k_arange_f32 || !bctx->k_top_k_stage1 || !bctx->k_top_k_stage2 || !bctx->k_top_k_smallk_f32 || !bctx->k_top_k_radix_f32 ||
         !bctx->k_top_k_mwg_hist || !bctx->k_top_k_mwg_scan || !bctx->k_top_k_mwg_filter || !bctx->k_top_k_mwg_finish ||
         !bctx->k_sum_all || !bctx->k_argmax_f32 || !bctx->k_count_equal_i32 || !bctx->k_top_k_mask ||
         !bctx->k_diag || !bctx->k_roll_f32 || !bctx->k_out_prod || !bctx->k_ssm_scan_f32 ||
