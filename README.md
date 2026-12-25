@@ -49,7 +49,7 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 | Gemma-4-31B | Speculative (`MTP n=6`, long) | 11.73 | 11.65 | **`14.50`** | +23.6% |
 | Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 477.6 | 558.1 | **`683.4`** | +22.5% |
 | Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`, `q8_0`) | 296.0 | 354.8 | **`492.9`** | +38.9% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`25.86`** | +5.6% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`26.53`** | +8.3% |
 | Qwen4-35B-A3B | Decode (`tg128`, `d=128K`, `q8_0`) | 6.71 | 20.78 | **`23.98`** | +15.4% |
 | Qwen4-35B-A3B | Speculative (`MTP n=2`, long, `q8_0`) | 27.31 | 31.84 | **`32.91`** | +3.4% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`186.3`** | +54.9% |
@@ -62,8 +62,8 @@ On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `ll
 
 ## Repository Layout
 
-- `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 439 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/SET_ROWS, norms, activations, fused GDN conv-state+`SSM_CONV`+`SiLU`/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, fused softmax/sigmoid+bias `topk_moe`, fused `shared_expert_gate`, Inkling2 fused conv/ctrl/rel_bias/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops).
+- `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, PM4 command-buffer graph replay cache (`SPASM_GRAPH_REPLAY`), op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
+- `kernels/` - 442 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID` & zero-LDS fused MoE `gate+up+SwiGLU`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/SET_ROWS, norms, activations, fused GDN conv-state+`SSM_CONV`+`SiLU`/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, fused softmax/sigmoid+bias `topk_moe`, fused `shared_expert_gate`, Inkling2 fused conv/ctrl/rel_bias/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops).
 - `RDNA4-OPTIMIZATION-IDEAS.md` - Concise roadmap of RDNA 4 (`gfx1201`) decode optimization opportunities identified from the roofline and RDNA 3.5 profiling.
 - `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
 - `tools/bench_deep_ctx.cpp` - Deep-context (`64K`/`128K`/`256K`+) benchmark harness using `libllama` KV-state expansion (`make bench-deep-ctx`).

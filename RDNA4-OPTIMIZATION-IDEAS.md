@@ -50,6 +50,11 @@ The following optimizations just landed as native `gfx1201` kernels and graph fu
    - `shared_expert_gate_f32.spasm`: fused `MUL_MAT(w_gate[D, 1], cur) -> SIGMOID -> MUL(shexp, .) -> ADD(moe, .)` (`4 → 1` dispatch, matches `40/40` layers in `Qwen4-35B-A3B` for both decode and prefill, `-120` dispatches/token).
    - Combined with #4, cuts `Qwen4-35B-A3B` decode dispatches from `1,954 → 1,667` (`-287`/tok) automatically on RDNA 4 as well!
 
+9. **PM4 Command-Buffer Graph Replay (`spasm_queue_capture_{begin,end}` / `spasm_queue_replay` + 8-Slot LRU Cache in `ggml-spasm.c`)**
+   - Captures the compiled PM4 packet stream + persistent GPU kernarg buffer on the first live execution (`O(1)` `cgraph->uid` fast path + 128-bit structural/VA/`op_params` hash fallback, guarded by `scratch_gen`/`buf_free_gen`; `SPASM_GRAPH_REPLAY=0` disables) and replays the entire graph with a single `memcpy` + single MMIO doorbell ring.
+   - Cut CPU host submit latency **~135–180×** on RDNA 3.5 (`1.1–2.1 ms → 5–16 us`), lifting `tg128` `+2.8%–3.7%` (`Qwen4-35B-A3B`: `25.69 → 26.42 t/s`, `Inkling-2-Mini`: `20.54 → 21.30 t/s`, `Qwen3.6-IQ4_XS`: `40.11 → 41.53 t/s`).
+   - **Expected RDNA 4 impact:** **+15–25%** on fast MoE decode (`Qwen4-35B-A3B` and `Inkling-2-Mini`), where `1.5–2.5 ms/tok` of CPU graph construction + 50–67 doorbell writes was a large fraction of a `6–10 ms` GDDR6 decode step!
+
 ---
 
 ## High-Impact RDNA 4 (`gfx1201`) Follow-Up Targets
@@ -79,7 +84,7 @@ Ordered by estimated decode speedup on `gfx1201`:
 ### 5. `Qwen4-35B-A3B` Base Decode (`d=0`, `55.5%` Theo = `107 t/s` vs `192.9 t/s`)
 - **Bottleneck:** Even after the shared `ssm_conv_state_silu_f32` and `shared_expert_gate_f32` fusions (`1,954 → 1,667` dispatches/token), `Qwen4-35B-A3B` streams only `3.32 GB` of active weights per token (`5.2 ms` theoretical at `640 GB/s`), so small-op/barrier overhead and `MUL_MAT_ID` occupancy dominate on RDNA 4.
 - **Fix:**
-  - Fuse `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + SwiGLU` (or `GLU -> Q8_1` quantize, already done for RDNA 3.5 via `k_glu_q8_1_rdna35_w64` — port to `gfx1201`!) across the 40 MoE layers (`-80` dispatches + eliminates intermediate write/read).
+  - Port the zero-LDS 1-wave fused MoE `gate + up + SwiGLU` kernels (`mul_mat_id_gate_up_swiglu_{q4_k,q5_k,iq4_xs}_rdna35_w64`, wired via BFS-aware `SPASM_DEF_MMID_GU_SWIGLU` for `40/40` layers in `Qwen4-35B-A3B`, `-80` dispatches/tok) to `gfx1201` (keep 1-wave zero-LDS `wg=32`/`wg=64` scheduling — avoid multi-wave LDS `wg=512` which hurts concurrent scheduling vs `wg=64` + `glu_q8_1`), AND port `k_glu_q8_1_rdna35_w64` to `gfx1201` for `Q8_1` `down_exps` consumers!
   - Port `k_rms_norm_mul_q8_1_rdna35_w64`, `k_add_rms_norm_mul_q8_1_rdna35_w64`, and `k_dsv4_hc_pre_q8_1_rdna35_w64` fused `Q8_1` activation quantizers to `gfx1201` (`-200+` dispatches/token and eliminates separate `quantize_q8_1` barriers!).
   - Port the 4-row/2-row `Q4_K`/`Q5_K` `MUL_MAT_ID` `Q8_1` `v_dot4` design (`mul_mat_id_q4_k_rdna35_w64` / `mul_mat_id_q5_k_rdna35_w64`, which cut Qwen4 `Q4_K` MoE gate+up by `-14.7%` on RDNA 3.5) and `mul_mat_q8_0_q8_1_smallk_rdna35_w64` to `gfx1201`.
 
