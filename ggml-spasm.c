@@ -9711,14 +9711,14 @@ static enum ggml_status op_flash_attn_ext_ex(
         );
     }
 
-    /* High-GQA + query-token-folded WMMA split-KV path (nq=1..15, F16/Q8_0 KV, optional has_bias) */
+    /* High-GQA + query-token-folded WMMA split-KV path (nq=1..16, F16/Q8_0 KV, optional has_bias) */
     const uint32_t total_gqa_rows = nq * rk2;
     const uint32_t tiles_per_kv   = (total_gqa_rows + 15u) / 16u;
     const uint32_t n_wmma_y_groups = hkv * tiles_per_kv;
     const bool can_gqa_wmma =
         (bctx->k_flash_attn_gqa_wmma_256 != NULL && bctx->k_flash_attn_gqa_wmma_512 != NULL) &&
         !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
-        nq >= 1u && (nq <= 15u || (nq <= 32u && rk2 >= 8u)) &&
+        nq >= 1u && (nq <= 16u || (nq <= 32u && rk2 >= 8u)) &&
         rk2 == rv2 && rk2 >= 1u && (rk2 >= 2u || nq >= 2u) &&
         n_wmma_y_groups > 0u && n_wmma_y_groups <= 65535u && b <= 65535u &&
         dk <= 512u && dv <= 512u &&
