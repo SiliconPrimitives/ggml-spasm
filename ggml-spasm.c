@@ -3726,6 +3726,23 @@ fail:
     return NULL;
 }
 
+static int spasm_embed_include_resolver(
+    const char * path,
+    const char ** out_src,
+    size_t * out_len,
+    void * user_data
+) {
+    (void)user_data;
+    for (size_t i = 0; i < SPASM_EMBED_INC_COUNT; i++) {
+        if (strcmp(SPASM_EMBED_INCS[i].path, path) == 0) {
+            *out_src = SPASM_EMBED_INCS[i].src;
+            *out_len = SPASM_EMBED_INCS[i].len;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static spasm_kernel * load_embedded_kernel_arch(
     spasm_ctx * ctx,
     spasm_device * dev,
@@ -3734,21 +3751,59 @@ static spasm_kernel * load_embedded_kernel_arch(
     size_t len,
     const char * label
 ) {
-    char * translated = NULL;
-    const char * asm_src = src;
-    size_t asm_len = len;
-    if (arch_is_rdna35(arch) && strstr(src, ".arch gfx1150") == NULL) {
-        translated = translate_rdna4_to_rdna35(src, len, &asm_len);
-        if (!translated) {
-            fprintf(stderr, "ggml-spasm: translate %s for RDNA3.5 failed (OOM)\n", label);
-            return NULL;
-        }
-        asm_src = translated;
-    }
-
     spasm_bytecode * bc = NULL;
-    spasm_status st = spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, asm_src, asm_len, &bc);
-    free(translated);
+    spasm_status st;
+    if (arch_is_rdna35(arch)) {
+        if (strstr(src, ".arch gfx1150") != NULL) {
+            st = spasm_assemble_with_includes(
+                ctx, SPASM_ARCH_UNKNOWN, src, len,
+                spasm_embed_include_resolver, NULL, &bc
+            );
+        } else {
+            spasm_text * pp_text = NULL;
+            const char * pp_src = src;
+            size_t pp_len = len;
+            /* Preprocess macros/includes before RDNA4->RDNA3.5 text lowering. */
+            if (strstr(src, ".include") != NULL || strstr(src, ".macro") != NULL ||
+                strstr(src, ".for") != NULL || strstr(src, ".rept") != NULL ||
+                strstr(src, ".irp") != NULL || strstr(src, ".equ") != NULL ||
+                strstr(src, ".set") != NULL || strstr(src, ".if") != NULL ||
+                strstr(src, "$(") != NULL) {
+                st = spasm_preprocess(
+                    ctx, src, len,
+                    spasm_embed_include_resolver, NULL, &pp_text
+                );
+                if (st != SPASM_OK) {
+                    fprintf(stderr, "ggml-spasm: preprocess %s failed (%d): %s\n",
+                            label, (int)st, spasm_last_error());
+                    return NULL;
+                }
+                pp_src = spasm_text_cstr(pp_text);
+                pp_len = strlen(pp_src);
+            }
+            if (strstr(pp_src, ".arch gfx1150") != NULL) {
+                st = spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, pp_src, pp_len, &bc);
+            } else {
+                size_t asm_len = pp_len;
+                char * translated = translate_rdna4_to_rdna35(pp_src, pp_len, &asm_len);
+                if (!translated) {
+                    if (pp_text) spasm_text_destroy(pp_text);
+                    fprintf(stderr, "ggml-spasm: translate %s for RDNA3.5 failed (OOM)\n", label);
+                    return NULL;
+                }
+                st = spasm_assemble(ctx, SPASM_ARCH_UNKNOWN, translated, asm_len, &bc);
+                free(translated);
+            }
+            if (pp_text) {
+                spasm_text_destroy(pp_text);
+            }
+        }
+    } else {
+        st = spasm_assemble_with_includes(
+            ctx, SPASM_ARCH_UNKNOWN, src, len,
+            spasm_embed_include_resolver, NULL, &bc
+        );
+    }
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: assemble %s failed (%d): %s\n",
                 label, (int)st, spasm_last_error());

@@ -17,15 +17,16 @@ LDFLAGS := -shared \
            -L$(SPASM_LIB_DIR) -Wl,-rpath,$(SPASM_LIB_DIR) -lspasm \
            -L$(abspath $(LLAMA_BUILD_DIR)/bin) -Wl,-rpath,$(abspath $(LLAMA_BUILD_DIR)/bin) -lggml-base -lm
 
-KERNELS := $(wildcard kernels/*.spasm)
-TARGET  := build/libggml-spasm.so
+KERNELS  := $(wildcard kernels/*.spasm)
+INCLUDES := $(wildcard kernels/inc/*.inc)
+TARGET   := build/libggml-spasm.so
 BENCH_DEEP_CTX := build/bench_deep_ctx
 
 .PHONY: all clean check-kernels bench-deep-ctx
 
 all: $(TARGET)
 
-build/kernels_embed.h: $(KERNELS) embed_kernels.py
+build/kernels_embed.h: $(KERNELS) $(INCLUDES) embed_kernels.py
 	@mkdir -p build
 	python3 embed_kernels.py kernels $@
 

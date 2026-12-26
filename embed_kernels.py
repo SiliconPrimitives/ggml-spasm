@@ -17,6 +17,7 @@ def main() -> int:
     if not paths:
         print(f"no .spasm files found in {kernels_dir}", file=sys.stderr)
         return 1
+    inc_paths = sorted(glob.glob(os.path.join(kernels_dir, "**", "*.inc"), recursive=True))
 
     os.makedirs(os.path.dirname(os.path.abspath(out_header)), exist_ok=True)
 
@@ -27,7 +28,32 @@ def main() -> int:
         "",
         "#include <stddef.h>",
         "",
+        "struct spasm_embed_inc {",
+        "    const char * path;",
+        "    const char * src;",
+        "    size_t       len;",
+        "};",
+        "",
     ]
+
+    inc_entries = []
+    for idx, path in enumerate(inc_paths):
+        rel = os.path.relpath(path, kernels_dir).replace(os.sep, "/")
+        with open(path, "rb") as f:
+            data = f.read()
+        hex_bytes = ", ".join(f"0x{b:02x}" for b in data)
+        sym = f"SPASM_INC_{idx}"
+        lines.append(f"static const char {sym}[] = {{ {hex_bytes}, 0x00 }};")
+        inc_entries.append((rel, sym, len(data)))
+
+    lines.append("static const struct spasm_embed_inc SPASM_EMBED_INCS[] = {")
+    for rel, sym, n in inc_entries:
+        lines.append(f'    {{ "{rel}", {sym}, {n}u }},')
+    if not inc_entries:
+        lines.append("    { NULL, NULL, 0u },")
+    lines.append("};")
+    lines.append(f"static const size_t SPASM_EMBED_INC_COUNT = {len(inc_entries)}u;")
+    lines.append("")
 
     for path in paths:
         stem = os.path.splitext(os.path.basename(path))[0].upper()
