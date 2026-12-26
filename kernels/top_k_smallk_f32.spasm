@@ -465,6 +465,8 @@ merge_w_next:
     s_and_saveexec_b32 s9, vcc_lo
     s_cmp_gt_u32       s22, 1
     s_cbranch_scc1     store_pairs
+    v_cmp_eq_u32       vcc_lo, 0xffffffff, v21
+    v_cndmask_b32      v21, v21, v1, vcc_lo
     v_lshlrev_b32      v3, 2, v1
     global_store_b32   v3, v21, s[18:19] scope:SCOPE_CU
     s_branch           store_wait

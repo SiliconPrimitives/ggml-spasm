@@ -199,6 +199,8 @@ scan_skip:
 
     v_readfirstlane_b32 s9, v9             ; win_idx
     v_readfirstlane_b32 s10, v8            ; win_val
+    s_cmp_lt_u32       s9, s24             ; guard against NaN/all--inf leaving win_idx = INT_MAX
+    s_cselect_b32      s9, s9, 0
 
     ; Lane 0 masks LDS[win_idx] = -inf and records (win_idx, win_val)
     v_cmp_eq_u32       vcc_lo, 0, v0

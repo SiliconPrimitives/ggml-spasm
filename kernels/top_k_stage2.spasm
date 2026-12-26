@@ -367,6 +367,9 @@ topk_loop:
     v_cmp_eq_u32       vcc_lo, 0, v0       ; tid == 0
     s_and_saveexec_b32 s9, vcc_lo
     s_cbranch_execz    st_skip
+    v_mov_b32          v1, s10
+    v_cmp_eq_u32       vcc_lo, 0xffffffff, v3
+    v_cndmask_b32      v3, v3, v1, vcc_lo
     s_lshl_b32         s12, s10, 2
     v_mov_b32          v1, s12
     global_store_b32   v1, v3, s[18:19] scope:SCOPE_CU

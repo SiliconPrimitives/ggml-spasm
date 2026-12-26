@@ -2639,6 +2639,11 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mul_mat_iq2_s_rdna35_w64;
     spasm_kernel * k_mul_mat_iq2_xs_rdna35_w64;
     spasm_kernel * k_mul_mat_iq2_xxs_rdna35_w64;
+    spasm_kernel * k_mul_mat_iq3_s_mc_rdna35_w64;
+    spasm_kernel * k_mul_mat_iq3_xxs_mc_rdna35_w64;
+    spasm_kernel * k_mul_mat_iq2_s_mc_rdna35_w64;
+    spasm_kernel * k_mul_mat_iq2_xs_mc_rdna35_w64;
+    spasm_kernel * k_mul_mat_iq2_xxs_mc_rdna35_w64;
     spasm_kernel * k_mul_mat_f16_rdna35_w64;
     spasm_kernel * k_mul_mat_f32_rdna35_w64;
     spasm_kernel * k_mul_mat_bf16_rdna35_w64;
@@ -5771,25 +5776,35 @@ static enum ggml_status op_mul_mat_ex(
         } else if (src0->type == GGML_TYPE_TQ2_0) {
             q8_1_kern = bctx->k_mul_mat_tq2_0_q8_1;
         } else if (src0->type == GGML_TYPE_IQ2_XXS) {
-            q8_1_kern = (N <= 8 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_xxs_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? bctx->k_mul_mat_iq2_xxs_rdna35_w64
-                : bctx->k_mul_mat_iq2_xxs_q8_1;
+            q8_1_kern = (N >= 2 && N <= 15 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_xxs_mc_rdna35_w64 != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_iq2_xxs_mc_rdna35_w64
+                : ((N == 1 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_xxs_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                    ? bctx->k_mul_mat_iq2_xxs_rdna35_w64
+                    : bctx->k_mul_mat_iq2_xxs_q8_1);
         } else if (src0->type == GGML_TYPE_IQ2_XS) {
-            q8_1_kern = (N <= 8 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_xs_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? bctx->k_mul_mat_iq2_xs_rdna35_w64
-                : bctx->k_mul_mat_iq2_xs_q8_1;
+            q8_1_kern = (N >= 2 && N <= 15 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_xs_mc_rdna35_w64 != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_iq2_xs_mc_rdna35_w64
+                : ((N == 1 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_xs_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                    ? bctx->k_mul_mat_iq2_xs_rdna35_w64
+                    : bctx->k_mul_mat_iq2_xs_q8_1);
         } else if (src0->type == GGML_TYPE_IQ2_S) {
-            q8_1_kern = (N <= 8 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_s_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? bctx->k_mul_mat_iq2_s_rdna35_w64
-                : bctx->k_mul_mat_iq2_s_q8_1;
+            q8_1_kern = (N >= 2 && N <= 15 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_s_mc_rdna35_w64 != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_iq2_s_mc_rdna35_w64
+                : ((N == 1 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq2_s_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                    ? bctx->k_mul_mat_iq2_s_rdna35_w64
+                    : bctx->k_mul_mat_iq2_s_q8_1);
         } else if (src0->type == GGML_TYPE_IQ3_XXS) {
-            q8_1_kern = (N <= 8 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq3_xxs_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? bctx->k_mul_mat_iq3_xxs_rdna35_w64
-                : bctx->k_mul_mat_iq3_xxs_q8_1;
+            q8_1_kern = (N >= 2 && N <= 15 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq3_xxs_mc_rdna35_w64 != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_iq3_xxs_mc_rdna35_w64
+                : ((N == 1 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq3_xxs_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                    ? bctx->k_mul_mat_iq3_xxs_rdna35_w64
+                    : bctx->k_mul_mat_iq3_xxs_q8_1);
         } else if (src0->type == GGML_TYPE_IQ3_S) {
-            q8_1_kern = (N <= 8 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq3_s_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? bctx->k_mul_mat_iq3_s_rdna35_w64
-                : bctx->k_mul_mat_iq3_s_q8_1;
+            q8_1_kern = (N >= 2 && N <= 15 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq3_s_mc_rdna35_w64 != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
+                ? bctx->k_mul_mat_iq3_s_mc_rdna35_w64
+                : ((N == 1 && K >= 256 && (K % 256) == 0 && bctx->k_mul_mat_iq3_s_rdna35_w64 != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                    ? bctx->k_mul_mat_iq3_s_rdna35_w64
+                    : bctx->k_mul_mat_iq3_s_q8_1);
         } else if (src0->type == GGML_TYPE_IQ1_S) {
             q8_1_kern = bctx->k_mul_mat_iq1_s_q8_1;
         } else if (src0->type == GGML_TYPE_IQ1_M) {
@@ -6011,7 +6026,14 @@ static enum ggml_status op_mul_mat_ex(
                     q8_1_kern == bctx->k_mul_mat_iq2_xs_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_iq2_xxs_rdna35_w64
                 );
-                const bool is_rdna35_w64_2row = false;
+                const bool is_rdna35_w64_2row_c4 = (
+                    q8_1_kern == bctx->k_mul_mat_iq3_s_mc_rdna35_w64 ||
+                    q8_1_kern == bctx->k_mul_mat_iq3_xxs_mc_rdna35_w64 ||
+                    q8_1_kern == bctx->k_mul_mat_iq2_s_mc_rdna35_w64 ||
+                    q8_1_kern == bctx->k_mul_mat_iq2_xs_mc_rdna35_w64 ||
+                    q8_1_kern == bctx->k_mul_mat_iq2_xxs_mc_rdna35_w64
+                );
+                const bool is_rdna35_w64_2row = is_rdna35_w64_2row_c4;
                 const bool is_rdna35_w64_1row = (
                     q8_1_kern == bctx->k_mul_mat_q4_k_rdna35_w64 ||
                     q8_1_kern == bctx->k_mul_mat_q5_k_rdna35_w64 ||
@@ -6051,7 +6073,7 @@ static enum ggml_status op_mul_mat_ex(
                                                 ? ((((uint32_t)M + 7u) / 8u) * 128u)
                                                 : (is_v1_layout ? ((((uint32_t)M + 3u) / 4u) * 32u) : ((((uint32_t)M + 15u) / 16u) * 256u)))))))))));
                 const uint32_t mm_wg_k = (is_q4k_t16_w64 || is_t16_r4_w64 || is_rdna35_w64_4row_c4 || is_rdna35_w64_smallk || is_rdna35_w64) ? 64u : ((is_wmma_i8_16x16 || is_wmma_i8_32x16_r35 || is_wmma_i8_32x32_r35 || is_wg128_2row) ? 128u : (is_v1_layout ? 32u : 256u));
-                const uint32_t mm_gy   = (is_q4k_t16_w64 || is_t16_r4_w64 || is_rdna35_w64_4row_c4 || is_rdna35_w64_smallk)
+                const uint32_t mm_gy   = (is_q4k_t16_w64 || is_t16_r4_w64 || is_rdna35_w64_4row_c4 || is_rdna35_w64_2row_c4 || is_rdna35_w64_smallk)
                     ? (((uint32_t)N + 3u) / 4u)
                     : (is_wmma_i8_32x32_r35
                         ? (((uint32_t)N + 31u) / 32u)
@@ -9903,12 +9925,24 @@ static enum ggml_status op_flash_attn_ext_ex(
         memcpy(&n_kv_max_i32, (const int32_t *)dst->op_params + 4, sizeof(int32_t));
     }
     uint32_t n_kv_max = (mask && n_kv_max_i32 > 0) ? (uint32_t)n_kv_max_i32 : 0u;
-    if (n_kv_max == 0u && fused_tkm != NULL && fused_tkm->src[1] != NULL) {
-        const uint64_t n_blk_f = fused_tkm->src[3] ? (uint64_t)fused_tkm->src[3]->ne[0] : 1u;
-        const uint64_t n_ext_f = fused_tkm->src[4] ? (uint64_t)fused_tkm->src[4]->ne[0] : 0u;
-        const uint64_t em_f    = (uint64_t)fused_tkm->src[1]->ne[0] * n_blk_f + n_ext_f;
-        if (em_f > 0u && em_f <= (uint64_t)UINT32_MAX) {
-            n_kv_max = (uint32_t)em_f;
+    if (n_kv_max == 0u) {
+        const struct ggml_tensor * tkm_meta = fused_tkm;
+        if (tkm_meta == NULL && mask != NULL) {
+            const struct ggml_tensor * m_base = mask;
+            while (m_base->op == GGML_OP_RESHAPE && m_base->src[0] != NULL) {
+                m_base = m_base->src[0];
+            }
+            if (m_base->op == GGML_OP_TOP_K_MASK) {
+                tkm_meta = m_base;
+            }
+        }
+        if (tkm_meta != NULL && tkm_meta->src[1] != NULL) {
+            const uint64_t n_blk_f = tkm_meta->src[3] ? (uint64_t)tkm_meta->src[3]->ne[0] : 1u;
+            const uint64_t n_ext_f = tkm_meta->src[4] ? (uint64_t)tkm_meta->src[4]->ne[0] : 0u;
+            const uint64_t em_f    = (uint64_t)tkm_meta->src[1]->ne[0] * n_blk_f + n_ext_f;
+            if (em_f > 0u && em_f <= (uint64_t)UINT32_MAX) {
+                n_kv_max = (uint32_t)em_f;
+            }
         }
     }
     const uint32_t sparse_tiles_per_kv = (rk2 + 15u) / 16u;
@@ -16389,17 +16423,23 @@ static enum ggml_status op_mul_mat_id_ex(
                 grp8_kern = bctx->k_mul_mat_id_q4_0_q8_1_grp8;
             } else if (as->type == GGML_TYPE_IQ4_NL && K >= 32 && (K % 32) == 0) {
                 grp8_kern = bctx->k_mul_mat_id_iq4_nl_q8_1_grp8;
-            } else if (as->type == GGML_TYPE_IQ3_S && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX) {
+            } else if (as->type == GGML_TYPE_IQ3_S && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
+                       !(bctx->k_mul_mat_id_iq3_s_rdna35_w64 != NULL && total_pairs <= n_mats)) {
                 grp8_kern = bctx->k_mul_mat_id_iq3_s_q8_1_grp8;
-            } else if (as->type == GGML_TYPE_IQ3_XXS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX) {
+            } else if (as->type == GGML_TYPE_IQ3_XXS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
+                       !(bctx->k_mul_mat_id_iq3_xxs_rdna35_w64 != NULL && total_pairs <= n_mats)) {
                 grp8_kern = bctx->k_mul_mat_id_iq3_xxs_q8_1_grp8;
-            } else if (as->type == GGML_TYPE_IQ2_S && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX) {
+            } else if (as->type == GGML_TYPE_IQ2_S && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
+                       !(bctx->k_mul_mat_id_iq2_s_rdna35_w64 != NULL && total_pairs <= n_mats)) {
                 grp8_kern = bctx->k_mul_mat_id_iq2_s_q8_1_grp8;
-            } else if (as->type == GGML_TYPE_IQ2_XS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX) {
+            } else if (as->type == GGML_TYPE_IQ2_XS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
+                       !(bctx->k_mul_mat_id_iq2_xs_rdna35_w64 != NULL && total_pairs <= n_mats)) {
                 grp8_kern = bctx->k_mul_mat_id_iq2_xs_q8_1_grp8;
-            } else if (as->type == GGML_TYPE_IQ2_XXS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX) {
+            } else if (as->type == GGML_TYPE_IQ2_XXS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
+                       !(bctx->k_mul_mat_id_iq2_xxs_rdna35_w64 != NULL && total_pairs <= n_mats)) {
                 grp8_kern = bctx->k_mul_mat_id_iq2_xxs_q8_1_grp8;
-            } else if (as->type == GGML_TYPE_IQ1_M && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX) {
+            } else if (as->type == GGML_TYPE_IQ1_M && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
+                       !(bctx->k_mul_mat_id_iq1_m_rdna35_w64 != NULL && total_pairs <= n_mats)) {
                 grp8_kern = bctx->k_mul_mat_id_iq1_m_q8_1_grp8;
             }
         }
@@ -17500,6 +17540,11 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mul_mat_iq2_s_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_iq2_xs_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_iq2_xxs_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_iq3_s_mc_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_iq3_xxs_mc_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_iq2_s_mc_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_iq2_xs_mc_rdna35_w64);
+        spasm_kernel_unload(bctx->k_mul_mat_iq2_xxs_mc_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_f16_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_f32_rdna35_w64);
         spasm_kernel_unload(bctx->k_mul_mat_bf16_rdna35_w64);
@@ -21843,6 +21888,11 @@ static bool can_fuse_get_rows_lightning_indexer(
                 ((uint64_t)(gr->ne[1] + 31) / 32u) * 64u > (uint64_t)UINT32_MAX) {
                 return false;
             }
+            if (tensor_va_range(cand, &r_mid)) {
+                if ((has_rk && va_overlaps(&r_mid, &r_k)) || (has_rids && va_overlaps(&r_mid, &r_ids))) {
+                    return false;
+                }
+            }
             li_idx = j;
             break;
         }
@@ -21978,6 +22028,13 @@ static bool can_fuse_top_k_mask_fa(
                 ((uint64_t)nq * 256u > (uint64_t)UINT32_MAX) ||
                 idx_bytes_64 > (64u << 20)) {
                 return false;
+            }
+            if (tensor_va_range(cand, &r_mid)) {
+                for (int s = 0; s < 5; s++) {
+                    if (has_r[s] && va_overlaps(&r_mid, &r_src[s])) {
+                        return false;
+                    }
+                }
             }
             (void)score;
             fa_idx = j;
@@ -26100,8 +26157,20 @@ static enum ggml_status spasm_backend_graph_compute(
             can_fuse_mul_mat_id_mul(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
         const bool fuse_gdn_cpy = (node->op == GGML_OP_GATED_DELTA_NET) &&
             can_fuse_gdn_cpy(bctx, cgraph, i, n_nodes, node_done, node, &fused_next, &fused_skip_idx);
-        const bool fuse_fa_gate = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
+        bool fuse_fa_gate = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
             can_fuse_fa_output_gate(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_next, &fused_last_idx);
+        if (fuse_fa_gate && fused_fa_tkm != NULL) {
+            struct spasm_va_range r_fn, r_ts;
+            if (tensor_va_range(fused_next, &r_fn)) {
+                for (int s = 0; s < 5; s++) {
+                    if (fused_fa_tkm->src[s] && tensor_va_range(fused_fa_tkm->src[s], &r_ts) &&
+                        va_overlaps(&r_fn, &r_ts)) {
+                        fuse_fa_gate = false;
+                        break;
+                    }
+                }
+            }
+        }
 
         if (!prof) {
             if (fuse_add_rms) {
@@ -26187,15 +26256,19 @@ static enum ggml_status spasm_backend_graph_compute(
                 bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, n_fsrcs);
             } else if (fuse_fa_gate) {
                 const struct ggml_tensor * fdsts[2] = { node, fused_next };
-                const struct ggml_tensor * fsrcs[GGML_MAX_SRC + 2];
+                const struct ggml_tensor * fsrcs[GGML_MAX_SRC + 6];
                 int n_fsrcs = 0;
                 for (int s = 0; s < GGML_MAX_SRC; s++) {
-                    if (node->src[s]) {
+                    if (node->src[s] && (fused_fa_tkm == NULL || s != 3)) {
                         fsrcs[n_fsrcs++] = node->src[s];
                     }
                 }
                 if (fused_fa_tkm) {
-                    fsrcs[n_fsrcs++] = fused_fa_tkm;
+                    for (int s = 0; s < 5; s++) {
+                        if (fused_fa_tkm->src[s]) {
+                            fsrcs[n_fsrcs++] = fused_fa_tkm->src[s];
+                        }
+                    }
                 }
                 fsrcs[n_fsrcs++] = fused_a;
                 bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, n_fsrcs);
@@ -28043,6 +28116,21 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_iq2_xxs_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ2_XXS_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ2_XXS_RDNA35_W64, "mul_mat_iq2_xxs_rdna35_w64")
         : NULL;
+    bctx->k_mul_mat_iq3_s_mc_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ3_S_MC_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ3_S_MC_RDNA35_W64, "mul_mat_iq3_s_mc_rdna35_w64")
+        : NULL;
+    bctx->k_mul_mat_iq3_xxs_mc_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ3_XXS_MC_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ3_XXS_MC_RDNA35_W64, "mul_mat_iq3_xxs_mc_rdna35_w64")
+        : NULL;
+    bctx->k_mul_mat_iq2_s_mc_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ2_S_MC_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ2_S_MC_RDNA35_W64, "mul_mat_iq2_s_mc_rdna35_w64")
+        : NULL;
+    bctx->k_mul_mat_iq2_xs_mc_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ2_XS_MC_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ2_XS_MC_RDNA35_W64, "mul_mat_iq2_xs_mc_rdna35_w64")
+        : NULL;
+    bctx->k_mul_mat_iq2_xxs_mc_rdna35_w64 = arch_is_rdna35(dctx->arch)
+        ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_IQ2_XXS_MC_RDNA35_W64, SPASM_KLEN_MUL_MAT_IQ2_XXS_MC_RDNA35_W64, "mul_mat_iq2_xxs_mc_rdna35_w64")
+        : NULL;
     bctx->k_mul_mat_f16_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MUL_MAT_F16_RDNA35_W64, SPASM_KLEN_MUL_MAT_F16_RDNA35_W64, "mul_mat_f16_rdna35_w64")
         : NULL;
@@ -28446,7 +28534,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_flash_attn_f16_rdna35_gqa3_vec || !bctx->k_flash_attn_q8_0_rdna35_gqa3_vec || !bctx->k_flash_attn_k8v4_rdna35_gqa3_vec || !bctx->k_flash_attn_k4v4_rdna35_gqa3_vec ||
         !bctx->k_flash_attn_f16_rdna35_gqa2_vec ||
         !bctx->k_mul_mat_id_q4_k_q8_1_grp8_rdna35_w64 || !bctx->k_mul_mat_id_q5_k_q8_1_grp8_rdna35_w64 || !bctx->k_mul_mat_id_q5_k_k512_grp8_rdna35_w64 || !bctx->k_mul_mat_q4_k_rdna35_w64 || !bctx->k_mul_mat_q4_k_q8_1_rdna35_w64 || !bctx->k_mul_mat_q4_k_q8_1_mc_rdna35 || !bctx->k_mul_mat_q4_k_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_q4_k_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_q4_k_t16_q8_1_mc32_rdna35 || !bctx->k_mul_mat_q5_k_rdna35_w64 || !bctx->k_mul_mat_q5_k_q8_1_mc_rdna35 || !bctx->k_mul_mat_q5_k_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_q5_k_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_q5_k_t16_q8_1_mc32_rdna35 || !bctx->k_mul_mat_q6_k_rdna35_w64 || !bctx->k_mul_mat_q6_k_q8_1_mc_rdna35 || !bctx->k_mul_mat_q6_k_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_q6_k_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_q6_k_t16_q8_1_mc32_rdna35 ||
-        !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_q8_0_q8_1_rdna35_w64 || !bctx->k_mul_mat_q8_0_q8_1_smallk_rdna35_w64 || !bctx->k_mul_mat_q8_0_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_q8_0_t16_q8_1_r4_rdna35_w64 || !bctx->k_mul_mat_q8_0_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_q8_0_t16_q8_1_mc32_rdna35 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_q8_1_mc_rdna35 || !bctx->k_mul_mat_iq4_xs_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_iq4_xs_t16_q8_1_mc32_rdna35 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_iq3_s_rdna35_w64 || !bctx->k_mul_mat_iq3_xxs_rdna35_w64 || !bctx->k_mul_mat_iq2_s_rdna35_w64 || !bctx->k_mul_mat_iq2_xs_rdna35_w64 || !bctx->k_mul_mat_iq2_xxs_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
+        !bctx->k_mul_mat_q8_0_rdna35_w64 || !bctx->k_mul_mat_q8_0_q8_1_rdna35_w64 || !bctx->k_mul_mat_q8_0_q8_1_smallk_rdna35_w64 || !bctx->k_mul_mat_q8_0_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_q8_0_t16_q8_1_r4_rdna35_w64 || !bctx->k_mul_mat_q8_0_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_q8_0_t16_q8_1_mc32_rdna35 || !bctx->k_mul_mat_iq4_xs_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_q8_1_mc_rdna35 || !bctx->k_mul_mat_iq4_xs_t16_q8_1_rdna35_w64 || !bctx->k_mul_mat_iq4_xs_t16_q8_1_mc_rdna35 || !bctx->k_mul_mat_iq4_xs_t16_q8_1_mc32_rdna35 || !bctx->k_mul_mat_q2_k_rdna35_w64 || !bctx->k_mul_mat_iq3_s_rdna35_w64 || !bctx->k_mul_mat_iq3_xxs_rdna35_w64 || !bctx->k_mul_mat_iq2_s_rdna35_w64 || !bctx->k_mul_mat_iq2_xs_rdna35_w64 || !bctx->k_mul_mat_iq2_xxs_rdna35_w64 || !bctx->k_mul_mat_iq3_s_mc_rdna35_w64 || !bctx->k_mul_mat_iq3_xxs_mc_rdna35_w64 || !bctx->k_mul_mat_iq2_s_mc_rdna35_w64 || !bctx->k_mul_mat_iq2_xs_mc_rdna35_w64 || !bctx->k_mul_mat_iq2_xxs_mc_rdna35_w64 || !bctx->k_mul_mat_f16_rdna35_w64 ||
         !bctx->k_mul_mat_f32_rdna35_w64 || !bctx->k_mul_mat_bf16_rdna35_w64 || !bctx->k_mul_mat_bf16_wmma_16x16_rdna35 || !bctx->k_mul_mat_q3_k_rdna35_w64 || !bctx->k_mul_mat_iq4_nl_rdna35_w64 || !bctx->k_mul_mat_q5_0_rdna35_w64 ||
         !bctx->k_mul_mat_id_q8_0_rdna35_w64 || !bctx->k_mul_mat_id_q6_k_rdna35_w64 ||
         !bctx->k_mul_mat_id_q4_k_rdna35_w64 || !bctx->k_mul_mat_id_q5_k_rdna35_w64 ||
