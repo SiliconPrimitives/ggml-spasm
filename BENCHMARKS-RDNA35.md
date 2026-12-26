@@ -1,10 +1,10 @@
 # Benchmarks — RDNA 3.5 APU (`AMD Radeon 890M`, `gfx1150`)
 
-Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 6 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md), `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder), and `NemoChonk-Nano-95B-A7B-Preview` (`IQ2_S`, including `1M` native context). On Linux APUs, KFD backends (both SPASM and ROCm) allocate all GPU buffers in cached GTT (Linux system RAM), leaving the BIOS UMA VRAM carveout unused (only Vulkan/DRM allocates inside the carveout). See [APU Memory Configuration](README.md#apu-memory-configuration-linux--kfd) for BIOS carveout recommendations.
+Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 6 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md), `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder), and `NemoChonk-Nano-95B-A7B-Preview` (`IQ2_S`, including `1M` native context, standalone `MXFP4` MTP draft head, and `mmproj` 30-layer Pixtral vision encoder). On Linux APUs, KFD backends (both SPASM and ROCm) allocate all GPU buffers in cached GTT (Linux system RAM), leaving the BIOS UMA VRAM carveout unused (only Vulkan/DRM allocates inside the carveout). See [APU Memory Configuration](README.md#apu-memory-configuration-linux--kfd) for BIOS carveout recommendations.
 
 All head-to-head **ROCm vs. Vulkan vs. SPASM** tables standardize on **`q8_0` KV cache** (`-ctk q8_0 -ctv q8_0`), which is natively optimized across stock builds of all three backends (stock ROCm builds compile symmetric `f16`/`q8_0`/`q4_0` FA quants only, not mixed `k8v4`). SPASM's full **`f16` vs. `q8_0` vs. `k8v4` vs. `k4v4`** comparison — highlighting **`k8v4`** (`-ctk q8_0 -ctv q4_0`) as the practical sweet spot for accuracy vs. compactness — is reported in its own [KV Cache Quantization](#kv-cache-quantization-spasm-f16-vs-q8_0-vs-k8v4-vs-k4v4) section below.
 
-SPASM wins **76 / 76 (100%)** head-to-head `q8_0` cells overall: **30 / 30** `llama-bench` cells (`15 / 15` prefill `pp2048` and `15 / 15` decode `tg128` across `0`, `8K`, and `32K` depths), **24 / 24** deep-context cells (`64K`, `128K`, and `256K` across all 5 primary models), **18 / 18** `llama-server` cells (`8 / 8` plain and `10 / 10` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), **2 / 2** multimodal vision cells (`448×448` and `896×896`), and **2 / 2** `NemoChonk-Nano-95B-A7B` (`IQ2_S`) cells (`pp512` and `tg32`).
+SPASM wins **82 / 84 (97.6%)** head-to-head cells overall (**76 / 76** across the 5 primary models + base NemoChonk `llama-bench`): **30 / 30** `llama-bench` cells (`15 / 15` prefill `pp2048` and `15 / 15` decode `tg128` across `0`, `8K`, and `32K` depths), **24 / 24** deep-context cells (`64K`, `128K`, and `256K` across all 5 primary models), **18 / 18** primary `llama-server` cells (`8 / 8` plain and `10 / 10` speculative `MTP` / `DFlash2`), **4 / 4** multimodal vision cells (`Muse-Glimmer` & `NemoChonk` at `448×448` and `896×896`), and **6 / 8** `NemoChonk-Nano-95B-A7B` (`IQ2_S`) cells (`pp512`/`tg32`, `plain` code/long `pp`+`tg`, and `mtp(n=1)` long `pp`, with Vulkan ahead on `mtp(n=1)` `tg`).
 
 ## Test Environment
 
@@ -16,7 +16,7 @@ SPASM wins **76 / 76 (100%)** head-to-head `q8_0` cells overall: **30 / 30** `ll
 | OS | Fedora Linux 45 (Workstation Edition) |
 | Kernel | `7.3.10-300.fc45.x86_64` |
 | `llama.cpp` | commit `ca717f305` (full 5-model sweep) + commit `9835ebd03` (`NemoChonk-Nano-95B-A7B`, `Qwen4 128K`, and 3-model spot-check; SPASM, ROCm/HIP, and Vulkan all built from the same commit) |
-| `ggml-spasm` | `526` kernels (RDNA 4->3.5 lowering including sink-driven backward fusion pre-pass `plan_deferred_sink_fusions` with O(1) `ref_table_node_idx` lookup, `unwrap_views`, and shared `spasm_check_dst_alias_ex` scratch staging across legacy `CONT(VIEW)` and modern `#35255`/`#35371`/`#34944` graphs; `IQ1–IQ3` dequant-to-F16 WMMA prefill, expert-grouped `IQ1–IQ3` `grp8` & `64×32×32` FP16 WMMA `MUL_MAT_ID` MoE prefill, RDNA 3.5 Wave64 4-row LDS-LUT overlapped-DRAM `IQ2–IQ3` 2D & 3D MoE decode + 2-row `IQ1_M`, fused clamped ReLU² softcap in `logit_softcap_f32` and 3-stream HyperConnections read/write `hc_read_rms_norm_mul_f32` / `hc_write_mix_f32`; `Q8_0`/`Q4_0` magic-FP16 `LIGHTNING_INDEXER` WMMA & Wave64 vector decode, inferred-`n_kv_max` `TOP_K_MASK → FA` fusion with native `Q8_0`/`Q4_0` K/V unpack in `flash_attn_rdna35_sparse_wmma_256`; `0x64646464` `v_perm_b32` magic FP16 dequant across WMMA/MoE/FA/CPY kernels, fused attention output gate inside `flash_attn_split_reduce` + 3D-strided `sigmoid_strided_mul_f32`, 1-launch zero-LDS `attn_qkv_prep_f32` (`RMS_NORM+w+RoPE/NORMAL/MRoPE/IMRoPE+FWHT+SET_ROWS F16/Q8_0/Q4_0`) + `fwht_set_rows_q4_0`, dense zero-LDS `T16` fused `gate+up+SwiGLU/GeGLU -> Q8_1` (`Q4_K`/`Q5_K`/`IQ4_XS`, 4× X reuse), 0%-VRAM-overhead load-time `T16` 16-row weight repacking (`SPASM_REPACK`, default-on) across `Q4_K`/`Q5_K`/`IQ4_XS`/`Q6_K`/`Q8_0`, streaming `b128` Wave32 register `TOP_K` & multi-WG parallel radix `TOP_K`, incremental coalesced `b128` `kpool_sync` shadow cache, 6 Wave64 `b96`/`b64` `v_dot4_i32_i8` `K8V4`/`K4V4` GQA decode kernels + native `Q4_0` in 1-wave `gqa_wmma_128`, Inkling2 interleaved graph fusions, coalesced `b128` GDN conv-state+`SSM_CONV`+`SiLU` & `DFlash2` grouped dynamic convolution, zero-LDS Wave64 fused MoE `gate+up+SwiGLU`, and 8-slot LRU PM4 command-buffer graph replay cache (`SPASM_GRAPH_REPLAY`, `5–16 us` host submit)) |
+| `ggml-spasm` | `531` kernels (RDNA 4->3.5 lowering including sink-driven backward fusion pre-pass `plan_deferred_sink_fusions` with O(1) `ref_table_node_idx` lookup, `unwrap_views`, and shared `spasm_check_dst_alias_ex` scratch staging across legacy `CONT(VIEW)` and modern `#35255`/`#35371`/`#34944` graphs; `IQ1–IQ3` dequant-to-F16 WMMA prefill, expert-grouped `IQ1–IQ3` `grp8` & `64×32×32` BF16 WMMA `MUL_MAT_ID` MoE prefill (`IQ1–IQ3` & `MXFP4`, preventing `ReLU² > 65504` FP16 overflow), RDNA 3.5 Wave64 4-row LDS-LUT overlapped-DRAM `IQ2–IQ3` 2D & 3D MoE decode + 2-row×4-col LDS-LUT `IQ2–IQ3` multi-column verification (`N=2..15`) + 2-row `IQ1_M`, fused clamped ReLU² softcap in `logit_softcap_f32` and 3-stream HyperConnections read/write `hc_read_rms_norm_mul_f32` / `hc_write_mix_f32`; `Q8_0`/`Q4_0` magic-FP16 `LIGHTNING_INDEXER` WMMA & Wave64 vector decode, inferred-`n_kv_max` `TOP_K_MASK → FA` fusion with target-`dst` VA-overlap guard and native `Q8_0`/`Q4_0` K/V unpack in `flash_attn_rdna35_sparse_wmma_256`; `0x64646464` `v_perm_b32` magic FP16 dequant across WMMA/MoE/FA/CPY kernels, fused attention output gate inside `flash_attn_split_reduce` + 3D-strided `sigmoid_strided_mul_f32`, 1-launch zero-LDS `attn_qkv_prep_f32` (`RMS_NORM+w+RoPE/NORMAL/MRoPE/IMRoPE+FWHT+SET_ROWS F16/Q8_0/Q4_0`) + `fwht_set_rows_q4_0`, dense zero-LDS `T16` fused `gate+up+SwiGLU/GeGLU -> Q8_1` (`Q4_K`/`Q5_K`/`IQ4_XS`, 4× X reuse), 0%-VRAM-overhead load-time `T16` 16-row weight repacking (`SPASM_REPACK`, default-on) across `Q4_K`/`Q5_K`/`IQ4_XS`/`Q6_K`/`Q8_0`, streaming `b128` Wave32 register `TOP_K` & multi-WG parallel radix `TOP_K`, incremental coalesced `b128` `kpool_sync` shadow cache, 6 Wave64 `b96`/`b64` `v_dot4_i32_i8` `K8V4`/`K4V4` GQA decode kernels + native `Q4_0` in 1-wave `gqa_wmma_128`, Inkling2 interleaved graph fusions, coalesced `b128` GDN conv-state+`SSM_CONV`+`SiLU` & `DFlash2` grouped dynamic convolution, zero-LDS Wave64 fused MoE `gate+up+SwiGLU`, and 8-slot LRU PM4 command-buffer graph replay cache (`SPASM_GRAPH_REPLAY`, `5–16 us` host submit)) |
 | `spasm` | RDNA 3.5 (`gfx1150`) assembler/lowering, native GFX11.5 PM4 compute queue with 2 MiB GPUVM VA alignment, PM4 command-buffer tee-capture & single-doorbell replay (`spasm_queue_capture_{begin,end}` / `spasm_queue_replay`), KFD hardware-interrupt sync (`AMDKFD_IOC_WAIT_EVENTS`), and GPU-cached GTT unified memory |
 | ROCm / HIP | HIP `7.2.53211-9999` (`clang 22.0.0.rocm`) |
 | Vulkan | Mesa `26.3.2` RADV STRIX1 (`Vulkan API 1.4.363`) |
@@ -31,7 +31,7 @@ SPASM wins **76 / 76 (100%)** head-to-head `q8_0` cells overall: **30 / 30** `ll
   - `Gemma-4-31B`: `gemma-4-31B-it-Q4_K_M.gguf` + `mtp-gemma-4-31B-it.gguf`
   - `Qwen4-35B-A3B`: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards with lazy-loaded 20B PLE table + built-in `blk.40` MTP head)
   - `Muse-Glimmer-1.5-30B`: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`--spec-type draft-dflash2 --spec-draft-n-max 15`) + `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`50`-layer `Q4_1`/`Q8_0` ViT)
-  - `NemoChonk-Nano-95B-A7B`: `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` (`31.70 GiB`, 95.19B total / ~7B active, 32 Gated Delta Product + 8 MQA-16 w/ `LIGHTNING_INDEXER` + 3-stream HyperConnections + 512-expert MoE `10/512` active)
+  - `NemoChonk-Nano-95B-A7B`: `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` (`31.70 GiB`, 95.19B total / ~7B active, 32 Gated Delta Product + 8 MQA-16 w/ `LIGHTNING_INDEXER` + 3-stream HyperConnections + 512-expert MoE `10/512` active) + `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`3.29 GiB`, `--spec-type draft-mtp --spec-draft-n-max 1`) + `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`1.70 GiB`, `30`-layer Pixtral vision encoder)
 
 Note: KFD interrupt-driven sync reduces host CPU usage during decode from 99% to ~0.7%, freeing APU power budget within the ~28 W STAPM envelope while PM4 command-buffer graph replay cuts host submit latency ~150× (`1.1–2.1 ms → 5–16 us`) and 2 MiB GPUVM VA alignment eliminates TLB miss stalls across large unified-memory models. See [RDNA4-OPTIMIZATION-IDEAS.md](RDNA4-OPTIMIZATION-IDEAS.md) for how these wins translate to RDNA 4 (`640 GB/s`).
 
@@ -100,14 +100,18 @@ Single-token autoregressive decode (`tg128`) is memory-bandwidth bound: each gen
 | Muse-Glimmer-1.5-30B | DFlash2 (n=15) | 424 | 51.78 | 40.71 | **`64.67`** | +24.9% | 99.6% / 99.6% / 99.6% |
 | Muse-Glimmer-1.5-30B | DFlash2 (n=15) | 9,167 | 9.29 | 8.10 | **`11.71`** | +26.0% | 15.4% / 15.6% / 14.6% |
 
-## Multimodal Vision (`llama-server`, `mmproj`, `f16` KV)
+## Multimodal Vision (`llama-server`, `mmproj`)
 
-End-to-end multimodal prompt evaluation latency (ViT image encode + LLM prefill, lower is better; `vs Best` = `min(ROCm, Vulkan) / SPASM - 1`) using `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`50`-layer `Q4_1`/`Q8_0` ViT, `-mmdev SPASM0`):
+End-to-end multimodal prompt evaluation latency (vision image encode + LLM prefill, lower is better; `vs Best` = `min(ROCm, Vulkan) / SPASM - 1`) with `-mmdev SPASM0`:
+- `Muse-Glimmer-1.5-30B`: `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`50`-layer `Q4_1`/`Q8_0` ViT, `f16` KV)
+- `NemoChonk-Nano-95B-A7B`: `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`30`-layer `Q8_0` Pixtral vision encoder, `q8_0` KV, `llama.cpp 9835ebd03`)
 
 | Model | Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Muse-Glimmer-1.5-30B | `448×448` (424 tok) | 5,275.7 ms | 4,943.5 ms | **`3,968.1 ms`** | +24.6% |
 | Muse-Glimmer-1.5-30B | `896×896` (1,192 tok) | 17,540.1 ms | 13,480.6 ms | **`10,728.3 ms`** | +25.7% |
+| NemoChonk-Nano-95B-A7B | `448×448` (294 tok) | 2,293.9 ms | 2,325.9 ms | **`2,061.1 ms`** | +11.3% |
+| NemoChonk-Nano-95B-A7B | `896×896` (1,078 tok) | 8,652.8 ms | 7,648.5 ms | **`6,924.8 ms`** | +10.5% |
 
 ## Deep-Context Sweep (`64K` / `128K` / `256K`, `pp2048` / `tg128`, `q8_0` KV)
 
@@ -132,12 +136,23 @@ Measured across all 5 primary models (`-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -b 204
 
 ## `NemoChonk-Nano-95B-A7B-Preview` (`IQ2_S`, `9835ebd03`, `q8_0` KV)
 
-Head-to-head benchmark (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -b 512 -ub 512 -p 512 -n 32 -r 3`, `llama.cpp 9835ebd03`):
+Head-to-head `llama-bench` (`-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -b 512 -ub 512 -p 512 -n 32 -r 3`, `llama.cpp 9835ebd03`):
 
 | Model | Test | ROCm | Vulkan | SPASM | vs Best | Theo tg | % Theo |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | NemoChonk-Nano-95B-A7B (`IQ2_S`) | `pp512` | 249.79 ± 1.98 | 243.11 ± 1.15 | **`261.17 ± 2.92`** | +4.6% | - | - |
 | NemoChonk-Nano-95B-A7B (`IQ2_S`) | `tg32` | 20.70 ± 0.04 | 23.84 ± 0.02 | **`24.73 ± 0.04`** | +3.7% | 38.13 | 64.8% |
+
+Head-to-head `llama-server` plain vs. standalone MTP (`mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, `-c 16384 -b 512 -ub 512 --temp 0`, `n=256`, `q8_0` KV). Because the standalone MTP head stores its `262,144`-vocab `output.weight` in `Q8_0` (`855.6 MB`, ~`9.1 ms` minimum DRAM stream per draft step), `--spec-draft-n-max 1` is the optimal setting on all three backends (`n_max = 3` is slower than plain decode on all backends, with SPASM leading at `18.70 t/s` vs. ROCm `17.05` and Vulkan `17.08`, `+9.5%`):
+
+| Mode & Prompt | Metric | ROCm | Vulkan | SPASM | vs Best | Accept (R / V / S) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `plain` — `code` (`54` tok) | `tg` | 20.40 | 23.42 | **`23.79`** | +1.6% | - |
+| `mtp(n=1)` — `code` (`54` tok) | `tg` | 21.40 | **`24.31`** | 23.91 | -1.6% | 63.9% / 66.7% / 69.3% |
+| `plain` — `long` (`8,912` tok) | `pp` / `tg` | 212.26 / 19.38 | 216.15 / 22.11 | **`244.69`** / **`23.64`** | +13.2% / +6.9% | - |
+| `mtp(n=1)` — `long` (`8,912` tok) | `pp` / `tg` | 205.64 / 21.17 | 207.86 / **`23.84`** | **`221.65`** / 22.95 | +6.6% / -3.7% | 70.5% / 72.3% / 63.5% |
+
+*(On `mtp(n=1)` long context, SPASM's per-step latency is faster than Vulkan — `71.2 ms/step` vs. `72.3 ms/step`, and `80.5 ms/step` on ROCm — with the decode gap due to lower draft acceptance `63.5%` vs. `72.3%` on that continuation.)*
 
 ## KV Cache Quantization (SPASM: `f16` vs. `q8_0` vs. `k8v4` vs. `k4v4`)
 
@@ -197,6 +212,8 @@ Measured with [`tools/check_kld.py`](tools/check_kld.py) using `llama-perplexity
 | Muse-Glimmer-1.5-30B | decode | `q8_0` | 4.801 | 0.00144 | 0.00144 | **`0.00137`** | 4.787 / 4.787 / 4.768 | 98.8% / 98.4% / 98.4% |
 | NemoChonk-Nano-95B | prefill | `f16` | 4.546 | 0.00239 | 0.00246 | **`0.00209`** | 4.567 / 4.558 / 4.570 | 97.6% / 98.8% / 99.2% |
 | NemoChonk-Nano-95B | decode | `f16` | 4.546 | - | - | **`0.00217`** | - / - / 4.597 | - / - / 98.8% |
+| NemoChonk-Nano-95B | prefill (`2` ch) | `q8_0` | 5.865 | - | - | **`0.00236`** | - / - / 5.906 | - / - / 98.6% |
+| NemoChonk-Nano-95B | decode (`1` ch) | `q8_0` | 4.546 | - | - | **`0.00222`** | - / - / 4.567 | - / - / 98.4% |
 
 ‡ `Gemma-4-31B-it` is evaluated on `1` chunk (`c=512`, `255` scored tokens) wrapped in Gemma 4's `<|turn>user...<turn|>\n<|turn>model\n<|channel>thought\n<channel|>` header. Because `llama-perplexity`'s `--save-all-logits` quantizes reference log-probs to `uint16` clamped at `NLL <= 16.0` (`9 / 255` rare tokens exceed `16.0`), the stored `CPU PPL` reads `14.466` while ROCm, Vulkan, and SPASM all agree closely at `16.53–16.80`.
 
