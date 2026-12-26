@@ -836,6 +836,52 @@ struct ka_rope_fused {
     uint32_t pad;
 };
 
+struct ka_attn_qkv_prep {
+    uint64_t ptr_q_in;
+    uint64_t ptr_q_out;
+    uint64_t ptr_q_w;
+    uint64_t ptr_k_in;
+    uint64_t ptr_k_dst;
+    uint64_t ptr_k_w;
+    uint64_t ptr_v_in;
+    uint64_t ptr_v_dst;
+    uint64_t ptr_pos;
+    uint64_t ptr_ff;
+    uint64_t ptr_k_idx;
+    uint64_t ptr_v_idx;
+    uint32_t ne0;
+    uint32_t hq;
+    uint32_t hkv;
+    uint32_t hv;
+    uint32_t n_dims;
+    uint32_t flags;
+    float    eps;
+    float    inv_ne0;
+    uint32_t q_in_nb1;
+    uint32_t q_in_nb2;
+    uint32_t q_out_nb1;
+    uint32_t q_out_nb2;
+    uint32_t k_in_nb1;
+    uint32_t k_in_nb2;
+    uint32_t k_dst_nb1;
+    uint32_t k_dst_nb2;
+    uint32_t v_in_nb1;
+    uint32_t v_in_nb2;
+    uint32_t v_dst_nb1;
+    uint32_t v_dst_nb2;
+    uint32_t pos_nb0;
+    uint32_t k_idx_nb0;
+    uint32_t v_idx_nb0;
+    uint32_t pos_plane_bytes;
+    float    freq_scale;
+    float    log2_th_scale;
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t pad[2];
+};
+
 struct ka_ssm_conv {
     uint64_t ptr_src;
     uint64_t ptr_w;
@@ -2793,6 +2839,8 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_mrope_set_rows_q8_0;
     spasm_kernel * k_fwht_f32;
     spasm_kernel * k_fwht_set_rows_q8_0;
+    spasm_kernel * k_fwht_set_rows_q4_0;
+    spasm_kernel * k_attn_qkv_prep_f32;
 
     struct spasm_ref_slot * ref_table;
     uint32_t ref_cap;
@@ -4749,8 +4797,11 @@ static enum ggml_status op_fwht_set_rows_q8_0(
         .idx_nb0 = (uint32_t)idx->nb[0],
         .pad     = 0u,
     };
+    spasm_kernel * kern = (dst->type == GGML_TYPE_Q4_0)
+        ? bctx->k_fwht_set_rows_q4_0
+        : bctx->k_fwht_set_rows_q8_0;
     return dispatch_async(
-        bctx, bctx->k_fwht_set_rows_q8_0,
+        bctx, kern,
         n_blks_tok * 32u, n_tok, 1u,
         32u, 1u, 1u,
         0u, &ka, sizeof(ka)
@@ -11339,6 +11390,234 @@ static enum ggml_status op_rope_fused(
     );
 }
 
+struct spasm_qkv_prep_plan {
+    int trigger_idx;
+    uint32_t ne0;
+    uint32_t hq;
+    uint32_t hkv;
+    uint32_t hv;
+    uint32_t n_tok;
+    uint32_t q_fwht;
+    uint32_t k_fwht;
+    uint32_t v_fwht;
+    float    eps;
+    const struct ggml_tensor * q_in;
+    struct ggml_tensor       * q_out;
+    const struct ggml_tensor * q_w;
+    const struct ggml_tensor * q_rms;
+    const struct ggml_tensor * k_in;
+    struct ggml_tensor       * k_dst;
+    const struct ggml_tensor * k_w;
+    const struct ggml_tensor * k_rms;
+    const struct ggml_tensor * k_idx;
+    const struct ggml_tensor * v_in;
+    struct ggml_tensor       * v_dst;
+    const struct ggml_tensor * v_rms;
+    const struct ggml_tensor * v_idx;
+    const struct ggml_tensor * rope_node;
+    bool q_has_rope;
+    bool k_has_rope;
+    uint32_t q_in_nb1;
+    uint32_t q_in_nb2;
+    uint32_t q_out_nb1;
+    uint32_t q_out_nb2;
+    uint32_t k_in_nb1;
+    uint32_t k_in_nb2;
+    uint32_t v_in_nb1;
+    uint32_t v_in_nb2;
+};
+
+static uint32_t qkv_fwht_code(int64_t n_rot) {
+    switch (n_rot) {
+        case 64:  return 1u;
+        case 128: return 2u;
+        case 256: return 3u;
+        case 512: return 4u;
+        default:  return 0u;
+    }
+}
+
+static uint32_t qkv_dst_type_code(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F16:  return 0u;
+        case GGML_TYPE_Q8_0: return 1u;
+        case GGML_TYPE_Q4_0: return 2u;
+        default:             return 3u;
+    }
+}
+
+static uint32_t qkv_dst_head_stride(uint32_t ne0, enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F16:  return ne0 * 2u;
+        case GGML_TYPE_Q8_0: return (ne0 >> 5) * 34u;
+        case GGML_TYPE_Q4_0: return (ne0 >> 5) * 18u;
+        default:             return ne0 * 4u;
+    }
+}
+
+static enum ggml_status op_attn_qkv_prep(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct spasm_qkv_prep_plan * p
+) {
+    const uint32_t total_heads = p->hq + p->hkv + p->hv;
+    if (total_heads == 0u || p->n_tok == 0u) {
+        return GGML_STATUS_SUCCESS;
+    }
+
+    uint32_t flags = 0u;
+    if (p->hq > 0u) {
+        if (p->q_rms)      flags |= 1u;
+        if (p->q_w)        flags |= 2u;
+        if (p->q_has_rope) flags |= 4u;
+    }
+    if (p->hkv > 0u) {
+        if (p->k_rms)      flags |= 8u;
+        if (p->k_w)        flags |= 16u;
+        if (p->k_has_rope) flags |= 32u;
+    }
+    if (p->hv > 0u && p->v_rms) {
+        flags |= 64u;
+    }
+
+    uint64_t ptr_pos = 0u;
+    uint64_t ptr_ff  = 0u;
+    uint32_t n_dims  = 0u;
+    uint32_t pos_nb0 = 0u;
+    uint32_t pos_plane_bytes = 0u;
+    float    freq_scale      = 1.0f;
+    float    log2_th_scale   = 0.0f;
+    uint32_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+
+    if (p->rope_node && ((p->hq > 0u && p->q_has_rope) || (p->hkv > 0u && p->k_has_rope))) {
+        const struct ggml_tensor * pos = p->rope_node->src[1];
+        const struct ggml_tensor * ff  = p->rope_node->src[2];
+        const int32_t * ip = (const int32_t *)p->rope_node->op_params;
+        n_dims = (uint32_t)ip[1];
+        const int32_t mode = ip[2];
+
+        float freq_base = 10000.0f;
+        memcpy(&freq_base,  ip + 5, sizeof(float));
+        memcpy(&freq_scale, ip + 6, sizeof(float));
+        log2_th_scale = (n_dims > 0u && freq_base > 0.0f) ? ((-2.0f / (float)n_dims) * log2f(freq_base)) : 0.0f;
+        ptr_pos = tensor_va(pos);
+        ptr_ff  = ff ? tensor_va(ff) : 0u;
+        pos_nb0 = (uint32_t)pos->nb[0];
+        if (ff != NULL) {
+            flags |= 128u;
+        }
+        const bool is_mrope = (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE);
+        if (is_mrope) {
+            flags |= 512u;
+            if (mode == GGML_ROPE_TYPE_IMROPE) {
+                flags |= 1024u;
+            }
+            const uint32_t sec0 = (uint32_t)ip[11];
+            const uint32_t sec1 = (uint32_t)ip[12];
+            const uint32_t sec2 = (uint32_t)ip[13];
+            const uint32_t sec3 = (uint32_t)ip[14];
+            pos_plane_bytes = (uint32_t)((uint64_t)p->n_tok * pos->nb[0]);
+            p0 = sec0;
+            p1 = sec1;
+            p2 = sec2;
+            p3 = sec0 + sec1 + sec2 + sec3;
+        } else {
+            if (mode == GGML_ROPE_TYPE_NORMAL) {
+                flags |= 32768u;
+            }
+            const int32_t n_ctx_orig = ip[4];
+            const bool    truncate   = (ip[3] == 0);
+            float ext_factor  = 0.0f;
+            float attn_factor = 1.0f;
+            float beta_fast   = 32.0f;
+            float beta_slow   = 1.0f;
+            memcpy(&ext_factor,  ip + 7,  sizeof(float));
+            memcpy(&attn_factor, ip + 8,  sizeof(float));
+            memcpy(&beta_fast,   ip + 9,  sizeof(float));
+            memcpy(&beta_slow,   ip + 10, sizeof(float));
+
+            float corr_low      = 0.0f;
+            float inv_corr_span = 1.0f;
+            float mscale_eff    = attn_factor;
+            if (ext_factor != 0.0f) {
+                flags |= 256u;
+                const float inv_denom = 1.0f / (2.0f * logf(freq_base));
+                const float two_pi    = 6.28318530717958647692f;
+                float c_start = (float)n_dims * logf((float)n_ctx_orig / (beta_fast * two_pi)) * inv_denom;
+                float c_end   = (float)n_dims * logf((float)n_ctx_orig / (beta_slow * two_pi)) * inv_denom;
+                if (truncate) {
+                    c_start = floorf(c_start);
+                    c_end   = ceilf(c_end);
+                }
+                corr_low = fmaxf(0.0f, c_start);
+                const float corr_high = fminf((float)(n_dims - 1u), c_end);
+                inv_corr_span = 1.0f / fmaxf(0.001f, corr_high - corr_low);
+                mscale_eff *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+            }
+            memcpy(&p0, &ext_factor,    sizeof(uint32_t));
+            memcpy(&p1, &mscale_eff,    sizeof(uint32_t));
+            memcpy(&p2, &corr_low,      sizeof(uint32_t));
+            memcpy(&p3, &inv_corr_span, sizeof(uint32_t));
+        }
+    }
+
+    const uint32_t k_type = p->k_dst ? qkv_dst_type_code(p->k_dst->type) : 3u;
+    const uint32_t v_type = p->v_dst ? qkv_dst_type_code(p->v_dst->type) : 3u;
+    flags |= (k_type << 11) | (v_type << 13);
+    flags |= (p->q_fwht << 16) | (p->k_fwht << 19) | (p->v_fwht << 22);
+
+    struct ka_attn_qkv_prep ka = {
+        .ptr_q_in        = p->q_in  ? tensor_va(p->q_in)  : 0u,
+        .ptr_q_out       = p->q_out ? tensor_va(p->q_out) : 0u,
+        .ptr_q_w         = p->q_w   ? tensor_va(p->q_w)   : 0u,
+        .ptr_k_in        = p->k_in  ? tensor_va(p->k_in)  : 0u,
+        .ptr_k_dst       = p->k_dst ? tensor_va(p->k_dst) : 0u,
+        .ptr_k_w         = p->k_w   ? tensor_va(p->k_w)   : 0u,
+        .ptr_v_in        = p->v_in  ? tensor_va(p->v_in)  : 0u,
+        .ptr_v_dst       = p->v_dst ? tensor_va(p->v_dst) : 0u,
+        .ptr_pos         = ptr_pos,
+        .ptr_ff          = ptr_ff,
+        .ptr_k_idx       = p->k_idx ? tensor_va(p->k_idx) : 0u,
+        .ptr_v_idx       = p->v_idx ? tensor_va(p->v_idx) : 0u,
+        .ne0             = p->ne0,
+        .hq              = p->hq,
+        .hkv             = p->hkv,
+        .hv              = p->hv,
+        .n_dims          = n_dims,
+        .flags           = flags,
+        .eps             = p->eps,
+        .inv_ne0         = 1.0f / (float)p->ne0,
+        .q_in_nb1        = p->q_in_nb1,
+        .q_in_nb2        = p->q_in_nb2,
+        .q_out_nb1       = p->q_out_nb1,
+        .q_out_nb2       = p->q_out_nb2,
+        .k_in_nb1        = p->k_in_nb1,
+        .k_in_nb2        = p->k_in_nb2,
+        .k_dst_nb1       = p->k_dst ? (uint32_t)p->k_dst->nb[1] : 0u,
+        .k_dst_nb2       = p->k_dst ? qkv_dst_head_stride(p->ne0, p->k_dst->type) : 0u,
+        .v_in_nb1        = p->v_in_nb1,
+        .v_in_nb2        = p->v_in_nb2,
+        .v_dst_nb1       = p->v_dst ? (uint32_t)p->v_dst->nb[1] : 0u,
+        .v_dst_nb2       = p->v_dst ? qkv_dst_head_stride(p->ne0, p->v_dst->type) : 0u,
+        .pos_nb0         = pos_nb0,
+        .k_idx_nb0       = p->k_idx ? (uint32_t)p->k_idx->nb[0] : 0u,
+        .v_idx_nb0       = p->v_idx ? (uint32_t)p->v_idx->nb[0] : 0u,
+        .pos_plane_bytes = pos_plane_bytes,
+        .freq_scale      = freq_scale,
+        .log2_th_scale   = log2_th_scale,
+        .p0              = p0,
+        .p1              = p1,
+        .p2              = p2,
+        .p3              = p3,
+        .pad             = {0u, 0u},
+    };
+    return dispatch_async(
+        bctx, bctx->k_attn_qkv_prep_f32,
+        total_heads * 32u, p->n_tok, 1u,
+        32u, 1u, 1u,
+        0u, &ka, sizeof(ka)
+    );
+}
+
 static enum ggml_status op_clamp_f32(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst
@@ -16656,6 +16935,8 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_mrope_set_rows_q8_0);
         spasm_kernel_unload(bctx->k_fwht_f32);
         spasm_kernel_unload(bctx->k_fwht_set_rows_q8_0);
+        spasm_kernel_unload(bctx->k_fwht_set_rows_q4_0);
+        spasm_kernel_unload(bctx->k_attn_qkv_prep_f32);
         if (bctx->q8_1_scratch) {
             spasm_buffer_free(bctx->q8_1_scratch);
         }
@@ -19602,7 +19883,7 @@ static bool can_fuse_fwht_set_rows(
         }
         scan_idx = cand_idx;
     }
-    if (sr == NULL || sr->type != GGML_TYPE_Q8_0 ||
+    if (sr == NULL || (sr->type != GGML_TYPE_Q8_0 && sr->type != GGML_TYPE_Q4_0) ||
         sr->ne[2] != 1 || sr->ne[3] != 1 ||
         sr->nb[1] > (size_t)UINT32_MAX) {
         return false;
@@ -19682,6 +19963,650 @@ static bool can_fuse_fwht_set_rows(
     *out_dst      = sr;
     *out_skip_idx = sr_idx;
     return true;
+}
+
+static int qkv_find_node_back(
+    const struct ggml_cgraph * cgraph,
+    int before_idx,
+    const struct ggml_tensor * target,
+    int window
+) {
+    if (!target) {
+        return -1;
+    }
+    int lo = before_idx - window;
+    if (lo < 0) lo = 0;
+    for (int k = before_idx - 1; k >= lo; k--) {
+        if (ggml_graph_node((struct ggml_cgraph *)cgraph, k) == target) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static const struct ggml_tensor * qkv_peel_flat_views(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * t,
+    bool check_sole,
+    uint32_t * out_extra_refs
+) {
+    uint32_t extra = 0u;
+    const struct ggml_tensor * cur = t;
+    for (int step = 0; step < 3 && cur; step++) {
+        if (cur->op != GGML_OP_RESHAPE && cur->op != GGML_OP_VIEW) {
+            break;
+        }
+        if (!cur->src[0] || cur->view_offs != 0u || !ggml_is_contiguous(cur) ||
+            ggml_nelements(cur) != ggml_nelements(cur->src[0])) {
+            return NULL;
+        }
+        if (check_sole) {
+            if ((cur->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                ref_table_get(bctx, cur) != 1u) {
+                return NULL;
+            }
+        }
+        if (cur->view_src && cur->view_src != cur->src[0]) {
+            extra++;
+        }
+        cur = cur->src[0];
+    }
+    if (out_extra_refs) {
+        *out_extra_refs = extra;
+    }
+    return cur;
+}
+
+static bool qkv_valid_rope_for_prep(const struct ggml_tensor * r, uint32_t ne0) {
+    if (!r || r->op != GGML_OP_ROPE || !is_valid_fused_rope(r, r->src[0])) {
+        return false;
+    }
+    const int32_t * ip = (const int32_t *)r->op_params;
+    const int32_t n_dims = ip[1];
+    const int32_t mode   = ip[2];
+    const int32_t n_offs = ip[15];
+    if (n_offs != 0 || (uint32_t)n_dims > ne0) {
+        return false;
+    }
+    if (n_dims != 0 && n_dims != 64 && n_dims != 128 && n_dims != 256 && n_dims != 512) {
+        return false;
+    }
+    if (mode == GGML_ROPE_TYPE_NEOX || mode == GGML_ROPE_TYPE_NORMAL) {
+        return true;
+    }
+    if ((mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) && n_dims <= 256) {
+        return true;
+    }
+    return false;
+}
+
+struct qkv_branch_info {
+    bool valid;
+    int  nodes[5];
+    int  n_nodes;
+    int  min_idx;
+    int  max_idx;
+    uint32_t fwht_code;
+    float    eps;
+    const struct ggml_tensor * in_t;
+    struct ggml_tensor       * out_t;
+    const struct ggml_tensor * w_t;
+    const struct ggml_tensor * rms_t;
+    const struct ggml_tensor * rope_t;
+    const struct ggml_tensor * idx_t;
+    uint32_t in_nb1;
+    uint32_t in_nb2;
+    uint32_t out_nb1;
+    uint32_t out_nb2;
+};
+
+static bool qkv_parse_branch(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int fa_idx,
+    const uint8_t * node_done,
+    struct ggml_tensor * tail_node,
+    int tail_idx,
+    bool is_q,
+    bool allow_rope,
+    uint32_t D,
+    uint32_t H,
+    uint32_t n_tok,
+    struct qkv_branch_info * out
+) {
+    memset(out, 0, sizeof(*out));
+    if (!tail_node || tail_idx < 0 || (node_done && node_done[tail_idx])) {
+        return false;
+    }
+    const struct ggml_tensor * cur = tail_node;
+    int cur_idx = tail_idx;
+    if (!is_q) {
+        /* tail_node is SET_ROWS */
+        if (tail_node->op != GGML_OP_SET_ROWS ||
+            (tail_node->type != GGML_TYPE_F16 && tail_node->type != GGML_TYPE_Q8_0 && tail_node->type != GGML_TYPE_Q4_0) ||
+            tail_node->ne[0] != (int64_t)D * (int64_t)H ||
+            tail_node->ne[2] != 1 || tail_node->ne[3] != 1 ||
+            tail_node->nb[1] > (size_t)UINT32_MAX) {
+            return false;
+        }
+        const struct ggml_tensor * sr_src = tail_node->src[0];
+        const struct ggml_tensor * sr_idx = tail_node->src[1];
+        if (!sr_src || !sr_idx ||
+            sr_src->type != GGML_TYPE_F32 ||
+            sr_src->ne[0] != (int64_t)D * (int64_t)H ||
+            sr_src->ne[1] != (int64_t)n_tok || sr_src->ne[2] != 1 || sr_src->ne[3] != 1 ||
+            sr_idx->type != GGML_TYPE_I64 ||
+            sr_idx->ne[0] != (int64_t)n_tok || sr_idx->ne[1] != 1 || sr_idx->ne[2] != 1 || sr_idx->ne[3] != 1 ||
+            sr_idx->nb[0] > (size_t)UINT32_MAX) {
+            return false;
+        }
+        out->out_t = tail_node;
+        out->idx_t = sr_idx;
+        out->nodes[out->n_nodes++] = tail_idx;
+        uint32_t ex = 0u;
+        const struct ggml_tensor * prod = qkv_peel_flat_views(bctx, sr_src, true, &ex);
+        if (!prod) {
+            return false;
+        }
+        /* Check if prod is a compute node we can absorb (FWHT / ROPE / MUL / RMS_NORM) */
+        const bool prod_sole = ((prod->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) &&
+            (ref_table_get(bctx, prod) == 1u + ex);
+        int prod_idx = prod_sole ? qkv_find_node_back(cgraph, tail_idx, prod, 48) : -1;
+        if (prod_idx >= 0 && !(node_done && node_done[prod_idx]) &&
+            ((prod->op == GGML_OP_MUL_MAT && can_use_fwht(prod, prod->src[1], prod)) ||
+             (allow_rope && prod->op == GGML_OP_ROPE) ||
+             prod->op == GGML_OP_MUL ||
+             prod->op == GGML_OP_RMS_NORM)) {
+            cur = prod;
+            cur_idx = prod_idx;
+        } else {
+            /* Plain SET_ROWS with no prep op before it (e.g. raw V -> SET_ROWS) */
+            if (!ggml_is_contiguous(sr_src) &&
+                (sr_src->nb[0] != sizeof(float) || sr_src->nb[1] > (size_t)UINT32_MAX)) {
+                return false;
+            }
+            out->in_t   = sr_src;
+            out->in_nb1 = D * (uint32_t)sizeof(float);
+            out->in_nb2 = (uint32_t)sr_src->nb[1];
+            out->min_idx = tail_idx;
+            out->max_idx = tail_idx;
+            out->valid = true;
+            return true;
+        }
+    } else {
+        out->out_t = tail_node;
+        if (tail_node->type != GGML_TYPE_F32 || tail_node->nb[0] != sizeof(float) ||
+            ggml_nelements(tail_node) != (int64_t)D * (int64_t)H * (int64_t)n_tok) {
+            return false;
+        }
+        if (tail_node->op == GGML_OP_MUL_MAT && can_use_fwht(tail_node, tail_node->src[1], tail_node)) {
+            out->out_nb1 = D * (uint32_t)sizeof(float);
+            out->out_nb2 = D * H * (uint32_t)sizeof(float);
+        } else {
+            if (tail_node->ne[0] != (int64_t)D || tail_node->ne[1] != (int64_t)H ||
+                tail_node->ne[2] != (int64_t)n_tok || tail_node->ne[3] != 1 ||
+                tail_node->nb[1] > (size_t)UINT32_MAX || tail_node->nb[2] > (size_t)UINT32_MAX) {
+                return false;
+            }
+            out->out_nb1 = (uint32_t)tail_node->nb[1];
+            out->out_nb2 = (uint32_t)tail_node->nb[2];
+        }
+    }
+
+    /* Optional FWHT */
+    if (cur && cur->op == GGML_OP_MUL_MAT && can_use_fwht(cur, cur->src[1], cur)) {
+        const int64_t n_rot = cur->src[0]->ne[0];
+        const uint32_t fc = qkv_fwht_code(n_rot);
+        if (fc == 0u || (D % (uint32_t)n_rot) != 0u) {
+            return false;
+        }
+        if (out->n_nodes >= 5 || (node_done && node_done[cur_idx])) {
+            return false;
+        }
+        out->fwht_code = fc;
+        out->nodes[out->n_nodes++] = cur_idx;
+        uint32_t ex = 0u;
+        const struct ggml_tensor * prev = qkv_peel_flat_views(bctx, cur->src[1], true, &ex);
+        if (!prev) {
+            return false;
+        }
+        const bool prev_sole = ((prev->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) &&
+            (ref_table_get(bctx, prev) == 1u + ex);
+        int prev_idx = prev_sole ? qkv_find_node_back(cgraph, cur_idx, prev, 48) : -1;
+        if (prev_idx >= 0 && !(node_done && node_done[prev_idx]) &&
+            ((allow_rope && prev->op == GGML_OP_ROPE) ||
+             prev->op == GGML_OP_MUL ||
+             prev->op == GGML_OP_RMS_NORM)) {
+            cur = prev;
+            cur_idx = prev_idx;
+        } else {
+            /* Input to FWHT is the branch input! */
+            if (!ggml_is_contiguous(cur->src[1]) || cur->src[1]->type != GGML_TYPE_F32) {
+                return false;
+            }
+            out->in_t   = cur->src[1];
+            out->in_nb1 = D * (uint32_t)sizeof(float);
+            out->in_nb2 = D * H * (uint32_t)sizeof(float);
+            goto finish_branch;
+        }
+    }
+
+    /* Optional RoPE */
+    if (allow_rope && cur && cur->op == GGML_OP_ROPE) {
+        if (!qkv_valid_rope_for_prep(cur, D) ||
+            cur->ne[0] != (int64_t)D || cur->ne[1] != (int64_t)H ||
+            cur->ne[2] != (int64_t)n_tok || cur->ne[3] != 1) {
+            return false;
+        }
+        if (out->n_nodes >= 5 || (node_done && node_done[cur_idx])) {
+            return false;
+        }
+        out->rope_t = cur;
+        out->nodes[out->n_nodes++] = cur_idx;
+        const struct ggml_tensor * prev = cur->src[0];
+        if (!prev) {
+            return false;
+        }
+        const bool prev_sole = ((prev->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) &&
+            (ref_table_get(bctx, prev) == 1u);
+        int prev_idx = prev_sole ? qkv_find_node_back(cgraph, cur_idx, prev, 48) : -1;
+        if (prev_idx >= 0 && !(node_done && node_done[prev_idx]) &&
+            (prev->op == GGML_OP_MUL || prev->op == GGML_OP_RMS_NORM)) {
+            cur = prev;
+            cur_idx = prev_idx;
+        } else {
+            out->in_t = prev;
+            goto check_3d_in;
+        }
+    }
+
+    /* Optional MUL(rms, w) */
+    if (cur && cur->op == GGML_OP_MUL && allow_rope) {
+        if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) ||
+            cur->ne[0] != (int64_t)D || cur->ne[1] != (int64_t)H ||
+            cur->ne[2] != (int64_t)n_tok || cur->ne[3] != 1) {
+            return false;
+        }
+        const struct ggml_tensor * s0 = cur->src[0];
+        const struct ggml_tensor * s1 = cur->src[1];
+        const struct ggml_tensor * rms = NULL;
+        const struct ggml_tensor * w   = NULL;
+        if (s0 && s1 && s0->op == GGML_OP_RMS_NORM &&
+            s1->type == GGML_TYPE_F32 && ggml_is_contiguous(s1) &&
+            s1->ne[0] == (int64_t)D && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1) {
+            rms = s0;
+            w   = s1;
+        } else if (s0 && s1 && s1->op == GGML_OP_RMS_NORM &&
+            s0->type == GGML_TYPE_F32 && ggml_is_contiguous(s0) &&
+            s0->ne[0] == (int64_t)D && s0->ne[1] == 1 && s0->ne[2] == 1 && s0->ne[3] == 1) {
+            rms = s1;
+            w   = s0;
+        } else {
+            return false;
+        }
+        if ((rms->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ref_table_get(bctx, rms) != 1u) {
+            return false;
+        }
+        int rms_idx = qkv_find_node_back(cgraph, cur_idx, rms, 48);
+        if (rms_idx < 0 || (node_done && node_done[rms_idx]) || out->n_nodes + 2 > 5) {
+            return false;
+        }
+        out->w_t = w;
+        out->nodes[out->n_nodes++] = cur_idx;
+        cur = rms;
+        cur_idx = rms_idx;
+    }
+
+    /* Optional RMS_NORM */
+    if (cur && cur->op == GGML_OP_RMS_NORM) {
+        if (cur->type != GGML_TYPE_F32 ||
+            cur->ne[0] != (int64_t)D || cur->ne[1] != (int64_t)H ||
+            cur->ne[2] != (int64_t)n_tok || cur->ne[3] != 1) {
+            return false;
+        }
+        if (out->n_nodes >= 5 || (node_done && node_done[cur_idx])) {
+            return false;
+        }
+        memcpy(&out->eps, cur->op_params, sizeof(float));
+        out->rms_t = cur;
+        out->nodes[out->n_nodes++] = cur_idx;
+        out->in_t = cur->src[0];
+    } else if (out->in_t == NULL) {
+        return false;
+    }
+
+check_3d_in:
+    if (!out->in_t || out->in_t->type != GGML_TYPE_F32 ||
+        out->in_t->nb[0] != sizeof(float) ||
+        out->in_t->ne[0] != (int64_t)D || out->in_t->ne[1] != (int64_t)H ||
+        out->in_t->ne[2] != (int64_t)n_tok || out->in_t->ne[3] != 1 ||
+        out->in_t->nb[1] > (size_t)UINT32_MAX || out->in_t->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    out->in_nb1 = (uint32_t)out->in_t->nb[1];
+    out->in_nb2 = (uint32_t)out->in_t->nb[2];
+
+finish_branch:
+    if (out->n_nodes <= 0) {
+        return false;
+    }
+    int mn = out->nodes[0], mx = out->nodes[0];
+    for (int k = 1; k < out->n_nodes; k++) {
+        if (out->nodes[k] < mn) mn = out->nodes[k];
+        if (out->nodes[k] > mx) mx = out->nodes[k];
+    }
+    out->min_idx = mn;
+    out->max_idx = mx;
+    out->valid   = (mn < fa_idx && mx < fa_idx);
+    return out->valid;
+}
+
+static bool qkv_branch_va_safe(
+    const struct ggml_cgraph * cgraph,
+    const struct qkv_branch_info * b,
+    int trigger_idx,
+    const uint8_t * bundle_mask,
+    bool is_q
+) {
+    struct spasm_va_range r_out, r_in, r_w, r_idx, r_pos, r_ff, r_mid;
+    const bool has_out = tensor_va_range(b->out_t, &r_out);
+    const bool has_in  = tensor_va_range(b->in_t, &r_in);
+    const bool has_w   = b->w_t && tensor_va_range(b->w_t, &r_w);
+    const bool has_idx = b->idx_t && tensor_va_range(b->idx_t, &r_idx);
+    const bool has_pos = b->rope_t && b->rope_t->src[1] && tensor_va_range(b->rope_t->src[1], &r_pos);
+    const bool has_ff  = b->rope_t && b->rope_t->src[2] && tensor_va_range(b->rope_t->src[2], &r_ff);
+
+    if (has_out) {
+        if (has_in && va_overlaps(&r_out, &r_in)) {
+            if (!is_q || b->out_t->data != b->in_t->data ||
+                b->out_nb1 != b->in_nb1 || b->out_nb2 != b->in_nb2) {
+                return false;
+            }
+        }
+        if ((has_w && va_overlaps(&r_out, &r_w)) ||
+            (has_idx && va_overlaps(&r_out, &r_idx)) ||
+            (has_pos && va_overlaps(&r_out, &r_pos)) ||
+            (has_ff && va_overlaps(&r_out, &r_ff))) {
+            return false;
+        }
+    }
+
+    for (int k = b->min_idx; k <= trigger_idx; k++) {
+        if (bundle_mask[k]) {
+            continue;
+        }
+        const struct ggml_tensor * mid = ggml_graph_node((struct ggml_cgraph *)cgraph, k);
+        if ((mid->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            mid->op == GGML_OP_NONE || mid->op == GGML_OP_RESHAPE ||
+            mid->op == GGML_OP_VIEW || mid->op == GGML_OP_PERMUTE ||
+            mid->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (tensor_va_range(mid, &r_mid)) {
+            if ((has_in && va_overlaps(&r_mid, &r_in)) ||
+                (has_out && va_overlaps(&r_mid, &r_out)) ||
+                (has_w && va_overlaps(&r_mid, &r_w)) ||
+                (has_idx && va_overlaps(&r_mid, &r_idx)) ||
+                (has_pos && va_overlaps(&r_mid, &r_pos)) ||
+                (has_ff && va_overlaps(&r_mid, &r_ff))) {
+                return false;
+            }
+        }
+        if (has_out) {
+            for (int s = 0; s < GGML_MAX_SRC; s++) {
+                if (mid->src[s] && tensor_va_range(mid->src[s], &r_mid) && va_overlaps(&r_mid, &r_out)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool qkv_pair_disjoint(const struct qkv_branch_info * a, const struct qkv_branch_info * b) {
+    struct spasm_va_range ra_out, rb_out, ra_in, rb_in, r_t;
+    const bool ha_out = tensor_va_range(a->out_t, &ra_out);
+    const bool hb_out = tensor_va_range(b->out_t, &rb_out);
+    if (ha_out && hb_out && va_overlaps(&ra_out, &rb_out)) {
+        return false;
+    }
+    if (ha_out) {
+        if (tensor_va_range(b->in_t, &rb_in) && va_overlaps(&ra_out, &rb_in)) return false;
+        if (b->w_t && tensor_va_range(b->w_t, &r_t) && va_overlaps(&ra_out, &r_t)) return false;
+        if (b->idx_t && tensor_va_range(b->idx_t, &r_t) && va_overlaps(&ra_out, &r_t)) return false;
+    }
+    if (hb_out) {
+        if (tensor_va_range(a->in_t, &ra_in) && va_overlaps(&rb_out, &ra_in)) return false;
+        if (a->w_t && tensor_va_range(a->w_t, &r_t) && va_overlaps(&rb_out, &r_t)) return false;
+        if (a->idx_t && tensor_va_range(a->idx_t, &r_t) && va_overlaps(&rb_out, &r_t)) return false;
+    }
+    return true;
+}
+
+static void plan_attn_qkv_prep(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int n_nodes,
+    uint8_t * node_done,
+    struct spasm_qkv_prep_plan * plans,
+    int * out_n_plans,
+    int max_plans,
+    int16_t * plan_map
+) {
+    *out_n_plans = 0;
+    if (!node_done || !plans || !plan_map || n_nodes <= 2) {
+        return;
+    }
+    uint8_t bmask_stack[8192];
+    uint8_t * bmask = (n_nodes <= (int)sizeof(bmask_stack))
+        ? bmask_stack : (uint8_t *)malloc((size_t)n_nodes);
+    if (!bmask) {
+        return;
+    }
+
+    for (int fa_idx = 0; fa_idx < n_nodes && *out_n_plans < max_plans; fa_idx++) {
+        struct ggml_tensor * fa = ggml_graph_node((struct ggml_cgraph *)cgraph, fa_idx);
+        if (fa->op != GGML_OP_FLASH_ATTN_EXT) {
+            continue;
+        }
+        const struct ggml_tensor * q_fa = fa->src[0];
+        const struct ggml_tensor * k_fa = fa->src[1];
+        const struct ggml_tensor * v_fa = fa->src[2];
+        if (!q_fa || !k_fa || !v_fa ||
+            q_fa->type != GGML_TYPE_F32 || q_fa->ne[3] != 1) {
+            continue;
+        }
+        const int64_t D64    = q_fa->ne[0];
+        const int64_t ntok64 = q_fa->ne[1];
+        const int64_t hq64   = q_fa->ne[2];
+        const int64_t hkv64  = k_fa->ne[2];
+        const int64_t hv64   = v_fa->ne[2];
+        if ((D64 != 128 && D64 != 256 && D64 != 512) ||
+            v_fa->ne[0] != D64 ||
+            ntok64 <= 0 || ntok64 > 65535 ||
+            hq64 <= 0 || hkv64 <= 0 || hv64 <= 0) {
+            continue;
+        }
+        const uint32_t D     = (uint32_t)D64;
+        const uint32_t n_tok = (uint32_t)ntok64;
+        const uint32_t hq    = (uint32_t)hq64;
+        const uint32_t hkv   = (uint32_t)hkv64;
+        const uint32_t hv    = (uint32_t)hv64;
+
+        /* 1. Locate Q tail (walk PERMUTE(0,2,1,3) then flat views from fa->src[0]) */
+        struct qkv_branch_info bq, bk, bv;
+        memset(&bq, 0, sizeof(bq));
+        memset(&bk, 0, sizeof(bk));
+        memset(&bv, 0, sizeof(bv));
+
+        const struct ggml_tensor * q_cur = q_fa;
+        if (q_cur->op == GGML_OP_PERMUTE && q_cur->src[0]) {
+            q_cur = q_cur->src[0];
+        }
+        q_cur = qkv_peel_flat_views(bctx, q_cur, false, NULL);
+        if (q_cur) {
+            int q_idx = qkv_find_node_back(cgraph, fa_idx, q_cur, 48);
+            if (q_idx >= 0) {
+                qkv_parse_branch(bctx, cgraph, fa_idx, node_done,
+                    (struct ggml_tensor *)q_cur, q_idx, true, true, D, hq, n_tok, &bq);
+            }
+        }
+
+        /* 2. Locate K and V SET_ROWS right before fa_idx */
+        const uint64_t k_va = tensor_va(k_fa);
+        const uint64_t v_va = tensor_va(v_fa);
+        int sr_k_idx = -1, sr_v_idx = -1;
+        struct ggml_tensor * sr_k = NULL;
+        struct ggml_tensor * sr_v = NULL;
+        int scan_lo = fa_idx - 20;
+        if (scan_lo < 0) scan_lo = 0;
+        for (int k = fa_idx - 1; k >= scan_lo; k--) {
+            if (node_done[k]) continue;
+            struct ggml_tensor * t = ggml_graph_node((struct ggml_cgraph *)cgraph, k);
+            if (t->op != GGML_OP_SET_ROWS) continue;
+            const uint64_t t_va = tensor_va(t);
+            if (!sr_k && t_va == k_va) {
+                sr_k = t;
+                sr_k_idx = k;
+            } else if (!sr_v && t_va == v_va && k != sr_k_idx) {
+                sr_v = t;
+                sr_v_idx = k;
+            }
+        }
+        if (sr_k) {
+            qkv_parse_branch(bctx, cgraph, fa_idx, node_done,
+                sr_k, sr_k_idx, false, true, D, hkv, n_tok, &bk);
+        }
+        if (sr_v) {
+            qkv_parse_branch(bctx, cgraph, fa_idx, node_done,
+                sr_v, sr_v_idx, false, false, D, hv, n_tok, &bv);
+        }
+
+        /* Check RoPE & eps compatibility across matched branches */
+        if (bq.valid && bk.valid && bq.rope_t && bk.rope_t) {
+            if (bq.rope_t->src[1] != bk.rope_t->src[1] ||
+                bq.rope_t->src[2] != bk.rope_t->src[2] ||
+                memcmp(bq.rope_t->op_params, bk.rope_t->op_params, 64) != 0) {
+                bq.valid = false;
+            }
+        }
+        float eps = 0.0f;
+        bool has_eps = false;
+        if (bk.valid && bk.rms_t) { eps = bk.eps; has_eps = true; }
+        if (bv.valid && bv.rms_t) {
+            if (has_eps && bv.eps != eps) bv.valid = false;
+            else { eps = bv.eps; has_eps = true; }
+        }
+        if (bq.valid && bq.rms_t) {
+            if (has_eps && bq.eps != eps) bq.valid = false;
+            else { eps = bq.eps; has_eps = true; }
+        }
+
+        /* Try subsets in priority order: {Q,K,V}, {K,V}, {Q,K}, {K}, {V}, {Q} */
+        static const uint8_t subsets[6] = { 7u, 6u, 3u, 2u, 4u, 1u };
+        bool picked = false;
+        bool use_q = false, use_k = false, use_v = false;
+        int trigger_idx = -1;
+        for (int si = 0; si < 6; si++) {
+            const bool sq = ((subsets[si] & 1u) != 0u) && bq.valid;
+            const bool sk = ((subsets[si] & 2u) != 0u) && bk.valid;
+            const bool sv = ((subsets[si] & 4u) != 0u) && bv.valid;
+            const int tot_ops = (sq ? bq.n_nodes : 0) + (sk ? bk.n_nodes : 0) + (sv ? bv.n_nodes : 0);
+            if (tot_ops < 2) {
+                continue;
+            }
+            if (sq && sk && !qkv_pair_disjoint(&bq, &bk)) continue;
+            if (sq && sv && !qkv_pair_disjoint(&bq, &bv)) continue;
+            if (sk && sv && !qkv_pair_disjoint(&bk, &bv)) continue;
+
+            int trig = -1;
+            int min_all = n_nodes;
+            if (sq) { if (bq.max_idx > trig) trig = bq.max_idx; if (bq.min_idx < min_all) min_all = bq.min_idx; }
+            if (sk) { if (bk.max_idx > trig) trig = bk.max_idx; if (bk.min_idx < min_all) min_all = bk.min_idx; }
+            if (sv) { if (bv.max_idx > trig) trig = bv.max_idx; if (bv.min_idx < min_all) min_all = bv.min_idx; }
+            if (trig < 0 || plan_map[trig] >= 0) continue;
+
+            memset(bmask + min_all, 0, (size_t)(trig - min_all + 1));
+            bool dup = false;
+            if (sq) for (int k = 0; k < bq.n_nodes; k++) { if (bmask[bq.nodes[k]]) dup = true; bmask[bq.nodes[k]] = 1u; }
+            if (sk) for (int k = 0; k < bk.n_nodes; k++) { if (bmask[bk.nodes[k]]) dup = true; bmask[bk.nodes[k]] = 1u; }
+            if (sv) for (int k = 0; k < bv.n_nodes; k++) { if (bmask[bv.nodes[k]]) dup = true; bmask[bv.nodes[k]] = 1u; }
+            if (dup) continue;
+
+            if (sq && !qkv_branch_va_safe(cgraph, &bq, trig, bmask, true)) continue;
+            if (sk && !qkv_branch_va_safe(cgraph, &bk, trig, bmask, false)) continue;
+            if (sv && !qkv_branch_va_safe(cgraph, &bv, trig, bmask, false)) continue;
+
+            use_q = sq;
+            use_k = sk;
+            use_v = sv;
+            trigger_idx = trig;
+            picked = true;
+            break;
+        }
+        if (!picked) {
+            continue;
+        }
+
+        const int pid = (*out_n_plans)++;
+        struct spasm_qkv_prep_plan * pl = &plans[pid];
+        memset(pl, 0, sizeof(*pl));
+        pl->trigger_idx = trigger_idx;
+        pl->ne0         = D;
+        pl->n_tok       = n_tok;
+        pl->eps         = eps;
+        if (use_q) {
+            pl->hq         = hq;
+            pl->q_fwht     = bq.fwht_code;
+            pl->q_in       = bq.in_t;
+            pl->q_out      = bq.out_t;
+            pl->q_w        = bq.w_t;
+            pl->q_rms      = bq.rms_t;
+            pl->q_has_rope = (bq.rope_t != NULL);
+            pl->q_in_nb1   = bq.in_nb1;
+            pl->q_in_nb2   = bq.in_nb2;
+            pl->q_out_nb1  = bq.out_nb1;
+            pl->q_out_nb2  = bq.out_nb2;
+            if (bq.rope_t) pl->rope_node = bq.rope_t;
+            for (int k = 0; k < bq.n_nodes; k++) {
+                if (bq.nodes[k] != trigger_idx) node_done[bq.nodes[k]] = 1u;
+            }
+        }
+        if (use_k) {
+            pl->hkv        = hkv;
+            pl->k_fwht     = bk.fwht_code;
+            pl->k_in       = bk.in_t;
+            pl->k_dst      = bk.out_t;
+            pl->k_w        = bk.w_t;
+            pl->k_rms      = bk.rms_t;
+            pl->k_idx      = bk.idx_t;
+            pl->k_has_rope = (bk.rope_t != NULL);
+            pl->k_in_nb1   = bk.in_nb1;
+            pl->k_in_nb2   = bk.in_nb2;
+            if (bk.rope_t) pl->rope_node = bk.rope_t;
+            for (int k = 0; k < bk.n_nodes; k++) {
+                if (bk.nodes[k] != trigger_idx) node_done[bk.nodes[k]] = 1u;
+            }
+        }
+        if (use_v) {
+            pl->hv         = hv;
+            pl->v_fwht     = bv.fwht_code;
+            pl->v_in       = bv.in_t;
+            pl->v_dst      = bv.out_t;
+            pl->v_rms      = bv.rms_t;
+            pl->v_idx      = bv.idx_t;
+            pl->v_in_nb1   = bv.in_nb1;
+            pl->v_in_nb2   = bv.in_nb2;
+            for (int k = 0; k < bv.n_nodes; k++) {
+                if (bv.nodes[k] != trigger_idx) node_done[bv.nodes[k]] = 1u;
+            }
+        }
+        plan_map[trigger_idx] = (int16_t)pid;
+    }
+
+    if (bmask != bmask_stack) {
+        free(bmask);
+    }
 }
 
 static bool can_fuse_rms_rope_set_rows(
@@ -23032,8 +23957,68 @@ static enum ggml_status spasm_backend_graph_compute(
     }
     bool dflash2_scratch_in_use = false;
 
+    struct spasm_qkv_prep_plan qkv_plans[256];
+    int n_qkv_plans = 0;
+    int16_t qkv_plan_map_stack[16384];
+    int16_t * qkv_plan_map = (n_nodes <= (int)(sizeof(qkv_plan_map_stack) / sizeof(qkv_plan_map_stack[0])))
+        ? qkv_plan_map_stack
+        : (int16_t *)malloc((size_t)(n_nodes > 0 ? n_nodes : 1) * sizeof(int16_t));
+    if (qkv_plan_map && n_nodes > 0) {
+        memset(qkv_plan_map, -1, (size_t)n_nodes * sizeof(int16_t));
+        plan_attn_qkv_prep(bctx, cgraph, n_nodes, node_done, qkv_plans, &n_qkv_plans, 256, qkv_plan_map);
+    }
+
     for (int i = 0; i < n_nodes; i++) {
         if (node_done && node_done[i]) {
+            continue;
+        }
+        if (qkv_plan_map && qkv_plan_map[i] >= 0) {
+            const struct spasm_qkv_prep_plan * qp = &qkv_plans[qkv_plan_map[i]];
+            double qt0 = 0.0;
+            if (prof) {
+                spasm_backend_synchronize(backend);
+                qt0 = now_us();
+            } else {
+                const struct ggml_tensor * fdsts[3];
+                const struct ggml_tensor * fsrcs[10];
+                int nd = 0, ns = 0;
+                if (qp->q_out) fdsts[nd++] = qp->q_out;
+                if (qp->k_dst) fdsts[nd++] = qp->k_dst;
+                if (qp->v_dst) fdsts[nd++] = qp->v_dst;
+                if (qp->q_in)  fsrcs[ns++] = qp->q_in;
+                if (qp->q_w)   fsrcs[ns++] = qp->q_w;
+                if (qp->k_in)  fsrcs[ns++] = qp->k_in;
+                if (qp->k_w)   fsrcs[ns++] = qp->k_w;
+                if (qp->v_in)  fsrcs[ns++] = qp->v_in;
+                if (qp->k_idx) fsrcs[ns++] = qp->k_idx;
+                if (qp->v_idx) fsrcs[ns++] = qp->v_idx;
+                if (qp->rope_node) {
+                    if (qp->rope_node->src[1]) fsrcs[ns++] = qp->rope_node->src[1];
+                    if (qp->rope_node->src[2]) fsrcs[ns++] = qp->rope_node->src[2];
+                }
+                bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, nd, fsrcs, ns);
+            }
+            enum ggml_status qst = op_attn_qkv_prep(bctx, qp);
+            bctx->next_no_barrier = false;
+            if (qst != GGML_STATUS_SUCCESS) {
+                if (capturing) spasm_queue_capture_end(bctx->queue, NULL);
+                if (node_done && node_done != node_done_stack) free(node_done);
+                if (deferred_ink_map && deferred_ink_map != deferred_ink_map_stack) free(deferred_ink_map);
+                if (qkv_plan_map && qkv_plan_map != qkv_plan_map_stack) free(qkv_plan_map);
+                return qst;
+            }
+            if (bctx->kpool_shadow_count > 0u) {
+                if (qp->q_out) spasm_kpool_note_write(bctx, qp->q_out);
+                if (qp->k_dst) spasm_kpool_note_write(bctx, qp->k_dst);
+                if (qp->v_dst) spasm_kpool_note_write(bctx, qp->v_dst);
+            }
+            if (prof) {
+                spasm_backend_synchronize(backend);
+                double dt = now_us() - qt0;
+                op_us[GGML_OP_ROPE]   += dt;
+                op_cnt[GGML_OP_ROPE]  += 1u;
+                op_disp[GGML_OP_ROPE] += 1u;
+            }
             continue;
         }
         struct ggml_tensor * node = ggml_graph_node(cgraph, i);
@@ -24110,6 +25095,9 @@ static enum ggml_status spasm_backend_graph_compute(
     }
     if (deferred_ink_map && deferred_ink_map != deferred_ink_map_stack) {
         free(deferred_ink_map);
+    }
+    if (qkv_plan_map && qkv_plan_map != qkv_plan_map_stack) {
+        free(qkv_plan_map);
     }
 
     bctx->batch_doorbell = false;
@@ -25459,6 +26447,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mrope_set_rows_q8_0         = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_MROPE_SET_ROWS_Q8_0,         SPASM_KLEN_MROPE_SET_ROWS_Q8_0,         "mrope_set_rows_q8_0");
     bctx->k_fwht_f32                    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FWHT_F32,                    SPASM_KLEN_FWHT_F32,                    "fwht_f32");
     bctx->k_fwht_set_rows_q8_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FWHT_SET_ROWS_Q8_0,          SPASM_KLEN_FWHT_SET_ROWS_Q8_0,          "fwht_set_rows_q8_0");
+    bctx->k_fwht_set_rows_q4_0          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_FWHT_SET_ROWS_Q4_0,          SPASM_KLEN_FWHT_SET_ROWS_Q4_0,          "fwht_set_rows_q4_0");
+    bctx->k_attn_qkv_prep_f32           = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ATTN_QKV_PREP_F32,           SPASM_KLEN_ATTN_QKV_PREP_F32,           "attn_qkv_prep_f32");
 
 #undef load_embedded_kernel
 #undef load_wmma_mm_kernel
@@ -25597,7 +26587,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_rms_norm_mul_rope_f32 || !bctx->k_rms_norm_mul_mrope_f32 ||
         !bctx->k_rope_set_rows_f16 || !bctx->k_rope_set_rows_q8_0 ||
         !bctx->k_mrope_set_rows_f16 || !bctx->k_mrope_set_rows_q8_0 ||
-        !bctx->k_fwht_f32 || !bctx->k_fwht_set_rows_q8_0) {
+        !bctx->k_fwht_f32 || !bctx->k_fwht_set_rows_q8_0 || !bctx->k_fwht_set_rows_q4_0 || !bctx->k_attn_qkv_prep_f32) {
         ggml_backend_t tmp = (ggml_backend_t)calloc(1, sizeof(*tmp));
         if (tmp) {
             tmp->context = bctx;
