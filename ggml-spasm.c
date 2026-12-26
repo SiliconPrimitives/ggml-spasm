@@ -9897,12 +9897,20 @@ static enum ggml_status op_flash_attn_ext_ex(
     const uint32_t rv2 = ka.rv2;
     const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
 
-    /* Sparse-KV compacted gather WMMA path (RDNA 3.5, n_kv_max > 0, F16/Q8_0 KV, decode & prefill) */
+    /* Sparse-KV compacted gather WMMA path (RDNA 3.5, n_kv_max > 0 or fused TOP_K_MASK, F16/Q8_0/Q4_0 KV, decode & prefill) */
     int32_t n_kv_max_i32 = 0;
     if (mask) {
         memcpy(&n_kv_max_i32, (const int32_t *)dst->op_params + 4, sizeof(int32_t));
     }
-    const uint32_t n_kv_max = (mask && n_kv_max_i32 > 0) ? (uint32_t)n_kv_max_i32 : 0u;
+    uint32_t n_kv_max = (mask && n_kv_max_i32 > 0) ? (uint32_t)n_kv_max_i32 : 0u;
+    if (n_kv_max == 0u && fused_tkm != NULL && fused_tkm->src[1] != NULL) {
+        const uint64_t n_blk_f = fused_tkm->src[3] ? (uint64_t)fused_tkm->src[3]->ne[0] : 1u;
+        const uint64_t n_ext_f = fused_tkm->src[4] ? (uint64_t)fused_tkm->src[4]->ne[0] : 0u;
+        const uint64_t em_f    = (uint64_t)fused_tkm->src[1]->ne[0] * n_blk_f + n_ext_f;
+        if (em_f > 0u && em_f <= (uint64_t)UINT32_MAX) {
+            n_kv_max = (uint32_t)em_f;
+        }
+    }
     const uint32_t sparse_tiles_per_kv = (rk2 + 15u) / 16u;
     const uint64_t sparse_y_groups_64 = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sparse_tiles_per_kv;
     const bool can_sparse_wmma =
@@ -21922,7 +21930,13 @@ static bool can_fuse_top_k_mask_fa(
             memcpy(&max_bias,      (const float *)cand->op_params + 1, sizeof(float));
             memcpy(&logit_softcap, (const float *)cand->op_params + 2, sizeof(float));
             memcpy(&n_kv_max_i32,  (const int32_t *)cand->op_params + 4, sizeof(int32_t));
-            if (max_bias != 0.0f || logit_softcap != 0.0f || n_kv_max_i32 <= 0) {
+            const uint64_t n_blk = blocks ? (uint64_t)blocks->ne[0] : 1u;
+            const uint64_t n_extra = extra ? (uint64_t)extra->ne[0] : 0u;
+            const uint64_t max_emitted = (uint64_t)top_k->ne[0] * n_blk + n_extra;
+            const uint32_t n_kv_max = (n_kv_max_i32 > 0)
+                ? (uint32_t)n_kv_max_i32
+                : ((max_emitted > 0u && max_emitted <= (uint64_t)UINT32_MAX) ? (uint32_t)max_emitted : 0u);
+            if (max_bias != 0.0f || logit_softcap != 0.0f || n_kv_max == 0u) {
                 return false;
             }
             const uint32_t dk  = (uint32_t)k->ne[0];
@@ -21934,10 +21948,6 @@ static bool can_fuse_top_k_mask_fa(
             const uint32_t rk2 = (uint32_t)(q->ne[2] / k->ne[2]);
             const uint32_t rv2 = (uint32_t)(q->ne[2] / v->ne[2]);
             const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
-            const uint32_t n_kv_max = (uint32_t)n_kv_max_i32;
-            const uint64_t n_blk = blocks ? (uint64_t)blocks->ne[0] : 1u;
-            const uint64_t n_extra = extra ? (uint64_t)extra->ne[0] : 0u;
-            const uint64_t max_emitted = (uint64_t)top_k->ne[0] * n_blk + n_extra;
             const bool need_512 = (dk > 256u || dv > 256u);
             const bool k_ok = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 ||
                                (!need_512 && k->type == GGML_TYPE_Q4_0));
