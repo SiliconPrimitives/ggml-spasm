@@ -1,6 +1,6 @@
 # Benchmarks — RDNA 3.5 APU (`AMD Radeon 890M`, `gfx1150`)
 
-Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 5 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md) plus `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder). All models exceed the 16 GiB VRAM carveout and spill seamlessly into cached GTT unified memory.
+Full benchmark results on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 5 models — the 4 models from the [RDNA 4 benchmarks](BENCHMARKS-RDNA4.md) plus `Muse-Glimmer-1.5-30B` (base, `DFlash2` `b=16` speculative decoding, and `mmproj` 50-layer ViT vision encoder) — plus a `NemoChonk-Nano-95B-A7B` (`IQ2_S`) section including `1M` native context. On Linux APUs, KFD backends (both SPASM and ROCm) allocate all GPU buffers in cached GTT (Linux system RAM, `46.65 GiB` here), leaving the `16 GiB` BIOS VRAM carveout unused (only Vulkan/DRM allocates inside the carveout). See [APU Memory Configuration](README.md#apu-memory-configuration-linux--kfd) for BIOS carveout recommendations.
 
 SPASM wins **142 / 142 (100%)** cells overall: **60 / 60** `llama-bench` cells (`30 / 30` prefill `pp2048` and `30 / 30` decode `tg128` across `0`, `8K`, and `32K` depths on both `f16` and `q8_0` KV caches), **44 / 44** deep-context cells (`64K`, `128K`, and `256K` across all 5 models within safe APU RAM headroom), **36 / 36** `llama-server` cells (`16 / 16` plain and `20 / 20` speculative `MTP` / `DFlash2` across short and ~9K–13K long prompts), and **2 / 2** multimodal vision cells (`448×448` and `896×896`).
 
@@ -10,7 +10,7 @@ SPASM wins **142 / 142 (100%)** cells overall: **60 / 60** `llama-bench` cells (
 | --- | --- |
 | GPU | AMD Radeon 890M Graphics (`gfx1150`, RDNA 3.5 / Strix Point, 16 CUs, ~28 W sustained APU TDP) |
 | CPU | AMD Ryzen AI 9 HX 370 (12 cores / 24 threads) |
-| System / Memory | GPD G1628-04, 64 GiB LPDDR5X unified RAM (16 GiB VRAM carveout + 46.65 GiB GTT, 64,150 MiB reported to GPU) |
+| System / Memory | GPD G1628-04, 64 GiB LPDDR5X unified RAM (16 GiB BIOS VRAM carveout + 46.65 GiB Linux/GTT; KFD backends SPASM/ROCm use the 46.65 GiB GTT pool) |
 | OS | Fedora Linux 45 (Workstation Edition) |
 | Kernel | `7.3.10-300.fc45.x86_64` |
 | `llama.cpp` | commit `ca717f305` (full 142-cell sweep) + commit `9835ebd03` spot-check (SPASM, ROCm/HIP, and Vulkan all built from the same commit) |

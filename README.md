@@ -145,9 +145,15 @@ python3 tools/check_kld.py --models qwen38,inkling,gemma4,qwen4,glimmer
   - Graph fusions: `TOPK_MOE`, `ADD + [MUL] + RMS_NORM + MUL`, `RMS_NORM + MUL` (1D & 2D gamma), `RMS_NORM + [SCALE/MUL] + ROPE/MROPE + SET_ROWS`, `FWHT` Hadamard KV rotation (`GGML_HINT_SRC0_IS_HADAMARD`) + fused `FWHT + SET_ROWS q8_0`, `SSM_CONV + SILU` (decode & tiled prefill), `SIGMOID + [SCALE] + DSV4_HC_POST`, `UNARY + MUL + [ADD]`, `ADD + SOFTPLUS + MUL`, `MUL + ADD_N`, `MUL_MAT + ADD`, and `MUL_MAT_ID + ADD_ID`.
   - Wave-scheduling `graph_optimize` pass that groups independent compute chains for concurrent `SPASM_DISPATCH_NO_BARRIER` execution while keeping fusion chains intact.
 - **Backend Capabilities**:
-  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback, `mmap_support`, automatic APU cached GTT unified-memory spillover beyond the VRAM carveout, and dynamic batch-size `offload_op` (`GGML_OP_OFFLOAD_MIN_BATCH`).
+  - Pinned GPU-mapped GTT host buffers (`SPASM<N>_Host`) with 256-byte aligned fallback, `mmap_support`, GPU-cached GTT unified-memory allocation on APUs, and dynamic batch-size `offload_op` (`GGML_OP_OFFLOAD_MIN_BATCH`).
   - Async transfer hooks (`set_tensor_async`, `get_tensor_async`, `set_tensor_2d_async`, `get_tensor_2d_async`, `cpy_tensor_async`) backed by hardware SDMA 7.0 and a coherent GTT staging ring.
   - GPU-side timeline events (`event_new`, `event_free`, `event_record`, `event_wait`, `event_synchronize`) using PM4 `RELEASE_MEM`/`WAIT_REG_MEM` and SDMA `POLL_REGMEM`/`FENCE` without host stalls.
+
+## APU Memory Configuration (Linux / KFD)
+
+On Linux APUs (e.g. Ryzen AI / Strix Point `gfx1150`), the `amdgpu` KFD driver routes **all** KFD compute allocations — for both **SPASM** and **ROCm** — into GPU-cached **GTT (Linux system RAM)** rather than the BIOS UMA VRAM carveout (even DRM VRAM buffers imported via `AMDKFD_IOC_IMPORT_DMABUF` are migrated to GTT by the kernel; only DRM CS clients such as Vulkan/RADV allocate directly inside the BIOS carveout).
+
+Because the BIOS carveout is reserved away from Linux, the effective memory pool available to KFD compute + host processes is `Total RAM − BIOS UMA Carveout − OS overhead` (for example, ~`46.65 GiB` on a `64 GiB` system with a `16 GiB` carveout). On unified-memory APUs both regions sit on the same physical LPDDR5X bus at identical bandwidth, so **lowering the BIOS UMA / VRAM carveout** to the minimum your non-LLM workloads (e.g. games) need (`512 MiB`–`4 GiB`) directly expands usable model/KV capacity for SPASM, ROCm, and the OS alike. On kernels with a conservative default GTT cap (50% of system RAM), set `ttm.pages_limit` (in 4 KiB pages) and/or `amdgpu.gttsize` (in MiB) on the kernel command line to expose more of system RAM to GTT.
 
 ## Environment Variables
 
