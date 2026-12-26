@@ -1,6 +1,6 @@
 # ggml-spasm
 
-A dynamically loadable GGML GPU backend for AMD RDNA 4 (`gfx1200` / `gfx1201`) and RDNA 3.5 (`gfx1150`–`gfx1153`) built directly on [spasm](../spasm).
+A dynamically loadable GGML GPU backend for AMD RDNA 4 (`gfx1200` / `gfx1201`) and RDNA 3.5 (`gfx1150`–`gfx1153`) built directly on [spasm](https://github.com/SiliconPrimitives/spasm).
 
 All compute kernels are written in RDNA4 / RDNA 3.5 assembly (`.spasm`), assembled and lowered at runtime via `libspasm`, and dispatched directly to `/dev/kfd` user-mode queues (native PM4 compute queues + SDMA DMA engine, with automatic cached GTT unified-memory spillover on APUs). No ROCm, HIP, LLVM, or Vulkan runtime is required.
 
