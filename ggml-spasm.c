@@ -9914,13 +9914,14 @@ static enum ggml_status op_flash_attn_ext_ex(
         mask->type == GGML_TYPE_F16 &&
         (uint32_t)mask->ne[0] == nkv && (uint32_t)mask->ne[1] >= nq && mask->ne[2] == 1 &&
         nkv >= 4096u && (uint64_t)nkv >= 2u * (uint64_t)n_kv_max &&
-        !k_bf16 && !v_bf16 && !k_q4 && !v_q4 && !q_f16 &&
+        !k_bf16 && !v_bf16 && !q_f16 &&
+        (!need_512 || (!k_q4 && !v_q4)) &&
         rk2 == rv2 && rk2 >= 1u &&
         sparse_y_groups_64 > 0u && sparse_y_groups_64 <= 65535u && b <= 65535u &&
         dk <= 512u && dv <= 512u &&
         (dk % 16u == 0u) && (dv % 32u == 0u) &&
-        (!k_q8 || (dk % 32u == 0u)) &&
-        (!v_q8 || (dv % 32u == 0u)) &&
+        (!(k_q8 || k_q4) || (dk % 32u == 0u)) &&
+        (!(v_q8 || v_q4) || (dv % 32u == 0u)) &&
         ((uint64_t)nkv * k->nb[1] <= (uint64_t)UINT32_MAX) &&
         ((uint64_t)nkv * v->nb[1] <= (uint64_t)UINT32_MAX) &&
         ((uint64_t)nkv * 2u <= (uint64_t)UINT32_MAX) &&
