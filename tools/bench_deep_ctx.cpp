@@ -250,9 +250,35 @@ static std::vector<uint8_t> expand_kv_state(const std::vector<uint8_t> & src, ui
     return w.buf;
 }
 
-static enum ggml_type parse_kv_type(const char * s) {
+static enum ggml_type parse_single_kv_type(const char * s) {
     if (strcmp(s, "q8_0") == 0) return GGML_TYPE_Q8_0;
-    return GGML_TYPE_F16;
+    if (strcmp(s, "q4_0") == 0) return GGML_TYPE_Q4_0;
+    if (strcmp(s, "f16")  == 0) return GGML_TYPE_F16;
+    fprintf(stderr, "Unknown KV type: %s (expected f16, q8_0, q4_0, k8v4, k4v4, or <tk>:<tv>)\n", s);
+    std::exit(1);
+}
+
+static void parse_kv_types(const char * s, enum ggml_type * tk, enum ggml_type * tv) {
+    if (strcmp(s, "k8v4") == 0) {
+        *tk = GGML_TYPE_Q8_0;
+        *tv = GGML_TYPE_Q4_0;
+        return;
+    }
+    if (strcmp(s, "k4v4") == 0) {
+        *tk = GGML_TYPE_Q4_0;
+        *tv = GGML_TYPE_Q4_0;
+        return;
+    }
+    const char * colon = strchr(s, ':');
+    if (colon) {
+        std::string ks(s, colon - s);
+        std::string vs(colon + 1);
+        *tk = parse_single_kv_type(ks.c_str());
+        *tv = parse_single_kv_type(vs.c_str());
+        return;
+    }
+    *tk = parse_single_kv_type(s);
+    *tv = *tk;
 }
 
 static void run_prompt(llama_context * ctx, int n_tokens, int n_batch, int pos_start) {
@@ -281,7 +307,7 @@ static void run_prompt(llama_context * ctx, int n_tokens, int n_batch, int pos_s
 int main(int argc, char ** argv) {
     if (argc < 4) {
         fprintf(stderr,
-                "Usage: %s <model.gguf> <f16|q8_0> <depth> [dev=auto] [reps=2] [n_pp=2048] [n_tg=128]\n",
+                "Usage: %s <model.gguf> <f16|q8_0|k8v4|q4_0|tk:tv> <depth> [dev=auto] [reps=2] [n_pp=2048] [n_tg=128]\n",
                 argv[0]);
         return 1;
     }
@@ -336,8 +362,7 @@ int main(int argc, char ** argv) {
     cparams.n_ubatch        = n_ubatch;
     cparams.swa_full        = false;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cparams.type_k          = parse_kv_type(kv_str);
-    cparams.type_v          = parse_kv_type(kv_str);
+    parse_kv_types(kv_str, &cparams.type_k, &cparams.type_v);
     cparams.n_threads       = 8;
     cparams.n_threads_batch = 8;
 

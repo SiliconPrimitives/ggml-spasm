@@ -202,6 +202,15 @@ def run_backend_kld(
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
+    if kv == "k8v4":
+        ctk, ctv = "q8_0", "q4_0"
+    elif kv == "k4v4":
+        ctk, ctv = "q4_0", "q4_0"
+    elif ":" in kv:
+        ctk, ctv = kv.split(":", 1)
+    else:
+        ctk, ctv = kv, kv
+
     cmd = [
         binary,
         "-m",
@@ -221,9 +230,9 @@ def run_backend_kld(
         "-fa",
         "on",
         "-ctk",
-        kv,
+        ctk,
         "-ctv",
-        kv,
+        ctv,
         "--chunks",
         str(chunks),
         "--kl-divergence-base",
