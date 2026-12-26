@@ -14,6 +14,11 @@
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
 
+    s_mov_b32          s50, 0x64646464
+    s_mov_b32          s51, 0x04010400
+    s_mov_b32          s52, 0x04030402
+    s_mov_b32          s53, 0xe480e480     ; {-1152.0h, -1152.0h}
+
     s_lshl_b32         s4, ttmp9, 6        ; tile_m
     s_and_b32          s5, ttmp7, 0xffff
     s_lshl_b32         s5, s5, 6           ; tile_n
@@ -172,72 +177,40 @@ head_a_done:
     global_load_b128   v[76:79], v12, s[18:19] offset:48 scope:SCOPE_CU
 
     s_wait_loadcnt     4
-    v_cvt_f32_f16      v1, v1
+    v_pack_b32_f16     v1, v1, v1
 
-    v_bfe_i32          v6, v2, 0, 8
-    v_bfe_i32          v7, v2, 8, 8
-    v_cvt_f32_i32      v6, v6
-    v_cvt_f32_i32      v7, v7
-    v_mul_f32          v6, v6, v1
-    v_mul_f32          v7, v7, v1
-    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+    v_xor_b32          v2, 0x80808080, v2
+    v_perm_b32         v6, s50, v2, s51
+    v_perm_b32         v7, s50, v2, s52
+    v_pk_add_f16       v6, v6, s53
+    v_pk_add_f16       v7, v7, s53
+    v_pk_mul_f16       v6, v6, v1
+    v_pk_mul_f16       v7, v7, v1
 
-    v_bfe_i32          v7, v2, 16, 8
-    v_ashrrev_i32      v8, 24, v2
-    v_cvt_f32_i32      v7, v7
-    v_cvt_f32_i32      v8, v8
-    v_mul_f32          v7, v7, v1
-    v_mul_f32          v8, v8, v1
-    v_cvt_pk_rtz_f16_f32 v7, v7, v8
-
-    v_bfe_i32          v8, v3, 0, 8
-    v_bfe_i32          v9, v3, 8, 8
-    v_cvt_f32_i32      v8, v8
-    v_cvt_f32_i32      v9, v9
-    v_mul_f32          v8, v8, v1
-    v_mul_f32          v9, v9, v1
-    v_cvt_pk_rtz_f16_f32 v8, v8, v9
-
-    v_bfe_i32          v9, v3, 16, 8
-    v_ashrrev_i32      v2, 24, v3
-    v_cvt_f32_i32      v9, v9
-    v_cvt_f32_i32      v2, v2
-    v_mul_f32          v9, v9, v1
-    v_mul_f32          v2, v2, v1
-    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    v_xor_b32          v3, 0x80808080, v3
+    v_perm_b32         v8, s50, v3, s51
+    v_perm_b32         v9, s50, v3, s52
+    v_pk_add_f16       v8, v8, s53
+    v_pk_add_f16       v9, v9, s53
+    v_pk_mul_f16       v8, v8, v1
+    v_pk_mul_f16       v9, v9, v1
     ds_store_b128      v13, v[6:9] offset:0
 
-    v_bfe_i32          v6, v4, 0, 8
-    v_bfe_i32          v7, v4, 8, 8
-    v_cvt_f32_i32      v6, v6
-    v_cvt_f32_i32      v7, v7
-    v_mul_f32          v6, v6, v1
-    v_mul_f32          v7, v7, v1
-    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+    v_xor_b32          v4, 0x80808080, v4
+    v_perm_b32         v6, s50, v4, s51
+    v_perm_b32         v7, s50, v4, s52
+    v_pk_add_f16       v6, v6, s53
+    v_pk_add_f16       v7, v7, s53
+    v_pk_mul_f16       v6, v6, v1
+    v_pk_mul_f16       v7, v7, v1
 
-    v_bfe_i32          v7, v4, 16, 8
-    v_ashrrev_i32      v8, 24, v4
-    v_cvt_f32_i32      v7, v7
-    v_cvt_f32_i32      v8, v8
-    v_mul_f32          v7, v7, v1
-    v_mul_f32          v8, v8, v1
-    v_cvt_pk_rtz_f16_f32 v7, v7, v8
-
-    v_bfe_i32          v8, v5, 0, 8
-    v_bfe_i32          v9, v5, 8, 8
-    v_cvt_f32_i32      v8, v8
-    v_cvt_f32_i32      v9, v9
-    v_mul_f32          v8, v8, v1
-    v_mul_f32          v9, v9, v1
-    v_cvt_pk_rtz_f16_f32 v8, v8, v9
-
-    v_bfe_i32          v9, v5, 16, 8
-    v_ashrrev_i32      v2, 24, v5
-    v_cvt_f32_i32      v9, v9
-    v_cvt_f32_i32      v2, v2
-    v_mul_f32          v9, v9, v1
-    v_mul_f32          v2, v2, v1
-    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    v_xor_b32          v5, 0x80808080, v5
+    v_perm_b32         v8, s50, v5, s51
+    v_perm_b32         v9, s50, v5, s52
+    v_pk_add_f16       v8, v8, s53
+    v_pk_add_f16       v9, v9, s53
+    v_pk_mul_f16       v8, v8, v1
+    v_pk_mul_f16       v9, v9, v1
     ds_store_b128      v13, v[6:9] offset:16
 
     s_wait_loadcnt     0
@@ -300,72 +273,40 @@ pipe_loop:
 
     ; Unpack prefetched block into buf1 (+10240)
     s_wait_loadcnt     4
-    v_cvt_f32_f16      v1, v1
+    v_pack_b32_f16     v1, v1, v1
 
-    v_bfe_i32          v6, v2, 0, 8
-    v_bfe_i32          v7, v2, 8, 8
-    v_cvt_f32_i32      v6, v6
-    v_cvt_f32_i32      v7, v7
-    v_mul_f32          v6, v6, v1
-    v_mul_f32          v7, v7, v1
-    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+    v_xor_b32          v2, 0x80808080, v2
+    v_perm_b32         v6, s50, v2, s51
+    v_perm_b32         v7, s50, v2, s52
+    v_pk_add_f16       v6, v6, s53
+    v_pk_add_f16       v7, v7, s53
+    v_pk_mul_f16       v6, v6, v1
+    v_pk_mul_f16       v7, v7, v1
 
-    v_bfe_i32          v7, v2, 16, 8
-    v_ashrrev_i32      v8, 24, v2
-    v_cvt_f32_i32      v7, v7
-    v_cvt_f32_i32      v8, v8
-    v_mul_f32          v7, v7, v1
-    v_mul_f32          v8, v8, v1
-    v_cvt_pk_rtz_f16_f32 v7, v7, v8
-
-    v_bfe_i32          v8, v3, 0, 8
-    v_bfe_i32          v9, v3, 8, 8
-    v_cvt_f32_i32      v8, v8
-    v_cvt_f32_i32      v9, v9
-    v_mul_f32          v8, v8, v1
-    v_mul_f32          v9, v9, v1
-    v_cvt_pk_rtz_f16_f32 v8, v8, v9
-
-    v_bfe_i32          v9, v3, 16, 8
-    v_ashrrev_i32      v2, 24, v3
-    v_cvt_f32_i32      v9, v9
-    v_cvt_f32_i32      v2, v2
-    v_mul_f32          v9, v9, v1
-    v_mul_f32          v2, v2, v1
-    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    v_xor_b32          v3, 0x80808080, v3
+    v_perm_b32         v8, s50, v3, s51
+    v_perm_b32         v9, s50, v3, s52
+    v_pk_add_f16       v8, v8, s53
+    v_pk_add_f16       v9, v9, s53
+    v_pk_mul_f16       v8, v8, v1
+    v_pk_mul_f16       v9, v9, v1
     ds_store_b128      v13, v[6:9] offset:10240
 
-    v_bfe_i32          v6, v4, 0, 8
-    v_bfe_i32          v7, v4, 8, 8
-    v_cvt_f32_i32      v6, v6
-    v_cvt_f32_i32      v7, v7
-    v_mul_f32          v6, v6, v1
-    v_mul_f32          v7, v7, v1
-    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+    v_xor_b32          v4, 0x80808080, v4
+    v_perm_b32         v6, s50, v4, s51
+    v_perm_b32         v7, s50, v4, s52
+    v_pk_add_f16       v6, v6, s53
+    v_pk_add_f16       v7, v7, s53
+    v_pk_mul_f16       v6, v6, v1
+    v_pk_mul_f16       v7, v7, v1
 
-    v_bfe_i32          v7, v4, 16, 8
-    v_ashrrev_i32      v8, 24, v4
-    v_cvt_f32_i32      v7, v7
-    v_cvt_f32_i32      v8, v8
-    v_mul_f32          v7, v7, v1
-    v_mul_f32          v8, v8, v1
-    v_cvt_pk_rtz_f16_f32 v7, v7, v8
-
-    v_bfe_i32          v8, v5, 0, 8
-    v_bfe_i32          v9, v5, 8, 8
-    v_cvt_f32_i32      v8, v8
-    v_cvt_f32_i32      v9, v9
-    v_mul_f32          v8, v8, v1
-    v_mul_f32          v9, v9, v1
-    v_cvt_pk_rtz_f16_f32 v8, v8, v9
-
-    v_bfe_i32          v9, v5, 16, 8
-    v_ashrrev_i32      v2, 24, v5
-    v_cvt_f32_i32      v9, v9
-    v_cvt_f32_i32      v2, v2
-    v_mul_f32          v9, v9, v1
-    v_mul_f32          v2, v2, v1
-    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    v_xor_b32          v5, 0x80808080, v5
+    v_perm_b32         v8, s50, v5, s51
+    v_perm_b32         v9, s50, v5, s52
+    v_pk_add_f16       v8, v8, s53
+    v_pk_add_f16       v9, v9, s53
+    v_pk_mul_f16       v8, v8, v1
+    v_pk_mul_f16       v9, v9, v1
     ds_store_b128      v13, v[6:9] offset:10256
 
     s_wait_loadcnt     0
@@ -424,72 +365,40 @@ pipe_loop:
 
     ; Unpack prefetched block into buf0 (+0)
     s_wait_loadcnt     4
-    v_cvt_f32_f16      v1, v1
+    v_pack_b32_f16     v1, v1, v1
 
-    v_bfe_i32          v6, v2, 0, 8
-    v_bfe_i32          v7, v2, 8, 8
-    v_cvt_f32_i32      v6, v6
-    v_cvt_f32_i32      v7, v7
-    v_mul_f32          v6, v6, v1
-    v_mul_f32          v7, v7, v1
-    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+    v_xor_b32          v2, 0x80808080, v2
+    v_perm_b32         v6, s50, v2, s51
+    v_perm_b32         v7, s50, v2, s52
+    v_pk_add_f16       v6, v6, s53
+    v_pk_add_f16       v7, v7, s53
+    v_pk_mul_f16       v6, v6, v1
+    v_pk_mul_f16       v7, v7, v1
 
-    v_bfe_i32          v7, v2, 16, 8
-    v_ashrrev_i32      v8, 24, v2
-    v_cvt_f32_i32      v7, v7
-    v_cvt_f32_i32      v8, v8
-    v_mul_f32          v7, v7, v1
-    v_mul_f32          v8, v8, v1
-    v_cvt_pk_rtz_f16_f32 v7, v7, v8
-
-    v_bfe_i32          v8, v3, 0, 8
-    v_bfe_i32          v9, v3, 8, 8
-    v_cvt_f32_i32      v8, v8
-    v_cvt_f32_i32      v9, v9
-    v_mul_f32          v8, v8, v1
-    v_mul_f32          v9, v9, v1
-    v_cvt_pk_rtz_f16_f32 v8, v8, v9
-
-    v_bfe_i32          v9, v3, 16, 8
-    v_ashrrev_i32      v2, 24, v3
-    v_cvt_f32_i32      v9, v9
-    v_cvt_f32_i32      v2, v2
-    v_mul_f32          v9, v9, v1
-    v_mul_f32          v2, v2, v1
-    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    v_xor_b32          v3, 0x80808080, v3
+    v_perm_b32         v8, s50, v3, s51
+    v_perm_b32         v9, s50, v3, s52
+    v_pk_add_f16       v8, v8, s53
+    v_pk_add_f16       v9, v9, s53
+    v_pk_mul_f16       v8, v8, v1
+    v_pk_mul_f16       v9, v9, v1
     ds_store_b128      v13, v[6:9] offset:0
 
-    v_bfe_i32          v6, v4, 0, 8
-    v_bfe_i32          v7, v4, 8, 8
-    v_cvt_f32_i32      v6, v6
-    v_cvt_f32_i32      v7, v7
-    v_mul_f32          v6, v6, v1
-    v_mul_f32          v7, v7, v1
-    v_cvt_pk_rtz_f16_f32 v6, v6, v7
+    v_xor_b32          v4, 0x80808080, v4
+    v_perm_b32         v6, s50, v4, s51
+    v_perm_b32         v7, s50, v4, s52
+    v_pk_add_f16       v6, v6, s53
+    v_pk_add_f16       v7, v7, s53
+    v_pk_mul_f16       v6, v6, v1
+    v_pk_mul_f16       v7, v7, v1
 
-    v_bfe_i32          v7, v4, 16, 8
-    v_ashrrev_i32      v8, 24, v4
-    v_cvt_f32_i32      v7, v7
-    v_cvt_f32_i32      v8, v8
-    v_mul_f32          v7, v7, v1
-    v_mul_f32          v8, v8, v1
-    v_cvt_pk_rtz_f16_f32 v7, v7, v8
-
-    v_bfe_i32          v8, v5, 0, 8
-    v_bfe_i32          v9, v5, 8, 8
-    v_cvt_f32_i32      v8, v8
-    v_cvt_f32_i32      v9, v9
-    v_mul_f32          v8, v8, v1
-    v_mul_f32          v9, v9, v1
-    v_cvt_pk_rtz_f16_f32 v8, v8, v9
-
-    v_bfe_i32          v9, v5, 16, 8
-    v_ashrrev_i32      v2, 24, v5
-    v_cvt_f32_i32      v9, v9
-    v_cvt_f32_i32      v2, v2
-    v_mul_f32          v9, v9, v1
-    v_mul_f32          v2, v2, v1
-    v_cvt_pk_rtz_f16_f32 v9, v9, v2
+    v_xor_b32          v5, 0x80808080, v5
+    v_perm_b32         v8, s50, v5, s51
+    v_perm_b32         v9, s50, v5, s52
+    v_pk_add_f16       v8, v8, s53
+    v_pk_add_f16       v9, v9, s53
+    v_pk_mul_f16       v8, v8, v1
+    v_pk_mul_f16       v9, v9, v1
     ds_store_b128      v13, v[6:9] offset:16
 
     s_wait_loadcnt     0

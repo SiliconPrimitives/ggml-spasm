@@ -74,36 +74,29 @@
     global_load_b64    v[16:17], v4, s[16:17] scope:SCOPE_CU
     s_wait_loadcnt     0
 
-    v_cvt_f32_f16      v6, v6              ; d (bank 2)
-    v_mov_b32          v7, v6              ; d (bank 3)
+    s_mov_b32          s10, 0x64646464
+    s_mov_b32          s11, 0x04010400
+    s_mov_b32          s12, 0x04030402
+    s_mov_b32          s13, 0xe480e480     ; {-1152.0h, -1152.0h}
 
-    v_bfe_i32          v8,  v16, 0,  8
-    v_bfe_i32          v9,  v16, 8,  8
-    v_bfe_i32          v10, v16, 16, 8
-    v_ashrrev_i32      v11, 24,  v16
-    v_bfe_i32          v12, v17, 0,  8
-    v_bfe_i32          v13, v17, 8,  8
-    v_bfe_i32          v14, v17, 16, 8
-    v_ashrrev_i32      v15, 24,  v17
+    v_pack_b32_f16     v6, v6, v6          ; {d_f16, d_f16}
+    v_xor_b32          v16, 0x80808080, v16
+    v_xor_b32          v17, 0x80808080, v17
 
-    v_cvt_f32_i32      v8,  v8
-    v_cvt_f32_i32      v9,  v9
-    v_cvt_f32_i32      v10, v10
-    v_cvt_f32_i32      v11, v11
-    v_cvt_f32_i32      v12, v12
-    v_cvt_f32_i32      v13, v13
-    v_cvt_f32_i32      v14, v14
-    v_cvt_f32_i32      v15, v15
+    v_perm_b32         v8,  s10, v16, s11
+    v_perm_b32         v9,  s10, v16, s12
+    v_perm_b32         v10, s10, v17, s11
+    v_perm_b32         v11, s10, v17, s12
 
-    v_dual_mul_f32     v8,  v8,  v6 :: v_dual_mul_f32 v9,  v9,  v7
-    v_dual_mul_f32     v10, v10, v6 :: v_dual_mul_f32 v11, v11, v7
-    v_dual_mul_f32     v12, v12, v6 :: v_dual_mul_f32 v13, v13, v7
-    v_dual_mul_f32     v14, v14, v6 :: v_dual_mul_f32 v15, v15, v7
+    v_pk_add_f16       v8,  v8,  s13
+    v_pk_add_f16       v9,  v9,  s13
+    v_pk_add_f16       v10, v10, s13
+    v_pk_add_f16       v11, v11, s13
 
-    v_cvt_pk_rtz_f16_f32 v8,  v8,  v9
-    v_cvt_pk_rtz_f16_f32 v9,  v10, v11
-    v_cvt_pk_rtz_f16_f32 v10, v12, v13
-    v_cvt_pk_rtz_f16_f32 v11, v14, v15
+    v_pk_mul_f16       v8,  v8,  v6
+    v_pk_mul_f16       v9,  v9,  v6
+    v_pk_mul_f16       v10, v10, v6
+    v_pk_mul_f16       v11, v11, v6
 
     ; dst_off = blk * 64 + sub * 16
     v_lshlrev_b32      v3, 6, v1
