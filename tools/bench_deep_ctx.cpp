@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,19 +48,38 @@ struct Reader {
 
 struct Writer {
     std::vector<uint8_t> buf;
+    FILE * fp = nullptr;
+    bool count_only = false;
+    size_t total = 0;
     template <typename T>
     void write(const T & v) {
+        total += sizeof(T);
+        if (count_only) return;
         const uint8_t * b = reinterpret_cast<const uint8_t *>(&v);
+        if (fp) {
+            if (std::fwrite(b, 1, sizeof(T), fp) != sizeof(T)) {
+                throw std::runtime_error("fwrite failed");
+            }
+            return;
+        }
         buf.insert(buf.end(), b, b + sizeof(T));
     }
     void write_bytes(const uint8_t * b, size_t n) {
+        total += n;
+        if (count_only) return;
+        if (fp) {
+            if (n > 0 && std::fwrite(b, 1, n, fp) != n) {
+                throw std::runtime_error("fwrite failed");
+            }
+            return;
+        }
         buf.insert(buf.end(), b, b + n);
     }
 };
 
 // Expand any single-stream (seq_id=0) llama.cpp state (plain, ISWA, looped ISWA, hybrid, DSA+hybrid)
 // of seed_n tokens to target_depth tokens by looping over every sub-memory section.
-static std::vector<uint8_t> expand_kv_state(const std::vector<uint8_t> & src, uint32_t seed_n, uint32_t target_depth) {
+static void expand_kv_state_pass(const std::vector<uint8_t> & src, uint32_t seed_n, uint32_t target_depth, Writer & w) {
     if (target_depth % seed_n != 0) {
         throw std::runtime_error("target_depth must be a multiple of seed_n");
     }
@@ -66,14 +87,14 @@ static std::vector<uint8_t> expand_kv_state(const std::vector<uint8_t> & src, ui
     const int32_t  pos_shift = (int32_t)(target_depth - seed_n);
 
     Reader r { src.data(), src.size(), 0 };
-    Writer w;
-    w.buf.reserve(src.size() + 64 * 1024 * 1024);
 
-    // Outer header: io_magic + seq_id
+    // Outer header: io_magic + seq_id (present in get_data/set_data, omitted in save_file/load_file)
     uint32_t magic  = r.read<uint32_t>();
     int32_t  seq_id = r.read<int32_t>();
-    w.write(magic);
-    w.write(seq_id);
+    if (!w.fp) {
+        w.write(magic);
+        w.write(seq_id);
+    }
 
     auto looks_like_kv_section = [&](size_t off) -> bool {
         if (off + 40 > r.sz) return false;
@@ -120,8 +141,10 @@ static std::vector<uint8_t> expand_kv_state(const std::vector<uint8_t> & src, ui
                 }
                 size_t copy_len = (scan + 40 <= r.sz) ? (scan - r.off) : (r.sz - r.off);
                 w.write_bytes(r.ptr(copy_len), copy_len);
-                fprintf(stderr, "  [expand] sec=%d mem_recr pos=%d->%d copied=%zu off=%zu/%zu\n",
-                        sec_idx, rp, rp + pos_shift, copy_len, r.off, r.sz);
+                if (!w.count_only) {
+                    fprintf(stderr, "  [expand] sec=%d mem_recr pos=%d->%d copied=%zu off=%zu/%zu\n",
+                            sec_idx, rp, rp + pos_shift, copy_len, r.off, r.sz);
+                }
                 sec_idx++;
                 continue;
             }
@@ -241,12 +264,23 @@ static std::vector<uint8_t> expand_kv_state(const std::vector<uint8_t> & src, ui
             }
             n_v_read++;
         }
-        fprintf(stderr, "  [expand] sec=%d is_full=%d cells=%u->%u pos0=%d ext=%d n_layer=%u n_v=%u off=%zu/%zu\n",
-                sec_idx, (int)is_full, cell_count, is_full ? target_depth : cell_count,
-                pos0, (int)has_ext, n_layer, n_v_read, r.off, r.sz);
+        if (!w.count_only) {
+            fprintf(stderr, "  [expand] sec=%d is_full=%d cells=%u->%u pos0=%d ext=%d n_layer=%u n_v=%u off=%zu/%zu\n",
+                    sec_idx, (int)is_full, cell_count, is_full ? target_depth : cell_count,
+                    pos0, (int)has_ext, n_layer, n_v_read, r.off, r.sz);
+        }
         sec_idx++;
     }
+}
 
+static std::vector<uint8_t> expand_kv_state(const std::vector<uint8_t> & src, uint32_t seed_n, uint32_t target_depth) {
+    Writer w;
+    w.count_only = true;
+    expand_kv_state_pass(src, seed_n, target_depth, w);
+    w.count_only = false;
+    w.buf.reserve(w.total);
+    w.total = 0;
+    expand_kv_state_pass(src, seed_n, target_depth, w);
     return w.buf;
 }
 
@@ -307,7 +341,7 @@ static void run_prompt(llama_context * ctx, int n_tokens, int n_batch, int pos_s
 int main(int argc, char ** argv) {
     if (argc < 4) {
         fprintf(stderr,
-                "Usage: %s <model.gguf> <f16|q8_0|k8v4|q4_0|tk:tv> <depth> [dev=auto] [reps=2] [n_pp=2048] [n_tg=128]\n",
+                "Usage: %s <model.gguf> <f16|q8_0|k8v4|q4_0|tk:tv> <depth> [dev=auto] [reps=2] [n_pp=2048] [n_tg=128] [n_batch=2048] [n_ubatch=1024]\n",
                 argv[0]);
         return 1;
     }
@@ -318,14 +352,14 @@ int main(int argc, char ** argv) {
     const int reps          = (argc > 5) ? std::atoi(argv[5]) : 2;
     const int n_pp          = (argc > 6) ? std::atoi(argv[6]) : 2048;
     const int n_tg          = (argc > 7) ? std::atoi(argv[7]) : 128;
-    const int n_batch       = 2048;
-    const int n_ubatch      = 1024;
+    const int n_batch       = (argc > 8) ? std::atoi(argv[8]) : 2048;
+    const int n_ubatch      = (argc > 9) ? std::atoi(argv[9]) : 1024;
     // Use 4096-token seed when depth is a multiple of 4096 so SWA<=2048 windows evict pos 0
     // and are never mistaken for full-context KV sections.
     const uint32_t seed_n   = (depth >= 8192 && depth % 4096 == 0) ? 4096u : 2048u;
 
     llama_log_set([](enum ggml_log_level lvl, const char * text, void *) {
-        if (lvl >= GGML_LOG_LEVEL_ERROR) fputs(text, stderr);
+        if (lvl >= GGML_LOG_LEVEL_ERROR || strstr(text, "MiB") != nullptr) fputs(text, stderr);
     }, nullptr);
 
 #ifdef BACKEND_DIR
@@ -385,28 +419,97 @@ int main(int argc, char ** argv) {
     }
 
     // 2. Expand to target depth
-    std::vector<uint8_t> exp_buf = expand_kv_state(seed_buf, seed_n, depth);
-    seed_buf.clear();
-    seed_buf.shrink_to_fit();
+    const bool use_disk_state = (depth >= 524288u);
+    std::string state_file_path;
+    std::vector<uint8_t> exp_buf;
+    double state_gib = 0.0;
 
-    const double state_gib = exp_buf.size() / (1024.0 * 1024.0 * 1024.0);
-    // Verify restore works + warmup 1 token at depth
-    llama_memory_clear(llama_get_memory(ctx), false);
-    size_t set_ok = llama_state_seq_set_data(ctx, exp_buf.data(), exp_buf.size(), 0);
-    if (set_ok == 0) {
-        fprintf(stderr, "llama_state_seq_set_data failed (size=%zu)\n", exp_buf.size());
-        return 1;
+    auto restore_state = [&](const char * stage) {
+        llama_memory_clear(llama_get_memory(ctx), false);
+        if (use_disk_state) {
+            llama_token dummy_tok = 0;
+            size_t n_tok_out = 0;
+            size_t ok = llama_state_seq_load_file(ctx, state_file_path.c_str(), 0, &dummy_tok, 1, &n_tok_out);
+            if (ok == 0) {
+                fprintf(stderr, "llama_state_seq_load_file failed at %s\n", stage);
+                unlink(state_file_path.c_str());
+                std::exit(1);
+            }
+            int fd = open(state_file_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                close(fd);
+            }
+        } else {
+            size_t ok = llama_state_seq_set_data(ctx, exp_buf.data(), exp_buf.size(), 0);
+            if (ok == 0) {
+                fprintf(stderr, "llama_state_seq_set_data failed at %s (size=%zu)\n", stage, exp_buf.size());
+                std::exit(1);
+            }
+        }
+    };
+
+    if (use_disk_state) {
+        const char * home = std::getenv("HOME");
+        std::string base_dir = (home && home[0]) ? std::string(home) + "/.cache" : std::string(".");
+        std::string seed_path = base_dir + "/bench_deep_ctx_seed_" + std::to_string(getpid()) + ".bin";
+        state_file_path = base_dir + "/bench_deep_ctx_state_" + std::to_string(getpid()) + ".bin";
+        if (llama_state_seq_save_file(ctx, seed_path.c_str(), 0, nullptr, 0) == 0) {
+            fprintf(stderr, "llama_state_seq_save_file failed\n");
+            return 1;
+        }
+        uint8_t hdr12[12];
+        FILE * fseed = std::fopen(seed_path.c_str(), "rb");
+        if (!fseed || std::fread(hdr12, 1, 12, fseed) != 12) {
+            fprintf(stderr, "failed reading seed file header\n");
+            if (fseed) std::fclose(fseed);
+            unlink(seed_path.c_str());
+            return 1;
+        }
+        std::fclose(fseed);
+        unlink(seed_path.c_str());
+
+        FILE * fout = std::fopen(state_file_path.c_str(), "wb");
+        if (!fout) {
+            fprintf(stderr, "failed opening %s for write\n", state_file_path.c_str());
+            return 1;
+        }
+        static char io_buf[4 * 1024 * 1024];
+        std::setvbuf(fout, io_buf, _IOFBF, sizeof(io_buf));
+        std::fwrite(hdr12, 1, 12, fout);
+        Writer w;
+        w.fp = fout;
+        expand_kv_state_pass(seed_buf, seed_n, depth, w);
+        std::fflush(fout);
+        posix_fadvise(fileno(fout), 0, 0, POSIX_FADV_DONTNEED);
+        std::fclose(fout);
+        state_gib = w.total / (1024.0 * 1024.0 * 1024.0);
+        seed_buf.clear();
+        seed_buf.shrink_to_fit();
+    } else {
+        exp_buf = expand_kv_state(seed_buf, seed_n, depth);
+        seed_buf.clear();
+        seed_buf.shrink_to_fit();
+        state_gib = exp_buf.size() / (1024.0 * 1024.0 * 1024.0);
     }
+
+    // Verify restore works + warmup 1 token at depth
+    restore_state("warmup");
     run_prompt(ctx, 1, 1, (int)depth);
     double t_prep = now_s() - t_seed0;
 
-    // 3. Timed pp at depth
+    // 3. Timed pp at depth (for reps==1 at >=512K, unlink/free state right after restore)
+    const bool chain_tg = (reps == 1 && depth >= 524288u);
     double best_pp = 0.0;
     for (int r = 0; r < reps; ++r) {
-        llama_memory_clear(llama_get_memory(ctx), false);
-        if (llama_state_seq_set_data(ctx, exp_buf.data(), exp_buf.size(), 0) == 0) {
-            fprintf(stderr, "restore failed before pp\n");
-            return 1;
+        restore_state("pp");
+        if (chain_tg) {
+            if (use_disk_state) {
+                unlink(state_file_path.c_str());
+            } else {
+                exp_buf.clear();
+                exp_buf.shrink_to_fit();
+            }
         }
         double t0 = now_s();
         run_prompt(ctx, n_pp, n_batch, (int)depth);
@@ -418,18 +521,23 @@ int main(int argc, char ** argv) {
     // 4. Timed tg at depth
     double best_tg = 0.0;
     for (int r = 0; r < reps; ++r) {
-        llama_memory_clear(llama_get_memory(ctx), false);
-        if (llama_state_seq_set_data(ctx, exp_buf.data(), exp_buf.size(), 0) == 0) {
-            fprintf(stderr, "restore failed before tg\n");
-            return 1;
-        }
-        if (r == reps - 1) {
-            exp_buf.clear();
-            exp_buf.shrink_to_fit();
+        int tg_pos = (int)depth;
+        if (chain_tg) {
+            tg_pos = (int)depth + n_pp;
+        } else {
+            restore_state("tg");
+            if (r == reps - 1) {
+                if (use_disk_state) {
+                    unlink(state_file_path.c_str());
+                } else {
+                    exp_buf.clear();
+                    exp_buf.shrink_to_fit();
+                }
+            }
         }
         double t0 = now_s();
         for (int i = 0; i < n_tg; ++i) {
-            run_prompt(ctx, 1, 1, (int)depth + i);
+            run_prompt(ctx, 1, 1, tg_pos + i);
         }
         llama_synchronize(ctx);
         double dt = now_s() - t0;
