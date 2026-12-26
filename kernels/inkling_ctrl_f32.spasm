@@ -1,22 +1,45 @@
-; RDNA 4 / RDNA 3.5 Fused Inkling2 Loop Control Gate Tail F32:
-;   dst[i] = (cur[i] - tanh(f[i]) * cur[i]) + tanh(g[i]) * msg[i]
+; RDNA 4 / RDNA 3.5 Fused Inkling2 Loop Control Gate Tail F32 (2D row-strided cur/msg):
+;   dst[n, d] = (cur[n, d] - tanh(f[n, d]) * cur[n, d]) + tanh(g[n, d]) * msg[n, d]
 ; Replaces 6 dispatches: TANH(f), MUL(f, cur), SUB(cur, fc), TANH(g), MUL(g, msg), ADD
-; Launch: grid = (align_up(n_elem, 64), 1, 1), wg = (64, 1, 1)
+; Launch: grid = (align_up(d, 64), n_rows, 1), wg = (64, 1, 1)
 ; Kernarg (s[0:1], 64 bytes, ka_inkling_ctrl):
 ;   [0x00] ptr_cur : u64
 ;   [0x08] ptr_msg : u64
-;   [0x10] ptr_f   : u64 (raw forget logit)
-;   [0x18] ptr_g   : u64 (raw gain logit)
-;   [0x20] ptr_dst : u64
-;   [0x28] n_elem  : u32
+;   [0x10] ptr_f   : u64 (contiguous [d, n_rows])
+;   [0x18] ptr_g   : u64 (contiguous [d, n_rows])
+;   [0x20] ptr_dst : u64 (contiguous [d, n_rows])
+;   [0x28] d       : u32
+;   [0x2c] cur_nb1 : u32 (row byte stride of cur)
+;   [0x30] msg_nb1 : u32 (row byte stride of msg)
+;   [0x34] dst_nb1 : u32 (row byte stride of f/g/dst = d*4)
 
 .arch gfx1201
-.wg_dims 1
+.wg_dims 2
 
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
     ; s[16:17]=ptr_cur, s[18:19]=ptr_msg, s[20:21]=ptr_f, s[22:23]=ptr_g
-    ; s[24:25]=ptr_dst, s26=n_elem
+    ; s[24:25]=ptr_dst, s26=d, s27=cur_nb1, s28=msg_nb1, s29=dst_nb1
+
+    ; Row pointer offsets from ttmp7 (wg_y = n)
+    s_mul_i32          s4, ttmp7, s27
+    s_mul_hi_u32       s5, ttmp7, s27
+    s_add_co_u32       s16, s16, s4
+    s_add_co_ci_u32    s17, s17, s5
+
+    s_mul_i32          s4, ttmp7, s28
+    s_mul_hi_u32       s5, ttmp7, s28
+    s_add_co_u32       s18, s18, s4
+    s_add_co_ci_u32    s19, s19, s5
+
+    s_mul_i32          s4, ttmp7, s29
+    s_mul_hi_u32       s5, ttmp7, s29
+    s_add_co_u32       s20, s20, s4
+    s_add_co_ci_u32    s21, s21, s5
+    s_add_co_u32       s22, s22, s4
+    s_add_co_ci_u32    s23, s23, s5
+    s_add_co_u32       s24, s24, s4
+    s_add_co_ci_u32    s25, s25, s5
 
     v_lshl_add_u32     v1, ttmp9, 6, v0
     v_cmp_gt_u32       vcc_lo, s26, v1

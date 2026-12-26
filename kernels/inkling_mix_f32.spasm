@@ -28,8 +28,11 @@
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
     ; s[16:17]=ptr_states, s[18:19]=ptr_queries, s[20:21]=ptr_dst
-    ; s22=D, s23=K, s24=Q, s25=scale
+    ; s22=D, s23=K, s24=Q (bit31: 1 = coalesced [D,Q,N] OUT_PROD layout), s25=scale
     ; s26=s_nb1, s27=s_nb2, s28=q_nb1, s29=q_nb2, s30=o_nb1, s31=o_nb2
+
+    s_lshr_b32         s50, s24, 31        ; layout_dqn (0=[Q,D,N], 1=[D,Q,N])
+    s_and_b32          s24, s24, 0x7fffffff ; Q (1..4)
 
     s_and_b32          s4, ttmp7, 0xffff   ; tok = wgid_y
 
@@ -418,6 +421,25 @@ p3_d4_k_next:
     s_cmp_lt_u32       s32, s23
     s_cbranch_scc1     p3_d4_k_loop
 
+    ; Coalesced b128 store for [D, Q, N] OUT_PROD layout (s50 != 0)
+    s_cmp_eq_u32       s50, 0
+    s_cbranch_scc1     p3_d4_store_qdn
+    global_store_b128  v2, v[4:7], s[20:21] offset:0 scope:SCOPE_CU
+    s_cmp_gt_u32       s24, 1
+    s_cbranch_scc0     p3_d4_restore
+    v_add_nc_u32       v3, s30, v2
+    global_store_b128  v3, v[8:11], s[20:21] offset:0 scope:SCOPE_CU
+    s_cmp_gt_u32       s24, 2
+    s_cbranch_scc0     p3_d4_restore
+    v_add_nc_u32       v3, s30, v3
+    global_store_b128  v3, v[20:23], s[20:21] offset:0 scope:SCOPE_CU
+    s_cmp_gt_u32       s24, 3
+    s_cbranch_scc0     p3_d4_restore
+    v_add_nc_u32       v3, s30, v3
+    global_store_b128  v3, v[24:27], s[20:21] offset:0 scope:SCOPE_CU
+    s_branch           p3_d4_restore
+
+p3_d4_store_qdn:
     ; Fast store for Q == 1 && o_nb1 == 4
     s_cmp_eq_u32       s24, 1
     s_cbranch_scc0     p3_d4_store_gen
@@ -539,6 +561,26 @@ p3_k_next:
     s_cmp_lt_u32       s32, s23
     s_cbranch_scc1     p3_k_loop
 
+    ; Store [D, Q, N] OUT_PROD layout (s50 != 0)
+    s_cmp_eq_u32       s50, 0
+    s_cbranch_scc1     p3_sc_store_qdn
+    v_mov_b32          v3, v2
+    global_store_b32   v3, v8, s[20:21] offset:0 scope:SCOPE_CU
+    s_cmp_gt_u32       s24, 1
+    s_cbranch_scc0     p3_d_restore
+    v_add_nc_u32       v3, s30, v3
+    global_store_b32   v3, v9, s[20:21] offset:0 scope:SCOPE_CU
+    s_cmp_gt_u32       s24, 2
+    s_cbranch_scc0     p3_d_restore
+    v_add_nc_u32       v3, s30, v3
+    global_store_b32   v3, v10, s[20:21] offset:0 scope:SCOPE_CU
+    s_cmp_gt_u32       s24, 3
+    s_cbranch_scc0     p3_d_restore
+    v_add_nc_u32       v3, s30, v3
+    global_store_b32   v3, v11, s[20:21] offset:0 scope:SCOPE_CU
+    s_branch           p3_d_restore
+
+p3_sc_store_qdn:
     ; Store dst[0..Q-1, d] at d * o_nb1
     v_mul_lo_u32       v3, v1, s30
     global_store_b32   v3, v8, s[20:21] offset:0 scope:SCOPE_CU
