@@ -49,6 +49,10 @@ DEFAULT_MODELS: Dict[str, Dict[str, str]] = {
         "label": "Muse-Glimmer-1.5-30B",
         "path": str(HOME / "Models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"),
     },
+    "nemochonk": {
+        "label": "NemoChonk-Nano-95B-A7B",
+        "path": str(HOME / "Models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf"),
+    },
 }
 
 DEFAULT_VULKAN_BIN = str(HOME / "code/llama.cpp/build-vulkan/bin/llama-perplexity")
