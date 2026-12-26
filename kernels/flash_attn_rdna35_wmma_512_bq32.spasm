@@ -54,6 +54,13 @@
     s_mov_b32          s71, 0xfedcba98
     s_mov_b32          s72, 0x3fb8aa3b          ; LOG2_E
     s_mov_b32          s73, 0xc038aa3b          ; -2 * LOG2_E
+    s_and_b32          s100, s28, 0x7fffffff
+    s_cmp_ge_u32       s100, 0x3c800000         ; |scale| >= 0.015625
+    s_cselect_b32      s99, 1, 0
+    s_cmp_le_u32       s100, 0x41800000         ; |scale| <= 16.0
+    s_cselect_b32      s100, s99, 0             ; q_prescaled
+    s_cmp_lg_u32       s100, 0
+    s_cselect_b32      s99, s28, 0x3f800000     ; q_mul during Q-load
 
     v_cvt_f32_u32      v48, s50
     v_cvt_f32_u32      v49, s21
@@ -316,9 +323,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:16
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:0
     v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
@@ -330,9 +345,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:48
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:16
     s_add_u32          s58, s74, 32
@@ -350,9 +373,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:144
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:64
     v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
@@ -364,9 +395,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:176
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:80
     s_add_u32          s58, s74, 64
@@ -384,9 +423,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:272
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:128
     v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
@@ -398,9 +445,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:304
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:144
     s_add_u32          s58, s74, 96
@@ -418,9 +473,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:400
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:192
     v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
@@ -432,9 +495,17 @@ bias_setup_done:
     global_load_b128   v[44:47], v51, s[4:5] offset:432
     s_waitcnt          vmcnt(0)
     s_mov_b32          exec_lo, s65
+    v_mul_f32          v40, s99, v40
+    v_mul_f32          v41, s99, v41
     v_cvt_pk_rtz_f16_f32 v56, v40, v41
+    v_mul_f32          v42, s99, v42
+    v_mul_f32          v43, s99, v43
     v_cvt_pk_rtz_f16_f32 v57, v42, v43
+    v_mul_f32          v44, s99, v44
+    v_mul_f32          v45, s99, v45
     v_cvt_pk_rtz_f16_f32 v58, v44, v45
+    v_mul_f32          v46, s99, v46
+    v_mul_f32          v47, s99, v47
     v_cvt_pk_rtz_f16_f32 v59, v46, v47
     ds_store_b128      v52, v[56:59] offset:208
 q_lds_done:
@@ -688,6 +759,16 @@ mask_load_tail:
     v_perm_b32         v39, v50, v49, s67
     s_mov_b32          exec_lo, s65
 mask_check_active:
+    v_or_b32           v48, v32, v33
+    v_or_b32           v49, v34, v35
+    v_or_b32           v48, v48, v49
+    v_or_b32           v49, v36, v37
+    v_or_b32           v48, v48, v49
+    v_or_b32           v49, v38, v39
+    v_or_b32           v48, v48, v49
+    v_and_b32          v48, 0x7fff7fff, v48
+    v_cmp_ne_u32       vcc_lo, 0, v48
+    s_mov_b32          s99, vcc_lo              ; 0 => entire wave mask is all 0.0
     v_xor_b32          v48, s69, v32
     v_xor_b32          v49, s69, v33
     v_or_b32           v48, v48, v49
@@ -1016,6 +1097,8 @@ k_wmma_skip_3:
     s_barrier
 
     ; Step 4: Scale, softcap, mask/tail, rel_bias, online softmax, O rescale, P pack
+    s_cmp_lg_u32       s100, 0
+    s_cbranch_scc1     scale_scores_done
     v_mov_b32          v48, s28
     v_mov_b32          v49, s28
     v_dual_mul_f32     v16, v48, v16 :: v_dual_mul_f32 v17, v49, v17
@@ -1026,6 +1109,7 @@ k_wmma_skip_3:
     v_dual_mul_f32     v26, v48, v26 :: v_dual_mul_f32 v27, v49, v27
     v_dual_mul_f32     v28, v48, v28 :: v_dual_mul_f32 v29, v49, v29
     v_dual_mul_f32     v30, v48, v30 :: v_dual_mul_f32 v31, v49, v31
+scale_scores_done:
 
     s_and_b32          s58, s27, 2
     s_cmp_eq_u32       s58, 0
@@ -1195,6 +1279,8 @@ softcap_done:
     s_and_b32          s58, s27, 1
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     no_mask_apply
+    s_cmp_eq_u32       s99, 0
+    s_cbranch_scc1     mask_tail_done
     v_cmp_ne_u32       vcc_lo, 0, v3
     v_perm_b32         v40, v33, v32, s67
     v_perm_b32         v41, v35, v34, s67

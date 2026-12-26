@@ -3727,6 +3727,16 @@ static bool ensure_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t nee
     return true;
 }
 
+static uint64_t q8_1_tensor_va_span(const struct ggml_tensor * t) {
+    uint64_t span = (uint64_t)ggml_nbytes(t);
+    const uint64_t row_bytes = (uint64_t)t->ne[0] * (uint64_t)ggml_type_size(t->type);
+    uint64_t max_off = row_bytes;
+    if (t->ne[1] > 1) max_off += (uint64_t)(t->ne[1] - 1) * (uint64_t)t->nb[1];
+    if (t->ne[2] > 1) max_off += (uint64_t)(t->ne[2] - 1) * (uint64_t)t->nb[2];
+    if (t->ne[3] > 1) max_off += (uint64_t)(t->ne[3] - 1) * (uint64_t)t->nb[3];
+    return max_off > span ? max_off : span;
+}
+
 /* Claim q8_1_scratch for a non-cached temporary write: force an inter-op barrier
  * so no prior concurrent op is still reading or writing q8_1_scratch_va. */
 static bool claim_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes) {
@@ -6780,7 +6790,7 @@ static enum ggml_status op_unary_ext(
             }
             bctx->q8_1_valid  = true;
             bctx->q8_1_src_lo = base_d;
-            bctx->q8_1_src_hi = base_d + (uint64_t)ggml_nbytes(dst);
+            bctx->q8_1_src_hi = base_d + q8_1_tensor_va_span(dst);
             bctx->q8_1_k      = nc;
             bctx->q8_1_n      = nrows;
             bctx->q8_1_ne12   = 1u;
@@ -7899,7 +7909,7 @@ static enum ggml_status op_situ_f32(
         const uint64_t base_d = tensor_va(dst);
         bctx->q8_1_glu_valid  = true;
         bctx->q8_1_glu_src_lo = base_d;
-        bctx->q8_1_glu_src_hi = base_d + (uint64_t)ggml_nbytes(dst);
+        bctx->q8_1_glu_src_hi = base_d + q8_1_tensor_va_span(dst);
         bctx->q8_1_glu_k      = (uint32_t)dst->ne[0];
         bctx->q8_1_glu_n      = (uint32_t)dst->ne[1];
         bctx->q8_1_glu_ne12   = (uint32_t)dst->ne[2];
@@ -8149,7 +8159,7 @@ static enum ggml_status op_rms_norm_mul(
                 }
                 bctx->q8_1_valid  = true;
                 bctx->q8_1_src_lo = base_d;
-                bctx->q8_1_src_hi = base_d + (uint64_t)ggml_nbytes(dst);
+                bctx->q8_1_src_hi = base_d + q8_1_tensor_va_span(dst);
                 bctx->q8_1_k      = ne00;
                 bctx->q8_1_n      = nrows;
                 bctx->q8_1_ne12   = (uint32_t)src0->ne[2];
@@ -8296,7 +8306,7 @@ static enum ggml_status op_add_rms_norm_mul(
             }
             bctx->q8_1_valid  = true;
             bctx->q8_1_src_lo = base_no;
-            bctx->q8_1_src_hi = base_no + (uint64_t)ggml_nbytes(norm_dst);
+            bctx->q8_1_src_hi = base_no + q8_1_tensor_va_span(norm_dst);
             bctx->q8_1_k      = ne00;
             bctx->q8_1_n      = nrows;
             bctx->q8_1_ne12   = 1u;
@@ -8930,7 +8940,7 @@ static enum ggml_status op_glu_q8_1_r35(
     }
     bctx->q8_1_glu_valid  = true;
     bctx->q8_1_glu_src_lo = base_c;
-    bctx->q8_1_glu_src_hi = base_c + (uint64_t)ggml_nbytes(dst);
+    bctx->q8_1_glu_src_hi = base_c + q8_1_tensor_va_span(dst);
     bctx->q8_1_glu_k      = nc;
     bctx->q8_1_glu_n      = (uint32_t)dst->ne[1];
     bctx->q8_1_glu_ne12   = (uint32_t)dst->ne[2];
@@ -12819,7 +12829,7 @@ static enum ggml_status op_dsv4_hc_pre_f32(
             }
             bctx->q8_1_valid  = true;
             bctx->q8_1_src_lo = base_d;
-            bctx->q8_1_src_hi = base_d + (uint64_t)ggml_nbytes(dst);
+            bctx->q8_1_src_hi = base_d + q8_1_tensor_va_span(dst);
             bctx->q8_1_k      = (uint32_t)n_embd;
             bctx->q8_1_n      = (uint32_t)n_tokens;
             bctx->q8_1_ne12   = 1u;
@@ -18179,7 +18189,7 @@ static enum ggml_status op_rms_add_rms_q8_1_r35(
     }
     bctx->q8_1_valid  = true;
     bctx->q8_1_src_lo = base_m2;
-    bctx->q8_1_src_hi = base_m2 + (uint64_t)ggml_nbytes(mul2);
+    bctx->q8_1_src_hi = base_m2 + q8_1_tensor_va_span(mul2);
     bctx->q8_1_k      = ne00;
     bctx->q8_1_n      = nrows;
     bctx->q8_1_ne12   = 1u;
@@ -18430,7 +18440,7 @@ static enum ggml_status op_unary_mul(
             }
             bctx->q8_1_valid  = true;
             bctx->q8_1_src_lo = base_d;
-            bctx->q8_1_src_hi = base_d + (uint64_t)ggml_nbytes(dst);
+            bctx->q8_1_src_hi = base_d + q8_1_tensor_va_span(dst);
             bctx->q8_1_k      = nc;
             bctx->q8_1_n      = 1u;
             bctx->q8_1_ne12   = 1u;
@@ -19024,7 +19034,7 @@ static enum ggml_status op_scale_silu_q8_1(
     }
     bctx->q8_1_valid  = true;
     bctx->q8_1_src_lo = base_si;
-    bctx->q8_1_src_hi = base_si + (uint64_t)ggml_nbytes(silu_node);
+    bctx->q8_1_src_hi = base_si + q8_1_tensor_va_span(silu_node);
     bctx->q8_1_k      = n_silu;
     bctx->q8_1_n      = n_rows;
     bctx->q8_1_ne12   = 1u;
