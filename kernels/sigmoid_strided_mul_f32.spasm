@@ -1,0 +1,95 @@
+; RDNA4 (gfx1201) 3D-Strided Fused Sigmoid(a) * b -> dst (F32)
+; For strided attention output gates (e.g. Qwen3.5/Qwen3.6/Qwen3.8 QG interleaved views)
+; where `a` has nb0=4 and arbitrary 3D strides (a_nb1, a_nb2), and `b`, `dst` have arbitrary
+; 3D strides (b_nb1, b_nb2, d_nb1, d_nb2) with nb0=4.
+; Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_sigmoid_strided_mul):
+;   [0x00] ptr_a   : u64 (s[4:5])
+;   [0x08] ptr_b   : u64 (s[6:7])
+;   [0x10] ptr_dst : u64 (s[8:9])
+;   [0x18] ne0     : u32 (s10)
+;   [0x1c] a_nb1   : u32 (s11)
+;   [0x20] a_nb2   : u32 (s12)
+;   [0x24] b_nb1   : u32 (s13)
+;   [0x28] b_nb2   : u32 (s14)
+;   [0x2c] d_nb1   : u32 (s15)
+;   [0x30] d_nb2   : u32 (s16)
+;   [0x34] pad     : u32 (s17)
+
+.arch gfx1201
+.wg_dims 3
+
+    s_load_b256        s[4:11],  s[0:1], 0x00 scope:SCOPE_CU
+    s_load_b256        s[12:19], s[0:1], 0x20 scope:SCOPE_CU
+    s_wait_kmcnt       0
+
+    s_and_b32          s20, ttmp7, 0xffff  ; i1 (0..ne1-1)
+    s_lshr_b32         s21, ttmp7, 16      ; i2 (0..ne2-1)
+
+    ; ptr_a += i1 * a_nb1 + i2 * a_nb2
+    v_mov_b32          v2, s20
+    v_mul_lo_u32       v3, v2, s11
+    v_mul_hi_u32       v4, v2, s11
+    v_readfirstlane_b32 s22, v3
+    v_readfirstlane_b32 s23, v4
+    s_add_co_u32       s4, s4, s22
+    s_add_co_ci_u32    s5, s5, s23
+    v_mov_b32          v2, s21
+    v_mul_lo_u32       v3, v2, s12
+    v_mul_hi_u32       v4, v2, s12
+    v_readfirstlane_b32 s22, v3
+    v_readfirstlane_b32 s23, v4
+    s_add_co_u32       s4, s4, s22
+    s_add_co_ci_u32    s5, s5, s23
+
+    ; ptr_b += i1 * b_nb1 + i2 * b_nb2
+    v_mov_b32          v2, s20
+    v_mul_lo_u32       v3, v2, s13
+    v_mul_hi_u32       v4, v2, s13
+    v_readfirstlane_b32 s22, v3
+    v_readfirstlane_b32 s23, v4
+    s_add_co_u32       s6, s6, s22
+    s_add_co_ci_u32    s7, s7, s23
+    v_mov_b32          v2, s21
+    v_mul_lo_u32       v3, v2, s14
+    v_mul_hi_u32       v4, v2, s14
+    v_readfirstlane_b32 s22, v3
+    v_readfirstlane_b32 s23, v4
+    s_add_co_u32       s6, s6, s22
+    s_add_co_ci_u32    s7, s7, s23
+
+    ; ptr_dst += i1 * d_nb1 + i2 * d_nb2
+    v_mov_b32          v2, s20
+    v_mul_lo_u32       v3, v2, s15
+    v_mul_hi_u32       v4, v2, s15
+    v_readfirstlane_b32 s22, v3
+    v_readfirstlane_b32 s23, v4
+    s_add_co_u32       s8, s8, s22
+    s_add_co_ci_u32    s9, s9, s23
+    v_mov_b32          v2, s21
+    v_mul_lo_u32       v3, v2, s16
+    v_mul_hi_u32       v4, v2, s16
+    v_readfirstlane_b32 s22, v3
+    v_readfirstlane_b32 s23, v4
+    s_add_co_u32       s8, s8, s22
+    s_add_co_ci_u32    s9, s9, s23
+
+    v_lshl_add_u32     v1, ttmp9, 6, v0    ; i0
+    v_cmp_gt_u32       vcc_lo, s10, v1
+    s_and_saveexec_b32 s24, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v2, 2, v1           ; i0 * 4
+    global_load_b32    v3, v2, s[4:5] scope:SCOPE_CU
+    global_load_b32    v4, v2, s[6:7] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_mul_f32          v5, 0xbfb8aa3b, v3  ; -log2(e) * a
+    v_exp_f32          v5, v5
+    v_add_f32          v5, 1.0, v5
+    v_rcp_f32          v5, v5              ; sigmoid(a)
+    v_mul_f32          v5, v5, v4          ; sigmoid(a) * b
+    global_store_b32   v2, v5, s[8:9] scope:SCOPE_CU
+    s_wait_storecnt    0
+
+done:
+    s_endpgm

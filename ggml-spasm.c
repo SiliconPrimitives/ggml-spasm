@@ -412,6 +412,20 @@ struct ka_unary_mul {
     uint32_t pad[2];
 };
 
+struct ka_sigmoid_strided_mul {
+    uint64_t ptr_a;
+    uint64_t ptr_b;
+    uint64_t ptr_dst;
+    uint32_t ne0;
+    uint32_t a_nb1;
+    uint32_t a_nb2;
+    uint32_t b_nb1;
+    uint32_t b_nb2;
+    uint32_t d_nb1;
+    uint32_t d_nb2;
+    uint32_t pad;
+};
+
 struct ka_gdn_gate {
     uint64_t ptr_a;
     uint64_t ptr_b;
@@ -1020,6 +1034,11 @@ struct ka_flash_attn_reduce {
     uint32_t dst_nb2;
     uint32_t dst_nb3;
     uint32_t pad;
+    uint64_t ptr_gate;
+    uint32_t gate_nb1;
+    uint32_t gate_nb2;
+    uint32_t gate_nb3;
+    uint32_t pad2;
 };
 
 struct ka_fa_sparse_compact {
@@ -2341,6 +2360,7 @@ struct spasm_ggml_backend_ctx {
     spasm_kernel * k_binop_bcast0_vec_f32;
     spasm_kernel * k_weighted_sum_f32;
     spasm_kernel * k_unary_mul_f32;
+    spasm_kernel * k_sigmoid_strided_mul_f32;
     spasm_kernel * k_gdn_gate_f32;
     spasm_kernel * k_topk_moe_f32;
     spasm_kernel * k_mul_f32;
@@ -9200,10 +9220,70 @@ static int fa_kv_type_id(enum ggml_type t) {
     }
 }
 
+static enum ggml_status dispatch_fa_split_reduce(
+    struct spasm_ggml_backend_ctx * bctx,
+    uint64_t ptr_partials,
+    const struct ggml_tensor * sinks,
+    struct ggml_tensor * dst,
+    uint32_t dv,
+    uint32_t nq,
+    uint32_t hq,
+    uint32_t b,
+    uint32_t n_splits,
+    uint32_t partial_bytes,
+    uint32_t flags,
+    uint32_t qi_off,
+    const struct ggml_tensor * fused_gate,
+    struct ggml_tensor * final_dst,
+    bool * used_fused_gate
+) {
+    struct ggml_tensor * out_t = (fused_gate && final_dst) ? final_dst : dst;
+    uint64_t gate_va = 0u;
+    uint32_t gate_nb1 = 0u, gate_nb2 = 0u, gate_nb3 = 0u;
+    if (fused_gate && final_dst) {
+        gate_va  = tensor_va(fused_gate) + (uint64_t)qi_off * (uint64_t)fused_gate->nb[2];
+        gate_nb1 = (uint32_t)fused_gate->nb[1];
+        gate_nb2 = (uint32_t)fused_gate->nb[2];
+        gate_nb3 = (uint32_t)fused_gate->nb[3];
+        if (used_fused_gate) {
+            *used_fused_gate = true;
+        }
+    }
+    struct ka_flash_attn_reduce ka_red = {
+        .ptr_partials  = ptr_partials,
+        .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
+        .ptr_dst       = tensor_va(out_t) + (uint64_t)qi_off * (uint64_t)out_t->nb[2],
+        .dv            = dv,
+        .nq            = nq,
+        .hq            = hq,
+        .n_splits      = n_splits,
+        .partial_bytes = partial_bytes,
+        .flags         = flags,
+        .dst_nb1       = (uint32_t)out_t->nb[1],
+        .dst_nb2       = (uint32_t)out_t->nb[2],
+        .dst_nb3       = (uint32_t)out_t->nb[3],
+        .pad           = 0u,
+        .ptr_gate      = gate_va,
+        .gate_nb1      = gate_nb1,
+        .gate_nb2      = gate_nb2,
+        .gate_nb3      = gate_nb3,
+        .pad2          = 0u,
+    };
+    return dispatch_async(
+        bctx, bctx->k_flash_attn_split_reduce,
+        nq * 32u, hq, b,
+        32u, 1u, 1u,
+        0u, &ka_red, sizeof(ka_red)
+    );
+}
+
 static enum ggml_status op_flash_attn_ext_ex(
     struct spasm_ggml_backend_ctx * bctx,
     struct ggml_tensor * dst,
-    const struct ggml_tensor * fused_tkm
+    const struct ggml_tensor * fused_tkm,
+    const struct ggml_tensor * fused_gate,
+    struct ggml_tensor * final_dst,
+    bool * used_fused_gate
 ) {
     const struct ggml_tensor * q            = dst->src[0];
     const struct ggml_tensor * k            = dst->src[1];
@@ -9368,26 +9448,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = n_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, n_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -9599,26 +9663,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = part_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = n_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, part_va, sinks, dst,
+                    dv, nq, hq, b, n_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
 
@@ -9684,26 +9732,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = g2_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, g2_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -9785,26 +9817,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = g8_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, g8_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -9881,26 +9897,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = g6_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, g6_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -9979,26 +9979,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = g3_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, g3_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -10065,26 +10049,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = g4_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, g4_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -10189,26 +10157,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = n_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, n_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -10500,27 +10452,11 @@ static enum ggml_status op_flash_attn_ext_ex(
                     }
                 }
                 for (uint32_t qi = 0u; qi < nq; qi++) {
-                    struct ka_flash_attn_reduce ka_red = {
-                        .ptr_partials  = bctx->q8_1_scratch_va + (uint64_t)qi * (uint64_t)slice_bytes,
-                        .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                        .ptr_dst       = tensor_va(dst) + (uint64_t)qi * (uint64_t)dst->nb[2],
-                        .dv            = dv,
-                        .nq            = 1u,
-                        .hq            = hq,
-                        .n_splits      = gqa_splits,
-                        .partial_bytes = partial_bytes,
-                        .flags         = flags,
-                        .dst_nb1       = (uint32_t)dst->nb[1],
-                        .dst_nb2       = (uint32_t)dst->nb[2],
-                        .dst_nb3       = (uint32_t)dst->nb[3],
-                        .pad           = 0u,
-                    };
                     bctx->next_no_barrier = (qi > 0u);
-                    enum ggml_status st = dispatch_async(
-                        bctx, bctx->k_flash_attn_split_reduce,
-                        32u, hq, b,
-                        32u, 1u, 1u,
-                        0u, &ka_red, sizeof(ka_red)
+                    enum ggml_status st = dispatch_fa_split_reduce(
+                        bctx, bctx->q8_1_scratch_va + (uint64_t)qi * (uint64_t)slice_bytes,
+                        sinks, dst, dv, 1u, hq, b, gqa_splits, partial_bytes, flags, qi,
+                        fused_gate, final_dst, used_fused_gate
                     );
                     if (st != GGML_STATUS_SUCCESS) {
                         return st;
@@ -10599,26 +10535,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                     return st;
                 }
 
-                struct ka_flash_attn_reduce ka_red = {
-                    .ptr_partials  = bctx->q8_1_scratch_va,
-                    .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                    .ptr_dst       = tensor_va(dst),
-                    .dv            = dv,
-                    .nq            = nq,
-                    .hq            = hq,
-                    .n_splits      = r35_splits,
-                    .partial_bytes = partial_bytes,
-                    .flags         = flags,
-                    .dst_nb1       = (uint32_t)dst->nb[1],
-                    .dst_nb2       = (uint32_t)dst->nb[2],
-                    .dst_nb3       = (uint32_t)dst->nb[3],
-                    .pad           = 0u,
-                };
-                return dispatch_async(
-                    bctx, bctx->k_flash_attn_split_reduce,
-                    nq * 32u, hq, b,
-                    32u, 1u, 1u,
-                    0u, &ka_red, sizeof(ka_red)
+                return dispatch_fa_split_reduce(
+                    bctx, bctx->q8_1_scratch_va, sinks, dst,
+                    dv, nq, hq, b, r35_splits, partial_bytes, flags, 0u,
+                    fused_gate, final_dst, used_fused_gate
                 );
             }
         }
@@ -10670,26 +10590,10 @@ static enum ggml_status op_flash_attn_ext_ex(
                 return st;
             }
 
-            struct ka_flash_attn_reduce ka_red = {
-                .ptr_partials  = bctx->q8_1_scratch_va,
-                .ptr_sinks     = sinks ? tensor_va(sinks) : 0u,
-                .ptr_dst       = tensor_va(dst),
-                .dv            = dv,
-                .nq            = nq,
-                .hq            = hq,
-                .n_splits      = n_splits,
-                .partial_bytes = partial_bytes,
-                .flags         = flags,
-                .dst_nb1       = (uint32_t)dst->nb[1],
-                .dst_nb2       = (uint32_t)dst->nb[2],
-                .dst_nb3       = (uint32_t)dst->nb[3],
-                .pad           = 0u,
-            };
-            return dispatch_async(
-                bctx, bctx->k_flash_attn_split_reduce,
-                nq * 32u, hq, b,
-                32u, 1u, 1u,
-                0u, &ka_red, sizeof(ka_red)
+            return dispatch_fa_split_reduce(
+                bctx, bctx->q8_1_scratch_va, sinks, dst,
+                dv, nq, hq, b, n_splits, partial_bytes, flags, 0u,
+                fused_gate, final_dst, used_fused_gate
             );
         }
     }
@@ -10703,6 +10607,70 @@ static enum ggml_status op_flash_attn_ext_ex(
         128u, 1u, 1u,
         0u, &ka, sizeof(ka)
     );
+}
+
+static enum ggml_status op_sigmoid_strided_mul(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * a,
+    const struct ggml_tensor * b,
+    struct ggml_tensor * dst
+) {
+    const uint32_t ne0 = (uint32_t)dst->ne[0];
+    const uint32_t ne1 = (uint32_t)dst->ne[1];
+    const uint32_t ne2 = (uint32_t)dst->ne[2];
+    const uint32_t ne3 = (uint32_t)dst->ne[3];
+    if (ne0 == 0u || ne1 == 0u || ne2 == 0u || ne3 == 0u) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const uint64_t base_a = tensor_va(a);
+    const uint64_t base_b = tensor_va(b);
+    const uint64_t base_d = tensor_va(dst);
+    const uint32_t gx = align_up_u32(ne0, 64u);
+    const bool saved_nb = bctx->next_no_barrier;
+    for (uint32_t i3 = 0u; i3 < ne3; i3++) {
+        struct ka_sigmoid_strided_mul ka = {
+            .ptr_a   = base_a + (uint64_t)i3 * (uint64_t)a->nb[3],
+            .ptr_b   = base_b + (uint64_t)i3 * (uint64_t)b->nb[3],
+            .ptr_dst = base_d + (uint64_t)i3 * (uint64_t)dst->nb[3],
+            .ne0     = ne0,
+            .a_nb1   = (uint32_t)a->nb[1],
+            .a_nb2   = (uint32_t)a->nb[2],
+            .b_nb1   = (uint32_t)b->nb[1],
+            .b_nb2   = (uint32_t)b->nb[2],
+            .d_nb1   = (uint32_t)dst->nb[1],
+            .d_nb2   = (uint32_t)dst->nb[2],
+            .pad     = 0u,
+        };
+        bctx->next_no_barrier = (i3 == 0u) ? saved_nb : true;
+        enum ggml_status st = dispatch_async(
+            bctx, bctx->k_sigmoid_strided_mul_f32,
+            gx, ne1, ne2,
+            64u, 1u, 1u,
+            0u, &ka, sizeof(ka)
+        );
+        if (st != GGML_STATUS_SUCCESS) {
+            return st;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status op_flash_attn_ext_gated(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * fused_tkm,
+    const struct ggml_tensor * fused_gate,
+    struct ggml_tensor * final_dst
+) {
+    bool used_fused_gate = false;
+    enum ggml_status st = op_flash_attn_ext_ex(
+        bctx, dst, fused_tkm, fused_gate, final_dst, &used_fused_gate
+    );
+    if (st != GGML_STATUS_SUCCESS || !fused_gate || !final_dst || used_fused_gate) {
+        return st;
+    }
+    bctx->next_no_barrier = false;
+    return op_sigmoid_strided_mul(bctx, fused_gate, dst, final_dst);
 }
 
 static enum ggml_status op_ssm_conv_ex(
@@ -16259,6 +16227,7 @@ static void spasm_backend_free(ggml_backend_t backend) {
         spasm_kernel_unload(bctx->k_add_n_f32);
         spasm_kernel_unload(bctx->k_weighted_sum_f32);
         spasm_kernel_unload(bctx->k_unary_mul_f32);
+        spasm_kernel_unload(bctx->k_sigmoid_strided_mul_f32);
         spasm_kernel_unload(bctx->k_gdn_gate_f32);
         spasm_kernel_unload(bctx->k_topk_moe_f32);
         spasm_kernel_unload(bctx->k_concat_f32);
@@ -17901,6 +17870,9 @@ static enum ggml_status op_unary_mul(
     if (n <= 0) {
         return GGML_STATUS_SUCCESS;
     }
+    if (mode == 3u) {
+        return op_sigmoid_strided_mul(bctx, a, b, dst);
+    }
     /* RDNA 3.5 decode/speculative fast path: vectorized b128 silu/sigmoid*b + fused Q8_1
      * (eliminates 40 quantize_q8_1 dispatches + barriers on Qwen4 ssm_out & attn_out!). */
     if (bctx->k_glu_q8_1_rdna35_w64 != NULL &&
@@ -18194,6 +18166,142 @@ static bool can_fuse_gdn_gate(
     return true;
 }
 
+static bool is_sole_flat_view_chain(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * t,
+    const struct ggml_tensor * base
+) {
+    if (!t || !base) {
+        return false;
+    }
+    if (t == base) {
+        return ref_table_get(bctx, base) == 1u;
+    }
+    uint32_t chain_len = 0u;
+    uint32_t expected_base_refs = 1u;
+    const struct ggml_tensor * cur = t;
+    while (cur != base && chain_len < 4u) {
+        if (!cur->src[0] ||
+            (cur->view_src != cur->src[0] && cur->view_src != base) ||
+            cur->view_offs != 0u ||
+            cur->type != base->type ||
+            !ggml_is_contiguous(cur) ||
+            ggml_nelements(cur) != ggml_nelements(base) ||
+            (cur->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ref_table_get(bctx, cur) != 1u ||
+            (cur->op != GGML_OP_RESHAPE && cur->op != GGML_OP_VIEW)) {
+            return false;
+        }
+        if (cur->view_src == base && cur->src[0] != base) {
+            expected_base_refs++;
+        }
+        cur = cur->src[0];
+        chain_len++;
+    }
+    if (cur != base || chain_len == 0u) {
+        return false;
+    }
+    return ref_table_get(bctx, base) == expected_base_refs;
+}
+
+static bool can_fuse_fa_output_gate(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int i,
+    int n_nodes,
+    const struct ggml_tensor * fa_node,
+    const struct ggml_tensor ** out_gate,
+    struct ggml_tensor ** out_dst,
+    int * out_last_idx
+) {
+    if (!fa_node || fa_node->op != GGML_OP_FLASH_ATTN_EXT ||
+        (fa_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        fa_node->type != GGML_TYPE_F32 ||
+        fa_node->nb[0] != sizeof(float) ||
+        fa_node->ne[0] <= 0 || fa_node->ne[0] > 512 ||
+        fa_node->ne[1] <= 0 || fa_node->ne[1] > 65535 ||
+        fa_node->ne[2] <= 0 || fa_node->ne[2] > 65535 ||
+        fa_node->ne[3] <= 0 || fa_node->ne[3] > 65535 ||
+        !ggml_is_contiguous(fa_node)) {
+        return false;
+    }
+    int u_idx = next_compute_node_idx(cgraph, i, n_nodes);
+    if (u_idx < 0) {
+        return false;
+    }
+    struct ggml_tensor * u_node = ggml_graph_node((struct ggml_cgraph *)cgraph, u_idx);
+    if (!u_node || u_node->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(u_node) != GGML_UNARY_OP_SIGMOID ||
+        (u_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, u_node) != 1u ||
+        u_node->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(u_node)) {
+        return false;
+    }
+    const struct ggml_tensor * gate = u_node->src[0];
+    if (!gate || gate->type != GGML_TYPE_F32 ||
+        gate->nb[0] != sizeof(float) ||
+        gate->ne[0] != fa_node->ne[0] ||
+        gate->ne[1] != fa_node->ne[1] ||
+        gate->ne[2] != fa_node->ne[2] ||
+        gate->ne[3] != fa_node->ne[3] ||
+        gate->nb[1] > (size_t)UINT32_MAX ||
+        gate->nb[2] > (size_t)UINT32_MAX ||
+        gate->nb[3] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    int m_idx = next_compute_node_idx(cgraph, u_idx, n_nodes);
+    if (m_idx < 0) {
+        return false;
+    }
+    struct ggml_tensor * m_node = ggml_graph_node((struct ggml_cgraph *)cgraph, m_idx);
+    if (!m_node || m_node->op != GGML_OP_MUL ||
+        m_node->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(m_node) ||
+        m_node->ne[0] != fa_node->ne[0] ||
+        m_node->ne[1] != fa_node->ne[1] ||
+        m_node->ne[2] != fa_node->ne[2] ||
+        m_node->ne[3] != fa_node->ne[3] ||
+        m_node->nb[0] != sizeof(float) ||
+        m_node->nb[1] > (size_t)UINT32_MAX ||
+        m_node->nb[2] > (size_t)UINT32_MAX ||
+        m_node->nb[3] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    const bool s0_fa = is_sole_flat_view_chain(bctx, m_node->src[0], fa_node) &&
+                       is_flat_zero_view_of(bctx, m_node->src[1], u_node);
+    const bool s1_fa = is_sole_flat_view_chain(bctx, m_node->src[1], fa_node) &&
+                       is_flat_zero_view_of(bctx, m_node->src[0], u_node);
+    if (!s0_fa && !s1_fa) {
+        return false;
+    }
+    /* Ensure m_node does not overlap gate or sinks (both read during split_reduce).
+     * Note: m_node CAN safely alias q/k/v/mask (e.g. allocator reusing dead Q buffer),
+     * because split_reduce and post-FA sigmoid_mul both run after a full barrier once
+     * the FA kernel has finished reading q/k/v/mask! */
+    struct spasm_va_range r_m, r_s;
+    if (tensor_va_range(m_node, &r_m)) {
+        if (tensor_va_range(gate, &r_s) && va_overlaps(&r_m, &r_s)) {
+            return false;
+        }
+        if (fa_node->src[4] && tensor_va_range(fa_node->src[4], &r_s) && va_overlaps(&r_m, &r_s)) {
+            return false;
+        }
+        if (tensor_va_range(fa_node, &r_s) && va_overlaps(&r_m, &r_s) && m_node->data != fa_node->data) {
+            return false;
+        }
+    }
+    /* Ensure gate does not overlap fa_node (in case non-split FA writes fa_node before reading gate). */
+    struct spasm_va_range r_fa, r_g;
+    if (tensor_va_range(fa_node, &r_fa) && tensor_va_range(gate, &r_g) && va_overlaps(&r_fa, &r_g)) {
+        return false;
+    }
+    *out_gate     = gate;
+    *out_dst      = m_node;
+    *out_last_idx = m_idx;
+    return true;
+}
+
 static bool can_fuse_unary_mul(
     const struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_cgraph * cgraph,
@@ -18216,7 +18324,19 @@ static bool can_fuse_unary_mul(
         return false;
     }
     const struct ggml_tensor * a = u_node->src[0];
-    if (!a || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a)) {
+    if (!a || a->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const bool a_contig = ggml_is_contiguous(a);
+    const bool a_strided_sig = (!a_contig && uop == GGML_UNARY_OP_SIGMOID &&
+        a->nb[0] == sizeof(float) &&
+        a->ne[0] > 0 && a->ne[0] <= (int64_t)UINT32_MAX &&
+        a->ne[1] > 0 && a->ne[1] <= 65535 &&
+        a->ne[2] > 0 && a->ne[2] <= 65535 &&
+        a->ne[3] > 0 && a->ne[3] <= 65535 &&
+        a->nb[1] <= (size_t)UINT32_MAX &&
+        a->nb[2] <= (size_t)UINT32_MAX);
+    if (!a_contig && !a_strided_sig) {
         return false;
     }
     int mul_idx = next_compute_node_idx(cgraph, i, n_nodes);
@@ -18247,7 +18367,14 @@ static bool can_fuse_unary_mul(
     }
 
     uint32_t mode = 0u;
-    if (ggml_are_same_shape(u_op, b) && ggml_are_same_shape(b, mul_node)) {
+    if (a_strided_sig) {
+        if (!ggml_are_same_shape(a, b) || !ggml_are_same_shape(b, mul_node) ||
+            b->nb[1] > (size_t)UINT32_MAX || b->nb[2] > (size_t)UINT32_MAX ||
+            mul_node->nb[1] > (size_t)UINT32_MAX || mul_node->nb[2] > (size_t)UINT32_MAX) {
+            return false;
+        }
+        mode = 3u;
+    } else if (ggml_are_same_shape(u_op, b) && ggml_are_same_shape(b, mul_node)) {
         mode = (uop == GGML_UNARY_OP_SILU) ? 0u : 1u;
     } else if (uop == GGML_UNARY_OP_SIGMOID &&
                ggml_nelements(u_op) == 1 &&
@@ -18262,7 +18389,8 @@ static bool can_fuse_unary_mul(
     int last_idx = mul_idx;
 
     /* Optionally fuse trailing ADD: dst = unary(a) * b + c (e.g. Qwen3.6 moe_out + ffn_shexp_gated) */
-    if ((mul_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+    if (mode != 3u &&
+        (mul_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
         ref_table_get(bctx, mul_node) == 1u) {
         int add_idx = next_compute_node_idx(cgraph, mul_idx, n_nodes);
         if (add_idx >= 0) {
@@ -23129,6 +23257,8 @@ static enum ggml_status spasm_backend_graph_compute(
             can_fuse_mul_mat_id_mul(bctx, cgraph, i, n_nodes, node, &fused_b, &fused_next, &fused_last_idx);
         const bool fuse_gdn_cpy = (node->op == GGML_OP_GATED_DELTA_NET) &&
             can_fuse_gdn_cpy(bctx, cgraph, i, n_nodes, node_done, node, &fused_next, &fused_skip_idx);
+        const bool fuse_fa_gate = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
+            can_fuse_fa_output_gate(bctx, cgraph, i, n_nodes, node, &fused_a, &fused_next, &fused_last_idx);
 
         if (!prof) {
             if (fuse_add_rms) {
@@ -23211,6 +23341,20 @@ static enum ggml_status spasm_backend_graph_compute(
                         fsrcs[n_fsrcs++] = node->src[s];
                     }
                 }
+                bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, n_fsrcs);
+            } else if (fuse_fa_gate) {
+                const struct ggml_tensor * fdsts[2] = { node, fused_next };
+                const struct ggml_tensor * fsrcs[GGML_MAX_SRC + 2];
+                int n_fsrcs = 0;
+                for (int s = 0; s < GGML_MAX_SRC; s++) {
+                    if (node->src[s]) {
+                        fsrcs[n_fsrcs++] = node->src[s];
+                    }
+                }
+                if (fused_fa_tkm) {
+                    fsrcs[n_fsrcs++] = fused_fa_tkm;
+                }
+                fsrcs[n_fsrcs++] = fused_a;
                 bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, 2, fsrcs, n_fsrcs);
             } else if (di_idx >= 0) {
                 const struct spasm_deferred_inkling * d = &deferred_ink[di_idx];
@@ -23910,7 +24054,12 @@ static enum ggml_status spasm_backend_graph_compute(
                 break;
 
             case GGML_OP_FLASH_ATTN_EXT:
-                st = op_flash_attn_ext_ex(bctx, node, fused_fa_tkm);
+                if (fuse_fa_gate) {
+                    st = op_flash_attn_ext_gated(bctx, node, fused_fa_tkm, fused_a, fused_next);
+                    i = fused_last_idx;
+                } else {
+                    st = op_flash_attn_ext_ex(bctx, node, fused_fa_tkm, NULL, NULL, NULL);
+                }
                 break;
 
             default:
@@ -24709,6 +24858,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_add_n_f32        = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_ADD_N_F32,        SPASM_KLEN_ADD_N_F32,        "add_n_f32");
     bctx->k_weighted_sum_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_WEIGHTED_SUM_F32, SPASM_KLEN_WEIGHTED_SUM_F32, "weighted_sum_f32");
     bctx->k_unary_mul_f32    = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_UNARY_MUL_F32,    SPASM_KLEN_UNARY_MUL_F32,    "unary_mul_f32");
+    bctx->k_sigmoid_strided_mul_f32 = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_SIGMOID_STRIDED_MUL_F32, SPASM_KLEN_SIGMOID_STRIDED_MUL_F32, "sigmoid_strided_mul_f32");
     bctx->k_gdn_gate_f32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_GDN_GATE_F32,     SPASM_KLEN_GDN_GATE_F32,     "gdn_gate_f32");
     bctx->k_topk_moe_f32     = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_TOPK_MOE_F32,     SPASM_KLEN_TOPK_MOE_F32,     "topk_moe_f32");
     bctx->k_concat_f32          = load_embedded_kernel(dctx->ctx, dctx->dev, SPASM_KSRC_CONCAT_F32,          SPASM_KLEN_CONCAT_F32,          "concat_f32");
@@ -25379,7 +25529,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         !bctx->k_mul_mat_q4_0 || !bctx->k_mul_mat_q4_0_vec4 || !bctx->k_mul_mat_q4_0_vec8 || !bctx->k_mul_mat_q4_0_q8_1_v1 || !bctx->k_mul_mat_q4_0_q8_1 ||
         !bctx->k_mul_mat_q4_k_vec || !bctx->k_mul_mat_q4_k_vec2 || !bctx->k_mul_mat_q4_k_q8_1_v1 || !bctx->k_mul_mat_q4_k_q8_1 ||
         !bctx->k_mul_mat_q6_k_vec || !bctx->k_mul_mat_q6_k_vec2 || !bctx->k_mul_mat_q6_k_q8_1_v1 || !bctx->k_mul_mat_q6_k_q8_1 ||
-        !bctx->k_add_f32 || !bctx->k_binop_vec_f32 || !bctx->k_binop_bcast0_vec_f32 || !bctx->k_add_n_f32 || !bctx->k_weighted_sum_f32 || !bctx->k_unary_mul_f32 || !bctx->k_gdn_gate_f32 || !bctx->k_topk_moe_f32 || !bctx->k_concat_f32 || !bctx->k_concat_f32_flat || !bctx->k_cpy_f32_transpose2d || !bctx->k_mul_f32 ||
+        !bctx->k_add_f32 || !bctx->k_binop_vec_f32 || !bctx->k_binop_bcast0_vec_f32 || !bctx->k_add_n_f32 || !bctx->k_weighted_sum_f32 || !bctx->k_unary_mul_f32 || !bctx->k_sigmoid_strided_mul_f32 || !bctx->k_gdn_gate_f32 || !bctx->k_topk_moe_f32 || !bctx->k_concat_f32 || !bctx->k_concat_f32_flat || !bctx->k_cpy_f32_transpose2d || !bctx->k_mul_f32 ||
         !bctx->k_scale_f32 || !bctx->k_scale_silu_q8_1 || !bctx->k_silu_f32 || !bctx->k_sigmoid_f32 || !bctx->k_softplus_f32 ||
         !bctx->k_cpy_f32_f32 || !bctx->k_cpy_f32_vec || !bctx->k_transpose_f32 || !bctx->k_cpy_f32_f16 || !bctx->k_cpy_f16_f32 ||
         !bctx->k_cpy_f32_q8_0 || !bctx->k_cpy_q8_0_f32 || !bctx->k_cpy_q8_0_f16 || !bctx->k_cpy_q4_0_f16 || !bctx->k_cpy_q8_0_q8_0 ||
