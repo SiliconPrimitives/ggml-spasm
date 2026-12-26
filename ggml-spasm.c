@@ -13619,7 +13619,10 @@ static enum ggml_status op_lightning_indexer_ex(
     spasm_kernel * li_wmma = bctx->has_wmma_rdna4
         ? bctx->k_lightning_indexer_wmma
         : bctx->k_lightning_indexer_rdna35_wmma;
-    if (!is_indexed && li_wmma != NULL && (eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_F32) && n_embd == 128 && n_tokens >= 4 &&
+    if (!is_indexed && li_wmma != NULL &&
+        (eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_F32 ||
+         eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) &&
+        n_embd == 128 && n_tokens >= 4 &&
         n_kv <= (int64_t)UINT32_MAX && n_tokens <= (int64_t)UINT32_MAX &&
         ((uint64_t)(n_kv + 31) / 32u) * 128u <= (uint64_t)UINT32_MAX) {
         const uint32_t gx = (uint32_t)(((n_kv + 31) / 32) * 128);
