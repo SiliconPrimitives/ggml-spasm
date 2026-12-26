@@ -76,6 +76,18 @@ The following optimizations just landed as native `gfx1201` kernels and graph fu
 15. **Incremental Coalesced `b128` Shadow Cache Sync (`kernels/kpool_sync.spasm`, ready for RDNA 4 QSA)**
     - Native `.arch gfx1201` Wave32 kernel (`19` VGPRs, `0` LDS) that incrementally syncs a tight contiguous shadow copy (`256 B` F16 / `136 B` Q8_0) of strided/pooled sparse indexer keys (`Qwen4-35B-A3B` `nb1=512B × kpool=4 = 2048B` power-of-2 stride collapses DRAM/L2 channel interleaving to Channel 0 = `18.9 GB/s` vs `90.2 GB/s` contiguous — **4.76×** speedup on F16, **2.66×** on Q8_0!). Scans 128 pool IDs per Wave32 in 2 coalesced `b128` loads (`~3 us/32K` fast path), with exact `SET_ROWS` dirty-ID tracking, buffer write/free invalidation, LRU eviction, and full PM4 replay compatibility. Immediately activates on RDNA 4 once Follow-Up #1 below is ported.
 
+16. **`0x64646464` `v_perm_b32` Magic FP16 Dequant Across 36+ `gfx1201` Kernels**
+    - Replaced 10–14 op F32/i16 unpack+scale+pack sequences with 6–8 op native packed FP16 dequant (`v_perm_b32 0x64646464` -> `v_pk_add_f16` -> `v_pk_mul_f16`/`v_pk_fma_f16`) across all 14 `mul_mat_{q4_k,q5_k,q6_k,q8_0}_t16_wmma*.spasm`, all 14 raw `mul_mat_{q4_k,q5_k,q6_k,q8_0}_wmma*.spasm`, all 4 `mul_mat_id_*_wmma32.spasm`, `flash_attn_gqa8_vec_512.spasm`, and `cpy_{q8_0,q4_0}_f16.spasm` (all native `.arch gfx1201`, zero VGPR increase, `-4,470` lines). Delivered `+1.9%–3.7%` `pp2048` immediately on RDNA 3.5 and benefits RDNA 4 WMMA prefill out of the box.
+
+17. **Fused Attention Output Gate (`flash_attn_split_reduce.spasm` + `kernels/sigmoid_strided_mul_f32.spasm`)**
+    - Native `.arch gfx1201` epilogue in `flash_attn_split_reduce` (`ptr_gate != 0`, zero VGPR increase) fuses `sigmoid(gate) * attn_out` directly into FlashAttention split-KV decode (`Qwen3.6`/`Qwen3.8`/`Qwen4`), with 3D-strided `sigmoid_strided_mul_f32.spasm` (`6` VGPRs) covering prefill and FWHT-separated gates.
+
+18. **1-Launch Zero-LDS Attention QKV-Prep (`kernels/attn_qkv_prep_f32.spasm`) & `FWHT + SET_ROWS Q4_0` (`kernels/fwht_set_rows_q4_0.spasm`)**
+    - Native `.arch gfx1201` Wave32 kernels (`40` / `32` VGPRs, `0 B` LDS) collapsing per-layer Q/K/V `RMS_NORM + w + RoPE/NORMAL/MRoPE/IMRoPE + FWHT + SET_ROWS (F16/Q8_0/Q4_0)` into ONE dispatch (`60/60` layers on `Gemma-4-31B`, `52/52` on `Muse-Glimmer`, `10/10` full-attn layers on `Qwen3.6`, `+2.9%–3.35%` decode on RDNA 3.5; even bigger relative dispatch savings on 640 GB/s RDNA 4!).
+
+19. **Vectorized `b128` Logit Softcap (`kernels/logit_softcap_f32.spasm`) & `Q8_1` Strided VA Span Audit**
+    - Native `.arch gfx1201` kernel (`11` VGPRs) collapsing `SCALE -> [SCALE ->] TANH -> [SCALE]` at the LM head (`Gemma-4` 262K, `Muse-Glimmer` 202K, `Inkling` 201K) into one `b128` pass, plus `q8_1_tensor_va_span()` guarding all `Q8_1` cache producers on strided views.
+
 ---
 
 ## High-Impact RDNA 4 (`gfx1201`) Follow-Up Targets
@@ -129,3 +141,9 @@ Ordered by estimated decode speedup on `gfx1201`:
 - **Already working natively on RDNA 4:** `kernels/cpy_q4_0_f16.spasm` (`.arch gfx1201`) and `can_dequant_quant_kv` in `ggml-spasm.c` already give RDNA 4 full-speed F16 WMMA prefill (`128`/`256`/`512`/`576`) for `K8V4` and `K4V4`, and `kernels/flash_attn_gqa8_vec_512.spasm` (`.arch gfx1201`) already supports overlapped `Q4_0`/`K8V4` `D=512` decode with `K==V` dedup.
 - **Follow-up for RDNA 4 decode (`D = 128/256`):** Port the 6 Wave64 `b96`/`b64` `v_dot4_i32_i8` `K8V4`/`K4V4` GQA decode kernels (`flash_attn_{k8v4,k4v4}_rdna35_gqa{3,6,8}_vec.spasm`) and native `Q4_0` K/V unpack in `flash_attn_gqa_wmma_{256,512}` to native `gfx1201` (Wave32/Wave64) — on RDNA 3.5 this delivered **`+13.0%` (`k8v4`) / `+29.4%` (`q4_0`)** at 256K on Inkling-2-Mini and **`+7.2%` / `+10.9%`** at 128K on Qwen3.8-27B while shrinking KV VRAM by `24%–47%` vs `q8_0` (`62%–74%` vs `f16`).
 - **RDNA 4-exclusive option (`f8_e4m3` KV):** Unlike RDNA 3.5, `gfx1201` has native FP8 WMMA (`v_wmma_f32_16x16x16_fp8_fp8`). Once `spasm` adds `gfx1201` FP8 WMMA encoding, an FP8 prefill/decode path could accelerate `-ctk f8_e4m3 -ctv f8_e4m3` on RDNA 4 (though `k8v4` still saves more VRAM with better uncalibrated KLD than uncalibrated `f8_e4m3`).
+
+### 11. Native `gfx1201` Dense Fused `T16` `gate + up + SwiGLU/GeGLU -> Q8_1` & FA Prefill Q Pre-Scale / All-Zero Mask Skip
+- **Finding from RDNA 3.5:**
+  - `mul_mat_gate_up_glu_{q4_k,q5_k,iq4_xs}_t16_q8_1_rdna35_w64.spasm` (`60`/`64`/`59` VGPRs, `0 B` LDS, 32 rows/Wave64 = 1 complete `Q8_1` block, 4× X reuse per superblock, reading `slot0` and emitting directly into `q8_1_glu_scratch`) fused `60/60` layers on `Gemma-4-31B` (`GeGLU`, `tg128 5.03 → 5.19 t/s`, `79.5%` of DRAM pin peak!), `52/52` on `Muse-Glimmer-1.5-30B` (`SwiGLU`, `6.34 t/s`, `78.9%` of peak), and `39/64` on `Qwen3.8-27B`, cutting dense MLP blocks down to just 3 launches (`ADD_RMS_NORM_MUL_Q8_1 -> GATE_UP_GLU_Q8_1 -> DOWN`).
+  - Adding Q pre-multiply by `scale` (`s100`), all-zero interior mask tile skip (`s99`, skipping 72 `mask_apply` ops/tile), and `0x64646464` magic FP16 `Q8_0` KV dequant (`32 → 18` ops per 8-elem chunk) to `flash_attn_rdna35_wmma_{128,256,512_bq32}.spasm` boosted `Gemma-4-31B` `q8_0` `pp2048` by **`+5.7%`** (`145.4 → 153.7 t/s`) at `d=0` and **`+11.1%`** (`116.5 → 129.4 t/s`) at `d=8192`, and `Muse-Glimmer` `q8_0` `pp2048` by **`+3.3%–3.9%`** (`191.9` / `179.8 t/s`).
+- **Fix for RDNA 4:** Port the dense `T16` fused `gate+up+SwiGLU/GeGLU -> Q8_1` kernel alongside Follow-Up #8 (`T16` on `gfx1201`), and apply the exact same Q pre-scale, all-zero interior mask skip, and `0x64646464` `Q8_0` KV dequant patch to `kernels/flash_attn_wmma_{128,256,512}.spasm` on `gfx1201`!
