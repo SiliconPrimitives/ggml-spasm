@@ -1,5 +1,7 @@
-; RDNA4 (gfx1201) Vectorized Fused Logit Softcap: dst[i] = out_scale * tanh(in_scale * src[i])
-; Collapses SCALE -> [SCALE ->] TANH -> SCALE into ONE b128-vectorized pass (portable to gfx1150)
+; RDNA4 (gfx1201) Vectorized Fused Logit Softcap [+ ReLU^2]:
+;   flags == 0: dst[i] = out_scale * tanh(in_scale * src[i])
+;   flags == 1: y = max(0, out_scale * tanh(in_scale * src[i])); dst[i] = y * y
+; Collapses SCALE -> [SCALE ->] TANH -> SCALE [-> RELU -> SQR] into ONE b128-vectorized pass
 ; Launch: grid = (align_up((n + 3) / 4, 64), 1, 1), wg = (64, 1, 1)
 ; Kernarg (32 bytes, ka_logit_softcap):
 ;   0x00: u64 ptr_src (s[4:5])
@@ -7,7 +9,7 @@
 ;   0x10: u32 n       (s8)
 ;   0x14: f32 in_sc   (s9)
 ;   0x18: f32 out_sc  (s10)
-;   0x1c: u32 pad     (s11)
+;   0x1c: u32 flags   (s11; bit 0 = relu_sqr)
 .arch gfx1201
 .wg_dims 1
 
@@ -70,12 +72,25 @@
     v_mul_f32          v9, v10, v9
     v_or_b32           v7, v9, v8
     v_mul_f32          v7, s10, v7
+    s_cmp_eq_u32       s11, 0
+    s_cbranch_scc1     vec_store
+    v_max_num_f32      v4, 0, v4
+    v_max_num_f32      v5, 0, v5
+    v_max_num_f32      v6, 0, v6
+    v_max_num_f32      v7, 0, v7
+    v_mul_f32          v4, v4, v4
+    v_mul_f32          v5, v5, v5
+    v_mul_f32          v6, v6, v6
+    v_mul_f32          v7, v7, v7
+vec_store:
     global_store_b128  v3, v[4:7], s[6:7] scope:SCOPE_CU
 
 do_tail:
     s_xor_b32          s15, s15, -1
     s_and_b32          exec_lo, s13, s15   ; lanes that did not run b128
     s_cbranch_execz    tail_done
+    s_mov_b32          s16, 4
+tail_loop:
     v_cmp_gt_u32       vcc_lo, s8, v2
     s_and_saveexec_b32 s14, vcc_lo
     s_cbranch_execz    tail_done
@@ -93,68 +108,17 @@ do_tail:
     v_mul_f32          v9, v10, v9
     v_or_b32           v4, v9, v8
     v_mul_f32          v4, s10, v4
+    s_cmp_eq_u32       s11, 0
+    s_cbranch_scc1     tail_store
+    v_max_num_f32      v4, 0, v4
+    v_mul_f32          v4, v4, v4
+tail_store:
     global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
     s_mov_b32          exec_lo, s14
     v_add_nc_u32       v2, 1, v2
-    v_cmp_gt_u32       vcc_lo, s8, v2
-    s_and_saveexec_b32 s14, vcc_lo
-    s_cbranch_execz    tail_done
-    v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_mul_f32          v4, s9, v4
-    v_and_b32          v8, 0x80000000, v4
-    v_and_b32          v9, 0x7fffffff, v4
-    v_mul_f32          v9, s12, v9
-    v_exp_f32          v9, v9
-    v_sub_f32          v10, 1.0, v9
-    v_add_f32          v9, 1.0, v9
-    v_rcp_f32          v9, v9
-    v_mul_f32          v9, v10, v9
-    v_or_b32           v4, v9, v8
-    v_mul_f32          v4, s10, v4
-    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s14
-    v_add_nc_u32       v2, 1, v2
-    v_cmp_gt_u32       vcc_lo, s8, v2
-    s_and_saveexec_b32 s14, vcc_lo
-    s_cbranch_execz    tail_done
-    v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_mul_f32          v4, s9, v4
-    v_and_b32          v8, 0x80000000, v4
-    v_and_b32          v9, 0x7fffffff, v4
-    v_mul_f32          v9, s12, v9
-    v_exp_f32          v9, v9
-    v_sub_f32          v10, 1.0, v9
-    v_add_f32          v9, 1.0, v9
-    v_rcp_f32          v9, v9
-    v_mul_f32          v9, v10, v9
-    v_or_b32           v4, v9, v8
-    v_mul_f32          v4, s10, v4
-    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s14
-    v_add_nc_u32       v2, 1, v2
-    v_cmp_gt_u32       vcc_lo, s8, v2
-    s_and_saveexec_b32 s14, vcc_lo
-    s_cbranch_execz    tail_done
-    v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_mul_f32          v4, s9, v4
-    v_and_b32          v8, 0x80000000, v4
-    v_and_b32          v9, 0x7fffffff, v4
-    v_mul_f32          v9, s12, v9
-    v_exp_f32          v9, v9
-    v_sub_f32          v10, 1.0, v9
-    v_add_f32          v9, 1.0, v9
-    v_rcp_f32          v9, v9
-    v_mul_f32          v9, v10, v9
-    v_or_b32           v4, v9, v8
-    v_mul_f32          v4, s10, v4
-    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s14
+    s_sub_co_u32       s16, s16, 1
+    s_cmp_lg_u32       s16, 0
+    s_cbranch_scc1     tail_loop
 tail_done:
     s_mov_b32          exec_lo, s13
     s_wait_storecnt    0
