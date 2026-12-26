@@ -265,3 +265,13 @@ Head-to-head benchmark of `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` (`
 | --- | --- | ---: | ---: | ---: | --- | --- |
 | prefill (`b=512`) | `f16` | 0.00239 | 0.00246 | **`0.00209`** | 4.567 / 4.558 / 4.570 | 97.6% / 98.8% / **99.2%** |
 | decode (`b=1`) | `f16` | - | - | **`0.00217`** | - / - / 4.597 | - / - / **98.8%** |
+
+### 1M Native Context (`1,048,576` Live KV Cells, `SPASM0`)
+
+Measured with [`tools/bench_deep_ctx.cpp`](tools/bench_deep_ctx.cpp) (disk-streamed KV state expansion, `-b 128 -ub 128 -fa 1 -ngl 99`, `793 MiB` GPU compute buffer) using `Q8_0`/`Q4_0` magic-FP16 `LIGHTNING_INDEXER` WMMA (`lightning_indexer_rdna35_wmma`) + Wave64 vector decode (`lightning_indexer_rdna35_vec`) + inferred-`n_kv_max` `TOP_K_MASK → FA` fusion (`fa_top_k_to_idx` + `flash_attn_rdna35_sparse_wmma_256` with native `Q8_0`/`Q4_0` K/V unpack):
+
+| Depth | KV | KV + Indexer + RS | Total GPU Footprint | `pp512` (`ub=128`) | `tg32` | `4K` Active-Sparse PPL (`c=4096`) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1M (`1,048,576`) | `q8_0` | 5.39 GiB | 36.34 GiB | **`65.66 t/s`** | **`16.68 t/s`** | **7.8497** (Vulkan `q8_0`: 7.8571; SPASM `f16`: 7.8478) |
+| 1M (`1,048,576`) | `k8v4` | 4.39 GiB | 35.34 GiB | **`66.27 t/s`** | **`16.64 t/s`** | **7.8692** (+0.27% vs `f16`) |
+| 1M (`1,048,576`) | `k4v4` | 2.89 GiB | 33.84 GiB | **`67.34 t/s`** | **`18.47 t/s`** | **7.8799** (+0.41% vs `f16`) |
