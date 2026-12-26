@@ -10019,19 +10019,19 @@ static enum ggml_status op_flash_attn_ext_ex(
                     .mask_nb3        = keep_m_nb3,
                     .keep_all_finite = keep_all_finite,
                     .topk_nb0        = (uint32_t)top_k->nb[0],
-                    .topk_nb1        = (uint32_t)top_k->nb[1],
-                    .topk_nb2        = (uint32_t)top_k->nb[2],
-                    .topk_nb3        = (uint32_t)top_k->nb[3],
+                    .topk_nb1        = (top_k->ne[1] == 1) ? 0u : (uint32_t)top_k->nb[1],
+                    .topk_nb2        = (top_k->ne[2] == 1) ? 0u : (uint32_t)top_k->nb[2],
+                    .topk_nb3        = (top_k->ne[3] == 1) ? 0u : (uint32_t)top_k->nb[3],
                     .score_nb0       = score  ? (uint32_t)score->nb[0]  : 0u,
-                    .score_nb1       = score  ? (uint32_t)score->nb[1]  : 0u,
-                    .score_nb2       = score  ? (uint32_t)score->nb[2]  : 0u,
-                    .score_nb3       = score  ? (uint32_t)score->nb[3]  : 0u,
+                    .score_nb1       = (score && score->ne[1] > 1) ? (uint32_t)score->nb[1] : 0u,
+                    .score_nb2       = (score && score->ne[2] > 1) ? (uint32_t)score->nb[2] : 0u,
+                    .score_nb3       = (score && score->ne[3] > 1) ? (uint32_t)score->nb[3] : 0u,
                     .blk_nb0         = blocks ? (uint32_t)blocks->nb[0] : 0u,
                     .blk_nb1         = blocks ? (uint32_t)blocks->nb[1] : 0u,
                     .extra_nb0       = extra  ? (uint32_t)extra->nb[0]  : 0u,
-                    .extra_nb1       = extra  ? (uint32_t)extra->nb[1]  : 0u,
-                    .extra_nb2       = extra  ? (uint32_t)extra->nb[2]  : 0u,
-                    .extra_nb3       = extra  ? (uint32_t)extra->nb[3]  : 0u,
+                    .extra_nb1       = (extra && extra->ne[1] > 1) ? (uint32_t)extra->nb[1] : 0u,
+                    .extra_nb2       = (extra && extra->ne[2] > 1) ? (uint32_t)extra->nb[2] : 0u,
+                    .extra_nb3       = (extra && extra->ne[3] > 1) ? (uint32_t)extra->nb[3] : 0u,
                     .pad             = {0u, 0u},
                 };
                 st = dispatch_async(
@@ -13701,10 +13701,11 @@ static enum ggml_status op_lightning_indexer_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* RDNA 3.5 native Wave64 Zero-LDS decode/verify path (n_embd == 128, n_head <= 4, F32/F16/BF16/Q8_0, contiguous or indexed) */
+    /* RDNA 3.5 native Wave64 Zero-LDS decode/verify path (n_embd == 128, n_head <= 4, F32/F16/BF16/Q8_0/Q4_0, contiguous or indexed) */
     if (bctx->k_lightning_indexer_rdna35_vec != NULL &&
         n_embd == 128 && n_head >= 1 && n_head <= 4 &&
-        (eff_k_type == GGML_TYPE_F32 || eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_BF16 || eff_k_type == GGML_TYPE_Q8_0) &&
+        (eff_k_type == GGML_TYPE_F32 || eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_BF16 ||
+         eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) &&
         n_kv <= (int64_t)UINT32_MAX &&
         ((uint64_t)(n_kv + 31) / 32u) * 64u <= (uint64_t)UINT32_MAX) {
         const uint32_t gx = (uint32_t)(((n_kv + 31) / 32) * 64);
@@ -21937,23 +21938,27 @@ static bool can_fuse_top_k_mask_fa(
             const uint64_t n_blk = blocks ? (uint64_t)blocks->ne[0] : 1u;
             const uint64_t n_extra = extra ? (uint64_t)extra->ne[0] : 0u;
             const uint64_t max_emitted = (uint64_t)top_k->ne[0] * n_blk + n_extra;
-            const bool k_ok = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0);
-            const bool v_ok = (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0);
+            const bool need_512 = (dk > 256u || dv > 256u);
+            const bool k_ok = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 ||
+                               (!need_512 && k->type == GGML_TYPE_Q4_0));
+            const bool v_ok = (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0 ||
+                               (!need_512 && v->type == GGML_TYPE_Q4_0));
+            const bool nq_ok = (nq == 1u) || (nq >= 1u && blocks == NULL && extra == NULL);
             const uint32_t sparse_tiles_per_kv = (rk2 + 15u) / 16u;
             const uint64_t sparse_y_groups_64  = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sparse_tiles_per_kv;
             const uint64_t idx_bytes_64 = (((uint64_t)tkm->ne[3] * (uint64_t)nq * (uint64_t)n_kv_max * 4u) + 255u) & ~(uint64_t)255u;
 
             if (!k_ok || !v_ok || q->type != GGML_TYPE_F32 ||
-                nq != 1u ||
+                !nq_ok ||
                 (uint32_t)tkm->ne[0] != nkv || (uint32_t)tkm->ne[1] < nq ||
-                (uint32_t)keep->ne[0] != nkv ||
+                (uint32_t)keep->ne[0] != nkv || (keep->ne[1] != 1 && (uint32_t)keep->ne[1] < nq) ||
                 nkv < 4096u || (uint64_t)nkv < 2u * (uint64_t)n_kv_max ||
                 max_emitted > (uint64_t)n_kv_max ||
                 rk2 != rv2 || rk2 < 1u ||
                 sparse_y_groups_64 == 0u || sparse_y_groups_64 > 65535u || b > 65535u ||
                 dk > 512u || dv > 512u || (dk % 16u) != 0u || (dv % 32u) != 0u ||
-                (k->type == GGML_TYPE_Q8_0 && (dk % 32u) != 0u) ||
-                (v->type == GGML_TYPE_Q8_0 && (dv % 32u) != 0u) ||
+                ((k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (dk % 32u) != 0u) ||
+                ((v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) && (dv % 32u) != 0u) ||
                 ((uint64_t)nkv * k->nb[1] > (uint64_t)UINT32_MAX) ||
                 ((uint64_t)nkv * v->nb[1] > (uint64_t)UINT32_MAX) ||
                 ((uint64_t)nkv * 2u > (uint64_t)UINT32_MAX) ||
