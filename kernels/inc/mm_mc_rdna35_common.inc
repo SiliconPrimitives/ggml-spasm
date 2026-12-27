@@ -498,18 +498,38 @@ ptr_init_done:
     s_mov_b32          exec_lo, s4
 .endm
 
-.macro MC32_PRECOMPUTE_DS_SUM
+.macro MC32_PRECOMPUTE_DS_SUM t0=101, t1=102
     .for _d, 0, 8
-    v_bfe_i32          v101, v$(73+_d*2), 0, 16
-    v_ashrrev_i32      v102, 16, v$(73+_d*2)
-    v_add_nc_u32       v101, v101, v102
-    v_cvt_f32_i32      v101, v101
-    v_mul_f32          v$(73+_d*2), v$(72+_d*2), v101
+    v_bfe_i32          v$(\t0), v$(73+_d*2), 0, 16
+    v_ashrrev_i32      v$(\t1), 16, v$(73+_d*2)
+    v_add_nc_u32       v$(\t0), v$(\t0), v$(\t1)
+    v_cvt_f32_i32      v$(\t0), v$(\t0)
+    v_mul_f32          v$(73+_d*2), v$(72+_d*2), v$(\t0)
     .endr
 .endm
 
+; Extract K4/K5 6-bit subblock scale & min into sc_reg and m_reg (pre-multiplied by da_reg / dmin_reg).
+.macro MC32_EXTRACT_K4_SC_MIN sb, da_reg, dmin_reg, sc_reg, m_reg, tmp
+    .if \sb < 4
+    v_bfe_u32          v$(\sc_reg), v17, $(\sb*8), 6
+    v_bfe_u32          v$(\m_reg),  v18, $(\sb*8), 6
+    .else
+        .set _j4, (\sb - 4)
+    v_bfe_u32          v$(\sc_reg), v19, $(_j4*8), 4
+    v_bfe_u32          v$(\tmp),    v17, $(6+_j4*8), 2
+    v_lshl_or_b32      v$(\sc_reg), v$(\tmp), 4, v$(\sc_reg)
+    v_bfe_u32          v$(\m_reg),  v19, $(4+_j4*8), 4
+    v_bfe_u32          v$(\tmp),    v18, $(6+_j4*8), 2
+    v_lshl_or_b32      v$(\m_reg),  v$(\tmp), 4, v$(\m_reg)
+    .endif
+    v_cvt_f32_u32      v$(\sc_reg), v$(\sc_reg)
+    v_cvt_f32_u32      v$(\m_reg),  v$(\m_reg)
+    v_mul_f32          v$(\sc_reg), v$(\da_reg), v$(\sc_reg)
+    v_mul_f32          v$(\m_reg),  v$(\dmin_reg), v$(\m_reg)
+.endm
+
 ; Scale & accumulate 16-col half (C_lo or C_hi) for Q4_K/Q5_K/IQ4_XS MC32.
-.macro MC32_SCALE_ACCUM_HALF c_base, w_base, ds0, ds1, s_idx, sc_reg, sc_dup, t0, t1, has_m
+.macro MC32_SCALE_ACCUM_HALF c_base, w_base, ds0, ds1, s_idx, sc_reg, sc_dup, t0, t1, has_m, m_reg=100
     v_mov_b32          v$(\sc_dup), v$(\sc_reg)
     .for _r, 0, 8
     v_cvt_f32_i32      v$(\w_base+_r), v$(\w_base+_r)
@@ -518,7 +538,7 @@ ptr_init_done:
     v_dual_mul_f32     v$(\w_base+_p*2), v$(\sc_reg), v$(\w_base+_p*2) :: v_dual_mul_f32 v$(\w_base+_p*2+1), v$(\sc_dup), v$(\w_base+_p*2+1)
     .endr
     .if \has_m
-    v_mov_b32          v$(\sc_dup), v100
+    v_mov_b32          v$(\sc_dup), v$(\m_reg)
     .endif
     .for _p, 0, 4
         .set _ds_r, (_p < 2 ? \ds0 : \ds1)
@@ -530,7 +550,7 @@ ptr_init_done:
         .if \has_m
     v_permlane16_b32   v$(\t0), v$(_ds_r+1), s$(_sm0), s$(_sm0)
     v_permlane16_b32   v$(\t1), v$(_ds_r+1), s$(_sm1), s$(_sm1)
-    v_dual_fmac_f32    v$(\c_base+_p*2), v$(\t0), v$(\sc_dup) :: v_dual_fmac_f32 v$(\c_base+_p*2+1), v$(\t1), v100
+    v_dual_fmac_f32    v$(\c_base+_p*2), v$(\t0), v$(\sc_dup) :: v_dual_fmac_f32 v$(\c_base+_p*2+1), v$(\t1), v$(\m_reg)
         .endif
     .endr
 .endm
