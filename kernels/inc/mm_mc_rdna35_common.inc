@@ -262,6 +262,39 @@ ptr_init_done:
     .endr
 .endm
 
+; Dynamic permlane accumulation reading running masks from s[64:71] (swapped between .rfor halves).
+.macro MC16_ACCUM_PERMLANE_DYN nv_regs, ds_lo, ds_hi, s_off, src_base, has_m
+    .if \has_m
+    v_mov_b32          v90, v79
+    .endif
+    .for _p, 0, (\nv_regs / 2)
+        .set _ds_reg, (_p < 2 ? \ds_lo : \ds_hi)
+        .set _sm0, ((_p & 1) == 0 ? 64 + \s_off : 68 + \s_off)
+        .set _sm1, ((_p & 1) == 0 ? 66 + \s_off : 70 + \s_off)
+    v_permlane16_b32   v88, v$(_ds_reg), s$(_sm0), s$(_sm0)
+    v_permlane16_b32   v89, v$(_ds_reg), s$(_sm1), s$(_sm1)
+    v_dual_fmac_f32    v$(8+_p*2), v88, v$(\src_base+_p*2) :: v_dual_fmac_f32 v$(9+_p*2), v89, v$(\src_base+_p*2+1)
+        .if \has_m
+    v_permlane16_b32   v88, v$(_ds_reg+1), s$(_sm0), s$(_sm0)
+    v_permlane16_b32   v89, v$(_ds_reg+1), s$(_sm1), s$(_sm1)
+    v_dual_fmac_f32    v$(16+_p*2), v88, v90 :: v_dual_fmac_f32 v$(17+_p*2), v89, v79
+        .endif
+    .endr
+.endm
+
+; Byte-parallel repack of Q4_K/Q5_K upper 4 subblock scales (v27 + top 2 bits of v25/v26 -> v25/v26).
+.macro MC16_REPACK_K4_SCALES_HI
+    v_and_b32          v88, s44, v27
+    v_lshrrev_b32      v89, 2, v25
+    v_and_b32          v89, 0x30303030, v89
+    v_or_b32           v25, v88, v89
+    v_lshrrev_b32      v88, 4, v27
+    v_and_b32          v88, s44, v88
+    v_lshrrev_b32      v89, 2, v26
+    v_and_b32          v89, 0x30303030, v89
+    v_or_b32           v26, v88, v89
+.endm
+
 .macro MC16_FINALIZE_SB nv_regs, d_vreg, has_dmin
     v_cvt_f32_f16      v88, \d_vreg
     .if \has_dmin

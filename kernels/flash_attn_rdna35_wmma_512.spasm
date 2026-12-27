@@ -222,7 +222,7 @@ mask_check_active:
     s_cbranch_scc1     kv_tile_next
 mask_skip_done:
 
-    ; --- Step 4b+4c: 4 passes of 64-col K load + WMMA #1 (S_part) ---
+    ; --- Step 4b+4c: 4 passes of 64-col K load + WMMA #1 (S_part) via .rfor ---
 .for r, 16, 32, 2
     v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
 .endr
@@ -232,12 +232,17 @@ mask_skip_done:
     v_lshlrev_b32      v76, 3, v76              ; k_c * 8
     v_add_nc_u32       v76, s74, v76            ; d_base + k_c * 8
 
-.for p, 0, 4
-    s_add_u32          s58, s74, $(p*64)
-    s_cmp_ge_u32       s58, s16
+    s_sub_u32          s90, s16, s74
+    s_cmp_gt_u32       s16, s74
+    s_cselect_b32      s90, s90, 0
+    s_min_u32          s90, s90, 256            ; dk_wave = clamp(dk - d_base, 0, 256)
+    s_cmp_eq_u32       s90, 0
     s_cbranch_scc1     wmma1_done
-    v_add_nc_u32       v79, $(p*64), v76
-    v_cmp_gt_u32       vcc_lo, s16, v79
+    s_mov_b64          s[92:93], s[6:7]         ; save ptr_k
+    s_mov_b32          s94, 0                   ; total Q LDS bytes added to v7
+
+.rfor p, ctr=s91, limit=s90, step=64, unroll=1, max=256
+    v_cmp_gt_u32       vcc_lo, s16, v76
     s_and_saveexec_b32 s65, vcc_lo
     v_mov_b32          v77, v12
     v_mov_b32          v78, v75
@@ -246,11 +251,11 @@ mask_skip_done:
 .endr
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
-    s_cbranch_scc0     k512_p$(p)_q8
+    s_cbranch_scc0     k512_pass_q8
 .for j, 0, 8
     v_cmp_gt_u32       vcc_lo, s19, v78
     s_and_saveexec_b32 s66, vcc_lo
-    global_load_b128   v[$(40+j*4):$(43+j*4)], v77, s[6:7] offset:$(p*128)
+    global_load_b128   v[$(40+j*4):$(43+j*4)], v77, s[6:7] offset:0
     s_mov_b32          exec_lo, s66
 .if j < 7
     v_add_nc_u32       v77, s84, v77
@@ -261,12 +266,12 @@ mask_skip_done:
 .for j, 0, 8
     ds_store_b128      v11, v[$(40+j*4):$(43+j*4)] offset:$(j*1088)
 .endr
-    s_branch           k512_p$(p)_done
-k512_p$(p)_q8:
+    s_branch           k512_pass_done
+k512_pass_q8:
 .for j, 0, 8
     v_cmp_gt_u32       vcc_lo, s19, v78
     s_and_saveexec_b32 s66, vcc_lo
-    global_load_b96    v[$(40+j*3):$(42+j*3)], v77, s[6:7] offset:$(p*68)
+    global_load_b96    v[$(40+j*3):$(42+j*3)], v77, s[6:7] offset:0
     s_mov_b32          exec_lo, s66
 .if j < 7
     v_add_nc_u32       v77, s84, v77
@@ -314,17 +319,17 @@ k512_p$(p)_q8:
     v_cvt_pk_rtz_f16_f32 v67, v71, v$(_s)
     ds_store_b128      v11, v[64:67] offset:$(j*1088)
 .endr
-k512_p$(p)_done:
+k512_pass_done:
     s_mov_b32          exec_lo, s65
     s_waitcnt          lgkmcnt(0)
 .for q, 0, 4
 .if q > 0
-    s_add_u32          s58, s74, $(p*64+q*16)
-    s_cmp_ge_u32       s58, s16
-    s_cbranch_scc1     wmma1_done
+    s_add_u32          s58, s91, $(q*16)
+    s_cmp_ge_u32       s58, s90
+    s_cbranch_scc1     k512_restore
 .endif
-    ds_load_b128       v[56:59], v7 offset:$(p*128+q*32)
-    ds_load_b128       v[60:63], v7 offset:$(p*128+q*32+16)
+    ds_load_b128       v[56:59], v7 offset:$(q*32)
+    ds_load_b128       v[60:63], v7 offset:$(q*32+16)
     ds_load_b128       v[40:43], v8 offset:$(q*32)
     ds_load_b128       v[44:47], v8 offset:$(q*32+16)
     ds_load_b128       v[64:67], v9 offset:$(q*32)
@@ -334,7 +339,20 @@ k512_p$(p)_done:
     s_waitcnt          lgkmcnt(0)
     v_wmma_f32_16x16x16_f16 v[24:31], v[64:71], v[56:63], v[24:31]
 .endr
-.endr
+.rstep
+    s_mov_b32          s58, 128
+    s_and_b32          s59, s27, 16
+    s_cmp_eq_u32       s59, 0
+    s_cselect_b32      s58, s58, 68
+    s_add_u32          s6, s6, s58
+    s_addc_u32         s7, s7, 0
+    v_add_nc_u32       v7, 128, v7
+    s_add_u32          s94, s94, 128
+    v_add_nc_u32       v76, 64, v76
+.endrfor
+k512_restore:
+    s_mov_b64          s[6:7], s[92:93]
+    v_subrev_nc_u32    v7, s94, v7
 wmma1_done:
     ; Reduce S = S_lo + S_hi across the 2 split-D waves via LDS [26880..30975]
     ds_store_b128      v73, v[16:19] offset:0
@@ -396,119 +414,23 @@ o_rescale_done:
     v_cmp_gt_u32       vcc_lo, s19, v78
     s_mov_b32          s89, vcc_lo
 
+    s_mov_b32          s94, 0                   ; total bytes added to s[8:9]
+    s_mov_b32          s95, 128
+    s_and_b32          s58, s27, 32
+    s_cmp_eq_u32       s58, 0
+    s_cselect_b32      s95, s95, 68             ; v_pass_step = 128 (F16) or 68 (Q8)
+
 .for p, 0, 4
-    s_add_u32          s58, s74, $(p*64)
-    s_cmp_ge_u32       s58, s17
-    s_cbranch_scc1     wmma2_done
-.for r, 32, 48, 2
-    v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
-.endr
-.for r, 56, 72, 2
-    v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
-.endr
-    s_and_b32          s58, s27, 32
-    s_cmp_eq_u32       s58, 0
-    s_cbranch_scc0     v512_p$(p)_q8
-.for h, 0, 2
-    .set _r, 32 + h * 24
-    .set _foff, p * 128 + h * 64
-.if h == 1
-    s_add_u32          s58, s74, $(p*64+32)
-    s_cmp_ge_u32       s58, s17
-    s_cbranch_scc1     v_p$(p)_loads_issued
+    s_add_u32          s90, s74, $(p*64)
+    s_cmp_ge_u32       s90, s17
+    s_cbranch_scc1     v512_restore
+.if p > 0
+    s_add_u32          s8, s8, s95
+    s_addc_u32         s9, s9, 0
+    s_add_u32          s94, s94, s95
+    v_add_nc_u32       v79, 64, v79
 .endif
-    v_add_nc_u32       v52, $(p*64+h*32), v79
-    v_cmp_gt_u32       vcc_lo, s17, v52
-    s_mov_b32          s58, vcc_lo
-    s_and_b32          s59, s58, s86
-    s_and_saveexec_b32 s65, s59
-    global_load_b128   v[$(_r):$(_r+3)], v14, s[8:9] offset:$(_foff)
-    s_mov_b32          exec_lo, s65
-    s_and_b32          s59, s58, s87
-    s_and_saveexec_b32 s65, s59
-    global_load_b128   v[$(_r+4):$(_r+7)], v15, s[8:9] offset:$(_foff)
-    s_mov_b32          exec_lo, s65
-    s_and_b32          s59, s58, s88
-    s_and_saveexec_b32 s65, s59
-    global_load_b128   v[$(_r+8):$(_r+11)], v54, s[8:9] offset:$(_foff)
-    s_mov_b32          exec_lo, s65
-    s_and_b32          s59, s58, s89
-    s_and_saveexec_b32 s65, s59
-    global_load_b128   v[$(_r+12):$(_r+15)], v55, s[8:9] offset:$(_foff)
-    s_mov_b32          exec_lo, s65
-.endr
-    s_branch           v_p$(p)_loads_issued
-v512_p$(p)_q8:
-.for h, 0, 2
-    .set _r, 32 + h * 24
-    .set _qoff, p * 68 + h * 34
-.if h == 1
-    s_add_u32          s58, s74, $(p*64+32)
-    s_cmp_ge_u32       s58, s17
-    s_cbranch_scc1     v_p$(p)_loads_issued
-.endif
-    v_add_nc_u32       v52, $(p*64+h*32), v79
-    v_cmp_gt_u32       vcc_lo, s17, v52
-    s_mov_b32          s58, vcc_lo
-    s_and_b32          s59, s58, s86
-    s_and_saveexec_b32 s65, s59
-    global_load_b96    v[$(_r):$(_r+2)], v14, s[8:9] offset:$(_qoff)
-    s_mov_b32          exec_lo, s65
-    s_and_b32          s59, s58, s87
-    s_and_saveexec_b32 s65, s59
-    global_load_b96    v[$(_r+4):$(_r+6)], v15, s[8:9] offset:$(_qoff)
-    s_mov_b32          exec_lo, s65
-    s_and_b32          s59, s58, s88
-    s_and_saveexec_b32 s65, s59
-    global_load_b96    v[$(_r+8):$(_r+10)], v54, s[8:9] offset:$(_qoff)
-    s_mov_b32          exec_lo, s65
-    s_and_b32          s59, s58, s89
-    s_and_saveexec_b32 s65, s59
-    global_load_b96    v[$(_r+12):$(_r+14)], v55, s[8:9] offset:$(_qoff)
-    s_mov_b32          exec_lo, s65
-.endr
-v_p$(p)_loads_issued:
-    s_waitcnt          vmcnt(0)
-    s_and_b32          s58, s27, 32
-    s_cmp_eq_u32       s58, 0
-    s_cbranch_scc1     v512_p$(p)_deq_done
-    v_and_b32          v49, 3, v1
-    v_cmp_eq_u32       vcc_lo, 3, v49
-    v_mov_b32          v49, 0x07060504
-    v_cndmask_b32      v48, 0x05040302, v49, vcc_lo
-    fa512_q8_dequant_v 32
-    fa512_q8_dequant_v 36
-    fa512_q8_dequant_v 40
-    fa512_q8_dequant_v 44
-    s_add_u32          s58, s74, $(p*64+32)
-    s_cmp_ge_u32       s58, s17
-    s_cbranch_scc1     v512_p$(p)_deq_done
-    fa512_q8_dequant_v 56
-    fa512_q8_dequant_v 60
-    fa512_q8_dequant_v 64
-    fa512_q8_dequant_v 68
-v512_p$(p)_deq_done:
-.for h, 0, 2
-    .set _r, 32 + h * 24
-    .set _boff, h * 2560
-.if h == 1
-    s_add_u32          s58, s74, $(p*64+32)
-    s_cmp_ge_u32       s58, s17
-    s_cbranch_scc1     v_p$(p)_done
-.endif
-    v_add_nc_u32       v52, $(p*64+h*32), v79
-    v_cmp_gt_u32       vcc_lo, s17, v52
-    s_and_saveexec_b32 s65, vcc_lo
-    fa35w_v_transpose_store $(_r),   $(_r+4),  $(_boff)
-    fa35w_v_transpose_store $(_r+8), $(_r+12), $(_boff + 32)
-    s_mov_b32          exec_lo, s65
-.endr
-v_p$(p)_done:
-    s_waitcnt          lgkmcnt(0)
-    ds_load_b128       v[40:43], v10 offset:0
-    ds_load_b128       v[44:47], v10 offset:16
-    ds_load_b128       v[56:59], v10 offset:32
-    ds_load_b128       v[60:63], v10 offset:48
+    s_call_b64         s[92:93], v512_load_deq_store
 .for q, 0, 3
     .set _o, 80 + p * 32 + q * 8
     .set _nxt, (q + 1) * 1280
@@ -546,7 +468,7 @@ w2_p$(p)_last_$(q):
     s_waitcnt          lgkmcnt(0)
     v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[64:71], v[24:31], v[$(_o):$(_o+7)]
 .endif
-    s_branch           wmma2_done
+    s_branch           v512_restore
 w2_p$(p)_next_$(q):
 .endr
     .set _olast, 80 + p * 32 + 24
@@ -555,6 +477,9 @@ w2_p$(p)_next_$(q):
     s_waitcnt          lgkmcnt(0)
     v_wmma_f32_16x16x16_f16 v[$(_olast):$(_olast+7)], v[64:71], v[24:31], v[$(_olast):$(_olast+7)]
 .endr
+v512_restore:
+    s_sub_u32          s8, s8, s94
+    s_subb_u32         s9, s9, 0
 wmma2_done:
     s_barrier
 
@@ -585,3 +510,118 @@ epilogue_no_sinks:
 epilogue_store_done:
     s_waitcnt_vscnt    null, 0
     s_endpgm
+
+; Outlined 64-col V load + optional Q8_0 dequant + transpose store + initial LDS preload
+; Inputs: s90 = d_base + p*64, v79 = d_base + p*64 + c_v*8, s[8:9] advanced by p*step
+; Return address in s[92:93].
+v512_load_deq_store:
+.for r, 32, 48, 2
+    v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
+.endr
+.for r, 56, 72, 2
+    v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
+.endr
+    s_and_b32          s58, s27, 32
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v512_sub_q8
+.for h, 0, 2
+    .set _r, 32 + h * 24
+    .set _foff, h * 64
+.if h == 1
+    s_add_u32          s58, s90, 32
+    s_cmp_ge_u32       s58, s17
+    s_cbranch_scc1     v512_sub_loads_issued
+.endif
+    v_add_nc_u32       v52, $(h*32), v79
+    v_cmp_gt_u32       vcc_lo, s17, v52
+    s_mov_b32          s58, vcc_lo
+    s_and_b32          s59, s58, s86
+    s_and_saveexec_b32 s65, s59
+    global_load_b128   v[$(_r):$(_r+3)], v14, s[8:9] offset:$(_foff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s87
+    s_and_saveexec_b32 s65, s59
+    global_load_b128   v[$(_r+4):$(_r+7)], v15, s[8:9] offset:$(_foff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s88
+    s_and_saveexec_b32 s65, s59
+    global_load_b128   v[$(_r+8):$(_r+11)], v54, s[8:9] offset:$(_foff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s89
+    s_and_saveexec_b32 s65, s59
+    global_load_b128   v[$(_r+12):$(_r+15)], v55, s[8:9] offset:$(_foff)
+    s_mov_b32          exec_lo, s65
+.endr
+    s_branch           v512_sub_loads_issued
+v512_sub_q8:
+.for h, 0, 2
+    .set _r, 32 + h * 24
+    .set _qoff, h * 34
+.if h == 1
+    s_add_u32          s58, s90, 32
+    s_cmp_ge_u32       s58, s17
+    s_cbranch_scc1     v512_sub_loads_issued
+.endif
+    v_add_nc_u32       v52, $(h*32), v79
+    v_cmp_gt_u32       vcc_lo, s17, v52
+    s_mov_b32          s58, vcc_lo
+    s_and_b32          s59, s58, s86
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r):$(_r+2)], v14, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s87
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+4):$(_r+6)], v15, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s88
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+8):$(_r+10)], v54, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s89
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+12):$(_r+14)], v55, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+.endr
+v512_sub_loads_issued:
+    s_waitcnt          vmcnt(0)
+    s_and_b32          s58, s27, 32
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc1     v512_sub_deq_done
+    v_and_b32          v49, 3, v1
+    v_cmp_eq_u32       vcc_lo, 3, v49
+    v_mov_b32          v49, 0x07060504
+    v_cndmask_b32      v48, 0x05040302, v49, vcc_lo
+    fa512_q8_dequant_v 32
+    fa512_q8_dequant_v 36
+    fa512_q8_dequant_v 40
+    fa512_q8_dequant_v 44
+    s_add_u32          s58, s90, 32
+    s_cmp_ge_u32       s58, s17
+    s_cbranch_scc1     v512_sub_deq_done
+    fa512_q8_dequant_v 56
+    fa512_q8_dequant_v 60
+    fa512_q8_dequant_v 64
+    fa512_q8_dequant_v 68
+v512_sub_deq_done:
+.for h, 0, 2
+    .set _r, 32 + h * 24
+    .set _boff, h * 2560
+.if h == 1
+    s_add_u32          s58, s90, 32
+    s_cmp_ge_u32       s58, s17
+    s_cbranch_scc1     v512_sub_store_done
+.endif
+    v_add_nc_u32       v52, $(h*32), v79
+    v_cmp_gt_u32       vcc_lo, s17, v52
+    s_and_saveexec_b32 s65, vcc_lo
+    fa35w_v_transpose_store $(_r),   $(_r+4),  $(_boff)
+    fa35w_v_transpose_store $(_r+8), $(_r+12), $(_boff + 32)
+    s_mov_b32          exec_lo, s65
+.endr
+v512_sub_store_done:
+    s_waitcnt          lgkmcnt(0)
+    ds_load_b128       v[40:43], v10 offset:0
+    ds_load_b128       v[44:47], v10 offset:16
+    ds_load_b128       v[56:59], v10 offset:32
+    ds_load_b128       v[60:63], v10 offset:48
+    s_setpc_b64        s[92:93]

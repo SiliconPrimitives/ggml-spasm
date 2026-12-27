@@ -38,21 +38,6 @@
     v_cvt_f32_u32      v79, v79
 .endm
 
-.macro Q4K_ACCUM_PERMLANE_DYN nv_regs, ds_lo, ds_hi, s_off, src_base
-    v_mov_b32          v90, v79
-    .for _p, 0, (\nv_regs / 2)
-        .set _ds_reg, (_p < 2 ? \ds_lo : \ds_hi)
-        .set _sm0, ((_p & 1) == 0 ? 64 + \s_off : 68 + \s_off)
-        .set _sm1, ((_p & 1) == 0 ? 66 + \s_off : 70 + \s_off)
-    v_permlane16_b32   v88, v$(_ds_reg), s$(_sm0), s$(_sm0)
-    v_permlane16_b32   v89, v$(_ds_reg), s$(_sm1), s$(_sm1)
-    v_dual_fmac_f32    v$(8+_p*2), v88, v$(\src_base+_p*2) :: v_dual_fmac_f32 v$(9+_p*2), v89, v$(\src_base+_p*2+1)
-    v_permlane16_b32   v88, v$(_ds_reg+1), s$(_sm0), s$(_sm0)
-    v_permlane16_b32   v89, v$(_ds_reg+1), s$(_sm1), s$(_sm1)
-    v_dual_fmac_f32    v$(16+_p*2), v88, v90 :: v_dual_fmac_f32 v$(17+_p*2), v89, v79
-    .endr
-.endm
-
 .macro Q4K_MC16_LOOP nv_regs, is_fast, lbl, is_last
 \lbl:
     global_load_b128   v[24:27], v74, s[16:17], offset:0
@@ -80,7 +65,7 @@
     MC16_LOAD_X 44, 64, \is_fast
     Q4K_EXTRACT_SC_MIN_LO 0
     MC16_CVT_SCALE \nv_regs, 56, v_dual_mul_f32
-    Q4K_ACCUM_PERMLANE_DYN \nv_regs, 64, 68, 0, 56
+    MC16_ACCUM_PERMLANE_DYN \nv_regs, 64, 68, 0, 56, 1
 
     s_waitcnt          vmcnt(4)
     Q4K_UNPACK_HI_WMMA 28, 80, 0
@@ -88,7 +73,7 @@
     MC16_LOAD_X 80, 96, \is_fast
     Q4K_EXTRACT_SC_MIN_LO 1
     MC16_CVT_SCALE \nv_regs, 56, v_dual_mul_f32
-    Q4K_ACCUM_PERMLANE_DYN \nv_regs, 66, 70, 0, 56
+    MC16_ACCUM_PERMLANE_DYN \nv_regs, 66, 70, 0, 56, 1
 
     ; Group odd (1 or 3): _qb=36, _nb=28
     s_waitcnt          vmcnt(2)
@@ -102,7 +87,7 @@
 \lbl()_nopf0:
     Q4K_EXTRACT_SC_MIN_LO 2
     MC16_CVT_SCALE \nv_regs, 56, v_dual_mul_f32
-    Q4K_ACCUM_PERMLANE_DYN \nv_regs, 64, 68, 1, 56
+    MC16_ACCUM_PERMLANE_DYN \nv_regs, 64, 68, 1, 56, 1
 
     s_cmp_eq_u32       s42, 0
     s_cbranch_scc0     \lbl()_wait0
@@ -119,7 +104,7 @@
 \lbl()_nopf1:
     Q4K_EXTRACT_SC_MIN_LO 3
     MC16_CVT_SCALE \nv_regs, 56, v_dual_mul_f32
-    Q4K_ACCUM_PERMLANE_DYN \nv_regs, 66, 70, 1, 56
+    MC16_ACCUM_PERMLANE_DYN \nv_regs, 66, 70, 1, 56, 1
 .rstep
     s_add_u32          s16, s16, $(64*MC_OFF_MUL)
     s_addc_u32         s17, s17, 0
@@ -129,15 +114,7 @@
     s_mov_b64          s[66:67], s[54:55]
     s_mov_b64          s[68:69], s[58:59]
     s_mov_b64          s[70:71], s[62:63]
-    v_and_b32          v88, s44, v27
-    v_lshrrev_b32      v89, 2, v25
-    v_and_b32          v89, 0x30303030, v89
-    v_or_b32           v25, v88, v89
-    v_lshrrev_b32      v88, 4, v27
-    v_and_b32          v88, s44, v88
-    v_lshrrev_b32      v89, 2, v26
-    v_and_b32          v89, 0x30303030, v89
-    v_or_b32           v26, v88, v89
+    MC16_REPACK_K4_SCALES_HI
     s_waitcnt          vmcnt(2)
 .endrfor
 

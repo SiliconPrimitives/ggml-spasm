@@ -62,56 +62,94 @@
     MC16_LOAD_X 80, 32, \is_fast
     MC16_ZERO_SUBACC \nv_regs, 0
 
-    .for _h, 0, 2
-        .for _nib, 0, 2
-            .set _g, (_h * 2 + _nib)
-            .set _sc_v, (24 + _g)
-            .set _hs0, (_nib * 4)
-            .set _hs1, (_nib * 4 + 2)
+.rfor _h, ctr=s42, limit=2, step=1, unroll=1
+.rinit
+    s_mov_b64          s[64:65], s[48:49]
+    s_mov_b64          s[66:67], s[52:53]
+    s_mov_b64          s[68:69], s[56:57]
+    s_mov_b64          s[70:71], s[60:61]
+.rbody
+    .for _nib, 0, 2
+        .set _sc_v, (24 + _nib)
+        .set _hs0, (_nib * 4)
+        .set _hs1, (_nib * 4 + 2)
     s_waitcnt          vmcnt(2)
     Q6K_UNPACK_WMMA 28, 93, 44, _nib, _hs0
     v_bfe_i32          v78, v$(_sc_v), 0, 8
     v_cvt_f32_i32      v78, v78
     MC16_CVT_SCALE \nv_regs, 16, v_dual_mul_f32
     Q6K_UNPACK_WMMA 32, 97, 48, _nib, _hs0
-            .if _g < 3
-    MC16_LOAD_X 44, (64 + _g*64), \is_fast
-            .endif
+        .if _nib == 0
+    MC16_LOAD_X 44, 64, \is_fast
+        .else
+    s_cmp_eq_u32       s42, 0
+    s_cbranch_scc0     \lbl()_nopf0
+    MC16_LOAD_X 44, 128, \is_fast
+\lbl()_nopf0:
+        .endif
     v_bfe_i32          v78, v$(_sc_v), 8, 8
     v_cvt_f32_i32      v78, v78
     MC16_CVT_SCALE \nv_regs, 16, v_dual_fmac_f32
-    MC16_ACCUM_PERMLANE \nv_regs, 64, 68, _g, 16, 0
+    MC16_ACCUM_PERMLANE_DYN \nv_regs, 64, 68, _nib, 16, 0
 
-            .if _g < 3
+        .if _nib == 0
     s_waitcnt          vmcnt(2)
-            .else
+        .else
+    s_cmp_eq_u32       s42, 0
+    s_cbranch_scc0     \lbl()_wait0
+    s_waitcnt          vmcnt(2)
+    s_branch           \lbl()_wait_dn
+\lbl()_wait0:
     s_waitcnt          vmcnt(0)
-            .endif
+\lbl()_wait_dn:
+        .endif
     Q6K_UNPACK_WMMA 36, 93, 80, _nib, _hs1
     v_bfe_i32          v78, v$(_sc_v), 16, 8
     v_cvt_f32_i32      v78, v78
     MC16_CVT_SCALE \nv_regs, 16, v_dual_mul_f32
     Q6K_UNPACK_WMMA 40, 97, 84, _nib, _hs1
-            .if _g == 1
+        .if _nib == 0
+    MC16_LOAD_X 80, 96, \is_fast
+        .else
+    s_cmp_eq_u32       s42, 0
+    s_cbranch_scc0     \lbl()_nopf1
     global_load_b128   v[28:31], v74, s[16:17], offset:$(64*MC_OFF_MUL)
     global_load_b128   v[32:35], v74, s[16:17], offset:$(80*MC_OFF_MUL)
     global_load_b128   v[36:39], v74, s[16:17], offset:$(96*MC_OFF_MUL)
     global_load_b128   v[40:43], v74, s[16:17], offset:$(112*MC_OFF_MUL)
     global_load_b128   v[93:96], v74, s[16:17], offset:$(160*MC_OFF_MUL)
     global_load_b128   v[97:100], v74, s[16:17], offset:$(176*MC_OFF_MUL)
-            .endif
-            .if _g < 3
-    MC16_LOAD_X 80, (96 + _g*64), \is_fast
-            .endif
+    MC16_LOAD_X 80, 160, \is_fast
+\lbl()_nopf1:
+        .endif
     v_bfe_i32          v78, v$(_sc_v), 24, 8
     v_cvt_f32_i32      v78, v78
     MC16_CVT_SCALE \nv_regs, 16, v_dual_fmac_f32
-    MC16_ACCUM_PERMLANE \nv_regs, 66, 70, _g, 16, 0
-        .endr
+    MC16_ACCUM_PERMLANE_DYN \nv_regs, 66, 70, _nib, 16, 0
     .endr
+.rstep
+    s_add_u32          s18, s18, 128
+    s_addc_u32         s19, s19, 0
+    s_mov_b64          s[64:65], s[50:51]
+    s_mov_b64          s[66:67], s[54:55]
+    s_mov_b64          s[68:69], s[58:59]
+    s_mov_b64          s[70:71], s[62:63]
+    v_dual_mov_b32     v24, v26 :: v_dual_mov_b32 v25, v27
+.endrfor
 
     MC16_FINALIZE_SB \nv_regs, v92, 0
-    MC16_K_STEP (2*MC_SB_BYTES), \lbl, \is_last
+    s_add_u32          s41, s41, 2
+    s_add_u32          s16, s16, $(2*MC_SB_BYTES)
+    s_addc_u32         s17, s17, 0
+    s_add_u32          s18, s18, 384
+    s_addc_u32         s19, s19, 0
+    s_add_u32          s20, s20, 128
+    s_addc_u32         s21, s21, 0
+    s_cmp_lt_u32       s41, s40
+    s_cbranch_scc1     \lbl
+    .if \is_last == 0
+    s_branch           k_loop_done
+    .endif
 .endm
 
     Q6K_MC16_LOOP 8, 0, k_loop_16,  0
