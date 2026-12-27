@@ -1,7 +1,7 @@
 ; RDNA4 (gfx1201) Expert-Grouped 2-Row x 8-Col MUL_MAT_ID MXFP4 x Q8_1 -> F32
 ; Launch: grid = (((M + 1) / 2) * 32, max_tiles, 1), wg = (32, 1, 1)
 .include "inc/mmi_grp8_common.inc"
-MMI_GRP8_PROLOGUE 1, 528
+MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=528
 
     ; Build 512B dual-nibble LUT in LDS[0..511] from 16B base LUT at LDS[512..527]
     v_cmp_eq_u32       vcc_lo, 0, v0
@@ -33,7 +33,7 @@ lut_init_loop:
     s_wait_dscnt       0
 
     ; Zero 16 accumulators v[10:17] (row0), v[18:25] (row1)
-    MMI_GRP8_ZERO_ACCS 1
+    MMI_GRP8_ZERO_ACCS has_row1=1
     ; Per-lane offsets: 1 lane = 1 MXFP4 block (17 B)
     v_mul_lo_u32       v1, v0, 17          ; e_off
     v_add_nc_u32       v2, 1, v1           ; qs_a_off
@@ -273,4 +273,4 @@ tail_finished:
     s_cbranch_scc1     reduce
     s_mov_b32          exec_lo, s43
 
-MMI_GRP8_EPILOGUE 1
+MMI_GRP8_EPILOGUE has_row1=1

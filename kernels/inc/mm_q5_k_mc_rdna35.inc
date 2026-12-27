@@ -1,7 +1,10 @@
 ; Template for RDNA 3.5 (gfx1150) 32x16 INT8 WMMA MUL_MAT Q5_K[_T16] x Q8_1 -> F32
 ; Caller defines: .set MC_T16, 0 (plain) or 1 (T16 repacked)
 
-.include "inc/mm_mc_rdna35_common.inc"
+.ifndef MC_T16
+    .error "mm_q5_k_mc_rdna35.inc: caller must define MC_T16 (0 or 1)"
+.endif
+.include "mm_mc_rdna35_common.inc"
 
 .set MC_OFF_MUL, (MC_T16 ? 16 : 1)
 .set MC_SB_BYTES, (176 * MC_OFF_MUL)
@@ -10,7 +13,7 @@
 .wg_dims 3
 .lds 2048
 
-    MC16_PROLOGUE MC_SB_BYTES, MC_T16, 0, 0
+    MC16_PROLOGUE sb_bytes=MC_SB_BYTES, is_t16=MC_T16, has_lut=0, s44_early=0
     s_mov_b32          s44, 0x0f0f0f0f
     s_mov_b32          s45, 0x01010101
     MC16_DISPATCH

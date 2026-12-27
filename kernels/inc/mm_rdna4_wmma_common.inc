@@ -3,6 +3,17 @@
 ;   MM4_TILE == 0 : 128x128x32 (wmma_lg,     32 KiB LDS, 8 waves 4x2, 32x64/wave)
 ;   MM4_TILE == 1 : 128x64x32  (wmma_128x64, 24 KiB LDS, 8 waves 4x2, 32x32/wave)
 ;   MM4_TILE == 2 : 64x128x32  (wmma_64x128, 24 KiB LDS, 8 waves 2x4, 32x32/wave)
+.once
+
+.ifndef MM4_TILE
+    .error "mm_rdna4_wmma_common.inc: caller must define MM4_TILE (0=128x128, 1=128x64, 2=64x128)"
+.endif
+.if MM4_TILE < 0 || MM4_TILE > 2
+    .error "mm_rdna4_wmma_common.inc: unsupported MM4_TILE=$(MM4_TILE) (expected 0, 1, or 2)"
+.endif
+.ifndef MM4_T16
+    .error "mm_rdna4_wmma_common.inc: caller must define MM4_T16 (0 or 1)"
+.endif
 
 .set MM4_BUF_STRIDE, (MM4_TILE == 0 ? 16384 : 12288)
 .set MM4_B_LDS_OFF,  (MM4_TILE == 2 ? 4096  : 8192)
@@ -18,17 +29,13 @@
 .macro MM4_HEADER
 .arch gfx1201
 .wg_dims 3
-.if MM4_TILE == 0
-.lds 32768
-.else
-.lds 24576
-.endif
+.lds $(MM4_TILE == 0 ? 32768 : 24576)
 .endm
 
 ; Load kernargs, optional magic f16 unpack constants (if has_magic != 0),
 ; compute tile_m/tile_n/head/head_a, wave_id/wave_m/wave_n, and advance ptr_a/ptr_b/ptr_c.
 ; Ends with v1 = row (0..127), v2 = half (0..1), v3 = clamped row for A.
-.macro MM4_PROLOGUE_PTRS has_magic, magic_sub
+.macro MM4_PROLOGUE_PTRS has_magic=0, magic_sub=0
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
 

@@ -1,6 +1,6 @@
 ; RDNA4 (gfx1201) MUL_MAT_ID NVFP4 x F32 -> F32 via 2x1 WMMA (64x32 tile, 4 waves/WG = 128 threads)
 .include "inc/mmi_wmma32_common.inc"
-MMI32_PROLOGUE_HEAD 1
+MMI32_PROLOGUE_HEAD mode=NVFP4
     v_lshlrev_b32      v61, 3, v5
     v_add_nc_u32       v12, 4, v10
     v_add_nc_u32       v12, v12, v61
@@ -76,11 +76,11 @@ nv_loop:
 .endr
     ds_store_b128      v13, v[6:9] offset:$(_hi * 16)
 .endr
-    MMI32_B_STORE_AND_WMMA 1
+    MMI32_B_STORE_AND_WMMA adv_b=1
 .endr
     s_add_co_u32       s16, s16, 36
     s_add_co_ci_u32    s17, s17, 0
     s_sub_co_u32       s12, s12, 1
     s_cmp_gt_u32       s12, 0
     s_cbranch_scc1     nv_loop
-MMI32_EPILOGUE 1
+MMI32_EPILOGUE has_wscale=1

@@ -1,4 +1,5 @@
 ; Shared IQ2/IQ3 sign-bit unpacking macros (RDNA 4 & RDNA 3.5)
+.once
 
 ; Apply 4 sign bits from `src_sg` starting at `bit_off` to 4 packed i8 bytes in `dst_reg`.
 ; Constants: `s_mul` = 0x00204081, `s_one` = 0x01010101, `s_ff` = 0xff.

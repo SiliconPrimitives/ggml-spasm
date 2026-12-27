@@ -1,5 +1,6 @@
 ; Shared macros for RDNA4 (gfx1201) WMMA FlashAttention-2 prefill kernels.
 ; Used by flash_attn_{f16,q8_0}_wmma_{128,256,512,576}.spasm.
+.once
 
 .macro FA4_LOAD_KERNARGS
     s_load_b128        s[4:7],   s[0:1], 0x00 scope:SCOPE_CU

@@ -1,13 +1,16 @@
 ; Template for RDNA 4 (gfx1201) 64x64x32 WMMA MUL_MAT IQ4_XS[_T16] x F32 -> F32
 ; Caller defines: .set MM4_T16, 0 (plain) | 1 (T16 repacked)
 
-.include "inc/mm_rdna4_wmma64_common.inc"
+.ifndef MM4_T16
+    .error "mm_iq4_xs_wmma64_rdna4.inc: caller must define MM4_T16 (0 or 1)"
+.endif
+.include "mm_rdna4_wmma64_common.inc"
 
 .set IQ464_MUL,  (MM4_T16 ? 16 : 1)
 .set IQ464_SB,   (136 * IQ464_MUL)
 .set IQ464_QOFF, (MM4_T16 ? 96 : 10)
 
-    MM4_64_PROLOGUE_PTRS 0, 0
+    MM4_64_PROLOGUE_PTRS
 
     .if MM4_T16
     s_lshl_b32         s8, s23, 4

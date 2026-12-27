@@ -1,10 +1,10 @@
 ; RDNA4 (gfx1201) Expert-Grouped 2-Row x 8-Col MUL_MAT_ID Q4_K x Q8_1 -> F32
 ; Launch: grid = (((M + 1) / 2) * 32, max_tiles, 1), wg = (32, 1, 1)
 .include "inc/mmi_grp8_common.inc"
-MMI_GRP8_PROLOGUE 1, 0
+MMI_GRP8_PROLOGUE has_row1=1
 
     ; Zero 16 accumulators v[10:17] (row0), v[18:25] (row1)
-    MMI_GRP8_ZERO_ACCS 1
+    MMI_GRP8_ZERO_ACCS has_row1=1
     ; Per-lane Q4_K offsets (exact match with mul_mat_id_q4_k_q8_1.spasm):
     ;   v1 = hdr_off, v2 = qs_a_off, v3 = qs_x_off (+1024), v4 = ds_x_off (+256), v5 = sc_sh
     v_lshrrev_b32      v6, 3, v0           ; sb = lane >> 3 (0..3)
@@ -213,4 +213,4 @@ tail_finished:
     s_cbranch_scc1     reduce
     s_mov_b32          exec_lo, s43
 
-MMI_GRP8_EPILOGUE 1
+MMI_GRP8_EPILOGUE has_row1=1

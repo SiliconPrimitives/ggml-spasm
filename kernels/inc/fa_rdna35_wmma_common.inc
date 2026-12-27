@@ -1,5 +1,6 @@
 ; Shared macros for RDNA 3.5 (gfx1150) Native WMMA FlashAttention-2 Prefill Kernels
 ; Used by: flash_attn_rdna35_wmma_{128,256,512,512_bq32}.spasm
+.once
 
 .macro fa35w_load_kernargs
     s_load_b128        s[4:7],   s[0:1], 0x00   ; ptr_q, ptr_k

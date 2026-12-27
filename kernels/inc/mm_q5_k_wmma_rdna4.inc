@@ -3,7 +3,7 @@
 ;   .set MM4_TILE, 0 (128x128 lg)
 ;   .set MM4_T16,  0 (plain) | 1 (T16 repacked)
 
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "mm_rdna4_wmma_common.inc"
 
 .set Q5K_OFF_MUL, (MM4_T16 ? 16 : 1)
 .set Q5K_SB_BYTES, (176 * Q5K_OFF_MUL)
@@ -18,7 +18,7 @@
 .set Q5K_QH,      (138 + MM4_R)
 
     MM4_HEADER
-    MM4_PROLOGUE_PTRS 1, 0xe400e400
+    MM4_PROLOGUE_PTRS has_magic=1, magic_sub=0xe400e400
 
     .if MM4_T16
     s_lshl_b32         s8, s23, 4          ; 16 * nb01 = n_sb * 2816

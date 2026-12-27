@@ -13,6 +13,28 @@
 ;   SPLIT_SKIP_EMPTY : 0 = store O unconditionally, 1 = skip O store when l==0 (f16_gqa2)
 ;   MAP_D_OFF        : offset from BUF_A for map temp (0 normally, 2 for f16_gqa3)
 
+.ifndef GQA
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define GQA (2, 3, 4, 6, or 8)"
+.endif
+.ifndef IS_Q8
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define IS_Q8 (0 or 1)"
+.endif
+.ifndef O_AFTER_TMP
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define O_AFTER_TMP"
+.endif
+.ifndef WGX_MODE
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define WGX_MODE"
+.endif
+.ifndef SKIP_LOOP
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define SKIP_LOOP"
+.endif
+.ifndef SPLIT_SKIP_EMPTY
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define SPLIT_SKIP_EMPTY"
+.endif
+.ifndef MAP_D_OFF
+    .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define MAP_D_OFF"
+.endif
+
 .arch gfx1150
 .wave64
 .wg_dims 3

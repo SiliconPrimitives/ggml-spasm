@@ -3,7 +3,13 @@
 ;   FA4_DMAX   : 128 or 256
 ;   FA4_HAS_Q8 : 0 (F16-only KV) or 1 (Q8_0 / Q4_0 / BF16 / F16 KV)
 
-.include "inc/fa_rdna4_wmma_helpers.inc"
+.ifndef FA4_DMAX
+    .error "fa_rdna4_bkv32_wmma.inc: caller must define FA4_DMAX (128 or 256)"
+.endif
+.ifndef FA4_HAS_Q8
+    .error "fa_rdna4_bkv32_wmma.inc: caller must define FA4_HAS_Q8 (0 or 1)"
+.endif
+.include "fa_rdna4_wmma_helpers.inc"
 
 .if FA4_DMAX == 128
 .set FA4_Q_CHUNKS,    8
@@ -13,7 +19,7 @@
 .set FA4_O_VBASE,     88
 .set FA4_O_VEND,      152
 .set FA4_MASK_LDS,    10240
-.else
+.elif FA4_DMAX == 256
 .set FA4_Q_CHUNKS,    16
 .set FA4_KV_BLKS,     8
 .set FA4_K_STRIDE,    528
@@ -21,6 +27,8 @@
 .set FA4_O_VBASE,     120
 .set FA4_O_VEND,      248
 .set FA4_MASK_LDS,    20480
+.else
+    .error "fa_rdna4_bkv32_wmma.inc: unsupported FA4_DMAX=$(FA4_DMAX) (expected 128 or 256)"
 .endif
 
 .arch gfx1201

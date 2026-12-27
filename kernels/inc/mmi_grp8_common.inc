@@ -1,11 +1,12 @@
 ; Shared prologue, accumulator-zero, and epilogue macros for RDNA4 (gfx1201)
 ; expert-grouped 8-col MUL_MAT_ID *_q8_1_grp8 kernels (1-row/wave and 2-row/wave).
+.once
 
-.macro MMI_GRP8_PROLOGUE has_row1, lds_bytes
+.macro MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=0
 .arch gfx1201
 .wg_dims 2
-.if $(\lds_bytes) == 528
-.lds 528
+.if $(\lds_bytes) > 0
+.lds $(\lds_bytes)
 .endif
 
     s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
@@ -102,7 +103,7 @@
 col_ptrs_done:
 .endm
 
-.macro MMI_GRP8_ZERO_ACCS has_row1
+.macro MMI_GRP8_ZERO_ACCS has_row1=1
 .if $(\has_row1)
 .for _r, 10, 26
     v_mov_b32          v$(_r), 0
@@ -114,7 +115,7 @@ col_ptrs_done:
 .endif
 .endm
 
-.macro MMI_GRP8_EPILOGUE has_row1
+.macro MMI_GRP8_EPILOGUE has_row1=1
 reduce:
     s_mov_b32          s12, 0x76543210
     s_mov_b32          s13, 0xfedcba98

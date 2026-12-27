@@ -4,6 +4,9 @@
 ;   - flash_attn_gqa_wmma_512.spasm (FA_RDNA4_512 = 1, DK/DV <= 512, 2 Wave32 D-halves)
 ;
 ; Caller must define `.equ FA_RDNA4_512, 0|1` before `.include`.
+.ifndef FA_RDNA4_512
+    .error "fa_rdna4_gqa_wmma_common.inc: caller must define FA_RDNA4_512 (0 or 1)"
+.endif
 
 .arch gfx1201
 .wg_dims 3

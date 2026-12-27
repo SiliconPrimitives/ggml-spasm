@@ -3,6 +3,10 @@
 ; BQ=16, BKV=32, zero-LDS K (global_load_b128), zero-LDS V (global_load_tr_b128).
 ; Kernarg: ka_flash_attn (224 bytes)
 
+.ifndef FA_RDNA4_F16_512
+    .error "fa_rdna4_f16_wmma_common.inc: caller must define FA_RDNA4_F16_512 (0 or 1)"
+.endif
+
 .macro fa4_f16_sdiv num, den, dst, lbl
     v_cvt_f32_u32      v48, \num
     v_cvt_f32_u32      v49, \den

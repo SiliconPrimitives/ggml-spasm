@@ -1,8 +1,9 @@
 ; Shared prologue, B-pack + 2x1 WMMA step, and epilogue macros for RDNA4 (gfx1201)
 ; MUL_MAT_ID *_wmma32 kernels (64x32 tile, 4 waves/WG = 128 threads, .lds 7680).
+.once
 
-; mode: 0 = standard, 1 = nvfp4 (save wscale s[46:48]), 2 = magic consts (s50..s53)
-.macro MMI32_PROLOGUE_HEAD mode=0, magic_sub=0
+; mode: STD | NVFP4 (save wscale s[46:48]) | MAGIC (load magic consts s[50:53]) | IQ_LUT (save ptr_lut s[44:45])
+.macro MMI32_PROLOGUE_HEAD mode=STD, magic_sub=0, a_half_reg=v5
 .arch gfx1201
 .wg_dims 2
 .lds 7680
@@ -10,15 +11,21 @@
     s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
     s_load_b256        s[32:39], s[0:1], 0x40 scope:SCOPE_CU
     s_wait_kmcnt       0
-.if $(\mode) == 1
+.ifeqs \mode, STD
+.elseifeqs \mode, NVFP4
     s_mov_b32          s46, s36
     s_mov_b32          s47, s37
     s_mov_b32          s48, s38
-.elif $(\mode) == 2
+.elseifeqs \mode, MAGIC
     s_mov_b32          s50, 0x64646464
     s_mov_b32          s51, 0x04010400
     s_mov_b32          s52, 0x04030402
     s_mov_b32          s53, $(\magic_sub)
+.elseifeqs \mode, IQ_LUT
+    s_mov_b32          s44, s36            ; ptr_lut_lo
+    s_mov_b32          s45, s37            ; ptr_lut_hi
+.else
+    .error "MMI32_PROLOGUE_HEAD: unsupported mode '\mode' (expected STD, NVFP4, MAGIC, or IQ_LUT)"
 .endif
 
     s_and_b32          s8, ttmp7, 0xffff
@@ -75,9 +82,9 @@
     v_add_nc_u32       v15, 5120, v15      ; lds_b_rd
 
     v_lshrrev_b32      v4, 1, v0           ; a_row (0..63)
-    v_and_b32          v5, 1, v0           ; a_half (0..1)
+    v_and_b32          \a_half_reg, 1, v0  ; a_half (0..1)
     v_mul_lo_u32       v13, v4, 80
-    v_lshlrev_b32      v6, 5, v5
+    v_lshlrev_b32      v6, 5, \a_half_reg
     v_add_nc_u32       v13, v13, v6        ; lds_a_wr
     s_sub_co_u32       s8, s25, 1
     s_sub_co_u32       s8, s8, s4          ; max_local_row = M - 1 - row0
@@ -121,18 +128,14 @@ b_no_slot:
     s_wait_dscnt       0
     s_barrier_signal   -1
     s_barrier_wait     -1
-    ds_load_b128       v[16:19], v14 offset:0
-    ds_load_b128       v[20:23], v14 offset:1280
-    ds_load_b128       v[24:27], v15 offset:0
+.for _kh, 0, 2
+    ds_load_b128       v[16:19], v14 offset:$(_kh * 32)
+    ds_load_b128       v[20:23], v14 offset:$(1280 + _kh * 32)
+    ds_load_b128       v[24:27], v15 offset:$(_kh * 32)
     s_wait_dscnt       0
     v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
     v_wmma_f32_16x16x16_f16 v[40:47], v[20:23], v[24:27], v[40:47]
-    ds_load_b128       v[16:19], v14 offset:32
-    ds_load_b128       v[20:23], v14 offset:1312
-    ds_load_b128       v[24:27], v15 offset:32
-    s_wait_dscnt       0
-    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
-    v_wmma_f32_16x16x16_f16 v[40:47], v[20:23], v[24:27], v[40:47]
+.endr
     s_barrier_signal   -1
     s_barrier_wait     -1
 .if $(\adv_b)
@@ -229,7 +232,7 @@ epilogue_edge:
     s_add_co_ci_u32    s35, s35, s9
 .for _i, 0, 16
 .set _off, ((_i / 8) * 16 + (_i % 8))
-    v_add_nc_u32       v9, $(_off), v5
+    v_add_nc_u32       v9, _off, v5
     v_cmp_gt_u32       vcc_lo, s25, v9
     s_and_saveexec_b32 s9, vcc_lo
     global_load_b32    v16, v8, s[34:35] offset:$(_off * 4) scope:SCOPE_CU
@@ -240,7 +243,7 @@ epilogue_edge:
 edge_no_bias:
 .for _i, 0, 16
 .set _off, ((_i / 8) * 16 + (_i % 8))
-    v_add_nc_u32       v9, $(_off), v5
+    v_add_nc_u32       v9, _off, v5
     v_cmp_gt_u32       vcc_lo, s25, v9
     s_and_saveexec_b32 s9, vcc_lo
     global_store_b32   v7, v$(32 + _i), s[20:21] offset:$(_off * 4) scope:SCOPE_CU

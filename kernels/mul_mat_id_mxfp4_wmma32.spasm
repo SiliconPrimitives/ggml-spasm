@@ -1,6 +1,6 @@
 ; RDNA4 (gfx1201) MUL_MAT_ID MXFP4 x F32 -> F32 via 2x1 BF16 WMMA (64x32 tile, 4 waves/WG = 128 threads)
 .include "inc/mmi_wmma32_common.inc"
-MMI32_PROLOGUE_HEAD 0
+MMI32_PROLOGUE_HEAD mode=STD
     v_lshlrev_b32      v61, 2, v5
 MMI32_PROLOGUE_B
 
@@ -89,4 +89,4 @@ k_loop:
     s_sub_co_u32       s12, s12, 1
     s_cmp_gt_u32       s12, 0
     s_cbranch_scc1     k_loop
-MMI32_EPILOGUE 0
+MMI32_EPILOGUE

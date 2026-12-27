@@ -7,6 +7,19 @@
 ;   HAS_D512   : 0 or 1 (emit D=512 path; enabled for GQA=8)
 ;   HAS_BIAS   : 0 or 1 (emit bias_tbl / bias_idx flags&128 path; enabled for GQA=3)
 
+.ifndef GQA
+    .error "fa_k8v4_k4v4_rdna35_gqa_vec.inc: caller must define GQA (3, 6, or 8)"
+.endif
+.ifndef IS_K4V4
+    .error "fa_k8v4_k4v4_rdna35_gqa_vec.inc: caller must define IS_K4V4 (0 or 1)"
+.endif
+.ifndef HAS_D512
+    .error "fa_k8v4_k4v4_rdna35_gqa_vec.inc: caller must define HAS_D512 (0 or 1)"
+.endif
+.ifndef HAS_BIAS
+    .error "fa_k8v4_k4v4_rdna35_gqa_vec.inc: caller must define HAS_BIAS (0 or 1)"
+.endif
+
 .arch gfx1150
 .wave64
 .wg_dims 3

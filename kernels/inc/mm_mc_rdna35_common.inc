@@ -1,5 +1,6 @@
 ; Shared macros for RDNA 3.5 (gfx1150) 32-Row x 16-Col (MC16) and 32-Row x 32-Col (MC32)
 ; INT8 WMMA MUL_MAT K-quant / IQ4_XS x Q8_1 -> F32 kernels.
+.once
 
 ; Build 512 B dual-nibble IQ4_XS LUT in LDS[0..511] via 16 B base at LDS[512..527].
 ; Uses v[vb..vb+7] as scratch (MC16: vb=84; MC32: vb=20).

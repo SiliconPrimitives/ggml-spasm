@@ -3,7 +3,7 @@
 ;   .set MM4_TILE, 0 (128x128 lg) | 1 (128x64) | 2 (64x128)
 ;   .set MM4_T16,  0 (plain)      | 1 (T16 repacked)
 
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "mm_rdna4_wmma_common.inc"
 
 .set IQ4_OFF_MUL, (MM4_T16 ? 16 : 1)
 .set IQ4_SB_BYTES, (136 * IQ4_OFF_MUL)
@@ -19,7 +19,7 @@
 .set IQ4_QS,      (136 + MM4_R)
 
     MM4_HEADER
-    MM4_PROLOGUE_PTRS 0, 0
+    MM4_PROLOGUE_PTRS
 
     .if MM4_T16
     s_lshl_b32         s8, s23, 4
@@ -80,13 +80,13 @@
     .endr
 .endm
 
-.macro IQ4_DEQ_SB sb, buf, is_hdr, lbl_skip
+.macro IQ4_DEQ_SB sb, buf, is_hdr=0
     .if MM4_A_GUARD
     s_cmp_lt_u32       s10, 4
-    s_cbranch_scc0     \lbl_skip
+    s_cbranch_scc0     skip_adeq_\@
     .endif
-    s_wait_loadcnt     $(MM4_B_LOADS)
-    .if \is_hdr
+    s_wait_loadcnt     MM4_B_LOADS
+    .if $(\is_hdr)
     v_cvt_f32_f16      v$(IQ4_D), v$(IQ4_HDR)
     v_lshrrev_b32      v$(IQ4_SCH), 16, v$(IQ4_HDR)
     v_mov_b32          v$(IQ4_SCL), v$(IQ4_HDR+1)
@@ -103,7 +103,7 @@
     v_mul_f32          v$(IQ4_BIAS), s42, v1
     IQ4_UNPACK_STORE \buf
     .if MM4_A_GUARD
-\lbl_skip:
+skip_adeq_\@:
     .endif
 .endm
 
@@ -117,7 +117,7 @@
 skip_aload_0:
     .endif
     MM4_LOAD_B
-    IQ4_DEQ_SB 0, 0, 1, skip_adeq_1
+    IQ4_DEQ_SB sb=0, buf=0, is_hdr=1
     MM4_STORE_B_AND_SYNC 0
 
 sb_loop:
@@ -135,7 +135,7 @@ skip_aload_$(_sb+2):
         .endif
     MM4_LOAD_B
     MM4_WMMA_STEP _cur_buf
-    IQ4_DEQ_SB _nxt_sb, _nxt_buf, 0, skip_adeq_$(_sb+10)
+    IQ4_DEQ_SB sb=_nxt_sb, buf=_nxt_buf
         .if _sb < 6
     MM4_STORE_B_AND_SYNC _nxt_buf
         .else
@@ -146,7 +146,7 @@ skip_aload_$(_sb+2):
     s_sub_co_u32       s12, s12, 1
     s_cmp_eq_u32       s12, 0
     s_cbranch_scc1     tail_buf1
-    s_add_co_u32       s16, s16, $(IQ4_SB_BYTES)
+    s_add_co_u32       s16, s16, IQ4_SB_BYTES
     s_add_co_ci_u32    s17, s17, 0
     s_add_co_u32       s18, s18, 128
     s_add_co_ci_u32    s19, s19, 0
@@ -161,7 +161,7 @@ skip_aload_next:
     .endif
     MM4_LOAD_B
     MM4_WMMA_STEP 1
-    IQ4_DEQ_SB 0, 0, 1, skip_adeq_next
+    IQ4_DEQ_SB sb=0, buf=0, is_hdr=1
     MM4_STORE_B_AND_SYNC 0
     s_branch           sb_loop
 

@@ -3,12 +3,12 @@
 ;   .set MM4_TILE, 0 (128x128 lg) | 1 (128x64) | 2 (64x128)
 ;   .set MM4_T16,  0 (plain)      | 1 (T16 repacked)
 
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "mm_rdna4_wmma_common.inc"
 
 .set Q80_BLK_BYTES, (MM4_T16 ? 544 : 34)
 
     MM4_HEADER
-    MM4_PROLOGUE_PTRS 1, 0xe480e480
+    MM4_PROLOGUE_PTRS has_magic=1, magic_sub=0xe480e480
 
     .if MM4_T16
     s_lshl_b32         s8, s23, 4          ; 16 * nb01 = n_blk * 544
@@ -34,25 +34,25 @@
     s_mov_b32          s42, 0xc3000000
     MM4_ZERO_ACC
 
-.macro Q80_LOAD_A lbl_skip
+.macro Q80_LOAD_A
     .if MM4_A_GUARD
     s_cmp_lt_u32       s10, 4
-    s_cbranch_scc0     \lbl_skip
+    s_cbranch_scc0     skip_aload_\@
     .endif
     global_load_u16    v1, v10, s[16:17] scope:SCOPE_CU
     global_load_b128   v[2:5], v11, s[16:17] scope:SCOPE_CU
     .if MM4_A_GUARD
-\lbl_skip:
+skip_aload_\@:
     .endif
 .endm
 
-.macro Q80_UNPACK_A buf, lbl_skip
+.macro Q80_UNPACK_A buf
     .set _off, (\buf * MM4_BUF_STRIDE)
     .if MM4_A_GUARD
     s_cmp_lt_u32       s10, 4
-    s_cbranch_scc0     \lbl_skip
+    s_cbranch_scc0     skip_adeq_\@
     .endif
-    s_wait_loadcnt     $(MM4_B_LOADS)
+    s_wait_loadcnt     MM4_B_LOADS
     v_pack_b32_f16     v1, v1, v1
     .for _h, 0, 2
         .set _q0, (2 + _h * 2)
@@ -70,57 +70,44 @@
     v_pk_add_f16       v9, v9, s53
     v_pk_mul_f16       v8, v8, v1
     v_pk_mul_f16       v9, v9, v1
-    ds_store_b128      v$(13+_h), v[6:9] offset:$(_off)
+    ds_store_b128      v$(13+_h), v[6:9] offset:_off
     .endr
     .if MM4_A_GUARD
-\lbl_skip:
+skip_adeq_\@:
     .endif
 .endm
 
-    Q80_LOAD_A skip_aload_0
+    Q80_LOAD_A
     MM4_LOAD_B
-    Q80_UNPACK_A 0, skip_adeq_1
+    Q80_UNPACK_A 0
     MM4_STORE_B_NO_ADV 0
 
     s_mov_b32          s12, 1
     s_cmp_lt_u32       s12, s22
     s_cbranch_scc0     tail_buf0
 
-    s_add_co_u32       s16, s16, $(Q80_BLK_BYTES)
+    s_add_co_u32       s16, s16, Q80_BLK_BYTES
     s_add_co_ci_u32    s17, s17, 0
     s_add_co_u32       s18, s18, 128
     s_add_co_ci_u32    s19, s19, 0
 
 pipe_loop:
-    Q80_LOAD_A skip_aload_2
+    .for _st, 0, 2
+    Q80_LOAD_A
     MM4_LOAD_B
-    MM4_WMMA_STEP 0
-    Q80_UNPACK_A 1, skip_adeq_3
-    MM4_STORE_B_NO_ADV 1
+    MM4_WMMA_STEP _st
+    Q80_UNPACK_A $(1 - _st)
+    MM4_STORE_B_NO_ADV $(1 - _st)
 
     s_add_co_u32       s12, s12, 1
     s_cmp_lt_u32       s12, s22
-    s_cbranch_scc0     tail_buf1
+    s_cbranch_scc0     tail_buf$(1 - _st)
 
-    s_add_co_u32       s16, s16, $(Q80_BLK_BYTES)
+    s_add_co_u32       s16, s16, Q80_BLK_BYTES
     s_add_co_ci_u32    s17, s17, 0
     s_add_co_u32       s18, s18, 128
     s_add_co_ci_u32    s19, s19, 0
-
-    Q80_LOAD_A skip_aload_4
-    MM4_LOAD_B
-    MM4_WMMA_STEP 1
-    Q80_UNPACK_A 0, skip_adeq_5
-    MM4_STORE_B_NO_ADV 0
-
-    s_add_co_u32       s12, s12, 1
-    s_cmp_lt_u32       s12, s22
-    s_cbranch_scc0     tail_buf0
-
-    s_add_co_u32       s16, s16, $(Q80_BLK_BYTES)
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    .endr
     s_branch           pipe_loop
 
 tail_buf0:

@@ -12,6 +12,16 @@
 ;   .macro iq_mc_lds_lut_extract b
 ;   .macro iq_mc_apply_signs
 
+.ifndef IQ_BLK_BYTES
+    .error "mul_mat_iq_mc_rdna35_w64.inc: caller must define IQ_BLK_BYTES"
+.endif
+.ifndef IQ_LUT_BYTES
+    .error "mul_mat_iq_mc_rdna35_w64.inc: caller must define IQ_LUT_BYTES"
+.endif
+.ifndef IQ_RAW_LOADS
+    .error "mul_mat_iq_mc_rdna35_w64.inc: caller must define IQ_RAW_LOADS"
+.endif
+
 .arch gfx1150
 .wave64
 .wg_dims 3

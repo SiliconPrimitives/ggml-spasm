@@ -1,5 +1,6 @@
 ; Shared macro library for RDNA 3.5 (gfx1150) GQA & Sparse WMMA FlashAttention
 ; kernels (D=256 and D=512, F16 / Q8_0 / Q4_0 K & V).
+.once
 
 ; =============================================================================
 ; K-path helpers
