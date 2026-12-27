@@ -3181,7 +3181,8 @@ enum ggml_status op_fill(
     float val = 0.0f;
     memcpy(&val, dst->op_params, sizeof(float));
 
-    struct spasm_kslot * kern = (dst->type == GGML_TYPE_F16) ? SPASM_K(bctx, "fill_f16") : SPASM_K(bctx, "fill_f32");
+    const bool is_f16 = (dst->type == GGML_TYPE_F16);
+    struct spasm_kslot * kern = is_f16 ? SPASM_K(bctx, "fill_f16") : SPASM_K(bctx, "fill_f32");
 
     if (ggml_is_contiguous(dst)) {
         struct ka_fill ka = {
@@ -3190,12 +3191,15 @@ enum ggml_status op_fill(
             .val     = val,
             .pad     = {0, 0, 0, 0},
         };
-        return dispatch_async(
-            bctx, kern,
-            align_up_u32((uint32_t)n_elem, 64u), 1u, 1u,
-            64u, 1u, 1u,
-            0u, &ka, sizeof(ka)
-        );
+        if (is_f16) {
+            return dispatch_async(
+                bctx, kern,
+                align_up_u32((uint32_t)n_elem, 64u), 1u, 1u,
+                64u, 1u, 1u,
+                0u, &ka, sizeof(ka)
+            );
+        }
+        return dispatch_spcl_tile(bctx, kern, (uint32_t)n_elem, 64u, 1u, 1u, &ka, sizeof(ka));
     }
 
     const uint64_t base_d = tensor_va(dst);
@@ -3210,12 +3214,9 @@ enum ggml_status op_fill(
                     .val     = val,
                     .pad     = {0, 0, 0, 0},
                 };
-                enum ggml_status st = dispatch_async(
-                    bctx, kern,
-                    grid_x, 1u, 1u,
-                    64u, 1u, 1u,
-                    0u, &ka, sizeof(ka)
-                );
+                enum ggml_status st = is_f16
+                    ? dispatch_async(bctx, kern, grid_x, 1u, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka))
+                    : dispatch_spcl_tile(bctx, kern, ne0, 64u, 1u, 1u, &ka, sizeof(ka));
                 if (st != GGML_STATUS_SUCCESS) {
                     return st;
                 }
@@ -4155,18 +4156,16 @@ enum ggml_status op_clamp_f32(
             .max_val = max_val,
             .pad     = {0, 0, 0},
         };
-        return dispatch_async(
+        return dispatch_spcl_tile(
             bctx, SPASM_K(bctx, "clamp_f32"),
-            align_up_u32((uint32_t)n_elem, 64u), 1u, 1u,
-            64u, 1u, 1u,
-            0u, &ka, sizeof(ka)
+            (uint32_t)n_elem, 64u, 1u, 1u,
+            &ka, sizeof(ka)
         );
     }
 
     const uint64_t base_s = tensor_va(src0);
     const uint64_t base_d = tensor_va(dst);
     const uint32_t ne0    = (uint32_t)dst->ne[0];
-    const uint32_t gx     = align_up_u32(ne0, 64u);
     const bool can_3d =
         dst->ne[1] <= 65535 && dst->ne[2] <= 65535 &&
         src0->nb[1] <= (size_t)UINT32_MAX && dst->nb[1] <= (size_t)UINT32_MAX &&
@@ -4188,11 +4187,10 @@ enum ggml_status op_clamp_f32(
                 .max_val = max_val,
                 .pad     = {0, 0, 0},
             };
-            enum ggml_status st = dispatch_async(
+            enum ggml_status st = dispatch_spcl_tile(
                 bctx, SPASM_K(bctx, "clamp_f32"),
-                gx, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
-                64u, 1u, 1u,
-                0u, &ka, sizeof(ka)
+                ne0, 64u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
+                &ka, sizeof(ka)
             );
             if (st != GGML_STATUS_SUCCESS) {
                 return st;
@@ -4215,11 +4213,10 @@ enum ggml_status op_clamp_f32(
                     .max_val = max_val,
                     .pad     = {0, 0, 0},
                 };
-                enum ggml_status st = dispatch_async(
+                enum ggml_status st = dispatch_spcl_tile(
                     bctx, SPASM_K(bctx, "clamp_f32"),
-                    gx, 1u, 1u,
-                    64u, 1u, 1u,
-                    0u, &ka, sizeof(ka)
+                    ne0, 64u, 1u, 1u,
+                    &ka, sizeof(ka)
                 );
                 if (st != GGML_STATUS_SUCCESS) {
                     return st;
@@ -6948,11 +6945,10 @@ enum ggml_status op_arange_f32(
         .step    = step,
         .pad     = {0u, 0u, 0u},
     };
-    return dispatch_async(
+    return dispatch_spcl_tile(
         bctx, SPASM_K(bctx, "arange_f32"),
-        align_up_u32((uint32_t)n, 64u), 1u, 1u,
-        64u, 1u, 1u,
-        0u, &ka, sizeof(ka)
+        (uint32_t)n, 64u, 1u, 1u,
+        &ka, sizeof(ka)
     );
 }
 

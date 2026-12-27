@@ -1,0 +1,46 @@
+// Portable 3D-Batched Strided F32 CLAMP: dst = min(max(x, min_val), max_val)
+// Launch: groups = (ceil(n / 64), ne1, ne2)
+kernel clamp_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n: u32,
+    src_nb0: u32,
+    dst_nb0: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    min_val: f32,
+    max_val: f32,
+) {
+    let s = byte_offset(
+        byte_offset(ptr_src, mul_wide(gid.y, src_nb1)),
+        mul_wide(gid.z, src_nb2),
+    );
+    let d = byte_offset(
+        byte_offset(ptr_dst, mul_wide(gid.y, dst_nb1)),
+        mul_wide(gid.z, dst_nb2),
+    );
+    let base = gid.x * 64;
+    let vmin = splat(min_val);
+    let vmax = splat(max_val);
+
+    if (src_nb0 == 4) && (dst_nb0 == 4) {
+        @unroll for k in 0..64 step W {
+            let idx = base + k;
+            let m = (idx + lane_id()) < n;
+            let x = vload_masked(s + idx, m, 0.0);
+            let y = min(max(x, vmin), vmax);
+            vstore_masked(d + idx, y, m);
+        }
+    } else {
+        @unroll for k in 0..64 step W {
+            let idx = base + k;
+            let lanes = idx + lane_id();
+            let m = lanes < n;
+            let x = vgather_masked(s, lanes * src_nb0, m, 0.0);
+            let y = min(max(x, vmin), vmax);
+            vscatter_masked(d, lanes * dst_nb0, y, m);
+        }
+    }
+}

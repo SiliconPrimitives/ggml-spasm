@@ -1,0 +1,47 @@
+// Portable 2D-Batched Multi-Input F32 ADD (3..8 inputs)
+// Launch: groups = (ceil(ne0 / 64), ne1, 1)
+kernel add_n_f32(
+    p0: ptr<f32>,
+    p1: ptr<f32>,
+    p2: ptr<f32>,
+    p3: ptr<f32>,
+    p4: ptr<f32>,
+    p5: ptr<f32>,
+    p6: ptr<f32>,
+    p7: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    count: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+) {
+    let row = gid.y;
+    let soff = mul_wide(row, src_nb1);
+    let doff = mul_wide(row, dst_nb1);
+    let s0 = byte_offset(p0, soff);
+    let s1 = byte_offset(p1, soff);
+    let s2 = byte_offset(p2, soff);
+    let s3 = byte_offset(p3, soff);
+    let s4 = byte_offset(p4, soff);
+    let s5 = byte_offset(p5, soff);
+    let s6 = byte_offset(p6, soff);
+    let s7 = byte_offset(p7, soff);
+    let d  = byte_offset(ptr_dst, doff);
+
+    let base = gid.x * 64;
+    @unroll for k in 0..64 step W {
+        let idx = base + k;
+        let m = (idx + lane_id()) < ne0;
+        // Batched independent loads (deferred wait_load on RDNA)
+        let a0 = vload_masked(s0 + idx, m, 0.0);
+        let a1 = vload_masked(s1 + idx, m, 0.0);
+        let a2 = vload_masked(s2 + idx, m, 0.0);
+        let mut acc = (a0 + a1) + a2;
+        if count >= 4 { acc = acc + vload_masked(s3 + idx, m, 0.0); }
+        if count >= 5 { acc = acc + vload_masked(s4 + idx, m, 0.0); }
+        if count >= 6 { acc = acc + vload_masked(s5 + idx, m, 0.0); }
+        if count >= 7 { acc = acc + vload_masked(s6 + idx, m, 0.0); }
+        if count >= 8 { acc = acc + vload_masked(s7 + idx, m, 0.0); }
+        vstore_masked(d + idx, acc, m);
+    }
+}

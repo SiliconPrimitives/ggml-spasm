@@ -2548,6 +2548,18 @@ static inline bool arch_is_rdna35(enum ggml_spasm_uarch arch) {
 /* src/spasm_core.c */
 bool claim_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes);
 enum ggml_status dispatch_async(struct spasm_ggml_backend_ctx * bctx, struct spasm_kslot * slot, uint32_t grid_x, uint32_t grid_y, uint32_t grid_z, uint16_t wg_x, uint16_t wg_y, uint16_t wg_z, uint32_t lds_bytes, const void * kernarg, size_t kernarg_size);
+
+/* Dispatch a single-wave `.spcl` kernel processing `tile` elements per workgroup (wg_x = 32 on RDNA). */
+static inline enum ggml_status dispatch_spcl_tile(
+    struct spasm_ggml_backend_ctx * bctx,
+    struct spasm_kslot * slot,
+    uint32_t n, uint32_t tile,
+    uint32_t groups_y, uint32_t groups_z,
+    const void * kernarg, size_t kernarg_size
+) {
+    const uint32_t groups_x = n ? ((n + tile - 1u) / tile) : 1u;
+    return dispatch_async(bctx, slot, groups_x * 32u, groups_y, groups_z, 32u, 1u, 1u, 0u, kernarg, kernarg_size);
+}
 bool ensure_dflash2_dyn_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes);
 bool ensure_q8_1_glu_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes);
 bool ensure_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes);

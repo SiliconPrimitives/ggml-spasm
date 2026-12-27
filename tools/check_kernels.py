@@ -70,6 +70,11 @@ def main() -> int:
         os.path.relpath(p, kernels_dir).replace("\\", "/")
         for p in glob.glob(os.path.join(kernels_dir, "**", "*.spasm"), recursive=True)
     )
+    all_spcl = sorted(
+        os.path.relpath(p, kernels_dir).replace("\\", "/")
+        for p in glob.glob(os.path.join(kernels_dir, "**", "*.spcl"), recursive=True)
+    )
+    all_kernels = sorted(all_spasm + all_spcl)
 
     dual_arch_cache = {}
 
@@ -88,10 +93,17 @@ def main() -> int:
                 jobs.append((rel, None, "gfx1201"))
             else:
                 jobs.append((rel, None, None))
+    for rel in all_spcl:
+        if os.path.normpath(rel) not in manifest_kernels:
+            for arch in ("gfx1150", "gfx1201", "x86_64_avx512", "x86_64_avx2"):
+                jobs.append((rel, None, arch))
     for entry in manifest:
         rel = entry["kernel"]
         defs = entry.get("defines") or None
-        if is_dual_arch(rel):
+        if rel.endswith(".spcl"):
+            for arch in ("gfx1150", "gfx1201", "x86_64_avx512", "x86_64_avx2"):
+                jobs.append((rel, defs, arch))
+        elif is_dual_arch(rel):
             jobs.append((rel, defs, "gfx1150"))
             jobs.append((rel, defs, "gfx1201"))
         else:
@@ -113,7 +125,7 @@ def main() -> int:
             if defs:
                 parts.append(f"-D {defs}")
             return (" ".join(parts), res.stderr.strip() or res.stdout.strip())
-        if arch == "gfx1150":
+        if arch == "gfx1150" and not rel.endswith(".spcl"):
             pp_cmd = [spasm_cli, "preprocess", full, "--arch", "gfx1150", "-I", kernels_dir]
             if defs:
                 pp_cmd += ["-D", defs]
@@ -125,7 +137,7 @@ def main() -> int:
                         return (f"{rel} --arch gfx1150", f"stray GFX12 register in gfx1150 dual-arch kernel at preprocessed L{ln}: {code.strip()}")
         return (None, None)
 
-    failures = verify_c_references(kernels_dir, all_spasm, jobs)
+    failures = verify_c_references(kernels_dir, all_kernels, jobs)
     # Enforce that every shared kernel directly in amd/rdna/*.spasm is dual-arch
     for rel in all_spasm:
         if rel.startswith("amd/rdna/") and rel.count("/") == 2 and not is_dual_arch(rel):
@@ -142,8 +154,13 @@ def main() -> int:
         print(f"{len(failures)}/{len(jobs)} kernel checks failed.", file=sys.stderr)
         return 1
 
-    n_dual = sum(1 for _, _, a in jobs if a is not None)
-    print(f"All {len(jobs)} kernel checks passed cleanly ({n_dual // 2} dual-arch x 2 targets + {len(jobs) - n_dual} single-target).")
+    n_spcl = sum(1 for rel, _, _ in jobs if rel.endswith(".spcl"))
+    n_dual = sum(1 for rel, _, a in jobs if not rel.endswith(".spcl") and a is not None)
+    print(
+        f"All {len(jobs)} kernel checks passed cleanly "
+        f"({n_dual // 2} dual-arch .spasm x 2 + {n_spcl // 4} portable .spcl x 4 + "
+        f"{len(jobs) - n_dual - n_spcl} single-target)."
+    )
     return 0
 
 

@@ -737,11 +737,10 @@ static enum ggml_status op_add_n_f32(
     ka.count   = (uint32_t)count;
     ka.src_nb1 = (uint32_t)srcs[0]->nb[1];
     ka.dst_nb1 = (uint32_t)dst->nb[1];
-    return dispatch_async(
+    return dispatch_spcl_tile(
         bctx, SPASM_K(bctx, "add_n_f32"),
-        align_up_u32(ka.ne0, 64u), (uint32_t)dst->ne[1], 1u,
-        64u, 1u, 1u,
-        0u, &ka, sizeof(ka)
+        ka.ne0, 64u, (uint32_t)dst->ne[1], 1u,
+        &ka, sizeof(ka)
     );
 }
 

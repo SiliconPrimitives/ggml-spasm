@@ -207,16 +207,8 @@ static spasm_kernel * load_pack_kernel(
     if (!dctx || !dctx->dev || !dctx->pack || !name) {
         return NULL;
     }
-    char fname[256];
-    size_t nlen = strlen(name);
-    if (nlen >= 6 && strcmp(name + nlen - 6, ".spasm") == 0) {
-        snprintf(fname, sizeof(fname), "%s", name);
-    } else {
-        snprintf(fname, sizeof(fname), "%s.spasm", name);
-    }
-
     spasm_kernel * kern = NULL;
-    spasm_status st = spasm_kernel_load_pack(dctx->dev, dctx->pack, fname, defines, &kern);
+    spasm_status st = spasm_kernel_load_pack(dctx->dev, dctx->pack, name, defines, &kern);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: load_pack %s failed (%d): %s\n",
                 name, (int)st, spasm_last_error());

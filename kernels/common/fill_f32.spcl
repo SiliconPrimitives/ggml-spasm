@@ -1,0 +1,14 @@
+// Portable F32 FILL: dst[i] = val (64 elements per workgroup)
+kernel fill_f32(
+    ptr_dst: ptr<f32>,
+    n: u32,
+    val: f32,
+) {
+    let base = gid.x * 64;
+    let vv = splat(val);
+    @unroll for k in 0..64 step W {
+        let idx = base + k;
+        let m = (idx + lane_id()) < n;
+        vstore_masked(ptr_dst + idx, vv, m);
+    }
+}

@@ -1,0 +1,18 @@
+// Portable 1D F32 ARANGE: dst[i] = start + step * (f32)i (64 elements per workgroup)
+kernel arange_f32(
+    ptr_dst: ptr<f32>,
+    n: u32,
+    start: f32,
+    step_val: f32,
+) {
+    let base = gid.x * 64;
+    let vstart = splat(start);
+    let vstep = splat(step_val);
+    @unroll for k in 0..64 step W {
+        let idx = base + k;
+        let lanes = idx + lane_id();
+        let m = lanes < n;
+        let v = fma(lanes as f32, vstep, vstart);
+        vstore_masked(ptr_dst + idx, v, m);
+    }
+}
