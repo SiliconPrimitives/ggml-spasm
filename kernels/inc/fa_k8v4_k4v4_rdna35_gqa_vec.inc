@@ -1,11 +1,13 @@
 ; Shared template for RDNA 3.5 (gfx1150) 1-Wave64/WG GQA-{3,6,8} 2x-Pipelined
-; K8V4 (K=Q8_0, V=Q4_0) and K4V4 (K=Q4_0, V=Q4_0) FlashAttention Decode kernels.
+; K8V4 (K=Q8_0, V=Q4_0), K4V4 (K=Q4_0, V=Q4_0), and Q8_0 (K=Q8_0, V=Q8_0) FlashAttention Decode kernels.
 ;
 ; Required .equ parameters set by caller before .include:
 ;   GQA        : 3, 6, or 8 (Q heads per KV load)
-;   IS_K4V4    : 0 = K8V4 (K=Q8_0 b96), 1 = K4V4 (K=Q4_0 b64)
+;   IS_K4V4    : 0 = K=Q8_0 (b96), 1 = K=Q4_0 (b64)
 ;   HAS_D512   : 0 or 1 (emit D=512 path; enabled for GQA=8)
 ;   HAS_BIAS   : 0 or 1 (emit bias_tbl / bias_idx flags&128 path; enabled for GQA=3)
+; Optional:
+;   V_IS_Q8    : 0 = V=Q4_0 (b64, default), 1 = V=Q8_0 (b96)
 
 .ifndef GQA
     .error "fa_k8v4_k4v4_rdna35_gqa_vec.inc: caller must define GQA (3, 6, or 8)"
@@ -19,19 +21,34 @@
 .ifndef HAS_BIAS
     .error "fa_k8v4_k4v4_rdna35_gqa_vec.inc: caller must define HAS_BIAS (0 or 1)"
 .endif
+.ifndef V_IS_Q8
+.equ V_IS_Q8, 0
+.endif
 
 .arch gfx1150
 .wave64
 .wg_dims 3
 .lds 1536
 
+.include "inc/fa_rdna35_gqa_vec_common.inc"
+
 ; Derived VGPR layout
 .equ ML_BASE,   $(3 * GQA)
 .equ IDX_BASE,  $(5 * GQA)
 .equ K_OFF,     $(IDX_BASE + 0)
 .equ V_OFF,     $(IDX_BASE + 1)
+.if V_IS_Q8
+.equ K_PERM,    $(IDX_BASE + 2)
+.equ D_SHIFT,   $(IDX_BASE + 3)
+.equ LANE_ID,   $(IDX_BASE + 4)
+.equ M_OFF,     $(IDX_BASE + 5)
+.equ BUF_A,     $(IDX_BASE + 6)
+.equ BUF_B,     $(BUF_A + 7)
+.equ S_BASE,    $(BUF_B + 7)
+.equ K_REGS,    3
+.equ V_REGS,    3
+.elif IS_K4V4
 .equ V_PERM,    $(IDX_BASE + 2)
-.if IS_K4V4
 .equ D_SHIFT,   $(IDX_BASE + 3)
 .equ LANE_ID,   $(IDX_BASE + 4)
 .equ M_OFF,     $(IDX_BASE + 5)
@@ -39,7 +56,9 @@
 .equ BUF_B,     $(BUF_A + 5)
 .equ S_BASE,    $(BUF_B + 5)
 .equ K_REGS,    2
+.equ V_REGS,    2
 .else
+.equ V_PERM,    $(IDX_BASE + 2)
 .equ K_PERM,    $(IDX_BASE + 3)
 .equ D_SHIFT,   $(IDX_BASE + 4)
 .equ LANE_ID,   $(IDX_BASE + 5)
@@ -48,6 +67,7 @@
 .equ BUF_B,     $(BUF_A + 6)
 .equ S_BASE,    $(BUF_B + 6)
 .equ K_REGS,    3
+.equ V_REGS,    2
 .endif
 .equ T0,        $(S_BASE + GQA + 0)
 .equ T1,        $(S_BASE + GQA + 1)
@@ -63,35 +83,6 @@
 .else
 .equ CALL_S,    92
 .endif
-
-; Helper: fast u32 quotient (num / den -> dst)
-.macro udiv_s dst, num, den, lbl
-    v_cvt_f32_u32      v2, \num
-    v_cvt_f32_u32      v3, \den
-    v_rcp_f32          v3, v3
-    v_mul_f32          v2, v2, v3
-    v_cvt_u32_f32      v2, v2
-    v_readfirstlane_b32 \dst, v2
-    s_mul_i32          s76, \dst, \den
-    s_cmp_lt_u32       \num, s76
-    s_cbranch_scc0     \lbl()_ok1
-    s_sub_u32          \dst, \dst, 1
-    s_sub_u32          s76, s76, \den
-\lbl()_ok1:
-    s_sub_u32          s77, \num, s76
-    s_cmp_ge_u32       s77, \den
-    s_cbranch_scc0     \lbl()_done
-    s_add_u32          \dst, \dst, 1
-\lbl()_done:
-.endm
-
-; Helper: 64-bit pointer += s_idx * s_stride
-.macro ptr_add_mul plo, phi, idx, stride
-    s_mul_i32          s76, \idx, \stride
-    s_mul_hi_u32       s77, \idx, \stride
-    s_add_u32          \plo, \plo, s76
-    s_addc_u32         \phi, \phi, s77
-.endm
 
 ; Helper: compute block for one buffered KV slot (A or B) in D=128/256/512
 ;   dim      : 128, 256, or 512
@@ -147,7 +138,7 @@
     s_cmp_eq_u32       s72, 0
     s_cbranch_scc1     \tag()_nomask
 .if \is_tail
-    v_cvt_f32_f16      v$(T3), v$(\buf+K_REGS+2)
+    v_cvt_f32_f16      v$(T3), v$(\buf+K_REGS+V_REGS)
 .for h, 0, $(GQA)
     v_add_f32          v$(S_BASE+h), v$(S_BASE+h), v$(T3)
 .endfor
@@ -189,7 +180,7 @@
 .endfor
     s_branch           \tag()_nomask
 \tag()_vmask:
-    v_cvt_f32_f16      v$(T3), v$(\buf+K_REGS+2)
+    v_cvt_f32_f16      v$(T3), v$(\buf+K_REGS+V_REGS)
 .for h, 0, $(GQA)
     v_add_f32          v$(S_BASE+h), v$(S_BASE+h), v$(T3)
 .endfor
@@ -300,7 +291,10 @@
 ; Helper: issue KV + mask prefetch load for D=128/256
 .macro fa_issue_kv_load dim, pfx, buf, sm0, sm1, do_wait
     s_clause           0x1
-.if IS_K4V4
+.if V_IS_Q8
+    global_load_b96    v[$(\buf):$(\buf+2)], v$(K_OFF), s[6:7] offset:0
+    global_load_b96    v[$(\buf+3):$(\buf+5)], v$(V_OFF), s[8:9] offset:0
+.elif IS_K4V4
     global_load_b64    v[$(\buf):$(\buf+1)], v$(K_OFF), s[6:7] offset:0
     global_load_b64    v[$(\buf+2):$(\buf+3)], v$(V_OFF), s[8:9] offset:0
 .else
@@ -320,7 +314,7 @@
     s_addc_u32         s11, s11, 0
     s_branch           \pfx()_nm
 \pfx()_vm:
-    global_load_u16    v$(\buf+K_REGS+2), v$(M_OFF), s[10:11] offset:0
+    global_load_u16    v$(\buf+K_REGS+V_REGS), v$(M_OFF), s[10:11] offset:0
     s_add_u32          s10, s10, s83
     s_addc_u32         s11, s11, 0
 \pfx()_nm:
@@ -379,28 +373,6 @@
     s_addc_u32         s7, s7, 0
     s_add_u32          s8, s8, s85
     s_addc_u32         s9, s9, 0
-.endm
-
-; Helper: online-softmax merge of peer (v[BUF_A+1], v[BUF_A+2], v[BUF_A+4..BUF_A+11]) into head h
-.macro fa_merge_head h
-    v_max_f32          v$(T3), v$(ML_BASE+2*\h), v$(BUF_A+1)
-    v_sub_f32          v$(T4), v$(ML_BASE+2*\h), v$(T3)
-    v_mul_f32          v$(T4), s70, v$(T4)
-    v_exp_f32          v$(T4), v$(T4)
-    v_sub_f32          v$(T5), v$(BUF_A+1), v$(T3)
-    v_mul_f32          v$(T5), s70, v$(T5)
-    v_exp_f32          v$(T5), v$(T5)
-    v_cmp_lt_f32       vcc, 0, v$(ML_BASE+2*\h+1)
-    v_cndmask_b32      v$(T4), 0, v$(T4), vcc
-    v_cmp_lt_f32       vcc, 0, v$(BUF_A+2)
-    v_cndmask_b32      v$(T5), 0, v$(T5), vcc
-    v_mov_b32          v$(ML_BASE+2*\h), v$(T3)
-    v_mul_f32          v$(ML_BASE+2*\h+1), v$(ML_BASE+2*\h+1), v$(T4)
-    v_fma_f32          v$(ML_BASE+2*\h+1), v$(BUF_A+2), v$(T5), v$(ML_BASE+2*\h+1)
-.for j, 0, 8
-    v_mul_f32          v$(O_BASE+8*\h+j), v$(O_BASE+8*\h+j), v$(T4)
-    v_fma_f32          v$(O_BASE+8*\h+j), v$(BUF_A+4+j), v$(T5), v$(O_BASE+8*\h+j)
-.endfor
 .endm
 
 ; Helper: full D=128 or D=256 section (skip loop + 2x pipeline + epilogues + tail + merge)
@@ -490,7 +462,10 @@
     v_cmp_gt_u32       vcc, s66, v$(T3)
     s_and_saveexec_b64 s[80:81], vcc
     s_clause           0x1
-.if IS_K4V4
+.if V_IS_Q8
+    global_load_b96    v[$(BUF_B):$(BUF_B+2)], v$(K_OFF), s[6:7] offset:0
+    global_load_b96    v[$(BUF_B+3):$(BUF_B+5)], v$(V_OFF), s[8:9] offset:0
+.elif IS_K4V4
     global_load_b64    v[$(BUF_B):$(BUF_B+1)], v$(K_OFF), s[6:7] offset:0
     global_load_b64    v[$(BUF_B+2):$(BUF_B+3)], v$(V_OFF), s[8:9] offset:0
 .else
@@ -499,48 +474,13 @@
 .endif
     s_cmp_eq_u32       s72, 0
     s_cbranch_scc1     \dtag()_t_nm
-    global_load_u16    v$(BUF_B+K_REGS+2), v$(M_OFF), s[10:11] offset:0
+    global_load_u16    v$(BUF_B+K_REGS+V_REGS), v$(M_OFF), s[10:11] offset:0
 \dtag()_t_nm:
     s_waitcnt          vmcnt(0)
     fa_compute_slot \dim, \dtag()_tb, $(BUF_B), s90, s91, 1
     s_mov_b64          exec, s[80:81]
 \dtag()_merge:
-.if \dim == 128
-    v_xor_b32          v$(BUF_A), 16, v$(LANE_ID)
-    v_lshlrev_b32      v$(BUF_A), 2, v$(BUF_A)
-.for h, 0, $(GQA)
-    ds_bpermute_b32    v$(BUF_A+1), v$(BUF_A), v$(ML_BASE+2*h)
-    ds_bpermute_b32    v$(BUF_A+2), v$(BUF_A), v$(ML_BASE+2*h+1)
-.for j, 0, 8
-    ds_bpermute_b32    v$(BUF_A+4+j), v$(BUF_A), v$(O_BASE+8*h+j)
-.endfor
-    s_waitcnt          lgkmcnt(0)
-    fa_merge_head $(h)
-.endfor
-.endif
-    s_mov_b32          s78, 0xffff
-    s_mov_b32          s79, 0xffffffff
-    s_cmp_eq_u32       s16, 256
-    s_cselect_b32      s78, s79, s78
-    v_and_b32          v$(BUF_A), 31, v$(LANE_ID)
-    v_mul_lo_u32       v$(BUF_A), 48, v$(BUF_A)
-.for h, 0, $(GQA)
-    s_mov_b32          exec_lo, 0
-    s_mov_b32          exec_hi, s78
-    ds_store_b64       v$(BUF_A), v[$(ML_BASE+2*h):$(ML_BASE+2*h+1)] offset:0
-    ds_store_b128      v$(BUF_A), v[$(O_BASE+8*h):$(O_BASE+8*h+3)] offset:16
-    ds_store_b128      v$(BUF_A), v[$(O_BASE+8*h+4):$(O_BASE+8*h+7)] offset:32
-    s_waitcnt          lgkmcnt(0)
-    s_mov_b32          exec_lo, s78
-    s_mov_b32          exec_hi, 0
-    ds_load_b64        v[$(BUF_A+1):$(BUF_A+2)], v$(BUF_A) offset:0
-    ds_load_b128       v[$(BUF_A+4):$(BUF_A+7)], v$(BUF_A) offset:16
-    ds_load_b128       v[$(BUF_A+8):$(BUF_A+11)], v$(BUF_A) offset:32
-    s_waitcnt          lgkmcnt(0)
-    fa_merge_head $(h)
-.endfor
-    s_mov_b64          exec, -1
-    s_branch           out_store
+    fa_merge_lanes     \dim, $(T3)
 .endm
 
 ; =============================================================================
@@ -590,80 +530,11 @@ g_dec_done:
     s_add_u32          s53, s53, s76
 .endif
 
-    ; [ik_start -> s64, ik_end -> s65]
-    s_mov_b32          s64, 0
-    s_mov_b32          s65, s19
-    s_and_b32          s76, s27, 64
-    s_cmp_eq_u32       s76, 0
-    s_cbranch_scc1     split_range_done
-    s_mul_i32          s64, s51, s61
-    s_min_u32          s64, s64, s19
-    s_add_u32          s65, s64, s61
-    s_min_u32          s65, s65, s19
-split_range_done:
-
 .if GQA == 8
-    udiv_s s52, s53, s21, ik2
-    udiv_s s56, s53, s22, iv2
-.endif
-    udiv_s s54, s50, s23, ik3
-    udiv_s s55, s50, s24, iv3
-    v_cvt_f32_u32      v2, s50
-    v_cvt_f32_u32      v3, s26
-    v_rcp_f32          v3, v3
-    v_mul_f32          v2, v2, v3
-    v_cvt_u32_f32      v2, v2
-    v_readfirstlane_b32 s76, v2
-    s_mul_i32          s77, s76, s26
-    s_cmp_lt_u32       s50, s77
-    s_cbranch_scc0     im3_ok1
-    s_sub_u32          s77, s77, s26
-im3_ok1:
-    s_sub_u32          s57, s50, s77
-    s_cmp_ge_u32       s57, s26
-    s_cbranch_scc0     im3_done
-    s_sub_u32          s57, s57, s26
-im3_done:
-
-    ptr_add_mul s4, s5, s53, s34
-    ptr_add_mul s4, s5, s50, s35
-    ptr_add_mul s6, s7, s64, s36
-.if GQA == 8
-    ptr_add_mul s6, s7, s52, s37
+    fa_prolog_ptrs     1, 0
 .else
-    ptr_add_mul s6, s7, s49, s37
+    fa_prolog_ptrs     0, 0
 .endif
-    ptr_add_mul s6, s7, s54, s38
-    ptr_add_mul s8, s9, s64, s39
-.if GQA == 8
-    ptr_add_mul s8, s9, s56, s40
-.else
-    ptr_add_mul s8, s9, s49, s40
-.endif
-    ptr_add_mul s8, s9, s55, s41
-    s_lshl_b32         s76, s64, 1
-    s_lshr_b32         s77, s64, 31
-    s_add_u32          s10, s10, s76
-    s_addc_u32         s11, s11, s77
-    ptr_add_mul s10, s11, s57, s44
-    s_and_b32          s76, s27, 64
-    s_cmp_eq_u32       s76, 0
-    s_cbranch_scc1     dst_ptr_nosplit
-    s_mul_i32          s76, s50, s20
-    s_add_u32          s76, s76, s53
-    s_mul_i32          s76, s76, s60
-    s_add_u32          s76, s76, s51
-    s_mul_i32          s78, s76, s62
-    s_mul_hi_u32       s79, s76, s62
-    s_add_u32          s14, s14, s78
-    s_addc_u32         s15, s15, s79
-    s_mul_i32          s58, s60, s62
-    s_branch           dst_ptr_done
-dst_ptr_nosplit:
-    ptr_add_mul s14, s15, s53, s45
-    ptr_add_mul s14, s15, s50, s47
-    s_mov_b32          s58, s45
-dst_ptr_done:
 
 .if HAS_BIAS
     ; Offset ptr_bias_tbl (s[92:93]) and ptr_bias_idx (s[94:95]) if (flags & 128)
@@ -772,6 +643,7 @@ map_done:
     v_lshlrev_b32      v$(D_SHIFT), 4, v$(Q_LOAD+4)        ; d_shift = is_odd * 16
 
     ; Q4_0 V (and K in K4V4) 4B-aligned b64 offset & perm:
+.if V_IS_Q8 == 0
     v_lshlrev_b32      v$(Q_LOAD+5), 2, v$(Q_LOAD+3)       ; sub * 4
     v_lshlrev_b32      v$(Q_LOAD+6), 1, v$(Q_LOAD+4)       ; is_odd * 2
     v_sub_nc_u32       v$(Q_LOAD+5), v$(Q_LOAD+5), v$(Q_LOAD+6) ; rel_q4 = sub*4 - is_odd*2
@@ -783,6 +655,7 @@ map_done:
     v_mov_b32          v$(Q_LOAD+8), 0x07060504
     v_cmp_ne_u32       vcc, 0, v$(Q_LOAD+4)
     v_cndmask_b32      v$(V_PERM), v$(Q_LOAD+7), v$(Q_LOAD+8), vcc ; v_perm (Q4_0)
+.endif
 .if IS_K4V4
     v_mul_lo_u32       v$(K_OFF), v$(Q_LOAD+1), s36
     v_add_nc_u32       v$(K_OFF), v$(K_OFF), v$(Q_LOAD+5)  ; k_off (Q4_0)
@@ -791,7 +664,7 @@ map_done:
     v_lshlrev_b32      v$(Q_LOAD+6), 4, v$(Q_LOAD+3)
     v_add_nc_u32       v$(Q_LOAD+9), v$(Q_LOAD+5), v$(Q_LOAD+6)
 .else
-    ; Q8_0 K 4B-aligned b96 offset & perm:
+    ; Q8_0 K (and V when V_IS_Q8) 4B-aligned b96 offset & perm:
     v_lshlrev_b32      v$(Q_LOAD+5), 3, v$(Q_LOAD+3)
     v_mov_b32          v$(K_PERM), 0x05040302
     v_add_nc_u32       v$(Q_LOAD+6), 2, v$(Q_LOAD+5)
@@ -812,7 +685,11 @@ map_done:
     v_add_nc_u32       v$(Q_LOAD+5), v$(Q_LOAD+6), v$(Q_LOAD+5)      ; row_off_q8
     v_mul_lo_u32       v$(K_OFF), v$(Q_LOAD+1), s36
     v_add_nc_u32       v$(K_OFF), v$(K_OFF), v$(Q_LOAD+5)            ; k_off (Q8_0)
-    ; Q offset for K8V4 (contiguous): d * 32 (loads offset:0 and offset:16)
+.if V_IS_Q8
+    v_mul_lo_u32       v$(V_OFF), v$(Q_LOAD+1), s39
+    v_add_nc_u32       v$(V_OFF), v$(V_OFF), v$(Q_LOAD+5)            ; v_off (Q8_0)
+.endif
+    ; Q offset for Q8_0 K (contiguous): d * 32 (loads offset:0 and offset:16)
     v_lshlrev_b32      v$(Q_LOAD+9), 5, v$(Q_LOAD)
 .endif
     v_lshlrev_b32      v$(M_OFF), 1, v$(Q_LOAD+1)          ; m_off = g * 2
@@ -942,11 +819,15 @@ d512_epi_b:
 .endif
 
 out_store:
+.if V_IS_Q8
+    v_lshlrev_b32      v$(BUF_A), 5, v$(LANE_ID)          ; o_off = d * 32 (contiguous)
+.else
     v_lshrrev_b32      v$(BUF_A+1), 2, v$(LANE_ID)       ; blk = d >> 2
     v_and_b32          v$(BUF_A+2), 3, v$(LANE_ID)       ; sub = d & 3
     v_lshlrev_b32      v$(BUF_A+1), 7, v$(BUF_A+1)       ; blk * 128
     v_lshlrev_b32      v$(BUF_A+2), 4, v$(BUF_A+2)       ; sub * 16
     v_add_nc_u32       v$(BUF_A), v$(BUF_A+1), v$(BUF_A+2) ; o_off = blk*128 + sub*16
+.endif
     s_mov_b32          s78, 0xffff
     s_mov_b32          s79, 0xffffffff
     s_cmp_ge_u32       s16, 256
@@ -965,7 +846,11 @@ out_store:
     s_mov_b32          exec_lo, s78
     s_mov_b32          exec_hi, s79
     global_store_b128  v$(BUF_A), v[$(O_BASE+8*h):$(O_BASE+8*h+3)], s[14:15] offset:8
+.if V_IS_Q8
+    global_store_b128  v$(BUF_A), v[$(O_BASE+8*h+4):$(O_BASE+8*h+7)], s[14:15] offset:24
+.else
     global_store_b128  v$(BUF_A), v[$(O_BASE+8*h+4):$(O_BASE+8*h+7)], s[14:15] offset:72
+.endif
     s_mov_b32          exec_lo, 1
     s_mov_b32          exec_hi, 0
     v_mov_b32          v$(BUF_A+1), 0
@@ -1037,7 +922,11 @@ out_ns_nosink:
     v_mul_f32          v$(O_BASE+8*h+j), v$(O_BASE+8*h+j), v$(BUF_A+3)
 .endfor
     global_store_b128  v$(BUF_A), v[$(O_BASE+8*h):$(O_BASE+8*h+3)], s[14:15] offset:0
+.if V_IS_Q8
+    global_store_b128  v$(BUF_A), v[$(O_BASE+8*h+4):$(O_BASE+8*h+7)], s[14:15] offset:16
+.else
     global_store_b128  v$(BUF_A), v[$(O_BASE+8*h+4):$(O_BASE+8*h+7)], s[14:15] offset:64
+.endif
 .if h < (GQA - 1)
     s_add_u32          s14, s14, s58
     s_addc_u32         s15, s15, 0
@@ -1156,7 +1045,12 @@ sub_sm_v_a:
     v_mov_b32_dpp      v$(T2), v$(BUF_A+K_REGS) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
     v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
     v_cvt_f32_f16      v$(T2), v$(T2)
+.if V_IS_Q8
+    v_perm_b32         v$(T0), v$(BUF_A+4), v$(BUF_A+3), v$(K_PERM)
+    v_perm_b32         v$(T1), v$(BUF_A+5), v$(BUF_A+4), v$(K_PERM)
+.else
     v_perm_b32         v$(T0), v$(BUF_A+K_REGS+1), v$(BUF_A+K_REGS), v$(V_PERM)
+.endif
     s_branch           sub_sm_v_body
 .if IS_K4V4 && HAS_D512
 sub_sm_v_a_keqv:
@@ -1172,7 +1066,12 @@ sub_sm_v_b:
     v_mov_b32_dpp      v$(T2), v$(BUF_B+K_REGS) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
     v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
     v_cvt_f32_f16      v$(T2), v$(T2)
+.if V_IS_Q8
+    v_perm_b32         v$(T0), v$(BUF_B+4), v$(BUF_B+3), v$(K_PERM)
+    v_perm_b32         v$(T1), v$(BUF_B+5), v$(BUF_B+4), v$(K_PERM)
+.else
     v_perm_b32         v$(T0), v$(BUF_B+K_REGS+1), v$(BUF_B+K_REGS), v$(V_PERM)
+.endif
 .if IS_K4V4 && HAS_D512
     s_branch           sub_sm_v_body
 sub_sm_v_b_keqv:
@@ -1221,6 +1120,24 @@ sub_sm_ph_h$(h):
     v_and_b32          v$(T3), 0x7fffffff, v$(T3)
     v_cmp_ne_u32       vcc, 0, v$(T3)
     s_cbranch_vccz     sub_sm_v_ret
+.if V_IS_Q8
+.for half, 0, 2
+    v_bfe_i32          v$(T3), v$(T0+half), 0, 8
+    v_bfe_i32          v$(T4), v$(T0+half), 8, 8
+    v_bfe_i32          v$(T5), v$(T0+half), 16, 8
+    v_ashrrev_i32      v$(T6), 24, v$(T0+half)
+    v_cvt_f32_i32      v$(T3), v$(T3)
+    v_cvt_f32_i32      v$(T4), v$(T4)
+    v_cvt_f32_i32      v$(T5), v$(T5)
+    v_cvt_f32_i32      v$(T6), v$(T6)
+.for h, 0, $(GQA)
+    v_fmac_f32         v$(O_BASE+8*h+4*half+0), v$(S_BASE+h), v$(T3)
+    v_fmac_f32         v$(O_BASE+8*h+4*half+1), v$(S_BASE+h), v$(T4)
+    v_fmac_f32         v$(O_BASE+8*h+4*half+2), v$(S_BASE+h), v$(T5)
+    v_fmac_f32         v$(O_BASE+8*h+4*half+3), v$(S_BASE+h), v$(T6)
+.endfor
+.endfor
+.else
     v_lshrrev_b32      v$(T1), 4, v$(T0)
     v_and_b32          v$(T0), 0x0f0f0f0f, v$(T0)
     v_and_b32          v$(T1), 0x0f0f0f0f, v$(T1)
@@ -1252,5 +1169,6 @@ sub_sm_ph_h$(h):
     v_fmac_f32         v$(O_BASE+8*h+6), v$(S_BASE+h), v$(T5)
     v_fmac_f32         v$(O_BASE+8*h+7), v$(S_BASE+h), v$(T6)
 .endfor
+.endif
 sub_sm_v_ret:
     s_setpc_b64        s[$(CALL_S):$(CALL_S+1)]
