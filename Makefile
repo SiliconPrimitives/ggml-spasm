@@ -16,6 +16,9 @@ LDFLAGS := -shared \
            -L$(SPASM_LIB_DIR) -Wl,-rpath,$(SPASM_LIB_DIR) -lspasm \
            -L$(abspath $(LLAMA_BUILD_DIR)/bin) -Wl,-rpath,$(abspath $(LLAMA_BUILD_DIR)/bin) -lggml-base -lm
 
+SRCS     := $(sort $(wildcard src/*.c))
+OBJS     := $(patsubst src/%.c,build/obj/%.o,$(SRCS))
+HDRS     := $(wildcard src/*.h)
 KERNELS  := $(shell find kernels -name '*.spasm' | sort)
 INCLUDES := $(shell find kernels -name '*.inc' | sort)
 PACK     := build/kernels.sppk
@@ -34,9 +37,13 @@ build/kernels_pack.o: kernels_pack.S $(PACK)
 	@mkdir -p build
 	$(CC) -c -fPIC kernels_pack.S -o $@
 
-$(TARGET): ggml-spasm.c build/kernels_pack.o
+build/obj/%.o: src/%.c $(HDRS)
+	@mkdir -p build/obj
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(TARGET): $(OBJS) build/kernels_pack.o
 	@mkdir -p build
-	$(CC) $(CFLAGS) ggml-spasm.c build/kernels_pack.o $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(OBJS) build/kernels_pack.o $(LDFLAGS) -o $@
 
 bench-deep-ctx: $(BENCH_DEEP_CTX)
 
