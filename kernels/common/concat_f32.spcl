@@ -1,0 +1,108 @@
+// Portable Single-Dispatch 3D-Batched CONCAT F32/I32 (dim = 0, 1, or 2).
+// Launch: grid = (align_up(dst_ne0, 64), dst_ne1, dst_ne2), wg = (64, 1, 1)
+
+fn copy_row_u32(
+    ps: ptr<u32>,
+    pd: ptr<u32>,
+    ne0: u32,
+    s_nb0: u32,
+    d_nb0: u32,
+    base: u32,
+) {
+    if (s_nb0 == 4) && (d_nb0 == 4) {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let m = (splat(idx) + lane_id()) < splat(ne0);
+                vstore_masked(pd + idx, vload_masked(ps + idx, m, 0), m);
+            }
+        }
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(ne0);
+                let v = vgather_masked(ps, i0 * splat(s_nb0), m, 0);
+                vscatter_masked(pd, i0 * splat(d_nb0), v, m);
+            }
+        }
+    }
+}
+
+@waves(2)
+kernel concat_f32(
+    ptr_a: ptr<u32>,
+    ptr_b: ptr<u32>,
+    ptr_d: ptr<u32>,
+    ne0: u32,
+    split: u32,
+    dim: u32,
+    a_nb0: u32,
+    a_nb1: u32,
+    a_nb2: u32,
+    b_nb0: u32,
+    b_nb1: u32,
+    b_nb2: u32,
+    d_nb0: u32,
+    d_nb1: u32,
+    d_nb2: u32,
+) {
+    let pd = byte_offset(ptr_d, mul_wide(gid.y, d_nb1) + mul_wide(gid.z, d_nb2));
+    let base = gid.x * 64 + wave_id() * W;
+
+    if dim == 0 {
+        let pa = byte_offset(ptr_a, mul_wide(gid.y, a_nb1) + mul_wide(gid.z, a_nb2));
+        let pb = byte_offset(ptr_b, mul_wide(gid.y, b_nb1) + mul_wide(gid.z, b_nb2));
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(ne0);
+                if (idx + W) <= split {
+                    if (a_nb0 == 4) && (d_nb0 == 4) {
+                        vstore_masked(pd + idx, vload_masked(pa + idx, m, 0), m);
+                    } else {
+                        let v = vgather_masked(pa, i0 * splat(a_nb0), m, 0);
+                        vscatter_masked(pd, i0 * splat(d_nb0), v, m);
+                    }
+                } else if idx >= split {
+                    let b_idx = idx - split;
+                    if (b_nb0 == 4) && (d_nb0 == 4) {
+                        vstore_masked(pd + idx, vload_masked(pb + b_idx, m, 0), m);
+                    } else {
+                        let v = vgather_masked(pb, (i0 - splat(split)) * splat(b_nb0), m, 0);
+                        vscatter_masked(pd, i0 * splat(d_nb0), v, m);
+                    }
+                } else {
+                    let is_a = i0 < splat(split);
+                    let is_b = i0 >= splat(split);
+                    let va = vgather_masked(pa, i0 * splat(a_nb0), m && is_a, 0);
+                    let vb = vgather_masked(pb, (i0 - splat(split)) * splat(b_nb0), m && is_b, 0);
+                    let v = select(is_a, va, vb);
+                    if d_nb0 == 4 {
+                        vstore_masked(pd + idx, v, m);
+                    } else {
+                        vscatter_masked(pd, i0 * splat(d_nb0), v, m);
+                    }
+                }
+            }
+        }
+    } else if dim == 1 {
+        if gid.y < split {
+            let pa = byte_offset(ptr_a, mul_wide(gid.y, a_nb1) + mul_wide(gid.z, a_nb2));
+            copy_row_u32(pa, pd, ne0, a_nb0, d_nb0, base);
+        } else {
+            let pb = byte_offset(ptr_b, mul_wide(gid.y - split, b_nb1) + mul_wide(gid.z, b_nb2));
+            copy_row_u32(pb, pd, ne0, b_nb0, d_nb0, base);
+        }
+    } else {
+        if gid.z < split {
+            let pa = byte_offset(ptr_a, mul_wide(gid.y, a_nb1) + mul_wide(gid.z, a_nb2));
+            copy_row_u32(pa, pd, ne0, a_nb0, d_nb0, base);
+        } else {
+            let pb = byte_offset(ptr_b, mul_wide(gid.y, b_nb1) + mul_wide(gid.z - split, b_nb2));
+            copy_row_u32(pb, pd, ne0, b_nb0, d_nb0, base);
+        }
+    }
+}

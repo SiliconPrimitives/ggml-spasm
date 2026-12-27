@@ -1,0 +1,63 @@
+// Portable 3D-Batched SSM_CONV F32 (with unrolled d_conv == 4 fast path + optional fused SiLU).
+// out[c, t, s] = (do_silu ? silu : id)(sum_{k=0..d_conv-1} src[t + k, c, s] * w[k, c])
+// Launch: grid = (align_up(d_inner, 64), n_t, n_s), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+include "inc/glu.spcl";
+
+@waves(2)
+kernel ssm_conv_f32(
+    ptr_src: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    d_conv: u32,
+    d_inner: u32,
+    src_nb1: u32,
+    src_nb2: u32,
+    w_nb1: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    n_t: u32,
+    do_silu: u32,
+) {
+    let ps = row_ptr(ptr_src, gid.z, src_nb2) + gid.y;
+    let pd = row_ptr2d(ptr_dst, gid.y, dst_nb1, gid.z, dst_nb2);
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for t in 0..64 step NUM_WAVES * W {
+        let idx = base + t;
+        if idx < d_inner {
+            let c = splat(idx) + lane_id();
+            let m = c < splat(d_inner);
+            let s_off = c * splat(src_nb1);
+            let w_off = c * splat(w_nb1);
+            let mut acc = splat(0.0);
+
+            if d_conv == 4 {
+                let s0 = vgather_masked(ps, s_off, m, 0.0);
+                let s1 = vgather_masked(ps + 1, s_off, m, 0.0);
+                let s2 = vgather_masked(ps + 2, s_off, m, 0.0);
+                let s3 = vgather_masked(ps + 3, s_off, m, 0.0);
+                let w0 = vgather_masked(ptr_w, w_off, m, 0.0);
+                let w1 = vgather_masked(ptr_w + 1, w_off, m, 0.0);
+                let w2 = vgather_masked(ptr_w + 2, w_off, m, 0.0);
+                let w3 = vgather_masked(ptr_w + 3, w_off, m, 0.0);
+                acc = s0 * w0;
+                acc = fma(s1, w1, acc);
+                acc = fma(s2, w2, acc);
+                acc = fma(s3, w3, acc);
+            } else {
+                for k in 0..d_conv {
+                    let sv = vgather_masked(ps + k, s_off, m, 0.0);
+                    let wv = vgather_masked(ptr_w + k, w_off, m, 0.0);
+                    acc = fma(sv, wv, acc);
+                }
+            }
+
+            if do_silu != 0 {
+                acc = silu(acc);
+            }
+            vstore_masked(pd + idx, acc, m);
+        }
+    }
+}

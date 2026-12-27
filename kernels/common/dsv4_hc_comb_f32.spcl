@@ -1,0 +1,162 @@
+// Portable GGML_OP_DSV4_HC_COMB F32 (hc = 4, Sinkhorn-Knopp doubly stochastic matrix).
+// 1 lane per token (it = 0..n_tokens-1), 4x4 matrix kept in vector registers.
+// Launch: grid = (align_up(n_tokens, 64), 1, 1), wg = (64, 1, 1)
+
+fn softmax4_scale(a: vec<f32>, b: vec<f32>, c: vec<f32>, d: vec<f32>) -> vec<f32> {
+    let mx = max(max(a, b), max(c, d));
+    return mx;
+}
+
+@waves(2)
+kernel dsv4_hc_comb_f32(
+    ptr_mixes: ptr<f32>,
+    ptr_scale: ptr<f32>,
+    ptr_base: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_tokens: u32,
+    n_iter: u32,
+    eps: f32,
+    nbm0: u32,
+    nbm1: u32,
+    nbs0: u32,
+    nbb0: u32,
+    nbd0: u32,
+    nbd1: u32,
+    nbd2: u32,
+) {
+    let scale_comb = load(byte_offset(ptr_scale, mul_wide(2, nbs0)));
+    let vsc = splat(scale_comb);
+    let veps = splat(eps);
+
+    // Preload uniform base[8..23] via scalar K$
+    let b00 = load(byte_offset(ptr_base, mul_wide(8, nbb0)));
+    let b01 = load(byte_offset(ptr_base, mul_wide(9, nbb0)));
+    let b02 = load(byte_offset(ptr_base, mul_wide(10, nbb0)));
+    let b03 = load(byte_offset(ptr_base, mul_wide(11, nbb0)));
+    let b10 = load(byte_offset(ptr_base, mul_wide(12, nbb0)));
+    let b11 = load(byte_offset(ptr_base, mul_wide(13, nbb0)));
+    let b12 = load(byte_offset(ptr_base, mul_wide(14, nbb0)));
+    let b13 = load(byte_offset(ptr_base, mul_wide(15, nbb0)));
+    let b20 = load(byte_offset(ptr_base, mul_wide(16, nbb0)));
+    let b21 = load(byte_offset(ptr_base, mul_wide(17, nbb0)));
+    let b22 = load(byte_offset(ptr_base, mul_wide(18, nbb0)));
+    let b23 = load(byte_offset(ptr_base, mul_wide(19, nbb0)));
+    let b30 = load(byte_offset(ptr_base, mul_wide(20, nbb0)));
+    let b31 = load(byte_offset(ptr_base, mul_wide(21, nbb0)));
+    let b32 = load(byte_offset(ptr_base, mul_wide(22, nbb0)));
+    let b33 = load(byte_offset(ptr_base, mul_wide(23, nbb0)));
+
+    let base = gid.x * 64 + wave_id() * W;
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < n_tokens {
+            let it = splat(idx) + lane_id();
+            let m = it < splat(n_tokens);
+            let m_base = it * splat(nbm1) + splat(8 * nbm0);
+            let vnbm0 = splat(nbm0);
+
+            let mut a00 = fma(vgather_masked(ptr_mixes, m_base, m, 0.0), vsc, splat(b00));
+            let mut a01 = fma(vgather_masked(ptr_mixes, m_base + vnbm0, m, 0.0), vsc, splat(b01));
+            let mut a02 = fma(vgather_masked(ptr_mixes, m_base + splat(2 * nbm0), m, 0.0), vsc, splat(b02));
+            let mut a03 = fma(vgather_masked(ptr_mixes, m_base + splat(3 * nbm0), m, 0.0), vsc, splat(b03));
+
+            let mut a10 = fma(vgather_masked(ptr_mixes, m_base + splat(4 * nbm0), m, 0.0), vsc, splat(b10));
+            let mut a11 = fma(vgather_masked(ptr_mixes, m_base + splat(5 * nbm0), m, 0.0), vsc, splat(b11));
+            let mut a12 = fma(vgather_masked(ptr_mixes, m_base + splat(6 * nbm0), m, 0.0), vsc, splat(b12));
+            let mut a13 = fma(vgather_masked(ptr_mixes, m_base + splat(7 * nbm0), m, 0.0), vsc, splat(b13));
+
+            let mut a20 = fma(vgather_masked(ptr_mixes, m_base + splat(8 * nbm0), m, 0.0), vsc, splat(b20));
+            let mut a21 = fma(vgather_masked(ptr_mixes, m_base + splat(9 * nbm0), m, 0.0), vsc, splat(b21));
+            let mut a22 = fma(vgather_masked(ptr_mixes, m_base + splat(10 * nbm0), m, 0.0), vsc, splat(b22));
+            let mut a23 = fma(vgather_masked(ptr_mixes, m_base + splat(11 * nbm0), m, 0.0), vsc, splat(b23));
+
+            let mut a30 = fma(vgather_masked(ptr_mixes, m_base + splat(12 * nbm0), m, 0.0), vsc, splat(b30));
+            let mut a31 = fma(vgather_masked(ptr_mixes, m_base + splat(13 * nbm0), m, 0.0), vsc, splat(b31));
+            let mut a32 = fma(vgather_masked(ptr_mixes, m_base + splat(14 * nbm0), m, 0.0), vsc, splat(b32));
+            let mut a33 = fma(vgather_masked(ptr_mixes, m_base + splat(15 * nbm0), m, 0.0), vsc, splat(b33));
+
+            // Row-wise softmax + eps for rows 0..3
+            let mx0 = softmax4_scale(a00, a01, a02, a03);
+            a00 = exp(a00 - mx0); a01 = exp(a01 - mx0); a02 = exp(a02 - mx0); a03 = exp(a03 - mx0);
+            let inv0 = rcp((a00 + a01) + (a02 + a03));
+            a00 = fma(a00, inv0, veps); a01 = fma(a01, inv0, veps); a02 = fma(a02, inv0, veps); a03 = fma(a03, inv0, veps);
+
+            let mx1 = softmax4_scale(a10, a11, a12, a13);
+            a10 = exp(a10 - mx1); a11 = exp(a11 - mx1); a12 = exp(a12 - mx1); a13 = exp(a13 - mx1);
+            let inv1 = rcp((a10 + a11) + (a12 + a13));
+            a10 = fma(a10, inv1, veps); a11 = fma(a11, inv1, veps); a12 = fma(a12, inv1, veps); a13 = fma(a13, inv1, veps);
+
+            let mx2 = softmax4_scale(a20, a21, a22, a23);
+            a20 = exp(a20 - mx2); a21 = exp(a21 - mx2); a22 = exp(a22 - mx2); a23 = exp(a23 - mx2);
+            let inv2 = rcp((a20 + a21) + (a22 + a23));
+            a20 = fma(a20, inv2, veps); a21 = fma(a21, inv2, veps); a22 = fma(a22, inv2, veps); a23 = fma(a23, inv2, veps);
+
+            let mx3 = softmax4_scale(a30, a31, a32, a33);
+            a30 = exp(a30 - mx3); a31 = exp(a31 - mx3); a32 = exp(a32 - mx3); a33 = exp(a33 - mx3);
+            let inv3 = rcp((a30 + a31) + (a32 + a33));
+            a30 = fma(a30, inv3, veps); a31 = fma(a31, inv3, veps); a32 = fma(a32, inv3, veps); a33 = fma(a33, inv3, veps);
+
+            // Sinkhorn-Knopp: first norm_cols, then (n_iter - 1) rounds of norm_rows + norm_cols
+            let mut c0 = rcp(veps + a00 + a10 + a20 + a30);
+            a00 = a00 * c0; a10 = a10 * c0; a20 = a20 * c0; a30 = a30 * c0;
+            let mut c1 = rcp(veps + a01 + a11 + a21 + a31);
+            a01 = a01 * c1; a11 = a11 * c1; a21 = a21 * c1; a31 = a31 * c1;
+            let mut c2 = rcp(veps + a02 + a12 + a22 + a32);
+            a02 = a02 * c2; a12 = a12 * c2; a22 = a22 * c2; a32 = a32 * c2;
+            let mut c3 = rcp(veps + a03 + a13 + a23 + a33);
+            a03 = a03 * c3; a13 = a13 * c3; a23 = a23 * c3; a33 = a33 * c3;
+
+            let mut iter = 1;
+            while iter < n_iter {
+                let r0 = rcp(veps + a00 + a01 + a02 + a03);
+                a00 = a00 * r0; a01 = a01 * r0; a02 = a02 * r0; a03 = a03 * r0;
+                let r1 = rcp(veps + a10 + a11 + a12 + a13);
+                a10 = a10 * r1; a11 = a11 * r1; a12 = a12 * r1; a13 = a13 * r1;
+                let r2 = rcp(veps + a20 + a21 + a22 + a23);
+                a20 = a20 * r2; a21 = a21 * r2; a22 = a22 * r2; a23 = a23 * r2;
+                let r3 = rcp(veps + a30 + a31 + a32 + a33);
+                a30 = a30 * r3; a31 = a31 * r3; a32 = a32 * r3; a33 = a33 * r3;
+
+                c0 = rcp(veps + a00 + a10 + a20 + a30);
+                a00 = a00 * c0; a10 = a10 * c0; a20 = a20 * c0; a30 = a30 * c0;
+                c1 = rcp(veps + a01 + a11 + a21 + a31);
+                a01 = a01 * c1; a11 = a11 * c1; a21 = a21 * c1; a31 = a31 * c1;
+                c2 = rcp(veps + a02 + a12 + a22 + a32);
+                a02 = a02 * c2; a12 = a12 * c2; a22 = a22 * c2; a32 = a32 * c2;
+                c3 = rcp(veps + a03 + a13 + a23 + a33);
+                a03 = a03 * c3; a13 = a13 * c3; a23 = a23 * c3; a33 = a33 * c3;
+
+                iter = iter + 1;
+            }
+
+            // Store 4x4 matrix
+            let d0 = it * splat(nbd2);
+            let d1 = d0 + splat(nbd1);
+            let d2 = d1 + splat(nbd1);
+            let d3 = d2 + splat(nbd1);
+            let vnbd0 = splat(nbd0);
+            let vnbd0_2 = splat(2 * nbd0);
+            let vnbd0_3 = splat(3 * nbd0);
+
+            vscatter_masked(ptr_dst, d0, a00, m);
+            vscatter_masked(ptr_dst, d0 + vnbd0, a01, m);
+            vscatter_masked(ptr_dst, d0 + vnbd0_2, a02, m);
+            vscatter_masked(ptr_dst, d0 + vnbd0_3, a03, m);
+
+            vscatter_masked(ptr_dst, d1, a10, m);
+            vscatter_masked(ptr_dst, d1 + vnbd0, a11, m);
+            vscatter_masked(ptr_dst, d1 + vnbd0_2, a12, m);
+            vscatter_masked(ptr_dst, d1 + vnbd0_3, a13, m);
+
+            vscatter_masked(ptr_dst, d2, a20, m);
+            vscatter_masked(ptr_dst, d2 + vnbd0, a21, m);
+            vscatter_masked(ptr_dst, d2 + vnbd0_2, a22, m);
+            vscatter_masked(ptr_dst, d2 + vnbd0_3, a23, m);
+
+            vscatter_masked(ptr_dst, d3, a30, m);
+            vscatter_masked(ptr_dst, d3 + vnbd0, a31, m);
+            vscatter_masked(ptr_dst, d3 + vnbd0_2, a32, m);
+            vscatter_masked(ptr_dst, d3 + vnbd0_3, a33, m);
+        }
+    }
+}

@@ -1,0 +1,94 @@
+// Portable GGML_OP_DSV4_HC_PRE F32.
+// dst[i0, it] = scale * sum_{ih=0..hc-1} x[i0, ih, it] * (gated ? sigmoid(w[i0, ih, it]) : w[ih, it])
+// Launch: grid = (align_up(n_embd, 64), chunk_tokens, 1), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+include "inc/glu.spcl";
+
+@waves(2)
+kernel dsv4_hc_pre_f32(
+    ptr_x: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_embd: u32,
+    hc: u32,
+    scale: f32,
+    gated: u32,
+    nbx0: u32,
+    nbx1: u32,
+    nbx2: u32,
+    nbw0: u32,
+    nbw1: u32,
+    nbw2: u32,
+    nbd0: u32,
+    nbd1: u32,
+) {
+    let px_base = row_ptr(ptr_x, gid.y, nbx2);
+    let pd_base = row_ptr(ptr_dst, gid.y, nbd1);
+    let mut w_tok_nb = nbw1;
+    if gated != 0 {
+        w_tok_nb = nbw2;
+    }
+    let pw_base = row_ptr(ptr_w, gid.y, w_tok_nb);
+    let base = gid.x * 64 + wave_id() * W;
+    let vscale = splat(scale);
+
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < n_embd {
+            let i0 = splat(idx) + lane_id();
+            let m = i0 < splat(n_embd);
+            let mut sum = splat(0.0);
+            let mut px = px_base;
+            let mut pw = pw_base;
+
+            if gated == 0 {
+                if nbx0 == 4 {
+                    for ih in 0..hc {
+                        let xv = vload_masked(px + idx, m, 0.0);
+                        let wv = load(pw);
+                        sum = fma(xv, splat(wv), sum);
+                        px = byte_offset(px, nbx1);
+                        pw = byte_offset(pw, nbw0);
+                    }
+                } else {
+                    let xoff = i0 * splat(nbx0);
+                    for ih in 0..hc {
+                        let xv = vgather_masked(px, xoff, m, 0.0);
+                        let wv = load(pw);
+                        sum = fma(xv, splat(wv), sum);
+                        px = byte_offset(px, nbx1);
+                        pw = byte_offset(pw, nbw0);
+                    }
+                }
+            } else {
+                if (nbx0 == 4) && (nbw0 == 4) {
+                    for ih in 0..hc {
+                        let xv = vload_masked(px + idx, m, 0.0);
+                        let wv = vload_masked(pw + idx, m, 0.0);
+                        sum = fma(xv, sigmoid(wv), sum);
+                        px = byte_offset(px, nbx1);
+                        pw = byte_offset(pw, nbw1);
+                    }
+                } else {
+                    let xoff = i0 * splat(nbx0);
+                    let woff = i0 * splat(nbw0);
+                    for ih in 0..hc {
+                        let xv = vgather_masked(px, xoff, m, 0.0);
+                        let wv = vgather_masked(pw, woff, m, 0.0);
+                        sum = fma(xv, sigmoid(wv), sum);
+                        px = byte_offset(px, nbx1);
+                        pw = byte_offset(pw, nbw1);
+                    }
+                }
+            }
+
+            let out = vscale * sum;
+            if nbd0 == 4 {
+                vstore_masked(pd_base + idx, out, m);
+            } else {
+                vscatter_masked(pd_base, i0 * splat(nbd0), out, m);
+            }
+        }
+    }
+}

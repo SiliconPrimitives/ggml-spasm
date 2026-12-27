@@ -1,0 +1,103 @@
+// Portable GGML_OP_DSV4_HC_POST F32.
+// dst[i0, idst, it] = x[i0, it]*post[idst, it]
+//   + (comb ? sum_{isrc} res[i0, isrc, it]*comb[idst, isrc, it] : res[i0, idst, it])
+// Launch: grid = (align_up(n_embd, 64), hc, chunk_tokens), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel dsv4_hc_post_f32(
+    ptr_x: ptr<f32>,
+    ptr_res: ptr<f32>,
+    ptr_post: ptr<f32>,
+    ptr_comb: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_embd: u32,
+    hc: u32,
+    nbx0: u32,
+    nbx1: u32,
+    nbr0: u32,
+    nbr1: u32,
+    nbr2: u32,
+    nbp0: u32,
+    nbp1: u32,
+    nbc0: u32,
+    nbc1: u32,
+    nbc2: u32,
+    nbd0: u32,
+    nbd1: u32,
+    nbd2: u32,
+    post_sc: f32,
+    flags: u32,
+) {
+    let px = row_ptr(ptr_x, gid.z, nbx1);
+    let pr_tok = row_ptr(ptr_res, gid.z, nbr2);
+    let pd = row_ptr2d(ptr_dst, gid.y, nbd1, gid.z, nbd2);
+
+    let mut post_val = load(row_ptr2d(ptr_post, gid.y, nbp0, gid.z, nbp1));
+    if (flags & 1) != 0 {
+        post_val = post_sc * rcp(1.0 + exp(-post_val));
+    }
+    let vpost = splat(post_val);
+    let base = gid.x * 64 + wave_id() * W;
+
+    if is_null(ptr_comb) {
+        let pr = row_ptr(pr_tok, gid.y, nbr1);
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < n_embd {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(n_embd);
+                if (nbx0 == 4) && (nbr0 == 4) && (nbd0 == 4) {
+                    let xv = vload_masked(px + idx, m, 0.0);
+                    let rv = vload_masked(pr + idx, m, 0.0);
+                    vstore_masked(pd + idx, fma(xv, vpost, rv), m);
+                } else {
+                    let xv = vgather_masked(px, i0 * splat(nbx0), m, 0.0);
+                    let rv = vgather_masked(pr, i0 * splat(nbr0), m, 0.0);
+                    vscatter_masked(pd, i0 * splat(nbd0), fma(xv, vpost, rv), m);
+                }
+            }
+        }
+    } else {
+        let pc_base = row_ptr2d(ptr_comb, gid.y, nbc0, gid.z, nbc2);
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < n_embd {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(n_embd);
+                let mut sum = splat(0.0);
+                if nbx0 == 4 {
+                    sum = vload_masked(px + idx, m, 0.0) * vpost;
+                } else {
+                    sum = vgather_masked(px, i0 * splat(nbx0), m, 0.0) * vpost;
+                }
+                let mut pr = pr_tok;
+                let mut pc = pc_base;
+                if nbr0 == 4 {
+                    for isrc in 0..hc {
+                        let rv = vload_masked(pr + idx, m, 0.0);
+                        let cv = load(pc);
+                        sum = fma(rv, splat(cv), sum);
+                        pr = byte_offset(pr, nbr1);
+                        pc = byte_offset(pc, nbc1);
+                    }
+                } else {
+                    let roff = i0 * splat(nbr0);
+                    for isrc in 0..hc {
+                        let rv = vgather_masked(pr, roff, m, 0.0);
+                        let cv = load(pc);
+                        sum = fma(rv, splat(cv), sum);
+                        pr = byte_offset(pr, nbr1);
+                        pc = byte_offset(pc, nbc1);
+                    }
+                }
+                if nbd0 == 4 {
+                    vstore_masked(pd + idx, sum, m);
+                } else {
+                    vscatter_masked(pd, i0 * splat(nbd0), sum, m);
+                }
+            }
+        }
+    }
+}

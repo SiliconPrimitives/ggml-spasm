@@ -1,0 +1,53 @@
+// Portable GGML_OP_OUT_PROD (src0: F32/F16, src1: F32/F16 -> dst: F32).
+// dst[m, n] = sum_{k=0..K-1} src0[m, k] * src1[n, k]
+// Launch: grid = (align_up(M, 64), N, 1), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel out_prod(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    m_dim: u32,
+    k_dim: u32,
+    a_nb1: u32,
+    b_nb0: u32,
+    b_nb1: u32,
+    c_nb1: u32,
+    flags: u32,
+) {
+    let pb_base = row_ptr(ptr_b, gid.y, b_nb0);
+    let pc = row_ptr(ptr_c, gid.y, c_nb1);
+    let a_f16 = (flags & 1) != 0;
+    let b_f16 = (flags & 2) != 0;
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for t in 0..64 step NUM_WAVES * W {
+        let idx = base + t;
+        if idx < m_dim {
+            let m = (splat(idx) + lane_id()) < splat(m_dim);
+            let mut acc = splat(0.0);
+            let mut pa = ptr_a;
+            let mut pb = pb_base;
+            for k in 0..k_dim {
+                let mut av = splat(0.0);
+                if a_f16 {
+                    av = vload_masked((pa as ptr<f16>) + idx, m, 0.0);
+                } else {
+                    av = vload_masked(pa + idx, m, 0.0);
+                }
+                let mut bv = 0.0;
+                if b_f16 {
+                    bv = load(pb as ptr<f16>);
+                } else {
+                    bv = load(pb);
+                }
+                acc = fma(av, splat(bv), acc);
+                pa = byte_offset(pa, a_nb1);
+                pb = byte_offset(pb, b_nb1);
+            }
+            vstore_masked(pc + idx, acc, m);
+        }
+    }
+}

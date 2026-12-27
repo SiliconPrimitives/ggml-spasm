@@ -1,0 +1,60 @@
+// Portable 3D-Batched in-place MUL_MAT_ID weight scale epilogue (F32).
+// Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel mul_mat_id_scale_f32(
+    ptr_dst: ptr<f32>,
+    ptr_scale: ptr<f32>,
+    ptr_ids: ptr<i32>,
+    ne0: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    ids_nb0: u32,
+    ids_nb1: u32,
+    s_nb0: u32,
+    s_exp_nb: u32,
+) {
+    let expert = load(byte_offset(ptr_ids, mul_wide(gid.y, ids_nb0) + mul_wide(gid.z, ids_nb1)));
+    if expert < 0 {
+        return;
+    }
+
+    let ps = row_ptr(ptr_scale, expert as u32, s_exp_nb);
+    let pd = row_ptr2d(ptr_dst, gid.y, dst_nb1, gid.z, dst_nb2);
+    let base = gid.x * 64 + wave_id() * W;
+
+    if s_nb0 == 0 {
+        let sc = splat(load(ps));
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let m = (splat(idx) + lane_id()) < splat(ne0);
+                let v = vload_masked(pd + idx, m, 0.0);
+                vstore_masked(pd + idx, v * sc, m);
+            }
+        }
+    } else if s_nb0 == 4 {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let m = (splat(idx) + lane_id()) < splat(ne0);
+                let v = vload_masked(pd + idx, m, 0.0);
+                let sc = vload_masked(ps + idx, m, 0.0);
+                vstore_masked(pd + idx, v * sc, m);
+            }
+        }
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(ne0);
+                let v = vload_masked(pd + idx, m, 0.0);
+                let sc = vgather_masked(ps, i0 * splat(s_nb0), m, 0.0);
+                vstore_masked(pd + idx, v * sc, m);
+            }
+        }
+    }
+}
