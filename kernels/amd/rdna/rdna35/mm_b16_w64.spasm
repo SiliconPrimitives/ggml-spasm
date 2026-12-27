@@ -1,9 +1,8 @@
-; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave 2x-Pipelined MUL_MAT BF16 x F32 -> F32
-; - 64 lanes x 8 BF16s/lane (global_load_b128) = 512 elems = 1024 B sequential per iter
-; - 2x software-pipelined weights, exact F32 unpack (lshl 16 / and 0xffff0000), ZERO LDS, ZERO barriers, 26 VGPRs
+; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave 2x-Pipelined MUL_MAT F16 / BF16 x F32 -> F32
+; Defines: IS_BF16={0 (F16 via v_dot2_f32_f16), 1 (BF16 via exact F32 FMA)}
+; - 64 lanes x 8 elems/lane (global_load_b128) = 512 elems = 1024 B sequential per iter
 ; - Optional fused 1D F32 bias at ka[0x40] (ptr_bias != 0), handles ANY K >= 8 && K % 8 == 0
 ; Launch: grid = (M * 64, N, ne12), wg = (64, 1, 1)
-; Kernarg: ka_mul_mat (80 bytes)
 
 .arch gfx1150
 .wave64
@@ -11,13 +10,22 @@
 
 .include "inc/mm_w64_rdna35_common.inc"
 
-.macro BF16_COMPUTE_BANK w0
+.macro B16_COMPUTE_BANK w0
+.if IS_BF16
     .for _d, 0, 4
     v_lshlrev_b32      v24, 16, v$(\w0 + _d)
     v_and_b32          v25, s35, v$(\w0 + _d)
     v_fma_f32          v0, v24, v$(16 + 2 * _d), v0
     v_fma_f32          v4, v25, v$(17 + 2 * _d), v4
     .endfor
+.else
+    .for _d, 0, 4
+    v_cvt_pk_rtz_f16_f32 v$(16 + _d), v$(16 + 2 * _d), v$(17 + 2 * _d)
+    .endfor
+    .for _d, 0, 4
+    v_dot2_f32_f16     v0, v$(\w0 + _d), v$(16 + _d), v0
+    .endfor
+.endif
 .endm
 
 .macro PIPE_LOAD_W_A
@@ -39,29 +47,35 @@
     s_addc_u32         s19, s19, 0
 .endm
 .macro PIPE_COMPUTE_A
-    BF16_COMPUTE_BANK  8
+    B16_COMPUTE_BANK   8
 .endm
 .macro PIPE_COMPUTE_B
-    BF16_COMPUTE_BANK  12
+    B16_COMPUTE_BANK   12
 .endm
 
     MM_W64_F32_BIAS_PROLOGUE
 
-    v_mov_b32          v3, v0
-    v_lshlrev_b32      v1, 4, v0
-    v_lshlrev_b32      v2, 5, v0
+    v_mov_b32          v3,  v0
+    v_lshlrev_b32      v1,  4, v0
+    v_lshlrev_b32      v2,  5, v0
+.if IS_BF16
     s_mov_b32          s35, 0xffff0000
+.endif
 
     s_lshr_b32         s32, s22, 3
     s_lshr_b32         s33, s32, 6
     s_and_b32          s34, s32, 63
     v_mov_b32          v0, 0
+.if IS_BF16
     v_mov_b32          v4, 0
+.endif
 
     MM_W64_2X_PIPE_LOOP 1, s34, v3, 42, 43
 
 reduce:
+.if IS_BF16
     v_add_f32          v0, v0, v4
+.endif
     MM_W64_REDUCE_DPP_4LANE_BODY v0, 20, 21, 1
 done:
     s_endpgm

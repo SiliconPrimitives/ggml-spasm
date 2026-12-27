@@ -1158,5 +1158,70 @@
     "kernel": "amd/rdna/unary_f32.spasm",
     "name": "unary_f32",
     "defines": "OP=gelu"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=b8_b8"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=b16_b16"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=f32_f32"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=f32_f16"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=f16_f32"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=f32_bf16"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=bf16_f32"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=f16_bf16"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=bf16_f16"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=f32_i32"
+  },
+  {
+    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "name": "cpy_scalar",
+    "defines": "OP=i32_f32"
+  },
+  {
+    "kernel": "amd/rdna/rdna35/mm_b16_w64.spasm",
+    "name": "mm_b16_w64",
+    "defines": "IS_BF16=0"
+  },
+  {
+    "kernel": "amd/rdna/rdna35/mm_b16_w64.spasm",
+    "name": "mm_b16_w64",
+    "defines": "IS_BF16=1"
   }
 ]

@@ -27539,23 +27539,23 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_silu_f32     = load_embedded_kernel_d("unary_f32", "OP=silu");
     bctx->k_sigmoid_f32  = load_embedded_kernel_d("unary_f32", "OP=sigmoid");
     bctx->k_softplus_f32 = load_embedded_kernel_d("unary_f32", "OP=softplus");
-    bctx->k_cpy_f32_f32   = load_embedded_kernel("cpy_f32_f32");
+    bctx->k_cpy_f32_f32   = load_embedded_kernel_d("cpy_scalar", "OP=f32_f32");
     bctx->k_cpy_f32_vec   = load_embedded_kernel("cpy_f32_vec");
     bctx->k_transpose_f32 = load_embedded_kernel("transpose_f32");
-    bctx->k_cpy_f32_f16   = load_embedded_kernel("cpy_f32_f16");
-    bctx->k_cpy_f16_f32   = load_embedded_kernel("cpy_f16_f32");
+    bctx->k_cpy_f32_f16   = load_embedded_kernel_d("cpy_scalar", "OP=f32_f16");
+    bctx->k_cpy_f16_f32   = load_embedded_kernel_d("cpy_scalar", "OP=f16_f32");
     bctx->k_cpy_f32_q8_0  = load_embedded_kernel("cpy_f32_q8_0");
     bctx->k_cpy_q8_0_f32  = load_embedded_kernel("cpy_q8_0_f32");
     bctx->k_cpy_q8_0_f16  = load_embedded_kernel("cpy_q8_0_f16");
     bctx->k_cpy_q4_0_f16  = load_embedded_kernel("cpy_q4_0_f16");
     bctx->k_cpy_q8_0_q8_0 = load_embedded_kernel("cpy_q8_0_q8_0");
-    bctx->k_cpy_b16_b16   = load_embedded_kernel("cpy_b16_b16");
-    bctx->k_cpy_b8_b8     = load_embedded_kernel("cpy_b8_b8");
-    bctx->k_cpy_f32_bf16  = load_embedded_kernel("cpy_f32_bf16");
-    bctx->k_cpy_bf16_f32  = load_embedded_kernel("cpy_bf16_f32");
-    bctx->k_cpy_f16_bf16  = load_embedded_kernel("cpy_f16_bf16");
-    bctx->k_cpy_bf16_f16  = load_embedded_kernel("cpy_bf16_f16");
-    bctx->k_cpy_f32_i32   = load_embedded_kernel("cpy_f32_i32");
+    bctx->k_cpy_b16_b16   = load_embedded_kernel_d("cpy_scalar", "OP=b16_b16");
+    bctx->k_cpy_b8_b8     = load_embedded_kernel_d("cpy_scalar", "OP=b8_b8");
+    bctx->k_cpy_f32_bf16  = load_embedded_kernel_d("cpy_scalar", "OP=f32_bf16");
+    bctx->k_cpy_bf16_f32  = load_embedded_kernel_d("cpy_scalar", "OP=bf16_f32");
+    bctx->k_cpy_f16_bf16  = load_embedded_kernel_d("cpy_scalar", "OP=f16_bf16");
+    bctx->k_cpy_bf16_f16  = load_embedded_kernel_d("cpy_scalar", "OP=bf16_f16");
+    bctx->k_cpy_f32_i32   = load_embedded_kernel_d("cpy_scalar", "OP=f32_i32");
     bctx->k_cpy_f32_q4_0  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q4_0");
     bctx->k_cpy_f32_q4_1  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q4_1");
     bctx->k_cpy_f32_q5_0  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q5_0");
@@ -27857,13 +27857,13 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         ? load_embedded_kernel("mul_mat_iq2_xxs_mc_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_f16_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_f16_rdna35_w64")
+        ? load_embedded_kernel_d("mm_b16_w64", "IS_BF16=0")
         : NULL;
     bctx->k_mul_mat_f32_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_f32_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_bf16_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_bf16_rdna35_w64")
+        ? load_embedded_kernel_d("mm_b16_w64", "IS_BF16=1")
         : NULL;
     bctx->k_mul_mat_bf16_wmma_16x16_rdna35 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_bf16_wmma_16x16_rdna35")
@@ -27994,7 +27994,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_tanh_f32               = load_embedded_kernel_d("unary_f32", "OP=tanh");
     bctx->k_gelu_f32               = load_embedded_kernel_d("unary_f32", "OP=gelu");
     bctx->k_log_f32                = load_embedded_kernel_d("unary_f32", "OP=log");
-    bctx->k_cpy_i32_f32            = load_embedded_kernel("cpy_i32_f32");
+    bctx->k_cpy_i32_f32            = load_embedded_kernel_d("cpy_scalar", "OP=i32_f32");
     bctx->k_geglu_f32              = load_embedded_kernel("geglu_f32");
     bctx->k_swiglu_oai_f32         = load_embedded_kernel("swiglu_oai_f32");
     bctx->k_pad_f32                = load_embedded_kernel("pad_f32");

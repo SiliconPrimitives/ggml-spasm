@@ -68,6 +68,14 @@
     s_load_b512        \dst, \base, \off scope:SCOPE_CU
 .endm
 
+.macro ARCH_GLOBAL_LOAD_U8 dst, vaddr, saddr
+    global_load_u8     \dst, \vaddr, \saddr scope:SCOPE_CU
+.endm
+
+.macro ARCH_GLOBAL_LOAD_U16 dst, vaddr, saddr
+    global_load_u16    \dst, \vaddr, \saddr scope:SCOPE_CU
+.endm
+
 .macro ARCH_GLOBAL_LOAD_B32 dst, vaddr, saddr
     global_load_b32    \dst, \vaddr, \saddr scope:SCOPE_CU
 .endm
@@ -78,6 +86,14 @@
 
 .macro ARCH_GLOBAL_LOAD_B128 dst, vaddr, saddr
     global_load_b128   \dst, \vaddr, \saddr scope:SCOPE_CU
+.endm
+
+.macro ARCH_GLOBAL_STORE_B8 vaddr, data, saddr
+    global_store_b8    \vaddr, \data, \saddr scope:SCOPE_CU
+.endm
+
+.macro ARCH_GLOBAL_STORE_B16 vaddr, data, saddr
+    global_store_b16   \vaddr, \data, \saddr scope:SCOPE_CU
 .endm
 
 .macro ARCH_GLOBAL_STORE_B32 vaddr, data, saddr

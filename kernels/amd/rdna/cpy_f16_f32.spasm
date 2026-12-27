@@ -1,6 +1,0 @@
-; RDNA4 (gfx1201) 3D-Batched strided F16 -> F32 copy (supports reshaped CONT/CPY)
-.include "inc/cpy_common.inc"
-    CPY_3D_PROLOGUE
-    CPY_SCALAR_LOAD    global_load_u16
-    v_cvt_f32_f16      v4, v4
-    CPY_SCALAR_STORE_END global_store_b32
