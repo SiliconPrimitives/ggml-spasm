@@ -543,3 +543,57 @@ kv_tile_next:
     global_store_b128  v48, v[$(\stg_v+4):$(\stg_v+7)], s[14:15] offset:$(\off + 16)
     s_mov_b32          exec_lo, s58
 .endm
+
+; Software-pipelined WMMA #2 (O += V^T @ P^T) for n_tiles (even >= 2) starting at o_base.
+; Assumes v[40:47] and v[56:63] are already preloaded from v10 offsets 0..48.
+.macro fa35w_wmma2_pipelined o_base, n_tiles, use_d_base, d_off, exit_lbl, lbl_pfx
+.for _i, 0, $(\n_tiles - 1)
+    .set _o, (\o_base) + _i * 8
+    .set _nxt, (_i + 1) * 1280
+.if $(\use_d_base)
+    s_add_u32          s58, s74, $((\d_off) + (_i + 1) * 16)
+    s_cmp_lt_u32       s58, s17
+.else
+    s_cmp_lt_u32       $((_i + 1) * 16), s17
+.endif
+    s_cbranch_scc0     \lbl_pfx()_last_$(_i)
+.if _i % 2 == 0
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[40:47], v[16:23], v[$(_o):$(_o+7)]
+    ds_load_b128       v[32:35], v10 offset:$(_nxt)
+    ds_load_b128       v[36:39], v10 offset:$(_nxt+16)
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[56:63], v[24:31], v[$(_o):$(_o+7)]
+    ds_load_b128       v[64:67], v10 offset:$(_nxt+32)
+    ds_load_b128       v[68:71], v10 offset:$(_nxt+48)
+    s_branch           \lbl_pfx()_next_$(_i)
+\lbl_pfx()_last_$(_i):
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[40:47], v[16:23], v[$(_o):$(_o+7)]
+    s_waitcnt          lgkmcnt(0)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[56:63], v[24:31], v[$(_o):$(_o+7)]
+.else
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[32:39], v[16:23], v[$(_o):$(_o+7)]
+    ds_load_b128       v[40:43], v10 offset:$(_nxt)
+    ds_load_b128       v[44:47], v10 offset:$(_nxt+16)
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[64:71], v[24:31], v[$(_o):$(_o+7)]
+    ds_load_b128       v[56:59], v10 offset:$(_nxt+32)
+    ds_load_b128       v[60:63], v10 offset:$(_nxt+48)
+    s_branch           \lbl_pfx()_next_$(_i)
+\lbl_pfx()_last_$(_i):
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[32:39], v[16:23], v[$(_o):$(_o+7)]
+    s_waitcnt          lgkmcnt(0)
+    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[64:71], v[24:31], v[$(_o):$(_o+7)]
+.endif
+    s_branch           \exit_lbl
+\lbl_pfx()_next_$(_i):
+.endr
+    .set _olast, (\o_base) + ((\n_tiles) - 1) * 8
+    s_waitcnt          lgkmcnt(2)
+    v_wmma_f32_16x16x16_f16 v[$(_olast):$(_olast+7)], v[32:39], v[16:23], v[$(_olast):$(_olast+7)]
+    s_waitcnt          lgkmcnt(0)
+    v_wmma_f32_16x16x16_f16 v[$(_olast):$(_olast+7)], v[64:71], v[24:31], v[$(_olast):$(_olast+7)]
+.endm

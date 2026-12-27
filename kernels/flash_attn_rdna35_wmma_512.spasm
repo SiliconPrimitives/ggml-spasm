@@ -4,39 +4,30 @@
 
 .include "inc/fa_rdna35_wmma_common.inc"
 
+.macro fa512_q8_pack4 src_v, scale_v, dst_lo, dst_hi, t0, t1
+    v_bfe_i32          \t0, \src_v, 0, 8
+    v_bfe_i32          \t1, \src_v, 8, 8
+    v_cvt_f32_i32      \t0, \t0
+    v_cvt_f32_i32      \t1, \t1
+    v_mul_f32          \t0, \t0, \scale_v
+    v_mul_f32          \t1, \t1, \scale_v
+    v_cvt_pk_rtz_f16_f32 \dst_lo, \t0, \t1
+    v_bfe_i32          \t0, \src_v, 16, 8
+    v_ashrrev_i32      \t1, 24, \src_v
+    v_cvt_f32_i32      \t0, \t0
+    v_cvt_f32_i32      \t1, \t1
+    v_mul_f32          \t0, \t0, \scale_v
+    v_mul_f32          \t1, \t1, \scale_v
+    v_cvt_pk_rtz_f16_f32 \dst_hi, \t0, \t1
+.endm
+
 .macro fa512_q8_dequant_v blk
     v_mov_b32_dpp      v49, v$(\blk) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
     v_cvt_f32_f16      v49, v49
     v_perm_b32         v50, v$(\blk+1), v$(\blk), v48
     v_perm_b32         v51, v$(\blk+2), v$(\blk+1), v48
-    v_bfe_i32          v52, v50, 0, 8
-    v_bfe_i32          v53, v50, 8, 8
-    v_cvt_f32_i32      v52, v52
-    v_cvt_f32_i32      v53, v53
-    v_mul_f32          v52, v52, v49
-    v_mul_f32          v53, v53, v49
-    v_cvt_pk_rtz_f16_f32 v$(\blk), v52, v53
-    v_bfe_i32          v52, v50, 16, 8
-    v_ashrrev_i32      v53, 24, v50
-    v_cvt_f32_i32      v52, v52
-    v_cvt_f32_i32      v53, v53
-    v_mul_f32          v52, v52, v49
-    v_mul_f32          v53, v53, v49
-    v_cvt_pk_rtz_f16_f32 v$(\blk+1), v52, v53
-    v_bfe_i32          v52, v51, 0, 8
-    v_bfe_i32          v53, v51, 8, 8
-    v_cvt_f32_i32      v52, v52
-    v_cvt_f32_i32      v53, v53
-    v_mul_f32          v52, v52, v49
-    v_mul_f32          v53, v53, v49
-    v_cvt_pk_rtz_f16_f32 v$(\blk+2), v52, v53
-    v_bfe_i32          v52, v51, 16, 8
-    v_ashrrev_i32      v53, 24, v51
-    v_cvt_f32_i32      v52, v52
-    v_cvt_f32_i32      v53, v53
-    v_mul_f32          v52, v52, v49
-    v_mul_f32          v53, v53, v49
-    v_cvt_pk_rtz_f16_f32 v$(\blk+3), v52, v53
+    fa512_q8_pack4     v50, v49, v$(\blk),   v$(\blk+1), v52, v53
+    fa512_q8_pack4     v51, v49, v$(\blk+2), v$(\blk+3), v52, v53
 .endm
 
 .arch gfx1150
@@ -288,35 +279,9 @@ k512_pass_q8:
     v_mov_b32_dpp      v69, v$(_s) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
     v_cvt_f32_f16      v69, v69
     v_perm_b32         v70, v$(_s+1), v$(_s), v68
-    v_bfe_i32          v66, v70, 0, 8
-    v_bfe_i32          v67, v70, 8, 8
-    v_cvt_f32_i32      v66, v66
-    v_cvt_f32_i32      v67, v67
-    v_mul_f32          v66, v66, v69
-    v_mul_f32          v67, v67, v69
-    v_cvt_pk_rtz_f16_f32 v64, v66, v67
-    v_bfe_i32          v66, v70, 16, 8
-    v_ashrrev_i32      v67, 24, v70
-    v_cvt_f32_i32      v66, v66
-    v_cvt_f32_i32      v67, v67
-    v_mul_f32          v66, v66, v69
-    v_mul_f32          v67, v67, v69
-    v_cvt_pk_rtz_f16_f32 v65, v66, v67
+    fa512_q8_pack4     v70, v69, v64, v65, v66, v67
     v_perm_b32         v70, v$(_s+2), v$(_s+1), v68
-    v_bfe_i32          v71, v70, 0, 8
-    v_bfe_i32          v$(_s), v70, 8, 8
-    v_cvt_f32_i32      v71, v71
-    v_cvt_f32_i32      v$(_s), v$(_s)
-    v_mul_f32          v71, v71, v69
-    v_mul_f32          v$(_s), v$(_s), v69
-    v_cvt_pk_rtz_f16_f32 v66, v71, v$(_s)
-    v_bfe_i32          v71, v70, 16, 8
-    v_ashrrev_i32      v$(_s), 24, v70
-    v_cvt_f32_i32      v71, v71
-    v_cvt_f32_i32      v$(_s), v$(_s)
-    v_mul_f32          v71, v71, v69
-    v_mul_f32          v$(_s), v$(_s), v69
-    v_cvt_pk_rtz_f16_f32 v67, v71, v$(_s)
+    fa512_q8_pack4     v70, v69, v66, v67, v71, v$(_s)
     ds_store_b128      v11, v[64:67] offset:$(j*1088)
 .endr
 k512_pass_done:
@@ -431,51 +396,7 @@ o_rescale_done:
     v_add_nc_u32       v79, 64, v79
 .endif
     s_call_b64         s[92:93], v512_load_deq_store
-.for q, 0, 3
-    .set _o, 80 + p * 32 + q * 8
-    .set _nxt, (q + 1) * 1280
-    s_add_u32          s58, s74, $(p*64+(q+1)*16)
-    s_cmp_lt_u32       s58, s17
-    s_cbranch_scc0     w2_p$(p)_last_$(q)
-.if q % 2 == 0
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[40:47], v[16:23], v[$(_o):$(_o+7)]
-    ds_load_b128       v[32:35], v10 offset:$(_nxt)
-    ds_load_b128       v[36:39], v10 offset:$(_nxt+16)
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[56:63], v[24:31], v[$(_o):$(_o+7)]
-    ds_load_b128       v[64:67], v10 offset:$(_nxt+32)
-    ds_load_b128       v[68:71], v10 offset:$(_nxt+48)
-    s_branch           w2_p$(p)_next_$(q)
-w2_p$(p)_last_$(q):
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[40:47], v[16:23], v[$(_o):$(_o+7)]
-    s_waitcnt          lgkmcnt(0)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[56:63], v[24:31], v[$(_o):$(_o+7)]
-.else
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[32:39], v[16:23], v[$(_o):$(_o+7)]
-    ds_load_b128       v[40:43], v10 offset:$(_nxt)
-    ds_load_b128       v[44:47], v10 offset:$(_nxt+16)
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[64:71], v[24:31], v[$(_o):$(_o+7)]
-    ds_load_b128       v[56:59], v10 offset:$(_nxt+32)
-    ds_load_b128       v[60:63], v10 offset:$(_nxt+48)
-    s_branch           w2_p$(p)_next_$(q)
-w2_p$(p)_last_$(q):
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[32:39], v[16:23], v[$(_o):$(_o+7)]
-    s_waitcnt          lgkmcnt(0)
-    v_wmma_f32_16x16x16_f16 v[$(_o):$(_o+7)], v[64:71], v[24:31], v[$(_o):$(_o+7)]
-.endif
-    s_branch           v512_restore
-w2_p$(p)_next_$(q):
-.endr
-    .set _olast, 80 + p * 32 + 24
-    s_waitcnt          lgkmcnt(2)
-    v_wmma_f32_16x16x16_f16 v[$(_olast):$(_olast+7)], v[32:39], v[16:23], v[$(_olast):$(_olast+7)]
-    s_waitcnt          lgkmcnt(0)
-    v_wmma_f32_16x16x16_f16 v[$(_olast):$(_olast+7)], v[64:71], v[24:31], v[$(_olast):$(_olast+7)]
+    fa35w_wmma2_pipelined $(80 + p * 32), 4, 1, $(p * 64), v512_restore, w2_p$(p)
 .endr
 v512_restore:
     s_sub_u32          s8, s8, s94
