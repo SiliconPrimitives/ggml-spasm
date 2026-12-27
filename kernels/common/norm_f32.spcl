@@ -1,6 +1,26 @@
 // Portable 2D-Batched LayerNorm (GGML_OP_NORM) F32
 // 8 Wave32s + 32B LDS on RDNA (wg_x = 256); 1 wave + L1 SIMD on x86-64 CPU.
 // Launch: groups = (ne01, chunk_ne02, 1), wg = (256, 1, 1) on RDNA
+
+fn row_ptr2d(base: ptr<f32>, r1: u32, nb1: u32, r2: u32, nb2: u32) -> ptr<f32> {
+    return byte_offset(byte_offset(base, mul_wide(r1, nb1)), mul_wide(r2, nb2));
+}
+
+fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
+    let wsum = reduce_sum(acc);
+    if const NUM_WAVES == 1 {
+        return wsum;
+    }
+    sstore(buf, wave_id(), wsum);
+    barrier();
+    let mut total = 0.0;
+    @unroll for w in 0..NUM_WAVES {
+        total = total + sload(buf, w);
+    }
+    barrier();
+    return total;
+}
+
 @waves(8)
 kernel norm_f32(
     ptr_src: ptr<f32>,
@@ -17,14 +37,8 @@ kernel norm_f32(
 ) {
     shared partial: [f32; 8];
 
-    let s = byte_offset(
-        byte_offset(ptr_src, mul_wide(gid.x, src_nb1)),
-        mul_wide(gid.y, src_nb2),
-    );
-    let d = byte_offset(
-        byte_offset(ptr_dst, mul_wide(gid.x, dst_nb1)),
-        mul_wide(gid.y, dst_nb2),
-    );
+    let s = row_ptr2d(ptr_src, gid.x, src_nb1, gid.y, src_nb2);
+    let d = row_ptr2d(ptr_dst, gid.x, dst_nb1, gid.y, dst_nb2);
     let start = wave_id() * W;
     let stride = NUM_WAVES * W;
 
@@ -35,17 +49,7 @@ kernel norm_f32(
             let m = (i + lane_id()) < ne00;
             acc = acc + vload_masked(s + i, m, 0.0);
         }
-        let mut sum = reduce_sum(acc);
-        if const NUM_WAVES > 1 {
-            sstore(partial, wave_id(), sum);
-            barrier();
-            sum = 0.0;
-            @unroll for w in 0..NUM_WAVES {
-                sum = sum + sload(partial, w);
-            }
-            barrier();
-        }
-        let mean = sum * inv_ne00;
+        let mean = wg_reduce_sum(acc, partial) * inv_ne00;
         let vmean = splat(mean);
 
         // Pass 2: variance
@@ -55,17 +59,7 @@ kernel norm_f32(
             let diff = vload_masked(s + i, m, mean) - vmean;
             vacc = fma(diff, diff, vacc);
         }
-        let mut vsum = reduce_sum(vacc);
-        if const NUM_WAVES > 1 {
-            sstore(partial, wave_id(), vsum);
-            barrier();
-            vsum = 0.0;
-            @unroll for w in 0..NUM_WAVES {
-                vsum = vsum + sload(partial, w);
-            }
-            barrier();
-        }
-        let vscale = splat(rsqrt(fma(vsum, inv_ne00, eps)));
+        let vscale = splat(rsqrt(fma(wg_reduce_sum(vacc, partial), inv_ne00, eps)));
 
         // Pass 3: normalize & store
         for i in start..ne00 step stride {
@@ -81,17 +75,7 @@ kernel norm_f32(
             let m = lanes < ne00;
             acc = acc + vgather_masked(s, lanes * src_nb0, m, 0.0);
         }
-        let mut sum = reduce_sum(acc);
-        if const NUM_WAVES > 1 {
-            sstore(partial, wave_id(), sum);
-            barrier();
-            sum = 0.0;
-            @unroll for w in 0..NUM_WAVES {
-                sum = sum + sload(partial, w);
-            }
-            barrier();
-        }
-        let mean = sum * inv_ne00;
+        let mean = wg_reduce_sum(acc, partial) * inv_ne00;
         let vmean = splat(mean);
 
         let mut vacc = splat(0.0);
@@ -101,17 +85,7 @@ kernel norm_f32(
             let diff = vgather_masked(s, lanes * src_nb0, m, mean) - vmean;
             vacc = fma(diff, diff, vacc);
         }
-        let mut vsum = reduce_sum(vacc);
-        if const NUM_WAVES > 1 {
-            sstore(partial, wave_id(), vsum);
-            barrier();
-            vsum = 0.0;
-            @unroll for w in 0..NUM_WAVES {
-                vsum = vsum + sload(partial, w);
-            }
-            barrier();
-        }
-        let vscale = splat(rsqrt(fma(vsum, inv_ne00, eps)));
+        let vscale = splat(rsqrt(fma(wg_reduce_sum(vacc, partial), inv_ne00, eps)));
 
         for i in start..ne00 step stride {
             let lanes = i + lane_id();

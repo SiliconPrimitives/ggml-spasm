@@ -2884,7 +2884,6 @@ enum ggml_status op_glu_2d(
     const size_t   nb_c1   = dst->nb[1];
     const uint64_t off_a   = (!src1 && swapped)  ? (uint64_t)nc * sizeof(float) : 0u;
     const uint64_t off_b   = (!src1 && !swapped) ? (uint64_t)nc * sizeof(float) : 0u;
-    const uint32_t grid_x  = align_up_u32((uint32_t)((nc + 3) / 4), 64u);
 
     for (int64_t r0 = 0; r0 < nr; r0 += 65535) {
         const uint32_t chunk_r = (uint32_t)((nr - r0 > 65535) ? 65535 : (nr - r0));
@@ -2899,11 +2898,10 @@ enum ggml_status op_glu_2d(
             .alpha = alpha_arg,
             .limit = limit_arg,
         };
-        enum ggml_status st = dispatch_async(
+        enum ggml_status st = dispatch_spcl_tile(
             bctx, kern,
-            grid_x, chunk_r, 1u,
-            64u, 1u, 1u,
-            0u, &ka, sizeof(ka)
+            (uint32_t)nc, 64u, chunk_r, 1u,
+            &ka, sizeof(ka)
         );
         if (st != GGML_STATUS_SUCCESS) {
             return st;
