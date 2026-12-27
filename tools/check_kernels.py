@@ -126,6 +126,10 @@ def main() -> int:
         return (None, None)
 
     failures = verify_c_references(kernels_dir, all_spasm, jobs)
+    # Enforce that every shared kernel directly in amd/rdna/*.spasm is dual-arch
+    for rel in all_spasm:
+        if rel.startswith("amd/rdna/") and rel.count("/") == 2 and not is_dual_arch(rel):
+            failures.append((rel, "Shared kernel in amd/rdna/ must include arch/ops.inc (native dual-arch)"))
     workers = min(32, (os.cpu_count() or 4) * 2)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         for label, err in ex.map(run_one, jobs):
