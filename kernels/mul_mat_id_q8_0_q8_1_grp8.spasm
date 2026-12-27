@@ -3,23 +3,15 @@
 .include "inc/mmi_grp8_common.inc"
 MMI_GRP8_PROLOGUE has_row1=1
 
-    ; Zero 16 accumulators v[10:17] (row0), v[18:25] (row1)
     MMI_GRP8_ZERO_ACCS has_row1=1
     ; Per-lane offsets: 1 lane = 1 Q8_0 block (34 B: d[0..1], qs[2..33])
     v_mul_lo_u32       v1, v0, 34          ; d_off
     v_add_nc_u32       v2, 2, v1           ; qs_a_off
-    v_lshlrev_b32      v3, 5, v0           ; qs_x_off (advances by +1024)
-    v_lshlrev_b32      v4, 3, v0           ; ds_x_off (advances by +256)
-
-    s_lshr_b32         s4,  s26, 5         ; n_blks = K / 32
-    s_lshr_b32         s40, s4,  5         ; n_full = n_blks / 32
-    s_and_b32          s41, s4,  31        ; rem_lanes = n_blks % 32
-    s_mov_b32          s42, 0              ; tail_done = 0
-    s_cmp_eq_u32       s40, 0
-    s_cbranch_scc1     do_tail
+    v_lshlrev_b32      v3, 5, v0           ; qs_x_off (+1024)
+    v_lshlrev_b32      v4, 3, v0           ; ds_x_off (+256)
+    MMI_GRP8_LOOP_INIT 5, 5, 31, 0
 
 k_loop:
-    ; Load Row 0 and Row 1 Q8_0 weights ONCE for all 1..8 columns
     global_load_u16    v46,      v1, s[16:17] offset:0  scope:SCOPE_CU
     global_load_b128   v[38:41], v2, s[16:17] offset:0  scope:SCOPE_CU
     global_load_b128   v[42:45], v2, s[16:17] offset:16 scope:SCOPE_CU
@@ -30,64 +22,6 @@ k_loop:
     v_cvt_f32_f16      v46, v46
     v_cvt_f32_f16      v58, v58
 
-    ; Dot Row 0 & Row 1 against each active column c = 0..n_cols-1
-.for _c, 0, 8
-.if _c > 0
-    s_cmp_ge_u32       s39, $(_c + 1)
-    s_cbranch_scc0     k_cols_done
-.endif
-    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b32    v34,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_dot4_i32_i8      v62, v38, v26, 0
-    v_dot4_i32_i8      v62, v39, v27, v62
-    v_dot4_i32_i8      v62, v40, v28, v62
-    v_dot4_i32_i8      v62, v41, v29, v62
-    v_dot4_i32_i8      v62, v42, v30, v62
-    v_dot4_i32_i8      v62, v43, v31, v62
-    v_dot4_i32_i8      v62, v44, v32, v62
-    v_dot4_i32_i8      v62, v45, v33, v62
-    v_dot4_i32_i8      v63, v50, v26, 0
-    v_dot4_i32_i8      v63, v51, v27, v63
-    v_dot4_i32_i8      v63, v52, v28, v63
-    v_dot4_i32_i8      v63, v53, v29, v63
-    v_dot4_i32_i8      v63, v54, v30, v63
-    v_dot4_i32_i8      v63, v55, v31, v63
-    v_dot4_i32_i8      v63, v56, v32, v63
-    v_dot4_i32_i8      v63, v57, v33, v63
-    v_cvt_f32_i32      v62, v62
-    v_cvt_f32_i32      v63, v63
-    v_mul_f32          v64, v46, v34
-    v_mul_f32          v65, v58, v34
-    v_fma_f32          v$(10 + _c), v62, v64, v$(10 + _c)
-    v_fma_f32          v$(18 + _c), v63, v65, v$(18 + _c)
-.endr
-k_cols_done:
-    s_add_co_u32       s16, s16, 1088
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s34, s34, 1088
-    s_add_co_ci_u32    s35, s35, 0
-    v_add_nc_u32       v3, 1024, v3
-    v_add_nc_u32       v4, 256, v4
-    s_sub_co_u32       s40, s40, 1
-    s_cmp_lg_u32       s40, 0
-    s_cbranch_scc1     k_loop
-
-do_tail:
-    s_cmp_lg_u32       s42, 0
-    s_cbranch_scc1     tail_finished
-    s_cmp_eq_u32       s41, 0
-    s_cbranch_scc1     tail_finished
-    s_mov_b32          s42, 1
-    s_mov_b32          s40, 1
-    v_cmp_gt_u32       vcc_lo, s41, v0
-    s_and_saveexec_b32 s43, vcc_lo
-    s_branch           k_loop
-
-tail_finished:
-    s_cmp_eq_u32       s42, 0
-    s_cbranch_scc1     reduce
-    s_mov_b32          exec_lo, s43
-
-MMI_GRP8_EPILOGUE has_row1=1
+    MMI_GRP8_DOT8_2ROW_SIMPLE
+    MMI_GRP8_LOOP_END  1088
+    MMI_GRP8_EPILOGUE  has_row1=1
