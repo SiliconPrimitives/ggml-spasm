@@ -1,0 +1,43 @@
+// Portable 2D-Parallel GET_ROWS {F16, BF16} -> F32.
+// Defines: IS_BF16 = 0 (F16) | 1 (BF16)
+// Launch: grid = (align_up(ne00, 64), n_rows_out, 1), wg = (64, 1, 1)
+
+const IS_BF16: u32 = 0;
+
+@waves(2)
+kernel get_rows_b16(
+    ptr_src: ptr<u16>,
+    ptr_idx: ptr<u32>,
+    ptr_dst: ptr<f32>,
+    ne00: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    idx_nb0: u32,
+) {
+    let row_src_idx = load(byte_offset(ptr_idx, mul_wide(gid.y, idx_nb0)));
+    let ps_raw = byte_offset(ptr_src, mul_wide(row_src_idx, src_nb1));
+    let pd = byte_offset(ptr_dst, mul_wide(gid.y, dst_nb1));
+    let base = gid.x * 64 + wave_id() * W;
+
+    if const IS_BF16 != 0 {
+        let ps = ps_raw as ptr<bf16>;
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne00 {
+                let m = (splat(idx) + lane_id()) < splat(ne00);
+                let v = vload_masked(ps + idx, m, 0.0);
+                vstore_masked(pd + idx, v, m);
+            }
+        }
+    } else {
+        let ps = ps_raw as ptr<f16>;
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne00 {
+                let m = (splat(idx) + lane_id()) < splat(ne00);
+                let v = vload_masked(ps + idx, m, 0.0);
+                vstore_masked(pd + idx, v, m);
+            }
+        }
+    }
+}

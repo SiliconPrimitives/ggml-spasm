@@ -1160,57 +1160,57 @@
     "defines": "OP=gelu"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=b8_b8"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=b16_b16"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=f32_f32"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=f32_f16"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=f16_f32"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=f32_bf16"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=bf16_f32"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=f16_bf16"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=bf16_f16"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=f32_i32"
   },
   {
-    "kernel": "amd/rdna/cpy_scalar.spasm",
+    "kernel": "common/cpy_scalar.spcl",
     "name": "cpy_scalar",
     "defines": "OP=i32_f32"
   },
@@ -1225,27 +1225,27 @@
     "defines": "IS_BF16=1"
   },
   {
-    "kernel": "amd/rdna/get_rows_b16.spasm",
+    "kernel": "common/get_rows_b16.spcl",
     "name": "get_rows_b16",
     "defines": "IS_BF16=0"
   },
   {
-    "kernel": "amd/rdna/get_rows_b16.spasm",
+    "kernel": "common/get_rows_b16.spcl",
     "name": "get_rows_b16",
     "defines": "IS_BF16=1"
   },
   {
-    "kernel": "amd/rdna/set_rows_f32_scalar.spasm",
+    "kernel": "common/set_rows_f32_scalar.spcl",
     "name": "set_rows_f32_scalar",
     "defines": "DST=f32"
   },
   {
-    "kernel": "amd/rdna/set_rows_f32_scalar.spasm",
+    "kernel": "common/set_rows_f32_scalar.spcl",
     "name": "set_rows_f32_scalar",
     "defines": "DST=f16"
   },
   {
-    "kernel": "amd/rdna/set_rows_f32_scalar.spasm",
+    "kernel": "common/set_rows_f32_scalar.spcl",
     "name": "set_rows_f32_scalar",
     "defines": "DST=bf16"
   }

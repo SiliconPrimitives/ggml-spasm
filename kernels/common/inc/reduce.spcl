@@ -8,6 +8,23 @@ fn row_ptr2d(base: ptr<f32>, r1: u32, nb1: u32, r2: u32, nb2: u32) -> ptr<f32> {
     return byte_offset(byte_offset(base, mul_wide(r1, nb1)), mul_wide(r2, nb2));
 }
 
+fn mod_u32_recip(x: u32, d: u32, recip: u32) -> u32 {
+    let q = mul_hi(x, recip);
+    let r = x - q * d;
+    let mut out = r;
+    if r >= d {
+        out = r - d;
+    }
+    return out;
+}
+
+fn vmod_u32_recip(x: vec<u32>, d: u32, recip: u32) -> vec<u32> {
+    let vd = splat(d);
+    let q = mul_hi(x, splat(recip));
+    let r = x - q * vd;
+    return select(r >= vd, r - vd, r);
+}
+
 fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
     let wsum = reduce_sum(acc);
     if const NUM_WAVES == 1 {
