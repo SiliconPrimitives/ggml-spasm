@@ -71,8 +71,10 @@ def main() -> int:
         for p in glob.glob(os.path.join(kernels_dir, "**", "*.spasm"), recursive=True)
     )
     all_spcl = sorted(
-        os.path.relpath(p, kernels_dir).replace("\\", "/")
+        rel
         for p in glob.glob(os.path.join(kernels_dir, "**", "*.spcl"), recursive=True)
+        for rel in [os.path.relpath(p, kernels_dir).replace("\\", "/")]
+        if not rel.startswith("common/inc/") and "/inc/" not in rel
     )
     all_kernels = sorted(all_spasm + all_spcl)
 

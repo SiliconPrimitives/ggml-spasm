@@ -1,21 +1,6 @@
 // Portable 2D-Batched SWIGLU_OAI F32 (64 elements/WG)
-// x = min(a, limit); y = clamp(b, -limit, limit) + 1.0
-// dst = (x / (1 + exp2(alpha_neg_log2e * x))) * y
 // Kernarg: ka_glu layout (48 bytes)
-
-fn row_ptr(base: ptr<f32>, row: u32, nb1: u32) -> ptr<f32> {
-    return byte_offset(base, mul_wide(row, nb1));
-}
-
-fn swiglu_oai(a: vec<f32>, b: vec<f32>, alpha_neg_log2e: f32, limit: f32) -> vec<f32> {
-    let vlim = splat(limit);
-    let vnlim = splat(-limit);
-    let one = splat(1.0);
-    let x = min(a, vlim);
-    let y = min(max(b, vnlim), vlim) + one;
-    let sig = rcp(one + exp2(splat(alpha_neg_log2e) * x));
-    return x * sig * y;
-}
+include "inc/glu.spcl";
 
 kernel swiglu_oai_f32(
     ptr_a: ptr<f32>,

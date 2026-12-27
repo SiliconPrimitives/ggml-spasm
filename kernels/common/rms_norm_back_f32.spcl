@@ -1,0 +1,53 @@
+// Portable 2D-Batched RMS_NORM_BACK (GGML_OP_RMS_NORM_BACK) F32
+// dx = (dz + x * (-sum(x*dz) / (sum(x*x) + eps*ne0))) / sqrt(sum(x*x)/ne0 + eps)
+// 8 Wave32s + 32B LDS on RDNA (wg_x = 256); 1 wave + L1 SIMD on x86-64 CPU.
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel rms_norm_back_f32(
+    ptr_dz: ptr<f32>,
+    ptr_x: ptr<f32>,
+    ptr_dx: ptr<f32>,
+    ne0: u32,
+    eps: f32,
+    nb01: u32,
+    nb02: u32,
+    nb11: u32,
+    nb12: u32,
+    nbd1: u32,
+    nbd2: u32,
+) {
+    shared partial: [f32; 8];
+
+    let rdz = row_ptr2d(ptr_dz, gid.x, nb01, gid.y, nb02);
+    let rx  = row_ptr2d(ptr_x,  gid.x, nb11, gid.y, nb12);
+    let rdx = row_ptr2d(ptr_dx, gid.x, nbd1, gid.y, nbd2);
+
+    let start = wave_id() * W;
+    let stride = NUM_WAVES * W;
+
+    let mut acc_xx = splat(0.0);
+    let mut acc_xdz = splat(0.0);
+    for i in start..ne0 step stride {
+        let m = (i + lane_id()) < ne0;
+        let dz = vload_masked(rdz + i, m, 0.0);
+        let x  = vload_masked(rx  + i, m, 0.0);
+        acc_xx  = fma(x, x,  acc_xx);
+        acc_xdz = fma(x, dz, acc_xdz);
+    }
+
+    let sum_xx  = wg_reduce_sum(acc_xx,  partial);
+    let sum_xdz = wg_reduce_sum(acc_xdz, partial);
+
+    let ne0_f = ne0 as f32;
+    let vrrms = splat(rsqrt(sum_xx / ne0_f + eps));
+    let vscale_x = splat((-sum_xdz) / fma(eps, ne0_f, sum_xx));
+
+    for i in start..ne0 step stride {
+        let m = (i + lane_id()) < ne0;
+        let dz = vload_masked(rdz + i, m, 0.0);
+        let x  = vload_masked(rx  + i, m, 0.0);
+        let dx = fma(x, vscale_x, dz) * vrrms;
+        vstore_masked(rdx + i, dx, m);
+    }
+}

@@ -1,0 +1,72 @@
+// Portable 2D-Batched General GLU Ops (F32 / F16 / BF16, all 7 GGML_GLU_OP variants)
+// 64 elements/WG: 2 Wave32s on RDNA (wg_x = 64), 1 wave on x86-64 CPU.
+// Kernarg: ka_glu_ext (64 bytes)
+//   op_id: 0=REGLU, 1=GEGLU, 2=SWIGLU, 3=SWIGLU_OAI, 4=GEGLU_ERF, 5=GEGLU_QUICK, 6=SWIGLU_CLAMP
+//   dtype: 0=F32, 1=F16, 2=BF16
+include "inc/glu.spcl";
+
+fn eval_glu(op_id: u32, a: vec<f32>, b: vec<f32>, alpha: f32, limit: f32) -> vec<f32> {
+    let mut out = splat(0.0);
+    if op_id == 0 {
+        out = max(a, splat(0.0)) * b;
+    } else if op_id == 1 {
+        out = gelu(a) * b;
+    } else if op_id == 2 {
+        out = silu(a) * b;
+    } else if op_id == 3 {
+        out = swiglu_oai(a, b, alpha, limit);
+    } else if op_id == 4 {
+        out = gelu_erf(a) * b;
+    } else if op_id == 5 {
+        out = gelu_quick(a) * b;
+    } else {
+        out = swiglu_clamp(a, b, limit);
+    }
+    return out;
+}
+
+@waves(2)
+kernel glu_ext(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    nc: u32,
+    nb_a1: u32,
+    nb_b1: u32,
+    nb_c1: u32,
+    op_id: u32,
+    dtype: u32,
+    alpha: f32,
+    limit: f32,
+) {
+    let row = gid.y;
+    let pa = row_ptr(ptr_a, row, nb_a1);
+    let pb = row_ptr(ptr_b, row, nb_b1);
+    let pc = row_ptr(ptr_c, row, nb_c1);
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        let m = (idx + lane_id()) < nc;
+        let mut a = splat(0.0);
+        let mut b = splat(0.0);
+        if dtype == 0 {
+            a = vload_masked(pa + idx, m, 0.0);
+            b = vload_masked(pb + idx, m, 0.0);
+        } else if dtype == 1 {
+            a = vload_masked((pa as ptr<f16>) + idx, m, 0.0);
+            b = vload_masked((pb as ptr<f16>) + idx, m, 0.0);
+        } else {
+            a = vload_masked((pa as ptr<bf16>) + idx, m, 0.0);
+            b = vload_masked((pb as ptr<bf16>) + idx, m, 0.0);
+        }
+        let out = eval_glu(op_id, a, b, alpha, limit);
+        if dtype == 0 {
+            vstore_masked(pc + idx, out, m);
+        } else if dtype == 1 {
+            vstore_masked((pc as ptr<f16>) + idx, out, m);
+        } else {
+            vstore_masked((pc as ptr<bf16>) + idx, out, m);
+        }
+    }
+}

@@ -1,0 +1,53 @@
+// Shared portable `.spcl` activation & GLU helpers.
+include "reduce.spcl";
+
+fn silu(x: vec<f32>) -> vec<f32> {
+    return x * rcp(splat(1.0) + exp(-x));
+}
+
+fn gelu(x: vec<f32>) -> vec<f32> {
+    let k0 = splat(0.7978845608);
+    let k1 = splat(0.044715);
+    let half = splat(0.5);
+    let one = splat(1.0);
+    let inner = k0 * fma(k1, x * x * x, x);
+    let approx = half * x * (one + tanh(inner));
+    let sat = max(x, splat(0.0));
+    return select(abs(x) > splat(10.0), sat, approx);
+}
+
+fn gelu_erf(x: vec<f32>) -> vec<f32> {
+    let one = splat(1.0);
+    let ax = abs(x * splat(0.7071067811865475));
+    let t = rcp(fma(ax, splat(0.3275911), one));
+    let p = fma(t, splat(1.061405429), splat(-1.453152027));
+    let p = fma(t, p, splat(1.421413741));
+    let p = fma(t, p, splat(-0.284496736));
+    let p = fma(t, p, splat(0.254829592));
+    let erf_abs = one - t * p * exp(-(ax * ax));
+    let erf_val = select(x < splat(0.0), -erf_abs, erf_abs);
+    return splat(0.5) * x * (one + erf_val);
+}
+
+fn gelu_quick(x: vec<f32>) -> vec<f32> {
+    // x / (1 + exp(-1.702 * x)), -1.702 * log2(e) = -2.4554670
+    return x * rcp(splat(1.0) + exp2(splat(-2.4554670) * x));
+}
+
+fn swiglu_oai(a: vec<f32>, b: vec<f32>, alpha_neg_log2e: f32, limit: f32) -> vec<f32> {
+    let vlim = splat(limit);
+    let vnlim = splat(-limit);
+    let one = splat(1.0);
+    let x = min(a, vlim);
+    let y = min(max(b, vnlim), vlim) + one;
+    let sig = rcp(one + exp2(splat(alpha_neg_log2e) * x));
+    return x * sig * y;
+}
+
+fn swiglu_clamp(a: vec<f32>, b: vec<f32>, limit: f32) -> vec<f32> {
+    let vlim = splat(limit);
+    let vnlim = splat(-limit);
+    let x = min(a, vlim);
+    let y = min(max(b, vnlim), vlim);
+    return silu(x) * y;
+}

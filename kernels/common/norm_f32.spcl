@@ -1,25 +1,7 @@
 // Portable 2D-Batched LayerNorm (GGML_OP_NORM) F32
 // 8 Wave32s + 32B LDS on RDNA (wg_x = 256); 1 wave + L1 SIMD on x86-64 CPU.
 // Launch: groups = (ne01, chunk_ne02, 1), wg = (256, 1, 1) on RDNA
-
-fn row_ptr2d(base: ptr<f32>, r1: u32, nb1: u32, r2: u32, nb2: u32) -> ptr<f32> {
-    return byte_offset(byte_offset(base, mul_wide(r1, nb1)), mul_wide(r2, nb2));
-}
-
-fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
-    let wsum = reduce_sum(acc);
-    if const NUM_WAVES == 1 {
-        return wsum;
-    }
-    sstore(buf, wave_id(), wsum);
-    barrier();
-    let mut total = 0.0;
-    @unroll for w in 0..NUM_WAVES {
-        total = total + sload(buf, w);
-    }
-    barrier();
-    return total;
-}
+include "inc/reduce.spcl";
 
 @waves(8)
 kernel norm_f32(
@@ -43,7 +25,6 @@ kernel norm_f32(
     let stride = NUM_WAVES * W;
 
     if (src_nb0 == 4) && (dst_nb0 == 4) {
-        // Pass 1: mean
         let mut acc = splat(0.0);
         for i in start..ne00 step stride {
             let m = (i + lane_id()) < ne00;
@@ -52,7 +33,6 @@ kernel norm_f32(
         let mean = wg_reduce_sum(acc, partial) * inv_ne00;
         let vmean = splat(mean);
 
-        // Pass 2: variance
         let mut vacc = splat(0.0);
         for i in start..ne00 step stride {
             let m = (i + lane_id()) < ne00;
@@ -61,14 +41,12 @@ kernel norm_f32(
         }
         let vscale = splat(rsqrt(fma(wg_reduce_sum(vacc, partial), inv_ne00, eps)));
 
-        // Pass 3: normalize & store
         for i in start..ne00 step stride {
             let m = (i + lane_id()) < ne00;
             let y = (vload_masked(s + i, m, 0.0) - vmean) * vscale;
             vstore_masked(d + i, y, m);
         }
     } else {
-        // General strided path
         let mut acc = splat(0.0);
         for i in start..ne00 step stride {
             let lanes = i + lane_id();

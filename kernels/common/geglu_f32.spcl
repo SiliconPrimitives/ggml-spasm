@@ -1,18 +1,6 @@
 // Portable 2D-Batched GEGLU F32: dst[c, r] = gelu(a[c, r]) * b[c, r] (64 elements/WG)
 // Kernarg: ka_glu layout (48 bytes)
-
-fn row_ptr(base: ptr<f32>, row: u32, nb1: u32) -> ptr<f32> {
-    return byte_offset(base, mul_wide(row, nb1));
-}
-
-fn gelu(x: vec<f32>) -> vec<f32> {
-    let k0 = splat(0.7978845608);
-    let k1 = splat(0.044715);
-    let half = splat(0.5);
-    let one = splat(1.0);
-    let inner = k0 * fma(k1, x * x * x, x);
-    return half * x * (one + tanh(inner));
-}
+include "inc/glu.spcl";
 
 kernel geglu_f32(
     ptr_a: ptr<f32>,

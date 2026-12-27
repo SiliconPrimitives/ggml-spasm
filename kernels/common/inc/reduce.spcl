@@ -1,0 +1,39 @@
+// Shared portable `.spcl` pointer & workgroup reduction helpers.
+
+fn row_ptr(base: ptr<f32>, r1: u32, nb1: u32) -> ptr<f32> {
+    return byte_offset(base, mul_wide(r1, nb1));
+}
+
+fn row_ptr2d(base: ptr<f32>, r1: u32, nb1: u32, r2: u32, nb2: u32) -> ptr<f32> {
+    return byte_offset(byte_offset(base, mul_wide(r1, nb1)), mul_wide(r2, nb2));
+}
+
+fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
+    let wsum = reduce_sum(acc);
+    if const NUM_WAVES == 1 {
+        return wsum;
+    }
+    sstore(buf, wave_id(), wsum);
+    barrier();
+    let mut total = 0.0;
+    @unroll for w in 0..NUM_WAVES {
+        total = total + sload(buf, w);
+    }
+    barrier();
+    return total;
+}
+
+fn wg_reduce_max(acc: vec<f32>, buf: shared<f32>) -> f32 {
+    let wmax = reduce_max(acc);
+    if const NUM_WAVES == 1 {
+        return wmax;
+    }
+    sstore(buf, wave_id(), wmax);
+    barrier();
+    let mut best = sload(buf, 0);
+    @unroll for w in 1..NUM_WAVES {
+        best = max(best, sload(buf, w));
+    }
+    barrier();
+    return best;
+}

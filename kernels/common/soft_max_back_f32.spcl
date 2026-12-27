@@ -1,0 +1,42 @@
+// Portable 1D-Batched SOFT_MAX_BACK (GGML_OP_SOFT_MAX_BACK) F32
+// dx[i] = scale * (dy[i] - dot(y, dy)) * y[i]
+// 8 Wave32s + 32B LDS on RDNA (wg_x = 256); 1 wave + L1 SIMD on x86-64 CPU.
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel soft_max_back_f32(
+    ptr_dy: ptr<f32>,
+    ptr_y: ptr<f32>,
+    ptr_dx: ptr<f32>,
+    nc: u32,
+    scale: f32,
+    nb_row: u32,
+) {
+    shared partial: [f32; 8];
+
+    let rdy = row_ptr(ptr_dy, gid.x, nb_row);
+    let ry  = row_ptr(ptr_y,  gid.x, nb_row);
+    let rdx = row_ptr(ptr_dx, gid.x, nb_row);
+
+    let start = wave_id() * W;
+    let stride = NUM_WAVES * W;
+
+    let mut acc = splat(0.0);
+    for i in start..nc step stride {
+        let m = (i + lane_id()) < nc;
+        let dy = vload_masked(rdy + i, m, 0.0);
+        let y  = vload_masked(ry  + i, m, 0.0);
+        acc = fma(y, dy, acc);
+    }
+
+    let vdot = splat(wg_reduce_sum(acc, partial));
+    let vscale = splat(scale);
+
+    for i in start..nc step stride {
+        let m = (i + lane_id()) < nc;
+        let dy = vload_masked(rdy + i, m, 0.0);
+        let y  = vload_masked(ry  + i, m, 0.0);
+        let dx = vscale * (dy - vdot) * y;
+        vstore_masked(rdx + i, dx, m);
+    }
+}
