@@ -1,0 +1,117 @@
+// Portable 3D-Batched General Unary Ops (F32 / F16 / BF16, all 26 unary op_ids)
+// 64 elements/WG: 2 Wave32s on RDNA (wg_x = 64), 1 wave on x86-64 CPU.
+// Kernarg: ka_unary_ext (80 bytes)
+include "inc/glu.spcl";
+
+fn eval_unary_ext(op_id: u32, x: vec<f32>, p0: f32, p1: f32, p2: f32, p3: f32) -> vec<f32> {
+    let mut y = x;
+    if op_id == 0 {
+        y = abs(x);
+    } else if op_id == 1 {
+        let pos = select(x > splat(0.0), splat(1.0), splat(0.0));
+        y = select(x < splat(0.0), splat(-1.0), pos);
+    } else if op_id == 2 {
+        y = -x;
+    } else if op_id == 3 {
+        y = select(x > splat(0.0), splat(1.0), splat(0.0));
+    } else if op_id == 4 {
+        y = tanh(x);
+    } else if op_id == 5 {
+        y = select(x > splat(0.0), x, expm1(x));
+    } else if op_id == 6 {
+        y = max(x, splat(0.0));
+    } else if op_id == 7 {
+        y = sigmoid(x);
+    } else if op_id == 8 {
+        y = gelu(x);
+    } else if op_id == 9 {
+        y = gelu_quick(x);
+    } else if op_id == 10 {
+        y = silu(x);
+    } else if op_id == 11 {
+        let h = min(max((x + splat(3.0)) * splat(0.16666667), splat(0.0)), splat(1.0));
+        y = x * h;
+    } else if op_id == 12 {
+        y = min(max((x + splat(3.0)) * splat(0.16666667), splat(0.0)), splat(1.0));
+    } else if op_id == 13 {
+        y = exp(x);
+    } else if op_id == 14 {
+        y = gelu_erf(x);
+    } else if op_id == 15 {
+        // XIELU: x > 0 ? p1*x*x + p2*x : p0*(expm1(min(x, p3)) - x) + p2*x
+        let bx = splat(p2) * x;
+        let pos = fma(splat(p1), x * x, bx);
+        let neg = fma(splat(p0), expm1(min(x, splat(p3))) - x, bx);
+        y = select(x > splat(0.0), pos, neg);
+    } else if op_id == 16 {
+        y = floor(x);
+    } else if op_id == 17 {
+        y = ceil(x);
+    } else if op_id == 18 {
+        y = round_half_away(x);
+    } else if op_id == 19 {
+        y = trunc(x);
+    } else if op_id == 20 {
+        y = expm1(x);
+    } else if op_id == 21 {
+        y = softplus(x);
+    } else if op_id == 22 {
+        y = x * x;
+    } else if op_id == 23 {
+        y = sin(x);
+    } else if op_id == 24 {
+        y = cos(x);
+    } else {
+        // LEAKY_RELU
+        y = fma(splat(p0), min(x, splat(0.0)), max(x, splat(0.0)));
+    }
+    return y;
+}
+
+@waves(2)
+kernel unary_ext(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n: u32,
+    op_id: u32,
+    flags: u32,
+    src_nb0: u32,
+    dst_nb0: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+) {
+    let ps = row_ptr2d(ptr_src, gid.y, src_nb1, gid.z, src_nb2);
+    let pd = row_ptr2d(ptr_dst, gid.y, dst_nb1, gid.z, dst_nb2);
+    let src_dt = flags & 3;
+    let dst_dt = (flags >> 2) & 3;
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let lanes = base + k + lane_id();
+        let m = lanes < n;
+        let soff = lanes * src_nb0;
+        let mut x = splat(0.0);
+        if src_dt == 0 {
+            x = vgather_masked(ps, soff, m, 0.0);
+        } else if src_dt == 1 {
+            x = vgather_masked(ps as ptr<f16>, soff, m, 0.0);
+        } else {
+            x = vgather_masked(ps as ptr<bf16>, soff, m, 0.0);
+        }
+        let y = eval_unary_ext(op_id, x, p0, p1, p2, p3);
+        let doff = lanes * dst_nb0;
+        if dst_dt == 0 {
+            vscatter_masked(pd, doff, y, m);
+        } else if dst_dt == 1 {
+            vscatter_masked(pd as ptr<f16>, doff, y, m);
+        } else {
+            vscatter_masked(pd as ptr<bf16>, doff, y, m);
+        }
+    }
+}

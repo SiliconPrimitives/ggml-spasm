@@ -1,0 +1,61 @@
+// Portable 3D-Batched strided F32 unary op
+// Defines: OP={scale,silu,sigmoid,sqrt,tanh,log,softplus,gelu}
+// 64 elements/WG: 2 Wave32s on RDNA (wg_x = 64), 1 wave on x86-64 CPU.
+include "inc/glu.spcl";
+
+const OP: str = "scale";
+
+fn apply_unary(x: vec<f32>, scale: f32, bias: f32) -> vec<f32> {
+    if const OP == "scale" {
+        return fma(x, splat(scale), splat(bias));
+    } else if const OP == "silu" {
+        return silu(x);
+    } else if const OP == "sigmoid" {
+        return sigmoid(x);
+    } else if const OP == "sqrt" {
+        return sqrt(x);
+    } else if const OP == "tanh" {
+        return tanh(x);
+    } else if const OP == "log" {
+        return log2(x) * splat(0.69314718056);
+    } else if const OP == "softplus" {
+        return softplus(x);
+    } else {
+        return gelu(x);
+    }
+}
+
+@waves(2)
+kernel unary_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n: u32,
+    src_nb0: u32,
+    dst_nb0: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    scale: f32,
+    bias: f32,
+) {
+    let ps = row_ptr2d(ptr_src, gid.y, src_nb1, gid.z, src_nb2);
+    let pd = row_ptr2d(ptr_dst, gid.y, dst_nb1, gid.z, dst_nb2);
+    let base = gid.x * 64 + wave_id() * W;
+
+    if (src_nb0 == 4) && (dst_nb0 == 4) {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            let m = (idx + lane_id()) < n;
+            let x = vload_masked(ps + idx, m, 0.0);
+            vstore_masked(pd + idx, apply_unary(x, scale, bias), m);
+        }
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let lanes = base + k + lane_id();
+            let m = lanes < n;
+            let x = vgather_masked(ps, lanes * src_nb0, m, 0.0);
+            vscatter_masked(pd, lanes * dst_nb0, apply_unary(x, scale, bias), m);
+        }
+    }
+}

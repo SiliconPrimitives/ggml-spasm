@@ -1,8 +1,33 @@
 // Shared portable `.spcl` activation & GLU helpers.
 include "reduce.spcl";
 
+fn sigmoid(x: vec<f32>) -> vec<f32> {
+    return rcp(splat(1.0) + exp(-x));
+}
+
 fn silu(x: vec<f32>) -> vec<f32> {
-    return x * rcp(splat(1.0) + exp(-x));
+    return x * sigmoid(x);
+}
+
+fn expm1(x: vec<f32>) -> vec<f32> {
+    let e = exp(x) - splat(1.0);
+    let t = x * fma(x, fma(x, splat(0.16666667), splat(0.5)), splat(1.0));
+    return select(abs(x) < splat(1.0e-4), t, e);
+}
+
+fn softplus(x: vec<f32>) -> vec<f32> {
+    let e = exp(x);
+    let y = log2(splat(1.0) + e) * splat(0.69314718056);
+    let small = e * fma(splat(-0.5), e, splat(1.0));
+    let y = select(e < splat(1.0e-4), small, y);
+    return select(x > splat(20.0), x, y);
+}
+
+fn round_half_away(x: vec<f32>) -> vec<f32> {
+    let tr = trunc(x);
+    let frac = abs(x - tr);
+    let step = select(x < splat(0.0), splat(-1.0), splat(1.0));
+    return select(frac >= splat(0.5), tr + step, tr);
 }
 
 fn gelu(x: vec<f32>) -> vec<f32> {

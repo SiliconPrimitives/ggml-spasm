@@ -1120,42 +1120,42 @@
     "defines": "OP=div"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=scale"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=silu"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=sigmoid"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=sqrt"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=tanh"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=log"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=softplus"
   },
   {
-    "kernel": "amd/rdna/unary_f32.spasm",
+    "kernel": "common/unary_f32.spcl",
     "name": "unary_f32",
     "defines": "OP=gelu"
   },
