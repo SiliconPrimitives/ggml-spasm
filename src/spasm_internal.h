@@ -2689,6 +2689,81 @@ int unary_op_to_ext_id(enum ggml_unary_op uop);
 enum ggml_status spasm_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph);
 void spasm_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params);
 
+/* Shared weight-type capability predicates (single source of truth for MM / MMI / GET_ROWS) */
+static inline bool spasm_is_supported_weight_type(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool spasm_weight_k_align_ok(enum ggml_type t, int64_t k) {
+    if (!ggml_is_quantized(t)) {
+        return true;
+    }
+    const int64_t blk = ggml_blck_size(t);
+    return k > 0 && blk > 0 && (k % blk) == 0;
+}
+
+static inline bool spasm_is_ext_quant_weight(enum ggml_type t) {
+    if (!spasm_is_supported_weight_type(t)) {
+        return false;
+    }
+    switch (t) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/* Per-module supports_op predicates (colocated with dispatchers) */
+bool spasm_mm_supports_op(const struct ggml_tensor * op);
+bool spasm_mmi_supports_op(const struct ggml_tensor * op);
+bool spasm_fa_supports_op(const struct ggml_tensor * op);
+bool spasm_lightning_indexer_supports_op(const struct ggml_tensor * op);
+bool spasm_cpy_supports_op(const struct ggml_tensor * op);
+bool spasm_soft_max_supports_op(const struct ggml_tensor * op);
+bool spasm_get_rows_supports_op(const struct ggml_tensor * op);
+bool spasm_set_rows_supports_op(const struct ggml_tensor * op);
+bool spasm_rope_supports_op(const struct ggml_tensor * op);
+bool spasm_gdn_supports_op(const struct ggml_tensor * op);
+
 /* src/spasm_supports.c */
 bool spasm_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op);
 

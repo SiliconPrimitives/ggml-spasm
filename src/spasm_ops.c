@@ -7581,3 +7581,271 @@ enum ggml_status op_hc_read_rms_norm_mul_f32(
     return spasm_copy_f32_va(bctx, dst_va, tensor_va(dst), (uint64_t)D * (uint64_t)N);
 }
 
+
+bool spasm_cpy_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const enum ggml_type st = src0->type;
+    const enum ggml_type dt = op->type;
+    if (st == dt && ggml_is_quantized(st)) {
+        const int64_t blck = ggml_blck_size(st);
+        if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+            const int64_t ne = ggml_nelements(op);
+            return (ne % blck) == 0 && ggml_nbytes(op) <= (size_t)UINT32_MAX;
+        }
+        if (src0->nb[0] != ggml_type_size(st) ||
+            op->nb[0]   != ggml_type_size(dt) ||
+            src0->ne[0] <= 0 || (src0->ne[0] % blck) != 0 ||
+            op->ne[0]   <= 0 || (op->ne[0]   % blck) != 0) {
+            return false;
+        }
+        return ggml_row_size(st, src0->ne[0]) <= (size_t)UINT32_MAX &&
+               ggml_row_size(dt, op->ne[0])   <= (size_t)UINT32_MAX;
+    }
+    const bool is_kv_q_conv =
+        (cpy_is_scalar_float(st) && cpy_is_kv_quant(dt)) ||
+        (cpy_is_kv_quant(st) && cpy_is_scalar_float(dt));
+    const bool is_scalar_ok =
+        (cpy_is_scalar_float(st) && cpy_is_scalar_float(dt)) ||
+        (st == GGML_TYPE_I32 && (dt == GGML_TYPE_I32 || dt == GGML_TYPE_F32)) ||
+        (st == GGML_TYPE_F32 && dt == GGML_TYPE_I32) ||
+        (st == GGML_TYPE_I16 && dt == GGML_TYPE_I16) ||
+        (st == GGML_TYPE_I8  && dt == GGML_TYPE_I8);
+    if (!is_kv_q_conv && !is_scalar_ok) {
+        return false;
+    }
+    if (is_kv_q_conv) {
+        if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+            const int64_t ne = ggml_nelements(op);
+            return (ne % 32) == 0 && (ne / 32) <= (int64_t)UINT32_MAX;
+        }
+        if (cpy_is_kv_quant(st) &&
+            (src0->nb[0] != ggml_type_size(st) || src0->ne[0] <= 0 || (src0->ne[0] % 32) != 0)) {
+            return false;
+        }
+        if (cpy_is_kv_quant(dt) &&
+            (op->nb[0] != ggml_type_size(dt) || op->ne[0] <= 0 || (op->ne[0] % 32) != 0)) {
+            return false;
+        }
+        return src0->ne[0] <= (int64_t)UINT32_MAX && op->ne[0] <= (int64_t)UINT32_MAX &&
+               src0->nb[0] <= (size_t)UINT32_MAX  && op->nb[0] <= (size_t)UINT32_MAX;
+    }
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(op)) {
+        return ggml_nelements(op) <= (int64_t)UINT32_MAX;
+    }
+    return src0->ne[0] <= (int64_t)UINT32_MAX && op->ne[0] <= (int64_t)UINT32_MAX &&
+           src0->nb[0] <= (size_t)UINT32_MAX  && op->nb[0] <= (size_t)UINT32_MAX;
+}
+
+bool spasm_soft_max_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    const struct ggml_tensor * src2 = op->src[2];
+    if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(src0, op) ||
+        src0->nb[0] != sizeof(float) ||
+        op->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src0->ne[0] > (int64_t)UINT32_MAX ||
+        src0->nb[1] > (size_t)UINT32_MAX || op->nb[1] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    if (src1 != NULL) {
+        if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
+            return false;
+        }
+        if (src1->nb[0] != ggml_type_size(src1->type) ||
+            src1->ne[0] != src0->ne[0] ||
+            src1->ne[1] < src0->ne[1] ||
+            src1->ne[2] <= 0 || src1->ne[3] <= 0 ||
+            (src0->ne[2] % src1->ne[2]) != 0 ||
+            (src0->ne[3] % src1->ne[3]) != 0 ||
+            src1->nb[1] > (size_t)UINT32_MAX) {
+            return false;
+        }
+    }
+    if (src2 != NULL) {
+        if (src2->type != GGML_TYPE_F32 || !ggml_is_contiguous(src2)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool spasm_get_rows_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    const bool is_i32_rows = (src0->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32);
+    const bool is_f32_rows = spasm_is_supported_weight_type(src0->type) && op->type == GGML_TYPE_F32;
+    if ((!is_i32_rows && !is_f32_rows) || src1->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (!spasm_weight_k_align_ok(src0->type, src0->ne[0])) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) ||
+        op->nb[0] != ggml_type_size(op->type) ||
+        src0->ne[0] != op->ne[0] ||
+        src0->ne[2] != src1->ne[1] ||
+        src0->ne[3] != src1->ne[2]) {
+        return false;
+    }
+    return src0->ne[0] <= (int64_t)UINT32_MAX &&
+           src0->nb[1] <= (size_t)UINT32_MAX &&
+           op->nb[1] <= (size_t)UINT32_MAX &&
+           src1->nb[0] <= (size_t)UINT32_MAX;
+}
+
+bool spasm_set_rows_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) ||
+        (src1->type != GGML_TYPE_I64 && src1->type != GGML_TYPE_I32) ||
+        (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_BF16 && op->type != GGML_TYPE_F32 &&
+         op->type != GGML_TYPE_Q8_0 && op->type != GGML_TYPE_Q4_0 &&
+         op->type != GGML_TYPE_Q4_1 && op->type != GGML_TYPE_Q5_0 && op->type != GGML_TYPE_Q5_1)) {
+        return false;
+    }
+    if ((op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_Q4_0 ||
+         op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 || op->type == GGML_TYPE_Q5_1) &&
+        (src0->ne[0] <= 0 || (src0->ne[0] % 32) != 0)) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) ||
+        op->nb[0] != ggml_type_size(op->type) ||
+        src0->ne[0] != op->ne[0] ||
+        src0->ne[2] != op->ne[2] ||
+        src0->ne[3] != op->ne[3] ||
+        src1->ne[1] <= 0 || src1->ne[2] <= 0 ||
+        (src0->ne[2] % src1->ne[1]) != 0 ||
+        (src0->ne[3] % src1->ne[2]) != 0) {
+        return false;
+    }
+    return src0->ne[0] <= (int64_t)UINT32_MAX &&
+           src0->nb[1] <= (size_t)UINT32_MAX &&
+           op->nb[1] <= (size_t)UINT32_MAX &&
+           src1->nb[0] <= (size_t)UINT32_MAX;
+}
+
+bool spasm_rope_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    const struct ggml_tensor * src2 = op->src[2];
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) ||
+        op->type != src0->type ||
+        src1->type != GGML_TYPE_I32) {
+        return false;
+    }
+    const size_t elem_sz = ggml_type_size(src0->type);
+    if (!ggml_are_same_shape(src0, op) ||
+        src0->nb[0] != elem_sz ||
+        op->nb[0] != elem_sz) {
+        return false;
+    }
+    const int32_t * ip = (const int32_t *)op->op_params;
+    const int32_t n_dims = ip[1];
+    const int32_t mode   = ip[2];
+    const int32_t n_offs = ip[15];
+    float ext_factor = 0.0f;
+    memcpy(&ext_factor,  ip + 7, sizeof(float));
+    if (mode != GGML_ROPE_TYPE_NORMAL &&
+        mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE &&
+        mode != GGML_ROPE_TYPE_IMROPE &&
+        mode != GGML_ROPE_TYPE_VISION) {
+        return false;
+    }
+    if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE || mode == GGML_ROPE_TYPE_VISION) {
+        const int64_t sect_dims = (int64_t)ip[11] + ip[12] + ip[13] + ip[14];
+        if (ip[11] < 0 || ip[12] < 0 || ip[13] < 0 || ip[14] < 0 ||
+            sect_dims <= 0 || sect_dims > src0->ne[0] ||
+            (uint64_t)src0->ne[2] * src1->nb[0] > (uint64_t)UINT32_MAX) {
+            return false;
+        }
+    }
+    if (ext_factor != 0.0f) {
+        float freq_scale = 1.0f;
+        memcpy(&freq_scale, ip + 6, sizeof(float));
+        if (ip[4] < 0 || freq_scale <= 0.0f) {
+            return false;
+        }
+    }
+    if (mode == GGML_ROPE_TYPE_VISION) {
+        if (n_dims != src0->ne[0] / 2 || n_offs != 0 || (src0->ne[0] % 2) != 0) {
+            return false;
+        }
+    } else {
+        if (n_dims < 0 || (n_dims % 2) != 0 || n_offs < 0 || (n_offs % 2) != 0 ||
+            n_offs + n_dims > src0->ne[0]) {
+            return false;
+        }
+        if (n_dims == 0 && (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE)) {
+            return false;
+        }
+    }
+    if (src2 != NULL) {
+        if (src2->type != GGML_TYPE_F32 || !ggml_is_contiguous(src2)) {
+            return false;
+        }
+    }
+    return src0->ne[0] <= (int64_t)UINT32_MAX &&
+           src0->nb[1] <= (size_t)UINT32_MAX &&
+           op->nb[1] <= (size_t)UINT32_MAX;
+}
+
+bool spasm_gdn_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src_q     = op->src[0];
+    const struct ggml_tensor * src_k     = op->src[1];
+    const struct ggml_tensor * src_v     = op->src[2];
+    const struct ggml_tensor * src_g     = op->src[3];
+    const struct ggml_tensor * src_beta  = op->src[4];
+    const struct ggml_tensor * src_state = op->src[5];
+    const struct ggml_tensor * src_pk    = op->src[6];
+    const struct ggml_tensor * src_pv    = op->src[7];
+    const struct ggml_tensor * src_pgb   = op->src[8];
+    const struct ggml_tensor * src_n_rep = op->src[9];
+    const int32_t K = ((const int32_t *)op->op_params)[0];
+    if (K < 1) {
+        return false;
+    }
+    if (!src_q || !src_k || !src_v || !src_g || !src_beta || !src_state) {
+        return false;
+    }
+    if (src_pk != NULL) {
+        if (!src_pv || !src_pgb || !src_n_rep ||
+            src_pk->type != GGML_TYPE_F32 || src_pv->type != GGML_TYPE_F32 ||
+            src_pgb->type != GGML_TYPE_F32 || src_n_rep->type != GGML_TYPE_I32) {
+            return false;
+        }
+    }
+    if (src_q->type != GGML_TYPE_F32 || src_k->type != GGML_TYPE_F32 ||
+        src_v->type != GGML_TYPE_F32 || src_g->type != GGML_TYPE_F32 ||
+        src_beta->type != GGML_TYPE_F32 || src_state->type != GGML_TYPE_F32 ||
+        op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t S_v = src_v->ne[0];
+    if (S_v <= 0 || S_v > 256 || src_q->ne[0] != S_v || src_k->ne[0] != S_v) {
+        return false;
+    }
+    if ((src_g->ne[0] != 1 && src_g->ne[0] != S_v) || src_beta->ne[0] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src_q) || !ggml_is_contiguous_rows(src_k) ||
+        !ggml_is_contiguous_rows(src_v) || !ggml_is_contiguous(src_g) ||
+        !ggml_is_contiguous(src_beta) || !ggml_is_contiguous(src_state)) {
+        return false;
+    }
+    if (src_v->ne[1] <= 0 || src_v->ne[1] > 65535 ||
+        src_q->ne[1] <= 0 || src_k->ne[1] <= 0 ||
+        src_v->ne[2] > (int64_t)UINT32_MAX) {
+        return false;
+    }
+    return src_q->nb[1] <= (size_t)UINT32_MAX && src_q->nb[2] <= (size_t)UINT32_MAX &&
+           src_k->nb[1] <= (size_t)UINT32_MAX && src_k->nb[2] <= (size_t)UINT32_MAX &&
+           src_v->nb[1] <= (size_t)UINT32_MAX && src_v->nb[2] <= (size_t)UINT32_MAX &&
+           src_g->nb[1] <= (size_t)UINT32_MAX && src_g->nb[2] <= (size_t)UINT32_MAX &&
+           src_beta->nb[1] <= (size_t)UINT32_MAX && src_beta->nb[2] <= (size_t)UINT32_MAX;
+}

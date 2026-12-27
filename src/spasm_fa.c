@@ -2102,3 +2102,97 @@ enum ggml_status op_lightning_indexer_ex(
     return GGML_STATUS_SUCCESS;
 }
 
+
+bool spasm_fa_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * q            = op->src[0];
+    const struct ggml_tensor * k            = op->src[1];
+    const struct ggml_tensor * v            = op->src[2];
+    const struct ggml_tensor * mask         = op->src[3];
+    const struct ggml_tensor * sinks        = op->src[4];
+    const struct ggml_tensor * bias_table   = op->src[6];
+    const struct ggml_tensor * bias_indices = op->src[7];
+    const bool has_bias = (bias_table != NULL && bias_indices != NULL);
+    if (!q || !k || !v || op->src[5] != NULL) {
+        return false;
+    }
+    if (has_bias) {
+        if (!mask || !bias_table || !bias_indices) {
+            return false;
+        }
+        if (bias_table->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias_table) ||
+            bias_table->ne[0] <= 0 || bias_table->ne[1] != q->ne[2] ||
+            bias_table->ne[2] != q->ne[1] * q->ne[3] || bias_table->ne[3] != 1) {
+            return false;
+        }
+        if (bias_indices->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_indices) ||
+            bias_indices->ne[0] != k->ne[1] || bias_indices->ne[1] != bias_table->ne[2]) {
+            return false;
+        }
+        if (bias_table->nb[1] > UINT32_MAX || bias_table->nb[2] > UINT32_MAX ||
+            bias_indices->nb[1] > UINT32_MAX) {
+            return false;
+        }
+    } else if (bias_table != NULL || bias_indices != NULL) {
+        return false;
+    }
+    if ((q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
+        fa_kv_type_id(k->type) < 0 ||
+        fa_kv_type_id(v->type) < 0 ||
+        op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if ((k->ne[0] % ggml_blck_size(k->type)) != 0 ||
+        (v->ne[0] % ggml_blck_size(v->type)) != 0) {
+        return false;
+    }
+    if (q->nb[0] != ggml_type_size(q->type) || k->nb[0] != ggml_type_size(k->type) ||
+        v->nb[0] != ggml_type_size(v->type) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (k->ne[0] <= 0 || k->ne[0] > 65536 || v->ne[0] <= 0 || v->ne[0] > 65536 ||
+        q->ne[0] != k->ne[0] || k->ne[1] <= 0 || q->ne[1] <= 0 ||
+        q->ne[2] <= 0 || q->ne[2] > 65535 || q->ne[3] <= 0 || q->ne[3] > 65535) {
+        return false;
+    }
+    if (mask && (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask))) {
+        return false;
+    }
+    if (sinks && (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks))) {
+        return false;
+    }
+    if (q->nb[1] > UINT32_MAX || q->nb[2] > UINT32_MAX || q->nb[3] > UINT32_MAX ||
+        k->nb[1] > (UINT32_MAX / 4u) || k->nb[2] > UINT32_MAX || k->nb[3] > UINT32_MAX ||
+        v->nb[1] > (UINT32_MAX / 4u) || v->nb[2] > UINT32_MAX || v->nb[3] > UINT32_MAX ||
+        op->nb[1] > UINT32_MAX || op->nb[2] > UINT32_MAX || op->nb[3] > UINT32_MAX) {
+        return false;
+    }
+    if (mask && (mask->nb[1] > UINT32_MAX || mask->nb[2] > UINT32_MAX || mask->nb[3] > UINT32_MAX)) {
+        return false;
+    }
+    return true;
+}
+
+bool spasm_lightning_indexer_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * q = op->src[0];
+    const struct ggml_tensor * k = op->src[1];
+    const struct ggml_tensor * w = op->src[2];
+    const struct ggml_tensor * m = op->src[3];
+    if (op->type != GGML_TYPE_F32 ||
+        !q || q->type != GGML_TYPE_F32 ||
+        !k || lightning_indexer_k_type(k->type) < 0 ||
+        !w || w->type != GGML_TYPE_F32 ||
+        !m || m->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (op->nb[0] != sizeof(float) || q->nb[0] != sizeof(float) ||
+        w->nb[0] != sizeof(float) || m->nb[0] != sizeof(uint16_t) ||
+        k->nb[0] != ggml_type_size(k->type)) {
+        return false;
+    }
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_kv     = k->ne[2];
+    const int64_t n_stream = q->ne[3];
+    return n_embd > 0 && n_embd <= 512 &&
+           n_kv * 32 <= (int64_t)UINT32_MAX &&
+           n_stream <= 65535;
+}

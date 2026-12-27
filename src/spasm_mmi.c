@@ -1129,3 +1129,54 @@ enum ggml_status op_mul_mat_id(
     return GGML_STATUS_SUCCESS;
 }
 
+
+bool spasm_mmi_supports_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * as  = op->src[0];
+    const struct ggml_tensor * b   = op->src[1];
+    const struct ggml_tensor * ids = op->src[2];
+    if ((b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_F16 && b->type != GGML_TYPE_BF16) ||
+        op->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (!spasm_is_supported_weight_type(as->type) ||
+        !spasm_weight_k_align_ok(as->type, as->ne[0])) {
+        return false;
+    }
+    if (spasm_is_ext_quant_weight(as->type) && ids->ne[1] > 65535) {
+        return false;
+    }
+    if (as->nb[0] != ggml_type_size(as->type) ||
+        b->nb[0] != ggml_type_size(b->type) ||
+        ids->nb[0] != sizeof(int32_t) ||
+        !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (as->ne[3] != 1 || b->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    if (b->ne[1] != 1 && b->ne[1] != ids->ne[0]) {
+        return false;
+    }
+    if (ids->ne[0] > 65535 ||
+        as->ne[0] > (int64_t)UINT32_MAX ||
+        as->ne[1] > (int64_t)(UINT32_MAX / 32u) ||
+        as->nb[1] > (size_t)UINT32_MAX ||
+        as->nb[2] > (size_t)UINT32_MAX ||
+        b->nb[1]  > (size_t)UINT32_MAX ||
+        b->nb[2]  > (size_t)UINT32_MAX ||
+        ids->nb[1] > (size_t)UINT32_MAX ||
+        op->nb[1] > (size_t)UINT32_MAX ||
+        op->nb[2] > (size_t)UINT32_MAX) {
+        return false;
+    }
+    if (op->src[3] != NULL) {
+        const struct ggml_tensor * sc = op->src[3];
+        if (sc->type != GGML_TYPE_F32 ||
+            sc->nb[0] > (size_t)UINT32_MAX ||
+            sc->nb[1] > (size_t)UINT32_MAX ||
+            (uint64_t)op->ne[0] * sc->nb[0] > (uint64_t)UINT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
