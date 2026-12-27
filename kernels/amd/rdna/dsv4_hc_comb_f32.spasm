@@ -2,25 +2,25 @@
 ; 1 thread per token (it = 0..n_tokens-1), 4x4 matrix kept in v16..v31 (0 LDS).
 ; Launch: grid = (align_up(n_tokens, 64), 1, 1), wg = (64, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 1
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; mixes, scale
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; base, dst
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; n_tokens, n_iter, eps, nbm0
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; nbm1, nbs0, nbb0, nbd0
-    s_load_b64         s[20:21], s[0:1], 0x40 scope:SCOPE_CU ; nbd1, nbd2
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; mixes, scale
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; base, dst
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; n_tokens, n_iter, eps, nbm0
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; nbm1, nbs0, nbb0, nbd0
+    s_load_b64         s[20:21], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; nbd1, nbd2
+    ARCH_WAIT_KM       0
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s12, v1
     s_and_saveexec_b32 s26, vcc_lo
     s_cbranch_execz    done
 
     s_lshl_b32         s23, s17, 1
     v_mov_b32          v2, s23
-    global_load_b32    v3, v2, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v3, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_readfirstlane_b32 s22, v3
 
     v_mul_lo_u32       v2, v1, s16
@@ -36,10 +36,10 @@
     v_add_nc_u32       v2, s15, v2
     v_add_nc_u32       v3, s18, v3
 .endif
-    global_load_b32    v$(16 + _r * 4 + _c), v2, s[4:5] scope:SCOPE_CU
-    global_load_b32    v$(4 + _c),           v3, s[8:9] scope:SCOPE_CU
+    global_load_b32    v$(16 + _r * 4 + _c), v2, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_b32    v$(4 + _c),           v3, s[8:9] $(ARCH_SCOPE_CU)
 .endfor
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 .for _c, 0, 4
     v_fma_f32          v$(16 + _r * 4 + _c), v$(16 + _r * 4 + _c), s22, v$(4 + _c)
 .endfor
@@ -47,9 +47,9 @@
 
     ; Row-wise softmax + eps for all 4 rows
 .for _r, 0, 4
-    v_max_num_f32      v4, v$(16 + _r * 4),     v$(17 + _r * 4)
-    v_max_num_f32      v5, v$(18 + _r * 4),     v$(19 + _r * 4)
-    v_max_num_f32      v4, v4, v5
+    ARCH_V_MAX_F32      v4, v$(16 + _r * 4),     v$(17 + _r * 4)
+    ARCH_V_MAX_F32      v5, v$(18 + _r * 4),     v$(19 + _r * 4)
+    ARCH_V_MAX_F32      v4, v4, v5
 .for _c, 0, 4
     v_sub_f32          v$(16 + _r * 4 + _c), v$(16 + _r * 4 + _c), v4
 .endfor
@@ -101,7 +101,7 @@ do_norm_cols:
 .endfor
 .endfor
 
-    s_add_co_u32       s24, s24, 1
+    ARCH_S_ADD_U32       s24, s24, 1
     s_branch           sk_loop
 
 store_mat:
@@ -115,10 +115,10 @@ store_mat:
 .if _c > 0
     v_add_nc_u32       v3, s19, v3
 .endif
-    global_store_b32   v3, v$(16 + _r * 4 + _c), s[10:11] scope:SCOPE_CU
+    global_store_b32   v3, v$(16 + _r * 4 + _c), s[10:11] $(ARCH_SCOPE_CU)
 .endfor
 .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

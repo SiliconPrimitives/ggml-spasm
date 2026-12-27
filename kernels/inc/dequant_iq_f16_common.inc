@@ -9,7 +9,7 @@
     s_load_b256        s[4:11], s[0:1], 0x0 $(ARCH_SCOPE_CU)
     ARCH_WAIT_KM       0
 
-    v_mov_b32          v1, ttmp7
+    v_mov_b32          v1, $(ARCH_WGID_Y_RAW)
     v_mul_lo_u32       v2, v1, s10
     v_mul_hi_u32       v3, v1, s10
     v_readfirstlane_b32 s12, v2

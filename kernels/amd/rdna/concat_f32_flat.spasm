@@ -20,19 +20,19 @@
 ;   [0x48] d_nb1   : u32 (s34)
 ;   [0x4c] d_nb2   : u32 (s35)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
-    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b128        s[32:35], s[0:1], 0x40 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s22, v1
     s_and_saveexec_b32 s8, vcc_lo
     s_cbranch_execz    done
 
-    s_and_b32          s4, ttmp7, 0xffff   ; wg_y
+    ARCH_WGID_Y        s4   ; wg_y
 
     ; q (v2) = v1 / ne0, i0 (v3) = v1 % ne0
     v_cvt_f32_u32      v2, v1
@@ -98,8 +98,8 @@ sel_done:
     v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
     v_add_co_u32       v12, vcc_lo, s16, v12
     v_add_co_ci_u32    v13, vcc_lo, s17, v13, vcc_lo
-    global_load_b32    v10, v[12:13], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v10, v[12:13], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
 load_b_lanes:
     s_and_not1_b32     exec_lo, s7, s6
@@ -135,8 +135,8 @@ sub_done:
     v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
     v_add_co_u32       v12, vcc_lo, s18, v12
     v_add_co_ci_u32    v13, vcc_lo, s19, v13, vcc_lo
-    global_load_b32    v10, v[12:13], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v10, v[12:13], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
 after_load:
     s_mov_b32          exec_lo, s7
@@ -154,7 +154,7 @@ after_load:
     v_add_co_ci_u32    v13, vcc_lo, v13, v15, vcc_lo
     v_add_co_u32       v12, vcc_lo, s20, v12
     v_add_co_ci_u32    v13, vcc_lo, s21, v13, vcc_lo
-    global_store_b32   v[12:13], v10, off scope:SCOPE_CU
+    global_store_b32   v[12:13], v10, off $(ARCH_SCOPE_CU)
 
 done:
     s_endpgm

@@ -6,6 +6,7 @@
 
 ; On GFX12 (RDNA 4), hardware delivers wgid_x in ttmp9 and (wgid_y | (wgid_z << 16)) in ttmp7.
 .setstr ARCH_WGID_X, "ttmp9"
+.setstr ARCH_WGID_Y_RAW, "ttmp7"
 .setstr ARCH_SCOPE_CU, "scope:SCOPE_CU"
 .setstr ARCH_TH_LOAD_HT, "th:TH_LOAD_HT"
 

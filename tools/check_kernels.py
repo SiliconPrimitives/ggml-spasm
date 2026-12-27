@@ -113,6 +113,16 @@ def main() -> int:
             if defs:
                 parts.append(f"-D {defs}")
             return (" ".join(parts), res.stderr.strip() or res.stdout.strip())
+        if arch == "gfx1150":
+            pp_cmd = [spasm_cli, "preprocess", full, "--arch", "gfx1150", "-I", kernels_dir]
+            if defs:
+                pp_cmd += ["-D", defs]
+            pp = subprocess.run(pp_cmd, capture_output=True, text=True)
+            if pp.returncode == 0:
+                for ln, line in enumerate(pp.stdout.splitlines(), 1):
+                    code = line.split(";")[0]
+                    if re.search(r"\bttmp\d+\b", code):
+                        return (f"{rel} --arch gfx1150", f"stray GFX12 register in gfx1150 dual-arch kernel at preprocessed L{ln}: {code.strip()}")
         return (None, None)
 
     failures = verify_c_references(kernels_dir, all_spasm, jobs)

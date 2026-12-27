@@ -9,29 +9,29 @@
 ;   [0x18] dst_nb0 : u32
 ;   [0x1c] pad     : u32
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 1
 .lds 64
 
-    s_load_b128        s[4:7],  s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],  s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11], s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    ; Row index = ttmp9
-    v_mov_b32          v8, ttmp9
+    ; Row index = $(ARCH_WGID_X)
+    v_mov_b32          v8, $(ARCH_WGID_X)
     v_mul_lo_u32       v9, v8, s9
     v_mul_hi_u32       v10, v8, s9
     v_readfirstlane_b32 s14, v9
     v_readfirstlane_b32 s15, v10
-    s_add_co_u32       s4, s4, s14
-    s_add_co_ci_u32    s5, s5, s15
+    ARCH_S_ADD_U32       s4, s4, s14
+    ARCH_S_ADDC_U32    s5, s5, s15
 
     v_mul_lo_u32       v9, v8, s10
     v_mul_hi_u32       v10, v8, s10
     v_readfirstlane_b32 s14, v9
     v_readfirstlane_b32 s15, v10
-    s_add_co_u32       s6, s6, s14
-    s_add_co_ci_u32    s7, s7, s15
+    ARCH_S_ADD_U32       s6, s6, s14
+    ARCH_S_ADDC_U32    s7, s7, s15
 
     v_mov_b32          v1, 0xff800000      ; best_val = -inf
     v_mov_b32          v2, 0x7fffffff      ; best_idx = INT_MAX
@@ -43,8 +43,8 @@ loop:
     s_and_saveexec_b32 s20, vcc_lo
     s_cbranch_execz    loop_skip
     v_lshlrev_b32      v4, 2, v3
-    global_load_b32    v5, v4, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v5, v4, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     ; Better if (v5 > v1) || (v5 == v1 && v3 < v2)
     v_cmp_gt_f32       s22, v5, v1
     v_cmp_eq_f32       s23, v5, v1
@@ -55,7 +55,7 @@ loop:
     v_cndmask_b32      v2, v2, v3, vcc_lo
 loop_skip:
     s_mov_b32          exec_lo, s20
-    s_add_co_u32       s19, s19, 256
+    ARCH_S_ADD_U32       s19, s19, 256
     s_cmp_lt_u32       s19, s8
     s_cbranch_scc1     loop
 
@@ -126,9 +126,8 @@ loop_skip:
     ds_store_b32       v7, v1 offset:0
     ds_store_b32       v7, v2 offset:4
     s_mov_b32          exec_lo, s20
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ; Thread 0 reduces 8 waves
     v_cmp_eq_u32       vcc_lo, 0, v0
@@ -138,14 +137,14 @@ loop_skip:
     v_mov_b32          v7, 0
     ds_load_b32        v1, v7 offset:0
     ds_load_b32        v2, v7 offset:4
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     s_mov_b32          s19, 8
 lds_loop:
     v_mov_b32          v7, s19
     ds_load_b32        v5, v7 offset:0
     ds_load_b32        v6, v7 offset:4
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_cmp_gt_f32       s22, v5, v1
     v_cmp_eq_f32       s23, v5, v1
     v_cmp_lt_u32       s24, v6, v2
@@ -153,7 +152,7 @@ lds_loop:
     s_or_b32           vcc_lo, s22, s23
     v_cndmask_b32      v1, v1, v5, vcc_lo
     v_cndmask_b32      v2, v2, v6, vcc_lo
-    s_add_co_u32       s19, s19, 8
+    ARCH_S_ADD_U32       s19, s19, 8
     s_cmp_lt_u32       s19, 64
     s_cbranch_scc1     lds_loop
 
@@ -163,8 +162,8 @@ lds_loop:
     v_cndmask_b32      v2, v2, v5, vcc_lo
 
     v_mov_b32          v3, 0
-    global_store_b32   v3, v2, s[6:7] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b32   v3, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

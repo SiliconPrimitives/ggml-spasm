@@ -10,13 +10,13 @@
 ;   0x14: f32 in_sc   (s9)
 ;   0x18: f32 out_sc  (s10)
 ;   0x1c: u32 flags   (s11; bit 0 = relu_sqr)
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 1
 
-    s_load_b256        s[4:11], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b256        s[4:11], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0    ; vec4 idx = wgid_x * 64 + tid
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0    ; vec4 idx = wgid_x * 64 + tid
     v_lshlrev_b32      v2, 2, v1           ; elem0 = vec4_idx * 4
     s_mov_b32          s12, 0xc038aa3b     ; -2 * log2(e)
     v_add_nc_u32       v3, 4, v2
@@ -26,8 +26,8 @@
     s_cbranch_execz    do_tail
 
     v_lshlrev_b32      v3, 2, v2           ; byte offset = elem0 * 4
-    global_load_b128   v[4:7], v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7], v3, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v4, s9, v4
     v_and_b32          v8, 0x80000000, v4
     v_and_b32          v9, 0x7fffffff, v4
@@ -74,16 +74,16 @@
     v_mul_f32          v7, s10, v7
     s_cmp_eq_u32       s11, 0
     s_cbranch_scc1     vec_store
-    v_max_num_f32      v4, 0, v4
-    v_max_num_f32      v5, 0, v5
-    v_max_num_f32      v6, 0, v6
-    v_max_num_f32      v7, 0, v7
+    ARCH_V_MAX_F32      v4, 0, v4
+    ARCH_V_MAX_F32      v5, 0, v5
+    ARCH_V_MAX_F32      v6, 0, v6
+    ARCH_V_MAX_F32      v7, 0, v7
     v_mul_f32          v4, v4, v4
     v_mul_f32          v5, v5, v5
     v_mul_f32          v6, v6, v6
     v_mul_f32          v7, v7, v7
 vec_store:
-    global_store_b128  v3, v[4:7], s[6:7] scope:SCOPE_CU
+    global_store_b128  v3, v[4:7], s[6:7] $(ARCH_SCOPE_CU)
 
 do_tail:
     s_xor_b32          s15, s15, -1
@@ -95,8 +95,8 @@ tail_loop:
     s_and_saveexec_b32 s14, vcc_lo
     s_cbranch_execz    tail_done
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v3, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v4, s9, v4
     v_and_b32          v8, 0x80000000, v4
     v_and_b32          v9, 0x7fffffff, v4
@@ -110,16 +110,16 @@ tail_loop:
     v_mul_f32          v4, s10, v4
     s_cmp_eq_u32       s11, 0
     s_cbranch_scc1     tail_store
-    v_max_num_f32      v4, 0, v4
+    ARCH_V_MAX_F32      v4, 0, v4
     v_mul_f32          v4, v4, v4
 tail_store:
-    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
+    global_store_b32   v3, v4, s[6:7] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s14
     v_add_nc_u32       v2, 1, v2
-    s_sub_co_u32       s16, s16, 1
+    ARCH_S_SUB_U32       s16, s16, 1
     s_cmp_lg_u32       s16, 0
     s_cbranch_scc1     tail_loop
 tail_done:
     s_mov_b32          exec_lo, s13
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

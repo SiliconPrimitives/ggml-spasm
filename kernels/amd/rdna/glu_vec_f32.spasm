@@ -1,7 +1,7 @@
 ; RDNA4 (gfx1201) Vectorized 2x-Coalesced b128 Contiguous F32 GLU Ops (GEGLU / SWIGLU)
 ; Launch: grid = (((n_vec4 + 511) / 512) * 256, 1, 1), wg = (256, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 
 ; SwiGLU on `cnt` consecutive elements: v[xb..xb+cnt-1] = silu(v[xb..]) * v[ub..]
 .macro GLU_SWIGLU_N xb, ub, cnt
@@ -80,7 +80,7 @@
     v_and_b32          v$(20 + _i), 0x7fffffff, v$(\xb + _i)
 .endfor
 .for _i, 0, 4
-    v_max_num_f32      v$(28 + _i), 0, v$(\xb + _i)
+    ARCH_V_MAX_F32      v$(28 + _i), 0, v$(\xb + _i)
 .endfor
 .for _i, 0, 4
     v_cmp_lt_f32       vcc_lo, 0x41200000, v$(20 + _i)
@@ -91,50 +91,50 @@
 .endfor
 .endm
 
-    s_load_b256        s[8:15], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b256        s[8:15], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_lshl_b32         s4, ttmp9, 9
-    s_lshl_b32         s6, ttmp9, 13
-    s_lshr_b32         s7, ttmp9, 19
+    s_lshl_b32         s4, $(ARCH_WGID_X), 9
+    s_lshl_b32         s6, $(ARCH_WGID_X), 13
+    s_lshr_b32         s7, $(ARCH_WGID_X), 19
 
 .for _p, 8, 14, 2
-    s_add_co_u32       s$(_p), s$(_p), s6
-    s_add_co_ci_u32    s$(_p + 1), s$(_p + 1), s7
+    ARCH_S_ADD_U32       s$(_p), s$(_p), s6
+    ARCH_S_ADDC_U32    s$(_p + 1), s$(_p + 1), s7
 .endfor
 
-    s_add_co_u32       s5, s4, 512
+    ARCH_S_ADD_U32       s5, s4, 512
     s_cmp_le_u32       s5, s14
     s_cbranch_scc0     tail_wg
 
     v_lshlrev_b32      v1, 4, v0
     v_add_nc_u32       v2, 4096, v1
 
-    global_load_b128   v[4:7],   v1, s[8:9]   scope:SCOPE_CU
-    global_load_b128   v[8:11],  v2, s[8:9]   scope:SCOPE_CU
-    global_load_b128   v[12:15], v1, s[10:11] scope:SCOPE_CU
-    global_load_b128   v[16:19], v2, s[10:11] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7],   v1, s[8:9]   $(ARCH_SCOPE_CU)
+    global_load_b128   v[8:11],  v2, s[8:9]   $(ARCH_SCOPE_CU)
+    global_load_b128   v[12:15], v1, s[10:11] $(ARCH_SCOPE_CU)
+    global_load_b128   v[16:19], v2, s[10:11] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     s_cmp_eq_u32       s15, 2
     s_cbranch_scc0     fast_geglu
 
     GLU_SWIGLU_N       4, 12, 8
-    global_store_b128  v1, v[4:7],  s[12:13] scope:SCOPE_CU
-    global_store_b128  v2, v[8:11], s[12:13] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v1, v[4:7],  s[12:13] $(ARCH_SCOPE_CU)
+    global_store_b128  v2, v[8:11], s[12:13] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 fast_geglu:
     GLU_GEGLU_4        4, 12
-    global_store_b128  v1, v[4:7], s[12:13] scope:SCOPE_CU
+    global_store_b128  v1, v[4:7], s[12:13] $(ARCH_SCOPE_CU)
     GLU_GEGLU_4        8, 16
-    global_store_b128  v2, v[8:11], s[12:13] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v2, v[8:11], s[12:13] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 tail_wg:
-    s_sub_co_u32       s16, s14, s4
+    ARCH_S_SUB_U32       s16, s14, s4
     s_mov_b32          s17, 0
 tail_loop:
     v_add_nc_u32       v1, s17, v0
@@ -142,9 +142,9 @@ tail_loop:
     s_and_saveexec_b32 s18, vcc_lo
     s_cbranch_execz    tail_skip
     v_lshlrev_b32      v2, 4, v1
-    global_load_b128   v[4:7],   v2, s[8:9]   scope:SCOPE_CU
-    global_load_b128   v[12:15], v2, s[10:11] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7],   v2, s[8:9]   $(ARCH_SCOPE_CU)
+    global_load_b128   v[12:15], v2, s[10:11] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_cmp_eq_u32       s15, 2
     s_cbranch_scc0     tail_geglu
 
@@ -155,11 +155,11 @@ tail_geglu:
     GLU_GEGLU_4        4, 12
 
 tail_store:
-    global_store_b128  v2, v[4:7], s[12:13] scope:SCOPE_CU
+    global_store_b128  v2, v[4:7], s[12:13] $(ARCH_SCOPE_CU)
 tail_skip:
     s_mov_b32          exec_lo, s18
-    s_add_co_u32       s17, s17, 256
+    ARCH_S_ADD_U32       s17, s17, 256
     s_cmp_lt_u32       s17, s16
     s_cbranch_scc1     tail_loop
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

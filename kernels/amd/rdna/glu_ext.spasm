@@ -14,14 +14,14 @@
 ;   [0x34] limit : f32  (for SWIGLU_OAI and SWIGLU_CLAMP)
 ;   [0x38] pad[2]
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
-    s_load_b512        s[4:19], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[4:19], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     ; Row index = ttmp7 & 0xffff
-    s_and_b32          s20, ttmp7, 0xffff
+    ARCH_WGID_Y        s20
     v_mov_b32          v8, s20
 
     ; ptr_a += row * nb_a1 (s11)
@@ -29,27 +29,27 @@
     v_mul_hi_u32       v10, v8, s11
     v_readfirstlane_b32 s22, v9
     v_readfirstlane_b32 s23, v10
-    s_add_co_u32       s4, s4, s22
-    s_add_co_ci_u32    s5, s5, s23
+    ARCH_S_ADD_U32       s4, s4, s22
+    ARCH_S_ADDC_U32    s5, s5, s23
 
     ; ptr_b += row * nb_b1 (s12)
     v_mul_lo_u32       v9, v8, s12
     v_mul_hi_u32       v10, v8, s12
     v_readfirstlane_b32 s22, v9
     v_readfirstlane_b32 s23, v10
-    s_add_co_u32       s6, s6, s22
-    s_add_co_ci_u32    s7, s7, s23
+    ARCH_S_ADD_U32       s6, s6, s22
+    ARCH_S_ADDC_U32    s7, s7, s23
 
     ; ptr_c += row * nb_c1 (s13)
     v_mul_lo_u32       v9, v8, s13
     v_mul_hi_u32       v10, v8, s13
     v_readfirstlane_b32 s22, v9
     v_readfirstlane_b32 s23, v10
-    s_add_co_u32       s8, s8, s22
-    s_add_co_ci_u32    s9, s9, s23
+    ARCH_S_ADD_U32       s8, s8, s22
+    ARCH_S_ADDC_U32    s9, s9, s23
 
     ; Column index
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s10, v1
     s_and_saveexec_b32 s24, vcc_lo
     s_cbranch_execz    done
@@ -58,16 +58,16 @@
     s_cmp_eq_u32       s15, 0
     s_cbranch_scc0     load_16
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v4, v2, s[4:5] scope:SCOPE_CU
-    global_load_b32    v5, v2, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v2, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_b32    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_branch           dispatch_op
 
 load_16:
     v_lshlrev_b32      v2, 1, v1
-    global_load_u16    v4, v2, s[4:5] scope:SCOPE_CU
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v4, v2, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_cmp_eq_u32       s15, 1
     s_cbranch_scc0     load_bf16
     v_cvt_f32_f16      v4, v4
@@ -95,7 +95,7 @@ dispatch_op:
     s_branch           op_swiglu_clamp
 
 op_reglu:
-    v_max_num_f32          v4, 0, v4
+    ARCH_V_MAX_F32          v4, 0, v4
     v_mul_f32          v4, v4, v5
     s_branch           store_out
 
@@ -118,7 +118,7 @@ op_geglu:
     v_add_f32          v8, 1.0, v8
     v_mul_f32          v8, 0.5, v8
     v_mul_f32          v8, v4, v8
-    v_max_num_f32          v10, 0, v4
+    ARCH_V_MAX_F32          v10, 0, v4
     v_cmp_lt_f32       vcc_lo, 0x41200000, v6
     v_cndmask_b32      v4, v8, v10, vcc_lo
     v_mul_f32          v4, v4, v5
@@ -138,9 +138,9 @@ op_swiglu_oai:
     ; out = gate / (1 + exp(-alpha * gate)) * (up + 1)
     ; s16 = -alpha * log2(e), s17 = limit
     s_xor_b32          s21, s17, 0x80000000 ; -limit
-    v_min_num_f32          v4, s17, v4
-    v_min_num_f32          v5, s17, v5
-    v_max_num_f32          v5, s21, v5
+    ARCH_V_MIN_F32          v4, s17, v4
+    ARCH_V_MIN_F32          v5, s17, v5
+    ARCH_V_MAX_F32          v5, s21, v5
     v_mul_f32          v6, s16, v4
     v_exp_f32          v6, v6
     v_add_f32          v6, 1.0, v6
@@ -188,9 +188,9 @@ op_swiglu_clamp:
     ; gate = min(gate, limit); up = clamp(up, -limit, limit)
     ; out = gate / (1 + exp(-gate)) * up
     s_xor_b32          s21, s17, 0x80000000 ; -limit
-    v_min_num_f32          v4, s17, v4
-    v_min_num_f32          v5, s17, v5
-    v_max_num_f32          v5, s21, v5
+    ARCH_V_MIN_F32          v4, s17, v4
+    ARCH_V_MIN_F32          v5, s17, v5
+    ARCH_V_MAX_F32          v5, s21, v5
     v_mul_f32          v6, 0xbfb8aa3b, v4
     v_exp_f32          v6, v6
     v_add_f32          v6, 1.0, v6
@@ -202,16 +202,16 @@ op_swiglu_clamp:
 store_out:
     s_cmp_eq_u32       s15, 0
     s_cbranch_scc0     store_16
-    global_store_b32   v2, v4, s[8:9] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b32   v2, v4, s[8:9] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_branch           done
 
 store_16:
     s_cmp_eq_u32       s15, 1
     s_cbranch_scc0     store_bf16
     v_cvt_f16_f32      v4, v4
-    global_store_b16   v2, v4, s[8:9] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b16   v2, v4, s[8:9] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_branch           done
 
 store_bf16:
@@ -224,8 +224,8 @@ store_bf16:
     v_cmp_lt_u32       vcc_lo, 0x7f800000, v8
     v_or_b32           v6, 0x0040, v6
     v_cndmask_b32      v4, v7, v6, vcc_lo
-    global_store_b16   v2, v4, s[8:9] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b16   v2, v4, s[8:9] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

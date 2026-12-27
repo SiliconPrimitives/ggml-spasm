@@ -9,20 +9,20 @@
 ;   [0x1c] nbd1         : u32
 ;   [0x20] pad[4]
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; half, is_odd, neg_log_s, nbd1
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; half, is_odd, neg_log_s, nbd1
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s12, ttmp7, 0xffff  ; i (batch index)
+    ARCH_WGID_Y        s12  ; i (batch index)
 
     ; Load timestep = src[i] -> s14
     s_lshl_b32         s13, s12, 2
     v_mov_b32          v8, s13
-    global_load_b32    v9, v8, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v9, v8, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_readfirstlane_b32 s14, v9            ; timestep
 
     ; ptr_dst += i * nbd1 (s11)
@@ -31,11 +31,11 @@
     v_mul_hi_u32       v10, v8, s11
     v_readfirstlane_b32 s16, v9
     v_readfirstlane_b32 s17, v10
-    s_add_co_u32       s6, s6, s16
-    s_add_co_ci_u32    s7, s7, s17
+    ARCH_S_ADD_U32       s6, s6, s16
+    ARCH_S_ADDC_U32    s7, s7, s17
 
-    ; j = ttmp9 * 64 + v0
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    ; j = $(ARCH_WGID_X) * 64 + v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
 
     ; If is_odd && j == 0: write dst[2*half] = 0.0f
     s_cmp_lg_u32       s9, 0
@@ -46,7 +46,7 @@
     s_lshl_b32         s19, s8, 3          ; 2 * half * 4
     v_mov_b32          v2, s19
     v_mov_b32          v3, 0
-    global_store_b32   v2, v3, s[6:7] scope:SCOPE_CU
+    global_store_b32   v2, v3, s[6:7] $(ARCH_SCOPE_CU)
 after_odd:
     s_mov_b32          exec_lo, s18
 
@@ -72,10 +72,10 @@ check_half:
     v_sin_f32          v7, v5
 
     v_lshlrev_b32      v8, 2, v1           ; j * 4
-    global_store_b32   v8, v6, s[6:7] scope:SCOPE_CU
+    global_store_b32   v8, v6, s[6:7] $(ARCH_SCOPE_CU)
     v_add_nc_u32       v9, s8, v1          ; j + half
     v_lshlrev_b32      v9, 2, v9
-    global_store_b32   v9, v7, s[6:7] scope:SCOPE_CU
+    global_store_b32   v9, v7, s[6:7] $(ARCH_SCOPE_CU)
 
 done:
     s_endpgm

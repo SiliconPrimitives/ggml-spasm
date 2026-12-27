@@ -15,15 +15,15 @@
 ;   [0x30] dtype   : u32  (0=F32, 1=F16, 2=BF16)
 ;   [0x34] pad[3]
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 1
 .lds 32
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
-    s_load_b32         s16,      s[0:1], 0x30 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    s_load_b32         s16,      s[0:1], 0x30 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     v_mov_b32          v1, 0               ; acc = 0.0f
 
@@ -57,12 +57,12 @@ loop0:
     v_mul_lo_u32       v3, v2, s12         ; i0 * nb0
     s_cmp_eq_u32       s16, 0
     s_cbranch_scc0     ld_16
-    global_load_b32    v4, v3, s[24:25] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v3, s[24:25] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_branch           do_acc
 ld_16:
-    global_load_u16    v4, v3, s[24:25] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v4, v3, s[24:25] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_cmp_eq_u32       s16, 1
     s_cbranch_scc0     ld_bf16
     v_cvt_f32_f16      v4, v4
@@ -73,25 +73,25 @@ do_acc:
     v_add_f32          v1, v1, v4
 loop0_skip:
     s_mov_b32          exec_lo, s20
-    s_add_co_u32       s19, s19, 256
+    ARCH_S_ADD_U32       s19, s19, 256
     s_cmp_lt_u32       s19, s8
     s_cbranch_scc1     loop0
 
-    s_add_co_u32       s24, s24, s13       ; row += nb1
-    s_add_co_ci_u32    s25, s25, 0
-    s_add_co_u32       s21, s21, 1
+    ARCH_S_ADD_U32       s24, s24, s13       ; row += nb1
+    ARCH_S_ADDC_U32    s25, s25, 0
+    ARCH_S_ADD_U32       s21, s21, 1
     s_branch           loop1
 
 loop1_done:
-    s_add_co_u32       s26, s26, s14       ; base2 += nb2
-    s_add_co_ci_u32    s27, s27, 0
-    s_add_co_u32       s22, s22, 1
+    ARCH_S_ADD_U32       s26, s26, s14       ; base2 += nb2
+    ARCH_S_ADDC_U32    s27, s27, 0
+    ARCH_S_ADD_U32       s22, s22, 1
     s_branch           loop2
 
 loop2_done:
-    s_add_co_u32       s28, s28, s15       ; base3 += nb3
-    s_add_co_ci_u32    s29, s29, 0
-    s_add_co_u32       s23, s23, 1
+    ARCH_S_ADD_U32       s28, s28, s15       ; base3 += nb3
+    ARCH_S_ADDC_U32    s29, s29, 0
+    ARCH_S_ADD_U32       s23, s23, 1
     s_branch           loop3
 
 loop3_done:
@@ -113,9 +113,8 @@ loop3_done:
     v_lshlrev_b32      v4, 2, v2
     ds_store_b32       v4, v1
     s_mov_b32          exec_lo, s20
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s20, vcc_lo
@@ -124,7 +123,7 @@ loop3_done:
     v_mov_b32          v2, 0
     ds_load_b128       v[4:7], v2 offset:0
     ds_load_b128       v[8:11], v2 offset:16
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          v4, v4, v5
     v_add_f32          v6, v6, v7
     v_add_f32          v8, v8, v9
@@ -136,16 +135,16 @@ loop3_done:
     v_mov_b32          v3, 0
     s_cmp_eq_u32       s16, 0
     s_cbranch_scc0     st_16
-    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b32   v3, v4, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_branch           done
 
 st_16:
     s_cmp_eq_u32       s16, 1
     s_cbranch_scc0     st_bf16
     v_cvt_f16_f32      v4, v4
-    global_store_b16   v3, v4, s[6:7] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b16   v3, v4, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_branch           done
 
 st_bf16:
@@ -158,8 +157,8 @@ st_bf16:
     v_cmp_lt_u32       vcc_lo, 0x7f800000, v7
     v_or_b32           v5, 0x0040, v5
     v_cndmask_b32      v4, v6, v5, vcc_lo
-    global_store_b16   v3, v4, s[6:7] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b16   v3, v4, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

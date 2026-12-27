@@ -1,19 +1,19 @@
 ; RDNA4 (gfx1201) General 4D Strided/Broadcast Binary Op (ADD/SUB/MUL/DIV x F32/F16/BF16/I32)
 ; Launch: grid = (align_up(n_elem, 64), 1, 1), wg = (64, 1, 1)
-.arch gfx1201
+.include "arch/ops.inc"
 
-    s_load_b128        s[16:19], s[0:1], 0x00 scope:SCOPE_CU ; ptr_a, ptr_b
-    s_load_b128        s[20:23], s[0:1], 0x10 scope:SCOPE_CU ; ptr_c, n_elem, flags
-    s_load_b128        s[24:27], s[0:1], 0x20 scope:SCOPE_CU ; ne0, ne1, ne2, mul_ne0
-    s_load_b128        s[28:31], s[0:1], 0x30 scope:SCOPE_CU ; mul_ne1, mul_ne2, ne10, mul_ne10
-    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU ; ne11, mul_ne11, ne12, mul_ne12
-    s_load_b128        s[36:39], s[0:1], 0x50 scope:SCOPE_CU ; ne13, mul_ne13, pad
-    s_load_b128        s[40:43], s[0:1], 0x60 scope:SCOPE_CU ; a_nb0..3
-    s_load_b128        s[44:47], s[0:1], 0x70 scope:SCOPE_CU ; b_nb0..3
-    s_load_b128        s[48:51], s[0:1], 0x80 scope:SCOPE_CU ; c_nb0..3
-    s_wait_kmcnt       0
+    s_load_b128        s[16:19], s[0:1], 0x00 $(ARCH_SCOPE_CU) ; ptr_a, ptr_b
+    s_load_b128        s[20:23], s[0:1], 0x10 $(ARCH_SCOPE_CU) ; ptr_c, n_elem, flags
+    s_load_b128        s[24:27], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; ne0, ne1, ne2, mul_ne0
+    s_load_b128        s[28:31], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; mul_ne1, mul_ne2, ne10, mul_ne10
+    s_load_b128        s[32:35], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; ne11, mul_ne11, ne12, mul_ne12
+    s_load_b128        s[36:39], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; ne13, mul_ne13, pad
+    s_load_b128        s[40:43], s[0:1], 0x60 $(ARCH_SCOPE_CU) ; a_nb0..3
+    s_load_b128        s[44:47], s[0:1], 0x70 $(ARCH_SCOPE_CU) ; b_nb0..3
+    s_load_b128        s[48:51], s[0:1], 0x80 $(ARCH_SCOPE_CU) ; c_nb0..3
+    ARCH_WAIT_KM       0
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0    ; idx = wg_x * 64 + tid
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0    ; idx = wg_x * 64 + tid
     v_cmp_gt_u32       vcc_lo, s22, v1     ; idx < n_elem
     s_and_saveexec_b32 s8, vcc_lo
     s_cbranch_execz    done
@@ -175,8 +175,8 @@ m3_done:
     s_cbranch_scc1     la_b32
     s_cmp_eq_u32       s53, 3
     s_cbranch_scc1     la_b32
-    global_load_u16    v11, v8, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v11, v8, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_cmp_eq_u32       s53, 1
     s_cbranch_scc1     la_f16
     v_lshlrev_b32      v11, 16, v11
@@ -185,15 +185,15 @@ la_f16:
     v_cvt_f32_f16      v11, v11
     s_branch           la_done
 la_b32:
-    global_load_b32    v11, v8, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v11, v8, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 la_done:
     s_cmp_eq_u32       s54, 0
     s_cbranch_scc1     lb_b32
     s_cmp_eq_u32       s54, 3
     s_cbranch_scc1     lb_b32
-    global_load_u16    v12, v9, s[18:19] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v12, v9, s[18:19] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_cmp_eq_u32       s54, 1
     s_cbranch_scc1     lb_f16
     v_lshlrev_b32      v12, 16, v12
@@ -202,8 +202,8 @@ lb_f16:
     v_cvt_f32_f16      v12, v12
     s_branch           lb_done
 lb_b32:
-    global_load_b32    v12, v9, s[18:19] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v12, v9, s[18:19] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 lb_done:
     s_cmp_eq_u32       s53, 3              ; I32 path?
     s_cbranch_scc1     op_i32
@@ -262,7 +262,7 @@ idiv_loop:
     v_cndmask_b32      v15, v15, v17, vcc_lo
     v_or_b32           v17, 1, v13
     v_cndmask_b32      v13, v13, v17, vcc_lo
-    s_add_co_u32       s56, s56, -1
+    ARCH_S_ADD_U32       s56, s56, -1
     s_cmp_gt_u32       s56, 0
     s_cbranch_scc1     idiv_loop
     ; guard ub == 0 -> 0
@@ -299,15 +299,15 @@ store_res:
     v_cmp_lt_u32       vcc_lo, 0x7f800000, v16
     v_or_b32           v14, 0x0040, v14
     v_cndmask_b32      v13, v15, v14, vcc_lo
-    global_store_b16   v10, v13, s[20:21] scope:SCOPE_CU
+    global_store_b16   v10, v13, s[20:21] $(ARCH_SCOPE_CU)
     s_branch           store_wait
 store_f16:
     v_cvt_f16_f32      v13, v13
-    global_store_b16   v10, v13, s[20:21] scope:SCOPE_CU
+    global_store_b16   v10, v13, s[20:21] $(ARCH_SCOPE_CU)
     s_branch           store_wait
 store_b32:
-    global_store_b32   v10, v13, s[20:21] scope:SCOPE_CU
+    global_store_b32   v10, v13, s[20:21] $(ARCH_SCOPE_CU)
 store_wait:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm

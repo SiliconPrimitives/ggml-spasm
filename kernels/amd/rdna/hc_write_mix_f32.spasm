@@ -10,22 +10,22 @@
 ;   0x20: u64 ptr_dst     (s[12:13])
 ;   0x28: u32 L           (s14)
 ;   0x2c: u32 pad         (s15)
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 1
 
-    s_load_b256        s[4:11],  s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b256        s[4:11],  s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     ; Scalar-load mix[0..8] into s[16:24] and w[0..2] into s[25:27]
-    s_load_b256        s[16:23], s[8:9],   0x0  scope:SCOPE_CU
-    s_load_b32         s24,      s[8:9],   0x20 scope:SCOPE_CU
-    s_load_b32         s25,      s[10:11], 0x0  scope:SCOPE_CU
-    s_load_b32         s26,      s[10:11], 0x4  scope:SCOPE_CU
-    s_load_b32         s27,      s[10:11], 0x8  scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b256        s[16:23], s[8:9],   0x0  $(ARCH_SCOPE_CU)
+    s_load_b32         s24,      s[8:9],   0x20 $(ARCH_SCOPE_CU)
+    s_load_b32         s25,      s[10:11], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b32         s26,      s[10:11], 0x4  $(ARCH_SCOPE_CU)
+    s_load_b32         s27,      s[10:11], 0x8  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0    ; vec4 idx
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0    ; vec4 idx
     v_lshlrev_b32      v1, 2, v1           ; j0 = vec4_idx * 4
     v_add_nc_u32       v2, 4, v1
     v_cmp_ge_u32       vcc_lo, s14, v2     ; j0 + 4 <= L
@@ -35,11 +35,11 @@
 
     v_lshlrev_b32      v2, 2, v1           ; u_off = j0 * 4
     v_mul_lo_u32       v3, 12, v1          ; s_off = j0 * 12
-    global_load_b128   v[4:7],   v2, s[6:7] offset:0  scope:SCOPE_CU ; u0..u3
-    global_load_b128   v[8:11],  v3, s[4:5] offset:0  scope:SCOPE_CU ; s00,s10,s20,s01
-    global_load_b128   v[12:15], v3, s[4:5] offset:16 scope:SCOPE_CU ; s11,s21,s02,s12
-    global_load_b128   v[16:19], v3, s[4:5] offset:32 scope:SCOPE_CU ; s22,s03,s13,s23
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7],   v2, s[6:7] offset:0  $(ARCH_SCOPE_CU) ; u0..u3
+    global_load_b128   v[8:11],  v3, s[4:5] offset:0  $(ARCH_SCOPE_CU) ; s00,s10,s20,s01
+    global_load_b128   v[12:15], v3, s[4:5] offset:16 $(ARCH_SCOPE_CU) ; s11,s21,s02,s12
+    global_load_b128   v[16:19], v3, s[4:5] offset:32 $(ARCH_SCOPE_CU) ; s22,s03,s13,s23
+    ARCH_WAIT_LOAD     0
 
     ; j = 0: streams=(v8,v9,v10), u=v4 -> v20,v21,v22
     v_mul_f32          v20, s25, v4
@@ -97,9 +97,9 @@
     v_fma_f32          v31, s23, v18, v31
     v_fma_f32          v31, s24, v19, v31
 
-    global_store_b128  v3, v[20:23], s[12:13] offset:0  scope:SCOPE_CU
-    global_store_b128  v3, v[24:27], s[12:13] offset:16 scope:SCOPE_CU
-    global_store_b128  v3, v[28:31], s[12:13] offset:32 scope:SCOPE_CU
+    global_store_b128  v3, v[20:23], s[12:13] offset:0  $(ARCH_SCOPE_CU)
+    global_store_b128  v3, v[24:27], s[12:13] offset:16 $(ARCH_SCOPE_CU)
+    global_store_b128  v3, v[28:31], s[12:13] offset:32 $(ARCH_SCOPE_CU)
 
 do_tail:
     s_xor_b32          s29, s29, -1
@@ -112,11 +112,11 @@ tail_loop:
     s_cbranch_execz    tail_done
     v_lshlrev_b32      v2, 2, v1
     v_mul_lo_u32       v3, 12, v1
-    global_load_b32    v4, v2, s[6:7] offset:0 scope:SCOPE_CU
-    global_load_b32    v8, v3, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_b32    v9, v3, s[4:5] offset:4 scope:SCOPE_CU
-    global_load_b32    v10, v3, s[4:5] offset:8 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v2, s[6:7] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v8, v3, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v9, v3, s[4:5] offset:4 $(ARCH_SCOPE_CU)
+    global_load_b32    v10, v3, s[4:5] offset:8 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v20, s25, v4
     v_fma_f32          v20, s16, v8,  v20
     v_fma_f32          v20, s17, v9,  v20
@@ -129,15 +129,15 @@ tail_loop:
     v_fma_f32          v22, s22, v8,  v22
     v_fma_f32          v22, s23, v9,  v22
     v_fma_f32          v22, s24, v10, v22
-    global_store_b32   v3, v20, s[12:13] offset:0 scope:SCOPE_CU
-    global_store_b32   v3, v21, s[12:13] offset:4 scope:SCOPE_CU
-    global_store_b32   v3, v22, s[12:13] offset:8 scope:SCOPE_CU
+    global_store_b32   v3, v20, s[12:13] offset:0 $(ARCH_SCOPE_CU)
+    global_store_b32   v3, v21, s[12:13] offset:4 $(ARCH_SCOPE_CU)
+    global_store_b32   v3, v22, s[12:13] offset:8 $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s31
     v_add_nc_u32       v1, 1, v1
-    s_sub_co_u32       s30, s30, 1
+    ARCH_S_SUB_U32       s30, s30, 1
     s_cmp_lg_u32       s30, 0
     s_cbranch_scc1     tail_loop
 tail_done:
     s_mov_b32          exec_lo, s28
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

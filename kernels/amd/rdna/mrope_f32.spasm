@@ -22,33 +22,33 @@
 ;   [0x58] sec2            : u32
 ;   [0x5c] sect_dims       : u32 (sec0 + sec1 + sec2 + sec3)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b256        s[32:39], s[0:1], 0x40 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b256        s[32:39], s[0:1], 0x40 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s40, ttmp7, 0xffff  ; tok (i2)
+    ARCH_WGID_Y        s40  ; tok (i2)
 
     ; Load 4 position planes (p_t, p_h, p_w, p_e) for tok
     s_mul_i32          s4, s40, s34
-    s_add_co_u32       s20, s20, s4
-    s_add_co_ci_u32    s21, s21, 0
-    s_load_b32         s4, s[20:21], 0x0 scope:SCOPE_CU
+    ARCH_S_ADD_U32       s20, s20, s4
+    ARCH_S_ADDC_U32    s21, s21, 0
+    s_load_b32         s4, s[20:21], 0x0 $(ARCH_SCOPE_CU)
 
-    s_add_co_u32       s20, s20, s35
-    s_add_co_ci_u32    s21, s21, 0
-    s_load_b32         s5, s[20:21], 0x0 scope:SCOPE_CU
+    ARCH_S_ADD_U32       s20, s20, s35
+    ARCH_S_ADDC_U32    s21, s21, 0
+    s_load_b32         s5, s[20:21], 0x0 $(ARCH_SCOPE_CU)
 
-    s_add_co_u32       s20, s20, s35
-    s_add_co_ci_u32    s21, s21, 0
-    s_load_b32         s6, s[20:21], 0x0 scope:SCOPE_CU
+    ARCH_S_ADD_U32       s20, s20, s35
+    ARCH_S_ADDC_U32    s21, s21, 0
+    s_load_b32         s6, s[20:21], 0x0 $(ARCH_SCOPE_CU)
 
-    s_add_co_u32       s20, s20, s35
-    s_add_co_ci_u32    s21, s21, 0
-    s_load_b32         s7, s[20:21], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_S_ADD_U32       s20, s20, s35
+    ARCH_S_ADDC_U32    s21, s21, 0
+    s_load_b32         s7, s[20:21], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     v_cvt_f32_i32      v16, s4
     v_mul_f32          v16, s30, v16       ; p_t * freq_scale
@@ -65,41 +65,41 @@
     s_mul_i32          s41, s36, 3
     s_mul_i32          s42, s37, 3
     s_mul_i32          s43, s38, 3
-    s_add_co_u32       s44, s36, s37
-    s_add_co_u32       s45, s44, s38
+    ARCH_S_ADD_U32       s44, s36, s37
+    ARCH_S_ADD_U32       s45, s44, s38
     s_mov_b32          s46, 0xaaaaaaab
 
     ; ptr_src (s[16:17]) += head * src_nb1 (s28) + tok * src_nb2 (s32)
-    v_mov_b32          v10, ttmp9
+    v_mov_b32          v10, $(ARCH_WGID_X)
     v_mul_lo_u32       v11, v10, s28
     v_mul_hi_u32       v12, v10, s28
     v_readfirstlane_b32 s4, v11
     v_readfirstlane_b32 s5, v12
-    s_add_co_u32       s16, s16, s4
-    s_add_co_ci_u32    s17, s17, s5
+    ARCH_S_ADD_U32       s16, s16, s4
+    ARCH_S_ADDC_U32    s17, s17, s5
 
     v_mov_b32          v9, s40
     v_mul_lo_u32       v11, v9, s32
     v_mul_hi_u32       v12, v9, s32
     v_readfirstlane_b32 s4, v11
     v_readfirstlane_b32 s5, v12
-    s_add_co_u32       s16, s16, s4
-    s_add_co_ci_u32    s17, s17, s5
+    ARCH_S_ADD_U32       s16, s16, s4
+    ARCH_S_ADDC_U32    s17, s17, s5
 
     ; ptr_dst (s[18:19]) += head * dst_nb1 (s29) + tok * dst_nb2 (s33)
     v_mul_lo_u32       v11, v10, s29
     v_mul_hi_u32       v12, v10, s29
     v_readfirstlane_b32 s4, v11
     v_readfirstlane_b32 s5, v12
-    s_add_co_u32       s18, s18, s4
-    s_add_co_ci_u32    s19, s19, s5
+    ARCH_S_ADD_U32       s18, s18, s4
+    ARCH_S_ADDC_U32    s19, s19, s5
 
     v_mul_lo_u32       v11, v9, s33
     v_mul_hi_u32       v12, v9, s33
     v_readfirstlane_b32 s4, v11
     v_readfirstlane_b32 s5, v12
-    s_add_co_u32       s18, s18, s4
-    s_add_co_ci_u32    s19, s19, s5
+    ARCH_S_ADD_U32       s18, s18, s4
+    ARCH_S_ADDC_U32    s19, s19, s5
 
     v_mov_b32          v22, s39            ; sect_dims in VGPR for modulo
     s_lshr_b32         s8, s25, 1          ; half_dims = n_dims / 2
@@ -174,8 +174,8 @@ pos_selected:
     s_cmp_eq_u32       s11, 0
     s_cbranch_scc1     no_ff
     v_lshlrev_b32      v3, 2, v1
-    global_load_b32    v4, v3, s[22:23] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v3, s[22:23] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_rcp_f32          v4, v4
     v_mul_f32          v2, v2, v4
 no_ff:
@@ -193,9 +193,9 @@ no_ff:
     v_add_nc_u32       v8, s8, v7
     v_lshlrev_b32      v7, 2, v7
     v_lshlrev_b32      v8, 2, v8
-    global_load_b32    v3, v7, s[16:17] scope:SCOPE_CU
-    global_load_b32    v4, v8, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v3, v7, s[16:17] $(ARCH_SCOPE_CU)
+    global_load_b32    v4, v8, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     v_mul_f32          v13, v3, v5
     v_mul_f32          v14, v4, v6
@@ -203,17 +203,17 @@ no_ff:
     v_mul_f32          v14, v3, v6
     v_fma_f32          v14, v4, v5, v14
 
-    global_store_b32   v7, v13, s[18:19] scope:SCOPE_CU
-    global_store_b32   v8, v14, s[18:19] scope:SCOPE_CU
+    global_store_b32   v7, v13, s[18:19] $(ARCH_SCOPE_CU)
+    global_store_b32   v8, v14, s[18:19] $(ARCH_SCOPE_CU)
 
 rot_skip:
     s_mov_b32          exec_lo, s10
-    s_add_co_u32       s9, s9, 32
+    ARCH_S_ADD_U32       s9, s9, 32
     s_cmp_lt_u32       s9, s8
     s_cbranch_scc1     rot_loop
 
     ; Pass-through copy for unrotated channels outside [n_offs, n_offs + n_dims)
-    s_add_co_u32       s11, s26, s25
+    ARCH_S_ADD_U32       s11, s26, s25
     s_mov_b32          s9, 0
 pass_loop:
     v_add_nc_u32       v1, s9, v0
@@ -229,17 +229,17 @@ pass_loop:
     s_cbranch_execz    pass_inner_skip
 
     v_lshlrev_b32      v7, 2, v1
-    global_load_b32    v3, v7, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    global_store_b32   v7, v3, s[18:19] scope:SCOPE_CU
+    global_load_b32    v3, v7, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
+    global_store_b32   v7, v3, s[18:19] $(ARCH_SCOPE_CU)
 
 pass_inner_skip:
     s_mov_b32          exec_lo, s13
 pass_skip:
     s_mov_b32          exec_lo, s10
-    s_add_co_u32       s9, s9, 32
+    ARCH_S_ADD_U32       s9, s9, 32
     s_cmp_lt_u32       s9, s24
     s_cbranch_scc1     pass_loop
 
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

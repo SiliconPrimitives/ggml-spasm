@@ -6,6 +6,7 @@
 
 ; On GFX11.5 (RDNA 3.5), hardware delivers wgid_x/y/z in s2/s3/s4 (after s[0:1] kernarg).
 .setstr ARCH_WGID_X, "s2"
+.setstr ARCH_WGID_Y_RAW, "s3"
 .setstr ARCH_SCOPE_CU, ""
 .setstr ARCH_TH_LOAD_HT, ""
 
