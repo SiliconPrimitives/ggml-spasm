@@ -1,0 +1,65 @@
+// Portable 3D-Batched GGML_OP_OPT_STEP_ADAMW F32 (in-place update of w, m, v)
+// 64 elements/WG: 2 Wave32s on RDNA (wg_x = 64), 1 wave on x86-64 CPU.
+include "inc/reduce.spcl";
+
+fn div_exact(a: vec<f32>, b: vec<f32>) -> vec<f32> {
+    let r0 = rcp(b);
+    let r = fma(fma(-b, r0, splat(1.0)), r0, r0);
+    let q0 = a * r;
+    return fma(fma(-b, q0, a), r, q0);
+}
+
+@waves(2)
+kernel opt_step_adamw_f32(
+    ptr_w: ptr<f32>,
+    ptr_g: ptr<f32>,
+    ptr_m: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_params: ptr<f32>,
+    ne0: u32,
+    nb01: u32,
+    nb02: u32,
+) {
+    let pw = row_ptr2d(ptr_w, gid.y, nb01, gid.z, nb02);
+    let pg = row_ptr2d(ptr_g, gid.y, nb01, gid.z, nb02);
+    let pm = row_ptr2d(ptr_m, gid.y, nb01, gid.z, nb02);
+    let pv = row_ptr2d(ptr_v, gid.y, nb01, gid.z, nb02);
+
+    let alpha  = load(ptr_params);
+    let beta1  = load(ptr_params + 1);
+    let beta2  = load(ptr_params + 2);
+    let eps    = load(ptr_params + 3);
+    let wd     = load(ptr_params + 4);
+    let beta1h = load(ptr_params + 5);
+    let beta2h = load(ptr_params + 6);
+
+    let vbeta1     = splat(beta1);
+    let v1m_beta1  = splat(1.0 - beta1);
+    let vbeta2     = splat(beta2);
+    let v1m_beta2  = splat(1.0 - beta2);
+    let vbeta1h    = splat(beta1h);
+    let vbeta2h    = splat(beta2h);
+    let veps       = splat(eps);
+    let vkeep      = splat(fma(-alpha, wd, 1.0));
+    let vneg_alpha = splat(-alpha);
+
+    let base = gid.x * 64 + wave_id() * W;
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        let mask = (idx + lane_id()) < ne0;
+        let w = vload_masked(pw + idx, mask, 0.0);
+        let g = vload_masked(pg + idx, mask, 0.0);
+        let m = vload_masked(pm + idx, mask, 0.0);
+        let v = vload_masked(pv + idx, mask, 0.0);
+
+        let m_new = fma(v1m_beta1, g, vbeta1 * m);
+        let v_new = fma(v1m_beta2, g * g, vbeta2 * v);
+        let mh = vbeta1h * m_new;
+        let vh = sqrt(vbeta2h * v_new) + veps;
+        let w_new = fma(vneg_alpha, div_exact(mh, vh), vkeep * w);
+
+        vstore_masked(pw + idx, w_new, mask);
+        vstore_masked(pm + idx, m_new, mask);
+        vstore_masked(pv + idx, v_new, mask);
+    }
+}

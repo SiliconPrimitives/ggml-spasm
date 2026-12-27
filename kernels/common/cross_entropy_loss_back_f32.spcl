@@ -1,0 +1,59 @@
+// Portable GGML_OP_CROSS_ENTROPY_LOSS_BACK F32
+// ds0[j] = (softmax(s0)[j] - s1[j]) * (grad[0] / nr)
+// 8 Wave32s + 32B LDS on RDNA (wg_x = 256); 1 wave + L1 SIMD on x86-64 CPU.
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel cross_entropy_loss_back_f32(
+    ptr_grad: ptr<f32>,
+    ptr_s0: ptr<f32>,
+    ptr_s1: ptr<f32>,
+    ptr_ds0: ptr<f32>,
+    nc: u32,
+    inv_nr: f32,
+    nb_row: u32,
+) {
+    shared partial: [f32; 8];
+
+    let d_by_nr = load(ptr_grad) * inv_nr;
+    let ir = gid.x;
+    let rs0  = row_ptr(ptr_s0,  ir, nb_row);
+    let rs1  = row_ptr(ptr_s1,  ir, nb_row);
+    let rds0 = row_ptr(ptr_ds0, ir, nb_row);
+
+    let start = wave_id() * W;
+    let stride = NUM_WAVES * W;
+    let neg_inf = -3.4028234e38;
+
+    // Pass 1: row max
+    let mut vmax_acc = splat(neg_inf);
+    for i in start..nc step stride {
+        let m = (i + lane_id()) < nc;
+        let x = vload_masked(rs0 + i, m, neg_inf);
+        vmax_acc = max(vmax_acc, x);
+    }
+    let row_max = wg_reduce_max(vmax_acc, partial);
+    let vrow_max = splat(row_max);
+
+    // Pass 2: sum(exp(s0 - row_max))
+    let mut vsum_exp = splat(0.0);
+    for i in start..nc step stride {
+        let m = (i + lane_id()) < nc;
+        let x = vload_masked(rs0 + i, m, row_max);
+        let e = select(m, exp(x - vrow_max), splat(0.0));
+        vsum_exp = vsum_exp + e;
+    }
+    let sum_exp = wg_reduce_sum(vsum_exp, partial);
+    let r0 = rcp(sum_exp);
+    let vinv_sum = splat(fma(fma(-sum_exp, r0, 1.0), r0, r0));
+    let vd_by_nr = splat(d_by_nr);
+
+    // Pass 3: gradient
+    for i in start..nc step stride {
+        let m = (i + lane_id()) < nc;
+        let s0 = vload_masked(rs0 + i, m, row_max);
+        let s1 = vload_masked(rs1 + i, m, 0.0);
+        let sm = exp(s0 - vrow_max) * vinv_sum;
+        vstore_masked(rds0 + i, (sm - s1) * vd_by_nr, m);
+    }
+}
