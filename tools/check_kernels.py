@@ -9,8 +9,48 @@ import concurrent.futures
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
+
+
+def verify_c_references(kernels_dir: str, all_spasm: list[str], jobs: list) -> list[tuple[str, str]]:
+    """Cross-check every SPASM_K*(...) kernel reference in C sources against kernels/."""
+    # Map stem -> list of relative paths
+    by_stem: dict[str, list[str]] = {}
+    for rel in all_spasm:
+        stem = os.path.splitext(os.path.basename(rel))[0]
+        by_stem.setdefault(stem, []).append(rel)
+
+    c_files = sorted(glob.glob("ggml-spasm.c") + glob.glob("src/*.c"))
+    if not c_files:
+        return []
+
+    pat = re.compile(
+        r'\bSPASM_K(?:|D|MM|MMD|35|35D|R4|R4D)\s*\(\s*[^,]+,\s*"([^"]+)"(?:\s*,\s*"([^"]*)")?\s*\)'
+    )
+    seen_refs: set[tuple[str, str | None]] = set()
+    errs: list[tuple[str, str]] = []
+    covered_stems_defs = set()
+    for rel, defs, _ in jobs:
+        covered_stems_defs.add((os.path.splitext(os.path.basename(rel))[0], defs))
+
+    for cf in c_files:
+        with open(cf, "r", encoding="utf-8") as f:
+            txt = f.read()
+        for m in pat.finditer(txt):
+            name = m.group(1)
+            defs = m.group(2) if m.group(2) else None
+            key = (name, defs)
+            if key in seen_refs:
+                continue
+            seen_refs.add(key)
+            if name not in by_stem:
+                errs.append((f"C-ref {name}", f"Referenced in {cf} but no matching .spasm found in {kernels_dir}/"))
+            elif key not in covered_stems_defs:
+                # Auto-add to jobs if parameterized kernel has a new defines combo not in manifest.json
+                errs.append((f"C-ref {name} ({defs})", f"Referenced in {cf} but missing from {kernels_dir}/manifest.json"))
+    return errs
 
 
 def main() -> int:
@@ -75,7 +115,7 @@ def main() -> int:
             return (" ".join(parts), res.stderr.strip() or res.stdout.strip())
         return (None, None)
 
-    failures = []
+    failures = verify_c_references(kernels_dir, all_spasm, jobs)
     workers = min(32, (os.cpu_count() or 4) * 2)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         for label, err in ex.map(run_one, jobs):
