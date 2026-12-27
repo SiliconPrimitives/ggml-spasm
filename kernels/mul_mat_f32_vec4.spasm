@@ -1,22 +1,19 @@
 ; RDNA4 (gfx1201) 4-Row/Wave Vectorized (b128) MUL_MAT F32 x F32 -> F32
 ; 2 Wave32s per workgroup (wg_x = 64), each wave computes 4 adjacent rows sharing X (8 rows/WG).
-; 128 floats per iteration (4 floats/lane via global_load_b128), overlapped across 4 rows.
 ; Requires K >= 128 and K % 128 == 0.
 ; Launch: grid = (((M + 7) / 8) * 64, N, ne12), wg = (64, 1, 1)
-; Kernarg (s[0:1], 64 bytes, identical to ka_mul_mat):
-;   [0x00] ptr_a    : u64
-;   [0x08] ptr_b    : u64
-;   [0x10] ptr_c    : u64
-;   [0x18] n_groups : u32 (K / 128, >= 1)
-;   [0x1c] nb01     : u32
-;   [0x20] nb02     : u32
-;   [0x24] nb11     : u32
-;   [0x28] nb12     : u32
-;   [0x2c] nb1      : u32
-;   [0x30] nb2      : u32
-;   [0x34] r2_recip : u32
-;   [0x38] m        : u32
-;   [0x3c] n        : u32 (unused)
+
+.include "inc/mm_vec_rdna4_common.inc"
+
+.macro F32_VEC4_SWIZZLE off
+.for i, 0, 4
+    ds_swizzle_b32     v$(12+i), v$(4+i) offset:\off
+.endfor
+    s_wait_dscnt       0
+.for i, 0, 4
+    v_add_f32          v$(4+i), v$(4+i), v$(12+i)
+.endfor
+.endm
 
 .arch gfx1201
 .wg_dims 3
@@ -28,7 +25,6 @@
     v_readfirstlane_b32 s14, v3            ; wave_id (0 or 1)
     v_and_b32          v0, 31, v0          ; lane (0..31)
 
-    ; row0 = ttmp9 * 8 + wave_id * 4
     s_lshl_b32         s4, ttmp9, 3
     s_lshl_b32         s14, s14, 2
     s_add_co_u32       s4, s4, s14
@@ -47,78 +43,18 @@
     v_readfirstlane_b32 s13, v4
 head_a_done:
 
-    ; ptr_a0 (s[16:17]) += row0 * nb01 + head_a * nb02
-    v_mov_b32          v3, s4
-    v_mul_lo_u32       v4, v3, s23
-    v_mul_hi_u32       v5, v3, s23
-    v_readfirstlane_b32 s14, v4
-    v_readfirstlane_b32 s15, v5
-    s_add_co_u32       s16, s16, s14
-    s_add_co_ci_u32    s17, s17, s15
-
-    v_mov_b32          v3, s13
-    v_mul_lo_u32       v4, v3, s24
-    v_mul_hi_u32       v5, v3, s24
-    v_readfirstlane_b32 s14, v4
-    v_readfirstlane_b32 s15, v5
-    s_add_co_u32       s16, s16, s14
-    s_add_co_ci_u32    s17, s17, s15
-
-    ; ptr_b (s[18:19]) += col * nb11 + head * nb12
-    v_mov_b32          v3, s11
-    v_mul_lo_u32       v4, v3, s25
-    v_mul_hi_u32       v5, v3, s25
-    v_readfirstlane_b32 s14, v4
-    v_readfirstlane_b32 s15, v5
-    s_add_co_u32       s18, s18, s14
-    s_add_co_ci_u32    s19, s19, s15
-
-    v_mov_b32          v3, s12
-    v_mul_lo_u32       v4, v3, s26
-    v_mul_hi_u32       v5, v3, s26
-    v_readfirstlane_b32 s14, v4
-    v_readfirstlane_b32 s15, v5
-    s_add_co_u32       s18, s18, s14
-    s_add_co_ci_u32    s19, s19, s15
-
-    ; ptr_c (s[20:21]) += col * nb1 + head * nb2
-    v_mov_b32          v3, s11
-    v_mul_lo_u32       v4, v3, s27
-    v_mul_hi_u32       v5, v3, s27
-    v_readfirstlane_b32 s14, v4
-    v_readfirstlane_b32 s15, v5
-    s_add_co_u32       s20, s20, s14
-    s_add_co_ci_u32    s21, s21, s15
-
-    v_mov_b32          v3, s12
-    v_mul_lo_u32       v4, v3, s28
-    v_mul_hi_u32       v5, v3, s28
-    v_readfirstlane_b32 s14, v4
-    v_readfirstlane_b32 s15, v5
-    s_add_co_u32       s20, s20, s14
-    s_add_co_ci_u32    s21, s21, s15
-
-    ; Clamped row pointers s[6:7], s[8:9], s[10:11]
-    s_cmp_ge_u32       s5, 2
-    s_cselect_b32      s14, s23, 0
-    s_add_co_u32       s6, s16, s14
-    s_add_co_ci_u32    s7, s17, 0
-
-    s_cmp_ge_u32       s5, 3
-    s_cselect_b32      s14, s23, 0
-    s_add_co_u32       s8, s6, s14
-    s_add_co_ci_u32    s9, s7, 0
-
-    s_cmp_ge_u32       s5, 4
-    s_cselect_b32      s14, s23, 0
-    s_add_co_u32       s10, s8, s14
-    s_add_co_ci_u32    s11, s9, 0
+    MM_VEC_ADD64_MUL   s16, s17, s4,  s23, s14, s15
+    MM_VEC_ADD64_MUL   s16, s17, s13, s24, s14, s15
+    MM_VEC_ADD64_MUL   s18, s19, s11, s25, s14, s15
+    MM_VEC_ADD64_MUL   s18, s19, s12, s26, s14, s15
+    MM_VEC_ADD64_MUL   s20, s21, s11, s27, s14, s15
+    MM_VEC_ADD64_MUL   s20, s21, s12, s28, s14, s15
+    MM_VEC_CLAMP_ROW_PTRS 4
 
     v_lshlrev_b32      v1, 4, v0           ; lane * 16 bytes (4 floats)
-    v_mov_b32          v4, 0
-    v_mov_b32          v5, 0
-    v_mov_b32          v6, 0
-    v_mov_b32          v7, 0
+.for r, 4, 8
+    v_mov_b32          v$(r), 0
+.endfor
 
     s_mov_b32          s12, 0              ; byte_off (step 512)
     s_mov_b32          s14, 0              ; g (0..n_groups-1)
@@ -131,85 +67,23 @@ k_loop:
     global_load_b128   v[28:31], v2, s[8:9]   scope:SCOPE_CU
     global_load_b128   v[32:35], v2, s[10:11] scope:SCOPE_CU
 
-    s_wait_loadcnt     3
-    v_fma_f32          v4, v20, v16, v4
-    v_fma_f32          v4, v21, v17, v4
-    v_fma_f32          v4, v22, v18, v4
-    v_fma_f32          v4, v23, v19, v4
-
-    s_wait_loadcnt     2
-    v_fma_f32          v5, v24, v16, v5
-    v_fma_f32          v5, v25, v17, v5
-    v_fma_f32          v5, v26, v18, v5
-    v_fma_f32          v5, v27, v19, v5
-
-    s_wait_loadcnt     1
-    v_fma_f32          v6, v28, v16, v6
-    v_fma_f32          v6, v29, v17, v6
-    v_fma_f32          v6, v30, v18, v6
-    v_fma_f32          v6, v31, v19, v6
-
-    s_wait_loadcnt     0
-    v_fma_f32          v7, v32, v16, v7
-    v_fma_f32          v7, v33, v17, v7
-    v_fma_f32          v7, v34, v18, v7
-    v_fma_f32          v7, v35, v19, v7
+.for r, 0, 4
+    s_wait_loadcnt     $(3-r)
+.for i, 0, 4
+    v_fma_f32          v$(4+r), v$(20+r*4+i), v$(16+i), v$(4+r)
+.endfor
+.endfor
 
     s_add_co_u32       s12, s12, 512
     s_add_co_u32       s14, s14, 1
     s_cmp_lt_u32       s14, s22
     s_cbranch_scc1     k_loop
 
-    ; Wave32 butterfly reduction for all 4 rows
-    ds_swizzle_b32     v12, v4 offset:0x401f
-    ds_swizzle_b32     v13, v5 offset:0x401f
-    ds_swizzle_b32     v14, v6 offset:0x401f
-    ds_swizzle_b32     v15, v7 offset:0x401f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v12
-    v_add_f32          v5, v5, v13
-    v_add_f32          v6, v6, v14
-    v_add_f32          v7, v7, v15
-
-    ds_swizzle_b32     v12, v4 offset:0x201f
-    ds_swizzle_b32     v13, v5 offset:0x201f
-    ds_swizzle_b32     v14, v6 offset:0x201f
-    ds_swizzle_b32     v15, v7 offset:0x201f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v12
-    v_add_f32          v5, v5, v13
-    v_add_f32          v6, v6, v14
-    v_add_f32          v7, v7, v15
-
-    ds_swizzle_b32     v12, v4 offset:0x101f
-    ds_swizzle_b32     v13, v5 offset:0x101f
-    ds_swizzle_b32     v14, v6 offset:0x101f
-    ds_swizzle_b32     v15, v7 offset:0x101f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v12
-    v_add_f32          v5, v5, v13
-    v_add_f32          v6, v6, v14
-    v_add_f32          v7, v7, v15
-
-    ds_swizzle_b32     v12, v4 offset:0x081f
-    ds_swizzle_b32     v13, v5 offset:0x081f
-    ds_swizzle_b32     v14, v6 offset:0x081f
-    ds_swizzle_b32     v15, v7 offset:0x081f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v12
-    v_add_f32          v5, v5, v13
-    v_add_f32          v6, v6, v14
-    v_add_f32          v7, v7, v15
-
-    ds_swizzle_b32     v12, v4 offset:0x041f
-    ds_swizzle_b32     v13, v5 offset:0x041f
-    ds_swizzle_b32     v14, v6 offset:0x041f
-    ds_swizzle_b32     v15, v7 offset:0x041f
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v12
-    v_add_f32          v5, v5, v13
-    v_add_f32          v6, v6, v14
-    v_add_f32          v7, v7, v15
+    F32_VEC4_SWIZZLE   0x401f
+    F32_VEC4_SWIZZLE   0x201f
+    F32_VEC4_SWIZZLE   0x101f
+    F32_VEC4_SWIZZLE   0x081f
+    F32_VEC4_SWIZZLE   0x041f
 
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s15, vcc_lo
