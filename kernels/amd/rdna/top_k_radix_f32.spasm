@@ -1,17 +1,16 @@
 ; RDNA4 (gfx1201) Single-Dispatch 3D-Batched Radix-Select TOP_K (F32 -> I32)
 ; Launch: grid = (256, ne1, ne2), wg = (256, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 2112
 .include "inc/recurrent_rdna4_common.inc"
 .include "inc/top_k_radix_common.inc"
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s4, ttmp7, 0xffff   ; i1
-    s_lshr_b32         s5, ttmp7, 16       ; i2
+    ARCH_WGID_YZ       s4, s5
 
     PTR64_ADD_MUL      s16, s17, s4, s23, v1, v2, v3, s6, s7
     PTR64_ADD_MUL      s16, s17, s5, s24, v1, v2, v3, s6, s7
@@ -30,9 +29,8 @@
 
 radix_pass:
     ds_store_b32       v20, v21
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     s_mov_b32          s37, 0
 hist_loop:
@@ -42,8 +40,8 @@ hist_loop:
     s_cbranch_execz    hist_next
 
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v3, v2, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     v_cmp_eq_u32       vcc_lo, 0x80000000, v3
     v_cndmask_b32      v3, v3, v21, vcc_lo
@@ -66,13 +64,12 @@ hist_no_match:
     s_mov_b32          exec_lo, s41
 hist_next:
     s_mov_b32          exec_lo, s39
-    s_add_co_u32       s37, s37, 256
+    ARCH_S_ADD_U32       s37, s37, 256
     s_cmp_lt_u32       s37, s20
     s_cbranch_scc1     hist_loop
 
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     s_mov_b32          s37, 1
     s_mov_b32          s38, 0
@@ -90,13 +87,12 @@ scan_loop:
     ds_load_b32        v4, v5
 scan_no_prev:
     s_mov_b32          exec_lo, s41
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_nc_u32       v3, v3, v4
     v_add_nc_u32       v6, s39, v20
     ds_store_b32       v6, v3
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     s_mov_b32          s40, s38
     s_mov_b32          s38, s39
@@ -114,7 +110,7 @@ scan_no_prev:
     ds_load_b32        v4, v5
 excl_zero:
     s_mov_b32          exec_lo, s41
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     v_cmp_gt_u32       s40, s34, v4
     v_cmp_le_u32       s41, s34, v3
@@ -133,14 +129,13 @@ excl_zero:
 
 no_bin_pick:
     s_mov_b32          exec_lo, s42
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ds_load_b32        v5, v21 offset:2080
     ds_load_b32        v6, v21 offset:2084
     ds_load_b32        v7, v21 offset:2088
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_readfirstlane_b32 s33, v5
     v_readfirstlane_b32 s34, v6
     v_readfirstlane_b32 s35, v7
@@ -149,11 +144,11 @@ no_bin_pick:
     s_or_b32           s32, s32, 0xff000000
     s_cmp_eq_u32       s36, 0
     s_cbranch_scc1     radix_done
-    s_sub_co_u32       s36, s36, 8
+    ARCH_S_SUB_U32       s36, s36, 8
     s_branch           radix_pass
 
 radix_done:
-    s_sub_co_u32       s43, s21, s35
+    ARCH_S_SUB_U32       s43, s21, s35
     s_mov_b32          s44, 0
     s_mov_b32          s45, 0
     s_mov_b32          s37, 0
@@ -170,8 +165,8 @@ emit_loop:
     s_cbranch_execz    emit_after_load
 
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v3, v2, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cmp_eq_u32       vcc_lo, 0x80000000, v3
     v_cndmask_b32      v3, v3, v21, vcc_lo
     v_ashrrev_i32      v4, 31, v3

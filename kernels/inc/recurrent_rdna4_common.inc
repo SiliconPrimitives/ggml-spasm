@@ -8,8 +8,8 @@
     v_mul_hi_u32       \vt2, \vt0, \stride_s
     v_readfirstlane_b32 \st0, \vt1
     v_readfirstlane_b32 \st1, \vt2
-    s_add_co_u32       \ptr_lo, \ptr_lo, \st0
-    s_add_co_ci_u32    \ptr_hi, \ptr_hi, \st1
+    ARCH_S_ADD_U32       \ptr_lo, \ptr_lo, \st0
+    ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, \st1
 .endm
 
 ; ptr[lo:hi] += v_idx * stride_s (when v_idx already holds idx_s)
@@ -18,8 +18,8 @@
     v_mul_hi_u32       \vt2, \v_idx, \stride_s
     v_readfirstlane_b32 \st0, \vt1
     v_readfirstlane_b32 \st1, \vt2
-    s_add_co_u32       \ptr_lo, \ptr_lo, \st0
-    s_add_co_ci_u32    \ptr_hi, \ptr_hi, \st1
+    ARCH_S_ADD_U32       \ptr_lo, \ptr_lo, \st0
+    ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, \st1
 .endm
 
 ; dst[lo:hi] = base[lo:hi] + idx_s * stride_s (32-bit stride)
@@ -29,8 +29,8 @@
     v_mul_hi_u32       \vt2, \vt0, \stride_s
     v_readfirstlane_b32 \dst_lo, \vt1
     v_readfirstlane_b32 \dst_hi, \vt2
-    s_add_co_u32       \dst_lo, \base_lo, \dst_lo
-    s_add_co_ci_u32    \dst_hi, \base_hi, \dst_hi
+    ARCH_S_ADD_U32       \dst_lo, \base_lo, \dst_lo
+    ARCH_S_ADDC_U32    \dst_hi, \base_hi, \dst_hi
 .endm
 
 ; dst[lo:hi] = base[lo:hi] + idx_s * stride64[lo:hi]
@@ -42,14 +42,14 @@
     v_add_nc_u32       \vt2, \vt2, \vt3
     v_readfirstlane_b32 \dst_lo, \vt1
     v_readfirstlane_b32 \dst_hi, \vt2
-    s_add_co_u32       \dst_lo, \base_lo, \dst_lo
-    s_add_co_ci_u32    \dst_hi, \base_hi, \dst_hi
+    ARCH_S_ADD_U32       \dst_lo, \base_lo, \dst_lo
+    ARCH_S_ADDC_U32    \dst_hi, \base_hi, \dst_hi
 .endm
 
 ; ptr[lo:hi] += inc_s (32-bit unsigned increment)
 .macro PTR64_ADD_U32 ptr_lo, ptr_hi, inc_s
-    s_add_co_u32       \ptr_lo, \ptr_lo, \inc_s
-    s_add_co_ci_u32    \ptr_hi, \ptr_hi, 0
+    ARCH_S_ADD_U32       \ptr_lo, \ptr_lo, \inc_s
+    ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, 0
 .endm
 
 ; dst_s = src_s % mod_s (branch-on-lt variant)
@@ -58,7 +58,7 @@
 \lbl_loop:
     s_cmp_lt_u32       \dst_s, \mod_s
     s_cbranch_scc1     \lbl_done
-    s_sub_co_u32       \dst_s, \dst_s, \mod_s
+    ARCH_S_SUB_U32       \dst_s, \dst_s, \mod_s
     s_branch           \lbl_loop
 \lbl_done:
 .endm
@@ -69,7 +69,7 @@
 \lbl_loop:
     s_cmp_ge_u32       \dst_s, \mod_s
     s_cbranch_scc0     \lbl_done
-    s_sub_co_u32       \dst_s, \dst_s, \mod_s
+    ARCH_S_SUB_U32       \dst_s, \dst_s, \mod_s
     s_branch           \lbl_loop
 \lbl_done:
 .endm
@@ -94,19 +94,19 @@
 ; Wave32 butterfly sum reduction via ds_swizzle_b32 (5 steps)
 .macro W32_SWIZZLE_SUM v_acc, v_tmp
     ds_swizzle_b32     \v_tmp, \v_acc offset:0x401f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \v_acc, \v_acc, \v_tmp
     ds_swizzle_b32     \v_tmp, \v_acc offset:0x201f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \v_acc, \v_acc, \v_tmp
     ds_swizzle_b32     \v_tmp, \v_acc offset:0x101f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \v_acc, \v_acc, \v_tmp
     ds_swizzle_b32     \v_tmp, \v_acc offset:0x081f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \v_acc, \v_acc, \v_tmp
     ds_swizzle_b32     \v_tmp, \v_acc offset:0x041f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \v_acc, \v_acc, \v_tmp
 .endm
 
@@ -115,7 +115,7 @@
     v_cmp_gt_u32       vcc_lo, \len_s, v0
     s_and_saveexec_b32 \exec_s, vcc_lo
     v_lshlrev_b32      \v_off, 2, v0
-    global_load_b32    v$(\v_base), \v_off, s[\ptr_lo:\ptr_hi] scope:SCOPE_CU
+    global_load_b32    v$(\v_base), \v_off, s[\ptr_lo:\ptr_hi] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, \exec_s
 .for _c, 1, 8
     s_cmp_gt_u32       \len_s, $(_c * 32)
@@ -124,7 +124,7 @@
     v_cmp_gt_u32       vcc_lo, \len_s, \v_idx
     s_and_saveexec_b32 \exec_s, vcc_lo
     v_lshlrev_b32      \v_off, 2, \v_idx
-    global_load_b32    v$(\v_base + _c), \v_off, s[\ptr_lo:\ptr_hi] scope:SCOPE_CU
+    global_load_b32    v$(\v_base + _c), \v_off, s[\ptr_lo:\ptr_hi] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, \exec_s
 .endfor
 .endm
@@ -134,7 +134,7 @@
     v_cmp_gt_u32       vcc_lo, \len_s, v0
     s_and_saveexec_b32 \exec_s, vcc_lo
     v_lshlrev_b32      \v_off, 2, v0
-    global_store_b32   \v_off, v$(\v_base), s[\ptr_lo:\ptr_hi] scope:SCOPE_CU
+    global_store_b32   \v_off, v$(\v_base), s[\ptr_lo:\ptr_hi] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, \exec_s
 .for _c, 1, 8
     s_cmp_gt_u32       \len_s, $(_c * 32)
@@ -143,7 +143,7 @@
     v_cmp_gt_u32       vcc_lo, \len_s, \v_idx
     s_and_saveexec_b32 \exec_s, vcc_lo
     v_lshlrev_b32      \v_off, 2, \v_idx
-    global_store_b32   \v_off, v$(\v_base + _c), s[\ptr_lo:\ptr_hi] scope:SCOPE_CU
+    global_store_b32   \v_off, v$(\v_base + _c), s[\ptr_lo:\ptr_hi] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, \exec_s
 .endfor
 .endm

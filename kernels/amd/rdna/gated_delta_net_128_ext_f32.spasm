@@ -4,27 +4,27 @@
 ; Supports K >= 1 snapshots, KDA (flags bit 0 == 1) & GDN (flags bit 0 == 0), and pending-token replay (src[6..9]).
 ; Launch (per sequence): grid = (1024, H, 1), wg = (128, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 .include "inc/recurrent_rdna4_common.inc"
 .include "inc/gdn_128_common.inc"
 
-    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[32:35], s[0:1], 0x68 scope:SCOPE_CU ; n_tokens, H, H_q, H_k
-    s_load_b128        s[36:39], s[0:1], 0x78 scope:SCOPE_CU ; nbq1, nbq2, nbk1, nbk2
-    s_load_b128        s[40:43], s[0:1], 0x88 scope:SCOPE_CU ; nbv1, nbv2, nbg1, nbg2
-    s_load_b128        s[44:47], s[0:1], 0x98 scope:SCOPE_CU ; nbb1, nbb2, flags_sv, scale
-    s_load_b64         s[48:49], s[0:1], 0x60 scope:SCOPE_CU ; snap_stride
-    s_load_b128        s[52:55], s[0:1], 0xa8 scope:SCOPE_CU ; K, n_pend, keep, pk_nb1
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b128        s[32:35], s[0:1], 0x68 $(ARCH_SCOPE_CU) ; n_tokens, H, H_q, H_k
+    s_load_b128        s[36:39], s[0:1], 0x78 $(ARCH_SCOPE_CU) ; nbq1, nbq2, nbk1, nbk2
+    s_load_b128        s[40:43], s[0:1], 0x88 $(ARCH_SCOPE_CU) ; nbv1, nbv2, nbg1, nbg2
+    s_load_b128        s[44:47], s[0:1], 0x98 $(ARCH_SCOPE_CU) ; nbb1, nbb2, flags_sv, scale
+    s_load_b64         s[48:49], s[0:1], 0x60 $(ARCH_SCOPE_CU) ; snap_stride
+    s_load_b128        s[52:55], s[0:1], 0xa8 $(ARCH_SCOPE_CU) ; K, n_pend, keep, pk_nb1
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s4, ttmp7, 0xffff   ; h (0..H-1)
+    ARCH_WGID_Y        s4; h (0..H-1)
     v_lshrrev_b32      v1, 5, v0
     v_readfirstlane_b32 s5, v1             ; wave_id (0..3)
     v_and_b32          v0, 31, v0          ; lane (0..31)
-    s_lshl_b32         s6, ttmp9, 4        ; wg_x * 16
+    s_lshl_b32         s6, $(ARCH_WGID_X), 4        ; wg_x * 16
     s_lshl_b32         s5, s5, 2           ; wave_id * 4
-    s_add_co_u32       s5, s6, s5          ; j0 (0, 4, 8, ..., 124)
+    ARCH_S_ADD_U32       s5, s6, s5          ; j0 (0, 4, 8, ..., 124)
     s_and_b32          s15, s46, 1         ; is_kda
 
     v_lshlrev_b32      v1, 4, v0           ; lane * 16 bytes (4 floats)
@@ -45,17 +45,17 @@
     s_lshl_b32         s13, s4, 16
     s_lshr_b32         s14, s4, 16
     s_lshl_b32         s6,  s5, 9
-    s_add_co_u32       s13, s13, s6
-    s_add_co_ci_u32    s14, s14, 0
-    s_add_co_u32       s26, s26, s13
-    s_add_co_ci_u32    s27, s27, s14
-    s_add_co_u32       s30, s30, s13
-    s_add_co_ci_u32    s31, s31, s14
+    ARCH_S_ADD_U32       s13, s13, s6
+    ARCH_S_ADDC_U32    s14, s14, 0
+    ARCH_S_ADD_U32       s26, s26, s13
+    ARCH_S_ADDC_U32    s27, s27, s14
+    ARCH_S_ADD_U32       s30, s30, s13
+    ARCH_S_ADDC_U32    s31, s31, s14
 
     ; ptr_attn_out += h * 512 + j0 * 4; attn_tok_stride (s7) = H * 512
     s_lshl_b32         s13, s4, 9
     s_lshl_b32         s14, s5, 2
-    s_add_co_u32       s13, s13, s14
+    ARCH_S_ADD_U32       s13, s13, s14
     PTR64_ADD_U32      s28, s29, s13
     s_lshl_b32         s7,  s33, 9
 
@@ -67,18 +67,18 @@
     ; ================================================================
     ; Optional Replay Loop (when ptr_pk != 0)
     ; ================================================================
-    s_load_b128        s[56:59], s[0:1], 0x40 scope:SCOPE_CU ; ptr_pk, ptr_pv
-    s_load_b128        s[60:63], s[0:1], 0x50 scope:SCOPE_CU ; ptr_pgb, ptr_n_rep
-    s_wait_kmcnt       0
+    s_load_b128        s[56:59], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; ptr_pk, ptr_pv
+    s_load_b128        s[60:63], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; ptr_pgb, ptr_n_rep
+    ARCH_WAIT_KM       0
     s_or_b32           s64, s56, s57
     s_cmp_eq_u32       s64, 0
     s_cbranch_scc1     replay_skip
 
-    s_load_b128        s[68:71], s[0:1], 0xb8 scope:SCOPE_CU ; pk_nb2, pv_nb1, pv_nb2, pgb_nb1
-    s_load_b32         s72,      s[0:1], 0xc8 scope:SCOPE_CU ; pgb_nb2
-    global_load_b32    v4, v15, s[62:63] scope:SCOPE_CU
-    s_wait_kmcnt       0
-    s_wait_loadcnt     0
+    s_load_b128        s[68:71], s[0:1], 0xb8 $(ARCH_SCOPE_CU) ; pk_nb2, pv_nb1, pv_nb2, pgb_nb1
+    s_load_b32         s72,      s[0:1], 0xc8 $(ARCH_SCOPE_CU) ; pgb_nb2
+    global_load_b32    v4, v15, s[62:63] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
+    ARCH_WAIT_LOAD     0
     v_readfirstlane_b32 s73, v4
 
     PTR64_ADD_MUL      s56, s57, s51, s55, v2, v3, v4, s13, s14
@@ -93,17 +93,17 @@
     v_mul_hi_u32       v4, v2, s72
     v_readfirstlane_b32 s13, v3
     v_readfirstlane_b32 s14, v4
-    s_add_co_u32       s62, s60, s13
-    s_add_co_ci_u32    s63, s61, s14
+    ARCH_S_ADD_U32       s62, s60, s13
+    ARCH_S_ADDC_U32    s63, s61, s14
 
     s_mov_b32          s74, 0              ; r = 0
 rep_loop:
     s_cmp_lt_u32       s74, s73
     s_cbranch_scc0     rep_loop_done
 
-    s_load_b128        s[8:11], s[58:59], 0x0 scope:SCOPE_CU
-    s_load_b32         s12,     s[62:63], 0x0 scope:SCOPE_CU
-    global_load_b128   v[32:35], v1, s[56:57] scope:SCOPE_CU
+    s_load_b128        s[8:11], s[58:59], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b32         s12,     s[62:63], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[32:35], v1, s[56:57] $(ARCH_SCOPE_CU)
 
     s_cmp_eq_u32       s15, 0
     s_cbranch_scc0     rep_kda
@@ -114,7 +114,7 @@ rep_kda:
     GDN128_DECAY_KDA   60, 61
 
 rep_after_decay:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     GDN128_DOT4        32
     GDN128_W32_SUM4    s66, s67
     GDN128_RANK1_UPDATE
@@ -123,7 +123,7 @@ rep_after_decay:
     PTR64_ADD_U32      s58, s59, s70       ; pv += pv_nb2
     PTR64_ADD_U32      s60, s61, s72       ; pgb += pgb_nb2
     PTR64_ADD_U32      s62, s63, s72       ; pbeta += pgb_nb2
-    s_add_co_u32       s74, s74, 1
+    ARCH_S_ADD_U32       s74, s74, 1
     s_branch           rep_loop
 
 rep_loop_done:
@@ -133,7 +133,7 @@ rep_loop_done:
     s_branch           replay_done
 
 replay_skip:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 
 replay_done:
     ; ================================================================
@@ -145,10 +145,10 @@ tok_loop:
     s_cmp_lt_u32       s6, s32
     s_cbranch_scc0     tok_done
 
-    s_load_b128        s[8:11], s[20:21], 0x0 scope:SCOPE_CU
-    s_load_b32         s12,     s[24:25], 0x0 scope:SCOPE_CU
-    global_load_b128   v[32:35], v1, s[18:19] scope:SCOPE_CU
-    global_load_b128   v[36:39], v1, s[16:17] scope:SCOPE_CU
+    s_load_b128        s[8:11], s[20:21], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b32         s12,     s[24:25], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[32:35], v1, s[18:19] $(ARCH_SCOPE_CU)
+    global_load_b128   v[36:39], v1, s[16:17] $(ARCH_SCOPE_CU)
 
     s_cmp_eq_u32       s15, 0
     s_cbranch_scc0     main_kda
@@ -159,12 +159,12 @@ main_kda:
     GDN128_DECAY_KDA   22, 23
 
 main_after_decay:
-    s_wait_loadcnt     1
+    ARCH_WAIT_LOAD     1
     GDN128_DOT4        32
     GDN128_W32_SUM4    s66, s67
     GDN128_RANK1_UPDATE
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     GDN128_DOT4        36
     GDN128_W32_SUM4    s66, s67
     GDN128_SCALE_STORE_OUT
@@ -172,8 +172,8 @@ main_after_decay:
     ; If K > 1 (s52 > 1) and slot = (n_tokens - 1 - t) < K, write 4-row snapshot
     s_cmp_gt_u32       s52, 1
     s_cbranch_scc0     main_snap_done
-    s_sub_co_u32       s65, s32, 1
-    s_sub_co_u32       s65, s65, s6
+    ARCH_S_SUB_U32       s65, s32, 1
+    ARCH_S_SUB_U32       s65, s65, s6
     s_cmp_lt_u32       s65, s52
     s_cbranch_scc0     main_snap_done
 
@@ -182,7 +182,7 @@ main_after_decay:
 
 main_snap_done:
     GDN128_ADVANCE_TOK_PTRS
-    s_add_co_u32       s6, s6, 1
+    ARCH_S_ADD_U32       s6, s6, 1
     s_branch           tok_loop
 
 tok_done:
@@ -193,5 +193,5 @@ tok_done:
     GDN128_STORE_STATE4 30, 31
 
 done:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

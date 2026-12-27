@@ -2,23 +2,22 @@
 ; dst[ik, t, s] = m[ik, t, s%nm] + sum_{h=0..n_head-1} max(dot(q[:, h, t, s], k[:, ik, s]), 0) * w[h, t, s]
 ; Launch: grid = (n_kv * 32, n_tokens, n_stream), wg = (32, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 2064
 .include "inc/recurrent_rdna4_common.inc"
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; q, k
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; w, m
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; dst, n_embd, n_head
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; k_type, m_s_mod, nbq1, nbq2
-    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; nbq3, nbk2, nbk3, nbw1
-    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; nbw3, nbm1, nbm3, nbd1
-    s_load_b32         s28,      s[0:1], 0x60 scope:SCOPE_CU ; nbd3
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s31, s32
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; q, k
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; w, m
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; dst, n_embd, n_head
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; k_type, m_s_mod, nbq1, nbq2
+    s_load_b128        s[20:23], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; nbq3, nbk2, nbk3, nbw1
+    s_load_b128        s[24:27], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; nbw3, nbm1, nbm3, nbd1
+    s_load_b32         s28,      s[0:1], 0x60 $(ARCH_SCOPE_CU) ; nbd3
+    ARCH_WAIT_KM       0
 
-    s_mov_b32          s30, ttmp9
-    s_and_b32          s31, ttmp7, 0xffff
-    s_lshr_b32         s32, ttmp7, 16
+    s_mov_b32          s30, $(ARCH_WGID_X)
     v_mov_b32          v8, s30
     v_mov_b32          v9, s31
     v_mov_b32          v10, s32
@@ -55,7 +54,7 @@ m_s_done:
     v_mov_b32          v23, 0x71594535
     ds_store_b128      v16, v[20:23]
     s_mov_b32          exec_lo, s36
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 no_iq4_lut:
 
     ; Step 1: Decode k_row[0..n_embd-1] into LDS[16 .. 16 + n_embd*4 - 1]
@@ -93,21 +92,21 @@ k_dec_loop:
 
 kd_f32:
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v4, v2, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_branch           kd_store
 
 kd_f16:
     v_lshlrev_b32      v2, 1, v1
-    global_load_u16    v4, v2, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v4, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v4, v4
     s_branch           kd_store
 
 kd_bf16:
     v_lshlrev_b32      v2, 1, v1
-    global_load_u16    v4, v2, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v4, v2, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_lshlrev_b32      v4, 16, v4
     s_branch           kd_store
 
@@ -115,29 +114,29 @@ kd_q8_0:
     v_mov_b32          v2, s34
     v_add_nc_u32       v3, 2, v0
     v_add_nc_u32       v3, s34, v3
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    global_load_i8     v4, v3, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_i8     v4, v3, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v5, v5
     v_cvt_f32_i32      v4, v4
     v_mul_f32          v4, v4, v5
-    s_add_co_u32       s34, s34, 34
+    ARCH_S_ADD_U32       s34, s34, 34
     s_branch           kd_store
 
 kd_q4_0:
     v_mov_b32          v2, s34
     v_add_nc_u32       v3, 2, v13
     v_add_nc_u32       v3, s34, v3
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    global_load_u8     v4, v3, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u8     v4, v3, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v5, v5
     v_lshrrev_b32      v4, v14, v4
     v_and_b32          v4, 15, v4
     v_add_nc_u32       v4, -8, v4
     v_cvt_f32_i32      v4, v4
     v_mul_f32          v4, v4, v5
-    s_add_co_u32       s34, s34, 18
+    ARCH_S_ADD_U32       s34, s34, 18
     s_branch           kd_store
 
 kd_q4_1:
@@ -145,17 +144,17 @@ kd_q4_1:
     v_add_nc_u32       v6, 2, v2
     v_add_nc_u32       v3, 4, v13
     v_add_nc_u32       v3, s34, v3
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    global_load_u16    v7, v6, s[6:7] scope:SCOPE_CU
-    global_load_u8     v4, v3, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u16    v7, v6, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u8     v4, v3, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v5, v5
     v_cvt_f32_f16      v7, v7
     v_lshrrev_b32      v4, v14, v4
     v_and_b32          v4, 15, v4
     v_cvt_f32_u32      v4, v4
     v_fma_f32          v4, v4, v5, v7
-    s_add_co_u32       s34, s34, 20
+    ARCH_S_ADD_U32       s34, s34, 20
     s_branch           kd_store
 
 kd_q5_0:
@@ -164,11 +163,11 @@ kd_q5_0:
     v_add_nc_u32       v7, 4, v2
     v_add_nc_u32       v3, 6, v13
     v_add_nc_u32       v3, s34, v3
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    global_load_u16    v15, v6, s[6:7] scope:SCOPE_CU
-    global_load_u16    v16, v7, s[6:7] scope:SCOPE_CU
-    global_load_u8     v4, v3, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u16    v15, v6, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u16    v16, v7, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u8     v4, v3, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v5, v5
     v_lshl_or_b32      v15, v16, 16, v15
     v_lshrrev_b32      v15, v0, v15
@@ -180,7 +179,7 @@ kd_q5_0:
     v_add_nc_u32       v4, -16, v4
     v_cvt_f32_i32      v4, v4
     v_mul_f32          v4, v4, v5
-    s_add_co_u32       s34, s34, 22
+    ARCH_S_ADD_U32       s34, s34, 22
     s_branch           kd_store
 
 kd_q5_1:
@@ -189,11 +188,11 @@ kd_q5_1:
     v_add_nc_u32       v7, 4, v2
     v_add_nc_u32       v3, 8, v13
     v_add_nc_u32       v3, s34, v3
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    global_load_u16    v16, v6, s[6:7] scope:SCOPE_CU
-    global_load_b32    v15, v7, s[6:7] scope:SCOPE_CU
-    global_load_u8     v4, v3, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u16    v16, v6, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_b32    v15, v7, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u8     v4, v3, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v5, v5
     v_cvt_f32_f16      v16, v16
     v_lshrrev_b32      v15, v0, v15
@@ -204,35 +203,35 @@ kd_q5_1:
     v_or_b32           v4, v4, v15
     v_cvt_f32_u32      v4, v4
     v_fma_f32          v4, v4, v5, v16
-    s_add_co_u32       s34, s34, 24
+    ARCH_S_ADD_U32       s34, s34, 24
     s_branch           kd_store
 
 kd_iq4_nl:
     v_mov_b32          v2, s34
     v_add_nc_u32       v3, 2, v13
     v_add_nc_u32       v3, s34, v3
-    global_load_u16    v5, v2, s[6:7] scope:SCOPE_CU
-    global_load_u8     v4, v3, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v5, v2, s[6:7] $(ARCH_SCOPE_CU)
+    global_load_u8     v4, v3, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v5, v5
     v_lshrrev_b32      v4, v14, v4
     v_and_b32          v4, 15, v4
     ds_load_i8         v4, v4
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_cvt_f32_i32      v4, v4
     v_mul_f32          v4, v4, v5
-    s_add_co_u32       s34, s34, 18
+    ARCH_S_ADD_U32       s34, s34, 18
 
 kd_store:
     v_lshlrev_b32      v2, 2, v1
     v_add_nc_u32       v2, 16, v2
     ds_store_b32       v2, v4
     s_mov_b32          exec_lo, s36
-    s_add_co_u32       s33, s33, 32
+    ARCH_S_ADD_U32       s33, s33, 32
     s_branch           k_dec_loop
 
 k_dec_done:
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     ; Step 2: Loop h = 0 .. n_head - 1: score += max(dot(q[h], k), 0) * w[h]
     v_mov_b32          v17, 0
@@ -254,38 +253,38 @@ dot_loop:
     s_and_saveexec_b32 s36, vcc_lo
     v_lshlrev_b32      v2, 2, v1
     v_add_nc_u32       v3, 16, v2
-    global_load_b32    v4, v2, s[4:5] scope:SCOPE_CU
+    global_load_b32    v4, v2, s[4:5] $(ARCH_SCOPE_CU)
     ds_load_b32        v5, v3
-    s_wait_loadcnt     0
-    s_wait_dscnt       0
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
     v_fma_f32          v18, v4, v5, v18
     s_mov_b32          exec_lo, s36
-    s_add_co_u32       s33, s33, 32
+    ARCH_S_ADD_U32       s33, s33, 32
     s_branch           dot_loop
 
 dot_done:
     W32_DPP_SUM_PERMLANE v18, v2, s38, s39
-    v_max_num_f32      v18, 0, v18
+    ARCH_V_MAX_F32      v18, 0, v18
 
     s_lshl_b32         s37, s35, 2
     v_mov_b32          v2, s37
-    global_load_b32    v4, v2, s[8:9] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v2, s[8:9] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_fma_f32          v17, v18, v4, v17
 
     PTR64_ADD_U32      s4, s5, s18
-    s_add_co_u32       s35, s35, 1
+    ARCH_S_ADD_U32       s35, s35, 1
     s_branch           head_loop
 
 head_done:
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s36, vcc_lo
     v_mov_b32          v2, 0
-    global_load_u16    v4, v2, s[10:11] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v4, v2, s[10:11] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v4, v4
     v_add_f32          v17, v17, v4
-    global_store_b32   v2, v17, s[12:13] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b32   v2, v17, s[12:13] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
 
     s_endpgm

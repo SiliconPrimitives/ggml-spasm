@@ -1,5 +1,6 @@
 ; RDNA4 (gfx1201) Expert-Grouped 2-Row x 8-Col MUL_MAT_ID Q8_0 x Q8_1 -> F32
 ; Launch: grid = (((M + 1) / 2) * 32, max_tiles, 1), wg = (32, 1, 1)
+.include "arch/ops.inc"
 .include "inc/mmi_grp8_common.inc"
 MMI_GRP8_PROLOGUE has_row1=1
 
@@ -12,13 +13,13 @@ MMI_GRP8_PROLOGUE has_row1=1
     MMI_GRP8_LOOP_INIT 5, 5, 31, 0
 
 k_loop:
-    global_load_u16    v46,      v1, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[38:41], v2, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[42:45], v2, s[16:17] offset:16 scope:SCOPE_CU
-    global_load_u16    v58,      v1, s[34:35] offset:0  scope:SCOPE_CU
-    global_load_b128   v[50:53], v2, s[34:35] offset:0  scope:SCOPE_CU
-    global_load_b128   v[54:57], v2, s[34:35] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v46,      v1, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[38:41], v2, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[42:45], v2, s[16:17] offset:16 $(ARCH_SCOPE_CU)
+    global_load_u16    v58,      v1, s[34:35] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[50:53], v2, s[34:35] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[54:57], v2, s[34:35] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v46, v46
     v_cvt_f32_f16      v58, v58
 

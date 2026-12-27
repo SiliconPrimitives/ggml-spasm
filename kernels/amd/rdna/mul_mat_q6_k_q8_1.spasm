@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 8-Wave/WG LDS-Shared-X 2-Row/Wave Multi-Column (2..8 cols) MUL_MAT Q6_K x Q8_1 -> F32
+.include "arch/ops.inc"
 .include "inc/mm_lds8_common.inc"
 
     MM_LDS8_PROLOGUE lds_bytes=10240, tid_v=60, wid_s=56
@@ -44,7 +45,7 @@
 
     s_mov_b32          s37, 0x0f0f0f0f
     s_mov_b32          s38, 0x30303030
-    s_add_co_u32       s33, s24, 1023
+    ARCH_S_ADD_U32       s33, s24, 1023
     s_lshr_b32         s33, s33, 10
     s_and_b32          s57, s24, 1023
 
@@ -63,20 +64,20 @@ k_loop_full:
         .set _sr, (_r == 0 ? 16 : 6)
         .set _ql, 24 + _r*8
         .set _sc, 40 + _r*2
-    global_load_b128   v[$(_ql):$(_ql+3)],   v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(_ql+4):$(_ql+7)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_i8     v$(_sc),              v3, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_i8     v$(_sc+1),            v3, s[$(_sr):$(_sr+1)] offset:4 scope:SCOPE_CU
-    global_load_u16    v$(62+_r),            v4, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_b128   v[$(_ql):$(_ql+3)],   v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(_ql+4):$(_ql+7)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_i8     v$(_sc),              v3, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_i8     v$(_sc+1),            v3, s[$(_sr):$(_sr+1)] offset:4 $(ARCH_SCOPE_CU)
+    global_load_u16    v$(62+_r),            v4, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
-    s_wait_loadcnt     10
+    ARCH_WAIT_LOAD     10
 k_loop_store_lds:
     v_add_nc_u32       v60, s54, v6
     s_cmp_lt_u32       s52, s50
     s_cbranch_scc0     skip_sq0
     ds_store_b128      v60, v[44:47] offset:0
 skip_sq0:
-    s_add_co_u32       s14, s52, 4
+    ARCH_S_ADD_U32       s14, s52, 4
     s_cmp_lt_u32       s14, s50
     s_cbranch_scc0     skip_sq4
     ds_store_b128      v60, v[48:51] offset:4096
@@ -87,10 +88,9 @@ skip_sq4:
     v_add_nc_u32       v61, s55, v61
     ds_store_b128      v61, v[52:55] offset:0
 skip_ds_st:
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-    s_wait_loadcnt     0
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
+    ARCH_WAIT_LOAD     0
 
     ds_load_b128       v[44:47], v5  offset:0
     ds_load_b128       v[48:51], v5  offset:64
@@ -129,7 +129,7 @@ skip_ds_st:
     ds_load_b64        v[52:53], v56 offset:$(_c*256)
     ds_load_b64        v[54:55], v56 offset:$(_c*256+16)
         .endif
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_bfe_i32          v53, v53, v59, 16
     v_lshlrev_b32      v53, 5, v53
     v_bfe_i32          v55, v55, v59, 16
@@ -178,12 +178,12 @@ k_loop_tail:
         .set _sr, (_r == 0 ? 16 : 6)
         .set _ql, 24 + _r*8
         .set _sc, 40 + _r*2
-    global_load_b128   v[$(_ql):$(_ql+3)],   v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(_ql+4):$(_ql+7)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_i8     v$(_sc),              v3, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_i8     v$(_sc+1),            v3, s[$(_sr):$(_sr+1)] offset:4 scope:SCOPE_CU
-    global_load_u16    v$(62+_r),            v4, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_b128   v[$(_ql):$(_ql+3)],   v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(_ql+4):$(_ql+7)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_i8     v$(_sc),              v3, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_i8     v$(_sc+1),            v3, s[$(_sr):$(_sr+1)] offset:4 $(ARCH_SCOPE_CU)
+    global_load_u16    v$(62+_r),            v4, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
     s_mov_b32          exec_lo, s58
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     s_branch           k_loop_store_lds

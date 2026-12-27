@@ -5,10 +5,10 @@
 .include "inc/mmi_k512_f32_common.inc"
 
 .macro Q6K_F32_LOAD_ROW ql_r, qh_r, sc_v, d_v, ptr
-    global_load_b128   \ql_r, v5,  \ptr offset:0  scope:SCOPE_CU
-    global_load_b128   \qh_r, v4,  \ptr offset:0  scope:SCOPE_CU
-    global_load_i8     \sc_v, v52, \ptr offset:0  scope:SCOPE_CU
-    global_load_u16    \d_v,  v1,  \ptr offset:0  scope:SCOPE_CU
+    global_load_b128   \ql_r, v5,  \ptr offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   \qh_r, v4,  \ptr offset:0  $(ARCH_SCOPE_CU)
+    global_load_i8     \sc_v, v52, \ptr offset:0  $(ARCH_SCOPE_CU)
+    global_load_u16    \d_v,  v1,  \ptr offset:0  $(ARCH_SCOPE_CU)
 .endm
 
 .macro Q6K_F32_ROW ql0, ql1, ql2, ql3, qh0, qh1, qh2, qh3, sc_v, d_v, acc
@@ -44,7 +44,7 @@
     v_fma_f32          \acc, v40, v41, \acc
 .endm
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
     MMI_F32_PROLOGUE
@@ -87,22 +87,22 @@
 k_loop:
     MMI_F32_LOAD_X
     Q6K_F32_LOAD_ROW   v[16:19], v[20:23], v50, v51, s[16:17]
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
     MMI_F32_QUANT16    2
 
     Q6K_F32_LOAD_ROW   v[24:27], v[28:31], v53, v54, s[6:7]
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
     Q6K_F32_ROW        v16, v17, v18, v19, v20, v21, v22, v23, v50, v51, v6
 
     Q6K_F32_LOAD_ROW   v[16:19], v[20:23], v50, v51, s[44:45]
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
     Q6K_F32_ROW        v24, v25, v26, v27, v28, v29, v30, v31, v53, v54, v7
 
     Q6K_F32_LOAD_ROW   v[24:27], v[28:31], v53, v54, s[46:47]
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
     Q6K_F32_ROW        v16, v17, v18, v19, v20, v21, v22, v23, v50, v51, v8
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     Q6K_F32_ROW        v24, v25, v26, v27, v28, v29, v30, v31, v53, v54, v9
 
     MMI_F32_LOOP_STEP  420, 2048, 0

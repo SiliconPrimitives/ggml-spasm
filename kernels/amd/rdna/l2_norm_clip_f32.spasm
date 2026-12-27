@@ -3,15 +3,15 @@
 ;   out = y * (out_scale / max(sqrt(sum(y^2)), eps))
 ; Launch: grid = (ne01 * 32, ne02, 1), wg = (32, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 .include "inc/recurrent_rdna4_common.inc"
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_mov_b32          s4, ttmp9
-    s_and_b32          s5, ttmp7, 0xffff
+    s_mov_b32          s4, $(ARCH_WGID_X)
+    ARCH_WGID_Y        s5
     s_or_b32           s6, s18, s19
 
     v_mov_b32          v8, s4
@@ -45,15 +45,15 @@ w_ptr_done:
 .endif
     s_and_saveexec_b32 s10, vcc_lo
     s_cbranch_execz    f_ld$(_c + 1)
-    global_load_b32    v$(12 + _c), v3, s[16:17] offset:$(_c * 128) scope:SCOPE_CU
+    global_load_b32    v$(12 + _c), v3, s[16:17] offset:$(_c * 128) $(ARCH_SCOPE_CU)
     s_cmp_eq_u32       s6, 0
     s_cbranch_scc1     f_w$(_c)_done
-    global_load_b32    v4, v3, s[18:19] offset:$(_c * 128) scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v3, s[18:19] offset:$(_c * 128) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v$(12 + _c), v$(12 + _c), v4
     s_branch           f_acc$(_c)
 f_w$(_c)_done:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 f_acc$(_c):
     v_fma_f32          v1, v$(12 + _c), v$(12 + _c), v1
 f_ld$(_c + 1):
@@ -64,7 +64,7 @@ f_reduce:
     W32_SWIZZLE_SUM    v1, v5
 
     v_sqrt_f32         v1, v1
-    v_max_num_f32      v1, s23, v1
+    ARCH_V_MAX_F32      v1, s23, v1
     v_rcp_f32          v1, v1
     v_mul_f32          v1, s24, v1
 
@@ -80,7 +80,7 @@ f_reduce:
     s_and_saveexec_b32 s10, vcc_lo
     s_cbranch_execz    f_st$(_c + 1)
     v_mul_f32          v$(12 + _c), v$(12 + _c), v1
-    global_store_b32   v3, v$(12 + _c), s[20:21] offset:$(_c * 128) scope:SCOPE_CU
+    global_store_b32   v3, v$(12 + _c), s[20:21] offset:$(_c * 128) $(ARCH_SCOPE_CU)
 f_st$(_c + 1):
     s_mov_b32          exec_lo, s10
 .endfor
@@ -95,27 +95,27 @@ sum_loop:
     s_and_saveexec_b32 s10, vcc_lo
     s_cbranch_execz    sum_skip
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[16:17] scope:SCOPE_CU
+    global_load_b32    v4, v3, s[16:17] $(ARCH_SCOPE_CU)
     s_cmp_eq_u32       s6, 0
     s_cbranch_scc1     sum_w_done
-    global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v5, v3, s[18:19] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v4, v4, v5
     s_branch           sum_acc
 sum_w_done:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 sum_acc:
     v_fma_f32          v1, v4, v4, v1
 sum_skip:
     s_mov_b32          exec_lo, s10
-    s_add_co_u32       s11, s11, 32
+    ARCH_S_ADD_U32       s11, s11, 32
     s_cmp_lt_u32       s11, s22
     s_cbranch_scc1     sum_loop
 
     W32_SWIZZLE_SUM    v1, v5
 
     v_sqrt_f32         v1, v1
-    v_max_num_f32      v1, s23, v1
+    ARCH_V_MAX_F32      v1, s23, v1
     v_rcp_f32          v1, v1
     v_mul_f32          v1, s24, v1
 
@@ -126,24 +126,24 @@ out_loop:
     s_and_saveexec_b32 s10, vcc_lo
     s_cbranch_execz    out_skip
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[16:17] scope:SCOPE_CU
+    global_load_b32    v4, v3, s[16:17] $(ARCH_SCOPE_CU)
     s_cmp_eq_u32       s6, 0
     s_cbranch_scc1     out_w_done
-    global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v5, v3, s[18:19] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v4, v4, v5
     s_branch           out_mul
 out_w_done:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 out_mul:
     v_mul_f32          v4, v4, v1
-    global_store_b32   v3, v4, s[20:21] scope:SCOPE_CU
+    global_store_b32   v3, v4, s[20:21] $(ARCH_SCOPE_CU)
 out_skip:
     s_mov_b32          exec_lo, s10
-    s_add_co_u32       s11, s11, 32
+    ARCH_S_ADD_U32       s11, s11, 32
     s_cmp_lt_u32       s11, s22
     s_cbranch_scc1     out_loop
 
 done:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

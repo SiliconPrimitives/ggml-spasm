@@ -27,17 +27,17 @@
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_u16    v$(20+_r), v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b32    v$(24+_r), v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_u16    v$(20+_r), v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v$(24+_r), v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
-    s_wait_loadcnt     $(6 - _r*2)
+    ARCH_WAIT_LOAD     $(6 - _r*2)
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -91,18 +91,18 @@ k_loop:
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_u16    v$(20+_r),     v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b32    v$(24+_r*2),   v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b32    v$(25+_r*2),   v2, s[$(_sr):$(_sr+1)] offset:4 scope:SCOPE_CU
+    global_load_u16    v$(20+_r),     v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v$(24+_r*2),   v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v$(25+_r*2),   v2, s[$(_sr):$(_sr+1)] offset:4 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
-    s_wait_loadcnt     $(9 - _r*3)
+    ARCH_WAIT_LOAD     $(9 - _r*3)
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -151,18 +151,18 @@ k_loop:
     v_mov_b32          v9, 0
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_u16    v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_u16    v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
-    s_wait_loadcnt     $(6 - _r*2)
+    ARCH_WAIT_LOAD     $(6 - _r*2)
         .if _r == 0
     v_bfe_i32          v40, v19, 0, 16
     v_ashrrev_i32      v41, 16, v19
@@ -217,18 +217,18 @@ k_loop:
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_b32    v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_b32    v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
-    s_wait_loadcnt     $(6 - _r*2)
+    ARCH_WAIT_LOAD     $(6 - _r*2)
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -288,19 +288,19 @@ k_loop:
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_u16    v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b32    v$(45+_r),             v1, s[$(_sr):$(_sr+1)] offset:2 scope:SCOPE_CU
-    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_u16    v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v$(45+_r),             v1, s[$(_sr):$(_sr+1)] offset:2 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
-    s_wait_loadcnt     $(9 - _r*3)
+    ARCH_WAIT_LOAD     $(9 - _r*3)
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -363,20 +363,20 @@ k_loop:
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
         .set _h0, (_r < 2 ? 20 + _r*2 : 45 + (_r-2)*2)
-    global_load_b64    v[$(_h0):$(_h0+1)],    v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_b64    v[$(_h0):$(_h0+1)],    v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
         .set _h0, (_r < 2 ? 20 + _r*2 : 45 + (_r-2)*2)
-    s_wait_loadcnt     $(6 - _r*2)
+    ARCH_WAIT_LOAD     $(6 - _r*2)
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -494,19 +494,19 @@ k_loop:
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_u16    v28,      v1,  s[$(_sr):$(_sr+1)] offset:52 scope:SCOPE_CU
-    global_load_b128   v[20:23], v2,  s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    global_load_b32    v24,      v45, s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    global_load_b32    v25,      v51, s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    global_load_b32    v26,      v52, s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    global_load_b32    v27,      v53, s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v28,      v1,  s[$(_sr):$(_sr+1)] offset:52 $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v2,  s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b32    v24,      v45, s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b32    v25,      v51, s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b32    v26,      v52, s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b32    v27,      v53, s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -572,20 +572,20 @@ k_loop:
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[18:19], v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[18:19], v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     .for _r, 0, 2
         .set _sr, (_r == 0 ? 16 : 6)
         .set _q,  (_r == 0 ? 20 : 29)
-    global_load_u16    v$(_q+8),           v1, s[$(_sr):$(_sr+1)] offset:64 scope:SCOPE_CU
-    global_load_b128   v[$(_q):$(_q+3)],   v2, s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    global_load_b128   v[$(_q+4):$(_q+7)], v2, s[$(_sr):$(_sr+1)] offset:16 scope:SCOPE_CU
+    global_load_u16    v$(_q+8),           v1, s[$(_sr):$(_sr+1)] offset:64 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(_q):$(_q+3)],   v2, s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(_q+4):$(_q+7)], v2, s[$(_sr):$(_sr+1)] offset:16 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
         .set _q, (((_r & 1) == 0) ? 20 : 29)
-    s_wait_loadcnt     $(_r < 3 ? 3 : 0)
+    ARCH_WAIT_LOAD     $(_r < 3 ? 3 : 0)
         .if _r == 0
     v_bfe_i32          v41, v19, 0, 16
     v_bfe_i32          v42, v19, 16, 16
@@ -607,9 +607,9 @@ k_loop:
     v_fma_f32          v$(6+_r), v40, v41, v$(6+_r)
         .if _r < 2
             .set _sr, (_r == 0 ? 44 : 46)
-    global_load_u16    v$(_q+8),           v1, s[$(_sr):$(_sr+1)] offset:64 scope:SCOPE_CU
-    global_load_b128   v[$(_q):$(_q+3)],   v2, s[$(_sr):$(_sr+1)] offset:0  scope:SCOPE_CU
-    global_load_b128   v[$(_q+4):$(_q+7)], v2, s[$(_sr):$(_sr+1)] offset:16 scope:SCOPE_CU
+    global_load_u16    v$(_q+8),           v1, s[$(_sr):$(_sr+1)] offset:64 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(_q):$(_q+3)],   v2, s[$(_sr):$(_sr+1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(_q+4):$(_q+7)], v2, s[$(_sr):$(_sr+1)] offset:16 $(ARCH_SCOPE_CU)
         .endif
     .endr
 

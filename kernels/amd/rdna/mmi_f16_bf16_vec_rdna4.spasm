@@ -9,8 +9,8 @@
     v_mul_hi_u32       \vt2, \vt0, \stride
     v_readfirstlane_b32 s21, \vt1
     v_readfirstlane_b32 s22, \vt2
-    s_add_co_u32       \ptr_lo, \ptr_lo, s21
-    s_add_co_ci_u32    \ptr_hi, \ptr_hi, s22
+    ARCH_S_ADD_U32       \ptr_lo, \ptr_lo, s21
+    ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, s22
 .endm
 
 .macro MMI_H16_DOT4 a0, a1, x0, x1, x2, x3
@@ -33,28 +33,27 @@
     v_fma_f32          v1, v8, \x3, v1
 .endm
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
-    s_load_b64         s[16:17], s[0:1], 0x30 scope:SCOPE_CU
-    s_load_b32         s27, s[0:1], 0x3c scope:SCOPE_CU
-    s_load_b64         s[28:29], s[0:1], 0x40 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s18, s19
+    s_load_b128        s[4:7], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11], s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    s_load_b64         s[16:17], s[0:1], 0x30 $(ARCH_SCOPE_CU)
+    s_load_b32         s27, s[0:1], 0x3c $(ARCH_SCOPE_CU)
+    s_load_b64         s[28:29], s[0:1], 0x40 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s18, ttmp7, 0xffff  ; e (expert slot)
-    s_lshr_b32         s19, ttmp7, 16      ; t (token)
 
     MMI_H16_ADD64      s28, s29, s18, s17, v8, v9, v10
     MMI_H16_ADD64      s28, s29, s19, s27, v8, v9, v10
-    s_load_b32         s20, s[28:29], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b32         s20, s[28:29], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
     s_cmp_lt_i32       s20, 0
     s_cbranch_scc1     zero_out
 
-    MMI_H16_ADD64      s4, s5, ttmp9, s11, v2, v3, v4
+    MMI_H16_ADD64      s4, s5, $(ARCH_WGID_X), s11, v2, v3, v4
     MMI_H16_ADD64      s4, s5, s20,   s12, v2, v3, v4
     MMI_H16_ADD64      s6, s7, s18,   s13, v2, v3, v4
     MMI_H16_ADD64      s6, s7, s19,   s14, v2, v3, v4
@@ -69,54 +68,54 @@
     s_mov_b32          s24, 0
     s_mov_b32          s25, 1
 
-    global_load_b64    v[28:29], v16, s[4:5] scope:SCOPE_CU
-    global_load_b128   v[20:23], v17, s[6:7] scope:SCOPE_CU
+    global_load_b64    v[28:29], v16, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v17, s[6:7] $(ARCH_SCOPE_CU)
 
     s_cmp_lt_u32       s25, s10
     s_cbranch_scc0     tail_buf0
 
-    s_add_co_u32       s23, s23, 256
-    s_add_co_u32       s24, s24, 512
+    ARCH_S_ADD_U32       s23, s23, 256
+    ARCH_S_ADD_U32       s24, s24, 512
 
 pipe_loop:
     v_add_nc_u32       v2, s23, v16
     v_add_nc_u32       v3, s24, v17
-    global_load_b64    v[30:31], v2, s[4:5] scope:SCOPE_CU
-    global_load_b128   v[24:27], v3, s[6:7] scope:SCOPE_CU
+    global_load_b64    v[30:31], v2, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_b128   v[24:27], v3, s[6:7] $(ARCH_SCOPE_CU)
 
-    s_wait_loadcnt     2
+    ARCH_WAIT_LOAD     2
     MMI_H16_DOT4       v28, v29, v20, v21, v22, v23
 
-    s_add_co_u32       s25, s25, 1
+    ARCH_S_ADD_U32       s25, s25, 1
     s_cmp_lt_u32       s25, s10
     s_cbranch_scc0     tail_buf1
 
-    s_add_co_u32       s23, s23, 256
-    s_add_co_u32       s24, s24, 512
+    ARCH_S_ADD_U32       s23, s23, 256
+    ARCH_S_ADD_U32       s24, s24, 512
 
     v_add_nc_u32       v2, s23, v16
     v_add_nc_u32       v3, s24, v17
-    global_load_b64    v[28:29], v2, s[4:5] scope:SCOPE_CU
-    global_load_b128   v[20:23], v3, s[6:7] scope:SCOPE_CU
+    global_load_b64    v[28:29], v2, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v3, s[6:7] $(ARCH_SCOPE_CU)
 
-    s_wait_loadcnt     2
+    ARCH_WAIT_LOAD     2
     MMI_H16_DOT4       v30, v31, v24, v25, v26, v27
 
-    s_add_co_u32       s25, s25, 1
+    ARCH_S_ADD_U32       s25, s25, 1
     s_cmp_lt_u32       s25, s10
     s_cbranch_scc0     tail_buf0
 
-    s_add_co_u32       s23, s23, 256
-    s_add_co_u32       s24, s24, 512
+    ARCH_S_ADD_U32       s23, s23, 256
+    ARCH_S_ADD_U32       s24, s24, 512
     s_branch           pipe_loop
 
 tail_buf0:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     MMI_H16_DOT4       v28, v29, v20, v21, v22, v23
     s_branch           reduce
 
 tail_buf1:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     MMI_H16_DOT4       v30, v31, v24, v25, v26, v27
 
 reduce:
@@ -125,10 +124,10 @@ reduce:
 store_out:
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s26, vcc_lo
-    s_lshl_b32         s21, ttmp9, 2
+    s_lshl_b32         s21, $(ARCH_WGID_X), 2
     v_mov_b32          v7, s21
-    global_store_b32   v7, v1, s[8:9] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b32   v7, v1, s[8:9] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 zero_out:

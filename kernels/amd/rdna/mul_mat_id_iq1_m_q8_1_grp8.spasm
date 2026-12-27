@@ -1,5 +1,6 @@
 ; RDNA4 (gfx1201) Expert-Grouped 1-Row x 8-Col MUL_MAT_ID IQ1_M x Q8_1 -> F32
 ; Launch: grid = (M * 32, max_tiles, 1), wg = (32, 1, 1)
+.include "arch/ops.inc"
 .include "inc/mmi_grp8_common.inc"
 MMI_GRP8_PROLOGUE has_row1=0
 
@@ -29,17 +30,17 @@ MMI_GRP8_PROLOGUE has_row1=0
     MMI_GRP8_LOOP_INIT 8, 2, 3, 3
 
 k_loop:
-    global_load_b64    v[36:37], v1, s[16:17] offset:48 scope:SCOPE_CU ; sc_lo, sc_hi
-    global_load_b32    v21,      v2, s[16:17] offset:0  scope:SCOPE_CU ; qs4
-    global_load_u16    v22,      v6, s[16:17] offset:0  scope:SCOPE_CU ; qh16
-    global_load_u16    v23,      v7, s[16:17] offset:0  scope:SCOPE_CU ; sc16
-    s_wait_loadcnt     0
+    global_load_b64    v[36:37], v1, s[16:17] offset:48 $(ARCH_SCOPE_CU) ; sc_lo, sc_hi
+    global_load_b32    v21,      v2, s[16:17] offset:0  $(ARCH_SCOPE_CU) ; qs4
+    global_load_u16    v22,      v6, s[16:17] offset:0  $(ARCH_SCOPE_CU) ; qh16
+    global_load_u16    v23,      v7, s[16:17] offset:0  $(ARCH_SCOPE_CU) ; sc16
+    ARCH_WAIT_LOAD     0
 .for _k, 0, 4
     v_bfe_u32          v38, v21, $(_k * 8), 8
     v_bfe_u32          v39, v22, $(_k * 4), 3
     v_lshl_or_b32      v38, v39, 8, v38
     v_lshlrev_b32      v38, 3, v38
-    global_load_b64    v[$(24 + 2 * _k):$(25 + 2 * _k)], v38, s[34:35] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[$(24 + 2 * _k):$(25 + 2 * _k)], v38, s[34:35] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 .endr
     ; Reconstruct fp16 d from sc_lo (v36) and sc_hi (v37) while LUT loads run
     v_bfe_u32          v20, v36, 12, 4
@@ -58,7 +59,7 @@ k_loop:
     v_lshl_or_b32      v34, v34, 1, 1
     v_bfe_u32          v35, v23, v9, 3
     v_lshl_or_b32      v35, v35, 1, 1
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     ; Transform g in {-1,0,+1} -> i8 (8*g +/- 1) in {-9,-7,-1,+1,+7,+9}
 .for _k, 0, 4
     v_bfe_u32          v38, v22, $(3 + _k * 4), 1

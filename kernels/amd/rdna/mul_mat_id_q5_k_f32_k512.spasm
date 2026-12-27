@@ -4,7 +4,7 @@
 
 .include "inc/mmi_k512_f32_common.inc"
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
     MMI_F32_PROLOGUE
@@ -39,31 +39,31 @@
 
 k_loop:
     MMI_F32_LOAD_X
-    global_load_b128   v[16:19], v1,  s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[20:23], v48, s[16:17] offset:0  scope:SCOPE_CU
-    s_wait_loadcnt     2
+    global_load_b128   v[16:19], v1,  s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v48, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     2
     MMI_F32_QUANT16    1
 
-    global_load_b128   v[24:27], v5,  s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[28:31], v1,  s[6:7]   offset:0  scope:SCOPE_CU
-    global_load_b128   v[32:35], v48, s[6:7]   offset:0  scope:SCOPE_CU
-    global_load_b128   v[36:39], v5,  s[6:7]   offset:0  scope:SCOPE_CU
-    s_wait_loadcnt     3
+    global_load_b128   v[24:27], v5,  s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[28:31], v1,  s[6:7]   offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[32:35], v48, s[6:7]   offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[36:39], v5,  s[6:7]   offset:0  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     3
     MMI_Q5K_ROW        v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, s38, s39, v6
 
-    global_load_b128   v[16:19], v1,  s[44:45] offset:0  scope:SCOPE_CU
-    global_load_b128   v[20:23], v48, s[44:45] offset:0  scope:SCOPE_CU
-    global_load_b128   v[24:27], v5,  s[44:45] offset:0  scope:SCOPE_CU
-    s_wait_loadcnt     3
+    global_load_b128   v[16:19], v1,  s[44:45] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v48, s[44:45] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[24:27], v5,  s[44:45] offset:0  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     3
     MMI_Q5K_ROW        v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, s38, s39, v7
 
-    global_load_b128   v[28:31], v1,  s[46:47] offset:0  scope:SCOPE_CU
-    global_load_b128   v[32:35], v48, s[46:47] offset:0  scope:SCOPE_CU
-    global_load_b128   v[36:39], v5,  s[46:47] offset:0  scope:SCOPE_CU
-    s_wait_loadcnt     3
+    global_load_b128   v[28:31], v1,  s[46:47] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[32:35], v48, s[46:47] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[36:39], v5,  s[46:47] offset:0  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     3
     MMI_Q5K_ROW        v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, s38, s39, v8
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     MMI_Q5K_ROW        v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, s38, s39, v9
 
     MMI_F32_LOOP_STEP  352, 2048, 0

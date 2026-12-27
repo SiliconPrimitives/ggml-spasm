@@ -6,20 +6,20 @@
 .macro Q4K_VEC_QUANT_X x0, x1, x2, x3, dx, qx
     v_and_b32          v30, 0x7fffffff, \x0
     v_and_b32          v31, 0x7fffffff, \x1
-    v_max_num_f32      v30, v30, v31
+    ARCH_V_MAX_F32      v30, v30, v31
     v_and_b32          v31, 0x7fffffff, \x2
-    v_max_num_f32      v30, v30, v31
+    ARCH_V_MAX_F32      v30, v30, v31
     v_and_b32          v31, 0x7fffffff, \x3
-    v_max_num_f32      v30, v30, v31
+    ARCH_V_MAX_F32      v30, v30, v31
     ds_swizzle_b32     v31, v30 offset:0x041f
-    s_wait_dscnt       0
-    v_max_num_f32      v30, v30, v31
+    ARCH_WAIT_DS       0
+    ARCH_V_MAX_F32      v30, v30, v31
     ds_swizzle_b32     v31, v30 offset:0x081f
-    s_wait_dscnt       0
-    v_max_num_f32      v30, v30, v31
+    ARCH_WAIT_DS       0
+    ARCH_V_MAX_F32      v30, v30, v31
     ds_swizzle_b32     v31, v30 offset:0x101f
-    s_wait_dscnt       0
-    v_max_num_f32      v30, v30, v31
+    ARCH_WAIT_DS       0
+    ARCH_V_MAX_F32      v30, v30, v31
     v_mul_f32          \dx, s43, v30
     v_rcp_f32          v31, v30
     v_mul_f32          v31, s44, v31
@@ -96,7 +96,7 @@
     v_sub_f32          \acc, \acc, v38
 .endm
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
     MM_VEC_PROLOGUE    3, 0, IS_ID
@@ -126,9 +126,9 @@
 .endfor
 
 k_loop:
-    global_load_b128   v[16:19], v4, s[18:19] offset:0   scope:SCOPE_CU
-    global_load_b128   v[20:23], v4, s[18:19] offset:128 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[16:19], v4, s[18:19] offset:0   $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v4, s[18:19] offset:128 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     v_add_f32          v28, v16, v17
     v_add_f32          v30, v18, v19
@@ -140,38 +140,38 @@ k_loop:
     Q4K_VEC_QUANT_X    v16, v17, v18, v19, v26, v24
     Q4K_VEC_QUANT_X    v20, v21, v22, v23, v27, v25
 
-    s_load_b128        s[48:51], s[16:17], 0x0 scope:SCOPE_CU
-    global_load_b32    v34, v3, s[16:17] scope:SCOPE_CU
-    s_load_b128        s[52:55], s[6:7], 0x0 scope:SCOPE_CU
-    global_load_b32    v35, v3, s[6:7] scope:SCOPE_CU
-    s_load_b128        s[56:59], s[8:9], 0x0 scope:SCOPE_CU
-    global_load_b32    v36, v3, s[8:9] scope:SCOPE_CU
-    s_load_b128        s[60:63], s[10:11], 0x0 scope:SCOPE_CU
-    global_load_b32    v37, v3, s[10:11] scope:SCOPE_CU
-    s_wait_kmcnt       0
-    s_wait_loadcnt     0
+    s_load_b128        s[48:51], s[16:17], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v34, v3, s[16:17] $(ARCH_SCOPE_CU)
+    s_load_b128        s[52:55], s[6:7], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v35, v3, s[6:7] $(ARCH_SCOPE_CU)
+    s_load_b128        s[56:59], s[8:9], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v36, v3, s[8:9] $(ARCH_SCOPE_CU)
+    s_load_b128        s[60:63], s[10:11], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v37, v3, s[10:11] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
+    ARCH_WAIT_LOAD     0
 
 .for i, 0, 4
     Q4K_VEC_ROW        s$(48+i*4), s$(49+i*4), s$(50+i*4), s$(51+i*4), v$(34+i), v$(8+i)
 .endfor
 
-    s_load_b128        s[48:51], s[32:33], 0x0 scope:SCOPE_CU
-    global_load_b32    v34, v3, s[32:33] scope:SCOPE_CU
-    s_load_b128        s[52:55], s[34:35], 0x0 scope:SCOPE_CU
-    global_load_b32    v35, v3, s[34:35] scope:SCOPE_CU
-    s_load_b128        s[56:59], s[36:37], 0x0 scope:SCOPE_CU
-    global_load_b32    v36, v3, s[36:37] scope:SCOPE_CU
-    s_load_b128        s[60:63], s[38:39], 0x0 scope:SCOPE_CU
-    global_load_b32    v37, v3, s[38:39] scope:SCOPE_CU
-    s_wait_kmcnt       0
-    s_wait_loadcnt     0
+    s_load_b128        s[48:51], s[32:33], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v34, v3, s[32:33] $(ARCH_SCOPE_CU)
+    s_load_b128        s[52:55], s[34:35], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v35, v3, s[34:35] $(ARCH_SCOPE_CU)
+    s_load_b128        s[56:59], s[36:37], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v36, v3, s[36:37] $(ARCH_SCOPE_CU)
+    s_load_b128        s[60:63], s[38:39], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b32    v37, v3, s[38:39] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
+    ARCH_WAIT_LOAD     0
 
 .for i, 0, 4
     Q4K_VEC_ROW        s$(48+i*4), s$(49+i*4), s$(50+i*4), s$(51+i*4), v$(34+i), v$(12+i)
 .endfor
 
     MM_VEC_STEP_ROW_PTRS 8, 144, 1024
-    s_sub_co_u32       s22, s22, 1
+    ARCH_S_SUB_U32       s22, s22, 1
     s_cmp_lg_u32       s22, 0
     s_cbranch_scc1     k_loop
 

@@ -1,17 +1,18 @@
 ; RDNA4 (gfx1201) Expert-Grouped 2-Row x 8-Col MUL_MAT_ID Q3_K x Q8_1 -> F32
 ; Launch: grid = (((M + 1) / 2) * 32, max_tiles, 1), wg = (32, 1, 1)
+.include "arch/ops.inc"
 .include "inc/mmi_grp8_common.inc"
 MMI_GRP8_PROLOGUE has_row1=1
 
 .macro _Q3_K_LOAD_UNPACK ptr_lo, dst_base, sc_base
-    global_load_u16    v62,          v1, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:108 scope:SCOPE_CU
-    global_load_u16    v63,          v6, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0   scope:SCOPE_CU
-    global_load_u16    v64,          v8, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0   scope:SCOPE_CU
-    global_load_b128   v[66:69],     v1, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0   scope:SCOPE_CU
-    global_load_b128   v[70:73],     v1, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:16  scope:SCOPE_CU
-    global_load_b128   v[$(\dst_base):$(\dst_base + 3)], v5, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0  scope:SCOPE_CU
-    global_load_b128   v[$(\dst_base + 4):$(\dst_base + 7)], v5, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v62,          v1, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:108 $(ARCH_SCOPE_CU)
+    global_load_u16    v63,          v6, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0   $(ARCH_SCOPE_CU)
+    global_load_u16    v64,          v8, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0   $(ARCH_SCOPE_CU)
+    global_load_b128   v[66:69],     v1, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0   $(ARCH_SCOPE_CU)
+    global_load_b128   v[70:73],     v1, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:16  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(\dst_base):$(\dst_base + 3)], v5, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(\dst_base + 4):$(\dst_base + 7)], v5, s[$(\ptr_lo):$(\ptr_lo + 1)] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 .for _i, 0, 8
     v_lshrrev_b32      v$(\dst_base + _i), v7, v$(\dst_base + _i)
     v_and_b32          v$(\dst_base + _i), s44, v$(\dst_base + _i)
@@ -76,10 +77,10 @@ k_loop:
     s_cmp_ge_u32       s39, $(_c + 1)
     s_cbranch_scc0     k_cols_done
 .endif
-    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[34:35], v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[34:35], v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_i32          v64, v35, 0, 16
     v_ashrrev_i32      v65, 16, v35
     v_lshlrev_b32      v64, 2, v64         ; 4 * sum_x0

@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 8-Wave/WG LDS-Shared-X 2-Row/Wave Multi-Column (2..8 cols) MUL_MAT Q5_K x Q8_1 -> F32
+.include "arch/ops.inc"
 .include "inc/mm_lds8_common.inc"
 
     MM_LDS8_PROLOGUE lds_bytes=10240, tid_v=60, wid_s=14
@@ -43,7 +44,7 @@
     s_mov_b32          s40, 0x00003030
     s_mov_b32          s41, 0x00000f0f
     s_mov_b32          s42, 0x000000ff
-    s_add_co_u32       s33, s24, 1023
+    ARCH_S_ADD_U32       s33, s24, 1023
     s_lshr_b32         s33, s33, 10
     s_and_b32          s57, s24, 1023
 
@@ -58,13 +59,13 @@ k_loop:
     s_cbranch_scc1     k_loop_tail
 k_loop_full:
     MM_LDS8_COOP_X_LOAD_10K q0_v=40, q4_v=48, ds_v=44
-    global_load_b32    v24,      v1,  s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[28:31], v2,  s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[81:84], v79, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b32    v32,      v1,  s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[36:39], v2,  s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[85:88], v79, s[6:7]   offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     6
+    global_load_b32    v24,      v1,  s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[28:31], v2,  s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[81:84], v79, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v32,      v1,  s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[36:39], v2,  s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[85:88], v79, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     6
     MM_LDS8_Q45K_STORE_LDS
 
     .for _r, 0, 2
@@ -113,12 +114,12 @@ k_loop_tail:
     s_lshr_b32         s59, s57, 5
     v_cmp_gt_u32       vcc_lo, s59, v0
     s_and_saveexec_b32 s58, vcc_lo
-    global_load_b32    v24,      v1,  s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[28:31], v2,  s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[81:84], v79, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b32    v32,      v1,  s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[36:39], v2,  s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[85:88], v79, s[6:7]   offset:0 scope:SCOPE_CU
+    global_load_b32    v24,      v1,  s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[28:31], v2,  s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[81:84], v79, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v32,      v1,  s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[36:39], v2,  s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[85:88], v79, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s58
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     s_branch           k_loop_store_lds

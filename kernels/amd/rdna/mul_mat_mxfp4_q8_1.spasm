@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 4-Row/Wave 512B-LUT v_dot4 MUL_MAT MXFP4 x Q8_1 -> F32
+.include "arch/ops.inc"
 .include "inc/mmi_q8_1_common.inc"
 
     MMI_Q8_1_PROLOGUE is_mmi=0, lds_bytes=528
@@ -29,18 +30,18 @@
     s_cbranch_scc1     do_tail
 
 k_loop:
-    global_load_b128   v[10:13], v3, s[18:19] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[14:17], v3, s[18:19] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b32    v18,      v4, s[20:21] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[10:13], v3, s[18:19] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[14:17], v3, s[18:19] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b32    v18,      v4, s[20:21] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 
     .for _r, 0, 4
         .set _sr, (_r == 0 ? 16 : (_r == 1 ? 6 : (_r == 2 ? 44 : 46)))
-    global_load_u8     v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 scope:SCOPE_CU
+    global_load_u8     v$(20+_r),             v1, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(24+_r*4):$(27+_r*4)], v2, s[$(_sr):$(_sr+1)] offset:0 $(ARCH_SCOPE_CU)
     .endr
 
     .for _r, 0, 4
-    s_wait_loadcnt     $(6 - _r*2)
+    ARCH_WAIT_LOAD     $(6 - _r*2)
         .for _w, 0, 4
     MMI_Q8_1_LDS_LUT_DOT v$(24+_r*4+_w), v$(10+_w), v$(14+_w), is_first=$(_w == 0 ? 1 : 0)
         .endr

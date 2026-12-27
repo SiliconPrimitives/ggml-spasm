@@ -3,41 +3,41 @@
 .once
 
 .macro MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=0
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 .if $(\lds_bytes) > 0
 .lds $(\lds_bytes)
 .endif
 
-    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
+    s_load_b512        s[16:31], s[0:1], 0x0  $(ARCH_SCOPE_CU)
 .if $(\has_row1)
-    s_load_b64         s[32:33], s[0:1], 0x40 scope:SCOPE_CU
+    s_load_b64         s[32:33], s[0:1], 0x40 $(ARCH_SCOPE_CU)
 .else
-    s_load_b128        s[32:35], s[0:1], 0x40 scope:SCOPE_CU ; b_ne1, b_has_slot, ptr_lut
+    s_load_b128        s[32:35], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; b_ne1, b_has_slot, ptr_lut
 .endif
-    s_wait_kmcnt       0
+    ARCH_WAIT_KM       0
 
 .if $(\has_row1)
-    s_lshl_b32         s36, ttmp9, 1       ; row0 = wg_x * 2
+    s_lshl_b32         s36, $(ARCH_WGID_X), 1       ; row0 = wg_x * 2
     s_cmp_ge_u32       s36, s27
     s_cbranch_scc1     done
-    s_add_co_u32       s4, s36, 1
+    ARCH_S_ADD_U32       s4, s36, 1
     s_cmp_lt_u32       s4, s27
     s_cselect_b32      s37, 1, 0           ; has_row1
 .else
-    s_mov_b32          s36, ttmp9          ; row = wg_x
+    s_mov_b32          s36, $(ARCH_WGID_X)          ; row = wg_x
     s_cmp_ge_u32       s36, s27
     s_cbranch_scc1     done
 .endif
 
     ; Load tile_meta[tile_idx] (64 bytes)
-    s_and_b32          s4, ttmp7, 0xffff   ; tile_idx
+    ARCH_WGID_Y        s4; tile_idx
     s_lshl_b32         s4, s4, 6           ; tile_idx * 64
-    s_add_co_u32       s24, s24, s4
-    s_add_co_ci_u32    s25, s25, 0
-    s_load_b64         s[38:39], s[24:25], 0x0 scope:SCOPE_CU  ; eid, n_cols
-    s_load_b256        s[52:59], s[24:25], 0x8 scope:SCOPE_CU  ; packed_st[0..7]
-    s_wait_kmcnt       0
+    ARCH_S_ADD_U32       s24, s24, s4
+    ARCH_S_ADDC_U32    s25, s25, 0
+    s_load_b64         s[38:39], s[24:25], 0x0 $(ARCH_SCOPE_CU)  ; eid, n_cols
+    s_load_b256        s[52:59], s[24:25], 0x8 $(ARCH_SCOPE_CU)  ; packed_st[0..7]
+    ARCH_WAIT_KM       0
 
     ; eid == -1 -> unused tile; eid == -2 -> negative IDs, zero out
     s_cmp_eq_i32       s38, -1
@@ -53,22 +53,22 @@
     v_mul_hi_u32       v5, v3, s28
     v_readfirstlane_b32 s4, v4
     v_readfirstlane_b32 s5, v5
-    s_add_co_u32       s16, s16, s4
-    s_add_co_ci_u32    s17, s17, s5
+    ARCH_S_ADD_U32       s16, s16, s4
+    ARCH_S_ADDC_U32    s17, s17, s5
     v_mov_b32          v3, s38
     v_mul_lo_u32       v4, v3, s29
     v_mul_hi_u32       v5, v3, s29
     v_readfirstlane_b32 s4, v4
     v_readfirstlane_b32 s5, v5
-    s_add_co_u32       s16, s16, s4
-    s_add_co_ci_u32    s17, s17, s5
+    ARCH_S_ADD_U32       s16, s16, s4
+    ARCH_S_ADDC_U32    s17, s17, s5
 
 .if $(\has_row1)
     ; ptr_a1 = ptr_a0 + (has_row1 ? nb01 : 0)
     s_cmp_lg_u32       s37, 0
     s_cselect_b32      s4, s28, 0
-    s_add_co_u32       s34, s16, s4
-    s_add_co_ci_u32    s35, s17, 0
+    ARCH_S_ADD_U32       s34, s16, s4
+    ARCH_S_ADDC_U32    s35, s17, 0
 .endif
 
     ; Precompute qs_ptr[c] (s[60+2c:61+2c]) and ds_ptr[c] (s[76+2c:77+2c]) for c = 0..n_cols-1
@@ -85,20 +85,20 @@
     v_readfirstlane_b32 s8, v4
     s_cmp_eq_u32       s33, 0
     s_cselect_b32      s9, 0, s7
-    s_add_co_u32       s8, s8, s9          ; b_col
+    ARCH_S_ADD_U32       s8, s8, s9          ; b_col
     v_mov_b32          v3, s8
     v_mul_lo_u32       v4, v3, s26         ; b_col * K
     v_mul_hi_u32       v5, v3, s26
     v_readfirstlane_b32 s4, v4
     v_readfirstlane_b32 s5, v5
-    s_add_co_u32       s$(60 + 2 * _c), s18, s4
-    s_add_co_ci_u32    s$(61 + 2 * _c), s19, s5
+    ARCH_S_ADD_U32       s$(60 + 2 * _c), s18, s4
+    ARCH_S_ADDC_U32    s$(61 + 2 * _c), s19, s5
     v_mul_lo_u32       v4, v3, s10         ; b_col * (K/4)
     v_mul_hi_u32       v5, v3, s10
     v_readfirstlane_b32 s4, v4
     v_readfirstlane_b32 s5, v5
-    s_add_co_u32       s$(76 + 2 * _c), s20, s4
-    s_add_co_ci_u32    s$(77 + 2 * _c), s21, s5
+    ARCH_S_ADD_U32       s$(76 + 2 * _c), s20, s4
+    ARCH_S_ADDC_U32    s$(77 + 2 * _c), s21, s5
 .endr
 col_ptrs_done:
 .endm
@@ -163,32 +163,32 @@ store_out:
 .endif
     s_lshr_b32         s6, s$(52 + _c), 16
     s_and_b32          s7, s$(52 + _c), 0xffff
-    s_add_co_u32       s8, s22, s15        ; ptr_c + row0 * 4
-    s_add_co_ci_u32    s9, s23, 0
+    ARCH_S_ADD_U32       s8, s22, s15        ; ptr_c + row0 * 4
+    ARCH_S_ADDC_U32    s9, s23, 0
     v_mov_b32          v3, s7
     v_mul_lo_u32       v4, v3, s30         ; slot * nb1
     v_mul_hi_u32       v5, v3, s30
     v_readfirstlane_b32 s4, v4
     v_readfirstlane_b32 s5, v5
-    s_add_co_u32       s8, s8, s4
-    s_add_co_ci_u32    s9, s9, s5
+    ARCH_S_ADD_U32       s8, s8, s4
+    ARCH_S_ADDC_U32    s9, s9, s5
     v_mov_b32          v3, s6
     v_mul_lo_u32       v4, v3, s31         ; tok * nb2
     v_mul_hi_u32       v5, v3, s31
     v_readfirstlane_b32 s4, v4
     v_readfirstlane_b32 s5, v5
-    s_add_co_u32       s8, s8, s4
-    s_add_co_ci_u32    s9, s9, s5
-    global_store_b32   v28, v$(10 + _c), s[8:9] offset:0 scope:SCOPE_CU
+    ARCH_S_ADD_U32       s8, s8, s4
+    ARCH_S_ADDC_U32    s9, s9, s5
+    global_store_b32   v28, v$(10 + _c), s[8:9] offset:0 $(ARCH_SCOPE_CU)
 .if $(\has_row1)
     s_cmp_eq_u32       s37, 0
     s_cbranch_scc1     st_skip_r1_$(_c)
-    global_store_b32   v28, v$(18 + _c), s[8:9] offset:4 scope:SCOPE_CU
+    global_store_b32   v28, v$(18 + _c), s[8:9] offset:4 $(ARCH_SCOPE_CU)
 st_skip_r1_$(_c):
 .endif
 .endr
 store_wait:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm
 
@@ -211,15 +211,15 @@ zero_out:
 
 .macro MMI_GRP8_LOOP_END a_step, has_row1=1, qs_v=3, ds_v=4
 k_cols_done:
-    s_add_co_u32       s16, s16, $(\a_step)
-    s_add_co_ci_u32    s17, s17, 0
+    ARCH_S_ADD_U32       s16, s16, $(\a_step)
+    ARCH_S_ADDC_U32    s17, s17, 0
 .if $(\has_row1)
-    s_add_co_u32       s34, s34, $(\a_step)
-    s_add_co_ci_u32    s35, s35, 0
+    ARCH_S_ADD_U32       s34, s34, $(\a_step)
+    ARCH_S_ADDC_U32    s35, s35, 0
 .endif
     v_add_nc_u32       v$(\qs_v), 1024, v$(\qs_v)
     v_add_nc_u32       v$(\ds_v), 256, v$(\ds_v)
-    s_sub_co_u32       s40, s40, 1
+    ARCH_S_SUB_U32       s40, s40, 1
     s_cmp_lg_u32       s40, 0
     s_cbranch_scc1     k_loop
 
@@ -259,7 +259,7 @@ tail_finished:
 .endif
     ds_store_b128      v$(\vtmp), v[$(\vtmp + 2):$(\vtmp + 5)]
     s_mov_b32          exec_lo, s4
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     s_mov_b32          s4, 0
 lut_init_loop:
     v_add_nc_u32       v$(\vtmp), s4, v0
@@ -269,14 +269,14 @@ lut_init_loop:
     v_add_nc_u32       v$(\vtmp + 2), 512, v$(\vtmp + 2)
     ds_load_u8         v$(\vtmp + 3), v$(\vtmp + 1)
     ds_load_u8         v$(\vtmp + 4), v$(\vtmp + 2)
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_lshl_or_b32      v$(\vtmp + 3), v$(\vtmp + 4), 8, v$(\vtmp + 3)
     v_lshlrev_b32      v$(\vtmp + 5), 1, v$(\vtmp)
     ds_store_b16       v$(\vtmp + 5), v$(\vtmp + 3)
-    s_add_co_u32       s4, s4, 32
+    ARCH_S_ADD_U32       s4, s4, 32
     s_cmp_lt_u32       s4, 256
     s_cbranch_scc1     lut_init_loop
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 .endm
 
 ; Unpack 4 packed nibble dwords (src_base..+3) via 512B LDS dual-nibble LUT.
@@ -296,7 +296,7 @@ lut_init_loop:
     ds_load_u16        v67, v63
     ds_load_u16        v68, v64
     ds_load_u16        v69, v65
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_perm_b32         v62, v67, v66, s45
     v_perm_b32         v63, v69, v68, s45
 .if $(\stride_pair)
@@ -326,10 +326,10 @@ lut_init_loop:
     s_cmp_ge_u32       s39, $(_c + 1)
     s_cbranch_scc0     k_cols_done
 .endif
-    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b32    v34,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b32    v34,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     MMI_GRP8_DOT4_N    62, 38, 26, 8
     MMI_GRP8_DOT4_N    63, 50, 26, 8
     v_cvt_f32_i32      v62, v62
@@ -348,10 +348,10 @@ lut_init_loop:
     s_cmp_ge_u32       s39, $(_c + 1)
     s_cbranch_scc0     k_cols_done
 .endif
-    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b64    v[34:35], v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b64    v[34:35], v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_i32          v64, v35, 0, 16
     v_bfe_i32          v65, v35, 16, 16
     v_add_nc_u32       v35, v64, v65
@@ -378,10 +378,10 @@ lut_init_loop:
     s_cmp_ge_u32       s39, $(_c + 1)
     s_cbranch_scc0     k_cols_done
 .endif
-    global_load_b128   v[36:39], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[40:43], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b32    v44,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[36:39], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[40:43], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b32    v44,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 .if $(\two_scales)
     MMI_GRP8_DOT4_N    45, 24, 36, 4
     MMI_GRP8_DOT4_N    46, 28, 40, 4

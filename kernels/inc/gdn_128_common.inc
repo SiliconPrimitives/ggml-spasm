@@ -3,20 +3,20 @@
 
 .macro GDN128_LOAD_STATE4 ptr_lo, ptr_hi
 .for _r, 0, 4
-    global_load_b128   v[$(16 + _r * 4):$(19 + _r * 4)], v1, s[\ptr_lo:\ptr_hi] offset:$(_r * 512) scope:SCOPE_CU
+    global_load_b128   v[$(16 + _r * 4):$(19 + _r * 4)], v1, s[\ptr_lo:\ptr_hi] offset:$(_r * 512) $(ARCH_SCOPE_CU)
 .endfor
 .endm
 
 .macro GDN128_STORE_STATE4 ptr_lo, ptr_hi
 .for _r, 0, 4
-    global_store_b128  v1, v[$(16 + _r * 4):$(19 + _r * 4)], s[\ptr_lo:\ptr_hi] offset:$(_r * 512) scope:SCOPE_CU
+    global_store_b128  v1, v[$(16 + _r * 4):$(19 + _r * 4)], s[\ptr_lo:\ptr_hi] offset:$(_r * 512) $(ARCH_SCOPE_CU)
 .endfor
 .endm
 
 ; Scalar GDN decay: all 4 rows (v[16:31]) *= exp(g[0]) via VOPD dual-issue
 .macro GDN128_DECAY_SCALAR g_lo, g_hi
-    s_load_b32         s13, s[\g_lo:\g_hi], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b32         s13, s[\g_lo:\g_hi], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
     v_mov_b32          v2, s13
     v_mul_f32          v2, 0x3fb8aa3b, v2
     v_exp_f32          v2, v2
@@ -28,9 +28,9 @@
 
 ; KDA per-element decay: all 4 rows (v[16:31]) *= exp(g[0..127])
 .macro GDN128_DECAY_KDA g_lo, g_hi
-    global_load_b128   v[40:43], v1, s[\g_lo:\g_hi] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    s_wait_kmcnt       0
+    global_load_b128   v[40:43], v1, s[\g_lo:\g_hi] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_KM       0
 .for _i, 0, 4
     v_mul_f32          v$(40 + _i), 0x3fb8aa3b, v$(40 + _i)
 .endfor
@@ -108,7 +108,7 @@
     v_dual_mul_f32     v6, v2, v6 :: v_dual_mul_f32 v7, v3, v7
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s14, vcc_lo
-    global_store_b128  v15, v[4:7], s[28:29] scope:SCOPE_CU
+    global_store_b128  v15, v[4:7], s[28:29] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s14
 .endm
 

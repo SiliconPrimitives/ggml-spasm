@@ -1,5 +1,6 @@
 ; RDNA4 (gfx1201) Expert-Grouped 2-Row x 8-Col MUL_MAT_ID NVFP4 x Q8_1 -> F32
 ; Launch: grid = (((M + 1) / 2) * 32, max_tiles, 1), wg = (32, 1, 1)
+.include "arch/ops.inc"
 .include "inc/mmi_grp8_common.inc"
 MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=528
 
@@ -47,16 +48,16 @@ MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=528
     MMI_GRP8_LOOP_INIT 5, 5, 31, 0
 
 k_loop:
-    global_load_u16    v48,      v1, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[70:73], v2, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_u16    v60,      v1, s[34:35] offset:0 scope:SCOPE_CU
-    global_load_b128   v[74:77], v2, s[34:35] offset:0 scope:SCOPE_CU
+    global_load_u16    v48,      v1, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[70:73], v2, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v60,      v1, s[34:35] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[74:77], v2, s[34:35] offset:0 $(ARCH_SCOPE_CU)
 
-    s_wait_loadcnt     2
+    ARCH_WAIT_LOAD     2
     MMI_GRP8_LDS_LUT_UNPACK4 70, 38, 40, 1
     _NVFP4_SCALES      48, 49, 46, 47
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     MMI_GRP8_LDS_LUT_UNPACK4 74, 50, 52, 1
     _NVFP4_SCALES      60, 61, 58, 59
 
@@ -65,10 +66,10 @@ k_loop:
     s_cmp_ge_u32       s39, $(_c + 1)
     s_cbranch_scc0     k_cols_done
 .endif
-    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b32    v34,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  th:TH_LOAD_HT scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[26:29], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v3, s[$(60 + 2 * _c):$(61 + 2 * _c)] offset:16 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b32    v34,      v4, s[$(76 + 2 * _c):$(77 + 2 * _c)] offset:0  $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 .for _r, 0, 2
     MMI_GRP8_DOT4_N    62, $(38 + 12 * _r), 26, 4
     MMI_GRP8_DOT4_N    63, $(42 + 12 * _r), 30, 4

@@ -9,32 +9,31 @@
 .for i, 0, 4
     ds_swizzle_b32     v$(12+i), v$(4+i) offset:\off
 .endfor
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 .for i, 0, 4
     v_add_f32          v$(4+i), v$(4+i), v$(12+i)
 .endfor
 .endm
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     v_lshrrev_b32      v3, 5, v0
     v_readfirstlane_b32 s14, v3            ; wave_id (0 or 1)
     v_and_b32          v0, 31, v0          ; lane (0..31)
 
-    s_lshl_b32         s4, ttmp9, 3
+    s_lshl_b32         s4, $(ARCH_WGID_X), 3
     s_lshl_b32         s14, s14, 2
-    s_add_co_u32       s4, s4, s14
+    ARCH_S_ADD_U32       s4, s4, s14
     s_cmp_ge_u32       s4, s30
     s_cbranch_scc1     done
 
-    s_sub_co_u32       s5, s30, s4         ; n_valid = M - row0
+    ARCH_S_SUB_U32       s5, s30, s4         ; n_valid = M - row0
 
-    s_and_b32          s11, ttmp7, 0xffff  ; col
-    s_lshr_b32         s12, ttmp7, 16      ; head
+    ARCH_WGID_YZ       s11, s12
     s_mov_b32          s13, s12            ; head_a
     s_cmp_eq_u32       s29, 0
     s_cbranch_scc1     head_a_done
@@ -61,21 +60,21 @@ head_a_done:
 
 k_loop:
     v_add_nc_u32       v2, s12, v1
-    global_load_b128   v[16:19], v2, s[18:19] scope:SCOPE_CU
-    global_load_b128   v[20:23], v2, s[16:17] scope:SCOPE_CU
-    global_load_b128   v[24:27], v2, s[6:7]   scope:SCOPE_CU
-    global_load_b128   v[28:31], v2, s[8:9]   scope:SCOPE_CU
-    global_load_b128   v[32:35], v2, s[10:11] scope:SCOPE_CU
+    global_load_b128   v[16:19], v2, s[18:19] $(ARCH_SCOPE_CU)
+    global_load_b128   v[20:23], v2, s[16:17] $(ARCH_SCOPE_CU)
+    global_load_b128   v[24:27], v2, s[6:7]   $(ARCH_SCOPE_CU)
+    global_load_b128   v[28:31], v2, s[8:9]   $(ARCH_SCOPE_CU)
+    global_load_b128   v[32:35], v2, s[10:11] $(ARCH_SCOPE_CU)
 
 .for r, 0, 4
-    s_wait_loadcnt     $(3-r)
+    ARCH_WAIT_LOAD     $(3-r)
 .for i, 0, 4
     v_fma_f32          v$(4+r), v$(20+r*4+i), v$(16+i), v$(4+r)
 .endfor
 .endfor
 
-    s_add_co_u32       s12, s12, 512
-    s_add_co_u32       s14, s14, 1
+    ARCH_S_ADD_U32       s12, s12, 512
+    ARCH_S_ADD_U32       s14, s14, 1
     s_cmp_lt_u32       s14, s22
     s_cbranch_scc1     k_loop
 
@@ -94,20 +93,20 @@ k_loop:
 
     s_cmp_ge_u32       s5, 4
     s_cbranch_scc0     store_tail
-    global_store_b128  v10, v[4:7], s[20:21] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v10, v[4:7], s[20:21] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_branch           done
 
 store_tail:
-    global_store_b32   v10, v4, s[20:21] offset:0 scope:SCOPE_CU
+    global_store_b32   v10, v4, s[20:21] offset:0 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 2
     s_cbranch_scc0     store_wait
-    global_store_b32   v10, v5, s[20:21] offset:4 scope:SCOPE_CU
+    global_store_b32   v10, v5, s[20:21] offset:4 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 3
     s_cbranch_scc0     store_wait
-    global_store_b32   v10, v6, s[20:21] offset:8 scope:SCOPE_CU
+    global_store_b32   v10, v6, s[20:21] offset:8 $(ARCH_SCOPE_CU)
 store_wait:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

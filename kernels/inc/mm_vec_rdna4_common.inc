@@ -6,35 +6,34 @@
     v_mul_hi_u32       v5, v3, \stride
     v_readfirstlane_b32 \s_lo, v4
     v_readfirstlane_b32 \s_hi, v5
-    s_add_co_u32       \ptr_lo, \ptr_lo, \s_lo
-    s_add_co_ci_u32    \ptr_hi, \ptr_hi, \s_hi
+    ARCH_S_ADD_U32       \ptr_lo, \ptr_lo, \s_lo
+    ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, \s_hi
 .endm
 
 ; Common prologue for 4-row (row_shift=2) or 8-row (row_shift=3) vec kernels.
 ; Handles both MUL_MAT (is_id=0) and AUTO-DERIVED MUL_MAT_ID (is_id=1).
 .macro MM_VEC_PROLOGUE row_shift, save_s48_49, is_id
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
+    ARCH_WGID_YZ       s11, s12
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
 .if \is_id
-    s_load_b64         s[6:7], s[0:1], 0x40 scope:SCOPE_CU
+    s_load_b64         s[6:7], s[0:1], 0x40 $(ARCH_SCOPE_CU)
 .endif
-    s_wait_kmcnt       0
+    ARCH_WAIT_KM       0
 
-    s_lshl_b32         s4, ttmp9, \row_shift
+    s_lshl_b32         s4, $(ARCH_WGID_X), \row_shift
     s_cmp_ge_u32       s4, s30
     s_cbranch_scc1     done
-    s_sub_co_u32       s5, s30, s4
+    ARCH_S_SUB_U32       s5, s30, s4
 .if \save_s48_49
     s_mov_b32          s48, s4
     s_mov_b32          s49, s5
 .endif
 
-    s_and_b32          s11, ttmp7, 0xffff
-    s_lshr_b32         s12, ttmp7, 16
 .if \is_id
     MM_VEC_ADD64_MUL   s6, s7, s11, s29, s14, s15
     MM_VEC_ADD64_MUL   s6, s7, s12, s31, s14, s15
-    s_load_b32         s13, s[6:7], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b32         s13, s[6:7], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
     s_cmp_lt_i32       s13, 0
     s_cbranch_scc1     zero_out
 .else
@@ -58,8 +57,8 @@ head_a_done:
 .macro MM_VEC_CLAMP_ROW dst_lo, dst_hi, src_lo, src_hi, thresh
     s_cmp_ge_u32       s5, \thresh
     s_cselect_b32      s14, s23, 0
-    s_add_co_u32       \dst_lo, \src_lo, s14
-    s_add_co_ci_u32    \dst_hi, \src_hi, 0
+    ARCH_S_ADD_U32       \dst_lo, \src_lo, s14
+    ARCH_S_ADDC_U32    \dst_hi, \src_hi, 0
 .endm
 
 .macro MM_VEC_CLAMP_ROW_PTRS n_rows
@@ -75,8 +74,8 @@ head_a_done:
 .endm
 
 .macro MM_VEC_STEP64 lo, hi, imm
-    s_add_co_u32       \lo, \lo, \imm
-    s_add_co_ci_u32    \hi, \hi, 0
+    ARCH_S_ADD_U32       \lo, \lo, \imm
+    ARCH_S_ADDC_U32    \hi, \hi, 0
 .endm
 
 .macro MM_VEC_STEP_ROW_PTRS n_rows, a_step, b_step
@@ -98,10 +97,10 @@ head_a_done:
     v_dual_mul_f32     \v0, \v0, \inv0 :: v_dual_mul_f32 \v1, \v1, \inv1
     v_dual_mul_f32     \v2, \v2, \inv0 :: v_dual_mul_f32 \v3, \v3, \inv1
 .if \clamp_s
-    v_med3_num_f32     \v0, \v0, -s\clamp_s, s\clamp_s
-    v_med3_num_f32     \v1, \v1, -s\clamp_s, s\clamp_s
-    v_med3_num_f32     \v2, \v2, -s\clamp_s, s\clamp_s
-    v_med3_num_f32     \v3, \v3, -s\clamp_s, s\clamp_s
+    ARCH_V_MED3_F32     \v0, \v0, -s\clamp_s, s\clamp_s
+    ARCH_V_MED3_F32     \v1, \v1, -s\clamp_s, s\clamp_s
+    ARCH_V_MED3_F32     \v2, \v2, -s\clamp_s, s\clamp_s
+    ARCH_V_MED3_F32     \v3, \v3, -s\clamp_s, s\clamp_s
 .endif
     v_rndne_f32        \v0, \v0
     v_rndne_f32        \v1, \v1
@@ -119,19 +118,19 @@ head_a_done:
 ; Wave32 butterfly reduction via ds_swizzle_b32 for a single accumulator.
 .macro MM_VEC_REDUCE_SWIZZLE acc, tmp
     ds_swizzle_b32     \tmp, \acc offset:0x401f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \acc, \acc, \tmp
     ds_swizzle_b32     \tmp, \acc offset:0x201f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \acc, \acc, \tmp
     ds_swizzle_b32     \tmp, \acc offset:0x101f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \acc, \acc, \tmp
     ds_swizzle_b32     \tmp, \acc offset:0x081f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \acc, \acc, \tmp
     ds_swizzle_b32     \tmp, \acc offset:0x041f
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          \acc, \acc, \tmp
 .endm
 
@@ -223,45 +222,45 @@ store_out:
     s_cbranch_execz    done
     s_lshl_b32         \off_s, \row0_s, 2
     v_mov_b32          \off_v, \off_s
-    global_store_b32   \off_v, \r0, s[20:21] offset:0 scope:SCOPE_CU
+    global_store_b32   \off_v, \r0, s[20:21] offset:0 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       \nvalid_s, 2
 .if \wait_store
     s_cbranch_scc0     epilogue_wait
 .else
     s_cbranch_scc0     done
 .endif
-    global_store_b32   \off_v, \r1, s[20:21] offset:4 scope:SCOPE_CU
+    global_store_b32   \off_v, \r1, s[20:21] offset:4 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       \nvalid_s, 3
 .if \wait_store
     s_cbranch_scc0     epilogue_wait
 .else
     s_cbranch_scc0     done
 .endif
-    global_store_b32   \off_v, \r2, s[20:21] offset:8 scope:SCOPE_CU
+    global_store_b32   \off_v, \r2, s[20:21] offset:8 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       \nvalid_s, 4
 .if \wait_store
     s_cbranch_scc0     epilogue_wait
 .else
     s_cbranch_scc0     done
 .endif
-    global_store_b32   \off_v, \r3, s[20:21] offset:12 scope:SCOPE_CU
+    global_store_b32   \off_v, \r3, s[20:21] offset:12 $(ARCH_SCOPE_CU)
 .if \n_rows == 8
     s_cmp_ge_u32       \nvalid_s, 5
     s_cbranch_scc0     epilogue_wait
-    global_store_b32   \off_v, \r4, s[20:21] offset:16 scope:SCOPE_CU
+    global_store_b32   \off_v, \r4, s[20:21] offset:16 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       \nvalid_s, 6
     s_cbranch_scc0     epilogue_wait
-    global_store_b32   \off_v, \r5, s[20:21] offset:20 scope:SCOPE_CU
+    global_store_b32   \off_v, \r5, s[20:21] offset:20 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       \nvalid_s, 7
     s_cbranch_scc0     epilogue_wait
-    global_store_b32   \off_v, \r6, s[20:21] offset:24 scope:SCOPE_CU
+    global_store_b32   \off_v, \r6, s[20:21] offset:24 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       \nvalid_s, 8
     s_cbranch_scc0     epilogue_wait
-    global_store_b32   \off_v, \r7, s[20:21] offset:28 scope:SCOPE_CU
+    global_store_b32   \off_v, \r7, s[20:21] offset:28 $(ARCH_SCOPE_CU)
 .endif
 .if \wait_store
 epilogue_wait:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 .endif
 done:
     s_endpgm
@@ -279,33 +278,33 @@ store_out:
     v_mov_b32          \off_v, s14
     s_cmp_ge_u32       s5, 8
     s_cbranch_scc0     store_tail
-    global_store_b128  \off_v, \grp0, s[20:21] offset:0  scope:SCOPE_CU
-    global_store_b128  \off_v, \grp1, s[20:21] offset:16 scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  \off_v, \grp0, s[20:21] offset:0  $(ARCH_SCOPE_CU)
+    global_store_b128  \off_v, \grp1, s[20:21] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_branch           done
 
 store_tail:
-    global_store_b32   \off_v, \r0, s[20:21] offset:0  scope:SCOPE_CU
+    global_store_b32   \off_v, \r0, s[20:21] offset:0  $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 2
     s_cbranch_scc0     store_wait
-    global_store_b32   \off_v, \r1, s[20:21] offset:4  scope:SCOPE_CU
+    global_store_b32   \off_v, \r1, s[20:21] offset:4  $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 3
     s_cbranch_scc0     store_wait
-    global_store_b32   \off_v, \r2, s[20:21] offset:8  scope:SCOPE_CU
+    global_store_b32   \off_v, \r2, s[20:21] offset:8  $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 4
     s_cbranch_scc0     store_wait
-    global_store_b32   \off_v, \r3, s[20:21] offset:12 scope:SCOPE_CU
+    global_store_b32   \off_v, \r3, s[20:21] offset:12 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 5
     s_cbranch_scc0     store_wait
-    global_store_b32   \off_v, \r4, s[20:21] offset:16 scope:SCOPE_CU
+    global_store_b32   \off_v, \r4, s[20:21] offset:16 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 6
     s_cbranch_scc0     store_wait
-    global_store_b32   \off_v, \r5, s[20:21] offset:20 scope:SCOPE_CU
+    global_store_b32   \off_v, \r5, s[20:21] offset:20 $(ARCH_SCOPE_CU)
     s_cmp_ge_u32       s5, 7
     s_cbranch_scc0     store_wait
-    global_store_b32   \off_v, \r6, s[20:21] offset:24 scope:SCOPE_CU
+    global_store_b32   \off_v, \r6, s[20:21] offset:24 $(ARCH_SCOPE_CU)
 store_wait:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

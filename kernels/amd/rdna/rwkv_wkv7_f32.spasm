@@ -3,21 +3,20 @@
 ; Coalesced state row S[i, 0..S-1] kept in v16..v23.
 ; Launch: grid = (S * 32, H, n_seqs), wg = (32, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .include "inc/recurrent_rdna4_common.inc"
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; r, w
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; k, v
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; a, b
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; state_in, dst
-    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; state_out, S, C_bytes
-    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; T_seq, seq_tok_bytes, seq_st_bytes, pad
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s29, s30
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; r, w
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; k, v
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; a, b
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; state_in, dst
+    s_load_b128        s[20:23], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; state_out, S, C_bytes
+    s_load_b128        s[24:27], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; T_seq, seq_tok_bytes, seq_st_bytes, pad
+    ARCH_WAIT_KM       0
 
-    s_mov_b32          s28, ttmp9          ; i
-    s_and_b32          s29, ttmp7, 0xffff  ; h
-    s_lshr_b32         s30, ttmp7, 16      ; seq
+    s_mov_b32          s28, $(ARCH_WGID_X)          ; i
 
     s_lshl_b32         s31, s22, 2         ; S_bytes = S * 4
     ; tok_base_off (s[32:33]) = seq * seq_tok_bytes + h * S * 4
@@ -30,21 +29,21 @@
 
     ; Advance r, w, k, a, b by tok_base_off; v, dst by tok_base_off + i*4
 .for _p, 4, 10, 2
-    s_add_co_u32       s$(_p), s$(_p), s32
-    s_add_co_ci_u32    s$(_p + 1), s$(_p + 1), s33
+    ARCH_S_ADD_U32       s$(_p), s$(_p), s32
+    ARCH_S_ADDC_U32    s$(_p + 1), s$(_p + 1), s33
 .endfor
 .for _p, 12, 16, 2
-    s_add_co_u32       s$(_p), s$(_p), s32
-    s_add_co_ci_u32    s$(_p + 1), s$(_p + 1), s33
+    ARCH_S_ADD_U32       s$(_p), s$(_p), s32
+    ARCH_S_ADDC_U32    s$(_p + 1), s$(_p + 1), s33
 .endfor
 
     s_lshl_b32         s34, s28, 2         ; i * 4
-    s_add_co_u32       s36, s32, s34
-    s_add_co_ci_u32    s37, s33, 0
-    s_add_co_u32       s10, s10, s36       ; ptr_v += tok_base + i*4
-    s_add_co_ci_u32    s11, s11, s37
-    s_add_co_u32       s18, s18, s36       ; ptr_dst += tok_base + i*4
-    s_add_co_ci_u32    s19, s19, s37
+    ARCH_S_ADD_U32       s36, s32, s34
+    ARCH_S_ADDC_U32    s37, s33, 0
+    ARCH_S_ADD_U32       s10, s10, s36       ; ptr_v += tok_base + i*4
+    ARCH_S_ADDC_U32    s11, s11, s37
+    ARCH_S_ADD_U32       s18, s18, s36       ; ptr_dst += tok_base + i*4
+    ARCH_S_ADDC_U32    s19, s19, s37
 
     ; state_base_off = seq * seq_st_bytes + (h * S + i) * S * 4
     v_mov_b32          v8, s30
@@ -53,19 +52,19 @@
     v_readfirstlane_b32 s32, v9
     v_readfirstlane_b32 s33, v10
     s_mul_i32          s34, s29, s22
-    s_add_co_u32       s34, s34, s28
+    ARCH_S_ADD_U32       s34, s34, s28
     PTR64_ADD_MUL      s32, s33, s34, s31, v8, v9, v10, s34, s35
 
-    s_add_co_u32       s16, s16, s32       ; state_in
-    s_add_co_ci_u32    s17, s17, s33
-    s_add_co_u32       s20, s20, s32       ; state_out
-    s_add_co_ci_u32    s21, s21, s33
+    ARCH_S_ADD_U32       s16, s16, s32       ; state_in
+    ARCH_S_ADDC_U32    s17, s17, s33
+    ARCH_S_ADD_U32       s20, s20, s32       ; state_out
+    ARCH_S_ADDC_U32    s21, s21, s33
 
     ZERO_VREGS         16, 8
     CHUNK8_LOAD_B32    16, s22, 16, 17, s36, v1, v2, init_wait
 
 init_wait:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     s_mov_b32          s38, 0x76543210
     s_mov_b32          s39, 0xfedcba98
     s_mov_b32          s37, 0
@@ -75,8 +74,8 @@ tok_loop:
     s_cbranch_scc0     tok_done
 
     v_mov_b32          v2, 0
-    global_load_b32    v4, v2, s[10:11] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v2, s[10:11] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     ; --- Pass 1: sa = sum_j a[t, h, j] * S[i, j] ---
     v_mov_b32          v11, 0
@@ -93,8 +92,8 @@ tok_loop:
     s_and_saveexec_b32 s36, vcc_lo
     v_lshlrev_b32      v3, 2, v1
 .endif
-    global_load_b32    v5, v3, s[12:13] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v5, v3, s[12:13] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_fma_f32          v11, v5, v$(16 + _c), v11
     s_mov_b32          exec_lo, s36
 .endfor
@@ -117,11 +116,11 @@ sa_reduce:
     s_and_saveexec_b32 s36, vcc_lo
     v_lshlrev_b32      v3, 2, v1
 .endif
-    global_load_b32    v5, v3, s[4:5]   scope:SCOPE_CU ; r
-    global_load_b32    v6, v3, s[6:7]   scope:SCOPE_CU ; w
-    global_load_b32    v7, v3, s[8:9]   scope:SCOPE_CU ; k
-    global_load_b32    v8, v3, s[14:15] scope:SCOPE_CU ; b
-    s_wait_loadcnt     0
+    global_load_b32    v5, v3, s[4:5]   $(ARCH_SCOPE_CU) ; r
+    global_load_b32    v6, v3, s[6:7]   $(ARCH_SCOPE_CU) ; w
+    global_load_b32    v7, v3, s[8:9]   $(ARCH_SCOPE_CU) ; k
+    global_load_b32    v8, v3, s[14:15] $(ARCH_SCOPE_CU) ; b
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v9, v4, v7
     v_fma_f32          v$(16 + _c), v$(16 + _c), v6, v9
     v_fma_f32          v$(16 + _c), v11, v8, v$(16 + _c)
@@ -135,19 +134,19 @@ p2_done:
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s36, vcc_lo
     v_mov_b32          v2, 0
-    global_store_b32   v2, v10, s[18:19] scope:SCOPE_CU
+    global_store_b32   v2, v10, s[18:19] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s36
 
 .for _p, 4, 16, 2
     PTR64_ADD_U32      s$(_p), s$(_p + 1), s23
 .endfor
     PTR64_ADD_U32      s18, s19, s23
-    s_add_co_u32       s37, s37, 1
+    ARCH_S_ADD_U32       s37, s37, 1
     s_branch           tok_loop
 
 tok_done:
     CHUNK8_STORE_B32   16, s22, 20, 21, s36, v1, v2, done
 
 done:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

@@ -2,7 +2,7 @@
 ; 1 workgroup (256 threads, 8 waves, 32B LDS) per (group, batch i3).
 ; Launch: grid = (n_groups * 256, ne3_chunk, 1), wg = (256, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 .lds 32
 .include "inc/recurrent_rdna4_common.inc"
@@ -52,16 +52,15 @@
     s_and_saveexec_b32 s33, vcc_lo
     ds_store_b32       v15, v10
     s_mov_b32          exec_lo, s33
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     v_mov_b32          v15, 0
     ds_load_b32        v14, v15 offset:0
     ds_load_b32        v16, v15 offset:4
     ds_load_b32        v17, v15 offset:8
     ds_load_b32        v18, v15 offset:12
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          v14, v14, v16
     v_add_f32          v17, v17, v18
     v_add_f32          v14, v14, v17
@@ -69,29 +68,29 @@
     ds_load_b32        v17, v15 offset:20
     ds_load_b32        v18, v15 offset:24
     ds_load_b32        v19, v15 offset:28
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          v16, v16, v17
     v_add_f32          v18, v18, v19
     v_add_f32          v16, v16, v18
     v_add_f32          v14, v14, v16
 .endm
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ne0, ne1, ne2, c_per_g
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; eps, inv_ne0, inv_ne1, nbs1
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; nbs2, nbs3, nbd1, nbd2
-    s_load_b32         s20,      s[0:1], 0x40 scope:SCOPE_CU ; nbd3
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; ne0, ne1, ne2, c_per_g
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; eps, inv_ne0, inv_ne1, nbs1
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; nbs2, nbs3, nbd1, nbd2
+    s_load_b32         s20,      s[0:1], 0x40 $(ARCH_SCOPE_CU) ; nbd3
+    ARCH_WAIT_KM       0
 
-    s_mov_b32          s22, ttmp9
-    s_and_b32          s23, ttmp7, 0xffff
+    s_mov_b32          s22, $(ARCH_WGID_X)
+    ARCH_WGID_Y        s23
 
     s_mul_i32          s24, s22, s11
-    s_add_co_u32       s25, s24, s11
+    ARCH_S_ADD_U32       s25, s24, s11
     s_min_u32          s25, s25, s10
     s_cmp_lt_u32       s24, s25
     s_cbranch_scc0     done
-    s_sub_co_u32       s26, s25, s24
+    ARCH_S_SUB_U32       s26, s25, s24
 
     PTR64_ADD_MUL      s4, s5, s23, s17, v8, v9, v10, s28, s29
     PTR64_ADD_MUL      s4, s5, s24, s16, v8, v9, v10, s28, s29
@@ -113,8 +112,8 @@ p1_loop:
     s_and_b32          exec_lo, s30, s31
     s_cbranch_execz    p1_end
     GN_DECODE_SRC_ADDR
-    global_load_b32    v13, v[8:9], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v13, v[8:9], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_add_f32          v10, v10, v13
     v_add_nc_u32       v1, 256, v1
     s_branch           p1_loop
@@ -134,8 +133,7 @@ p1_end:
     v_fma_f32          v18, v19, v17, v18
     v_readfirstlane_b32 s34, v18
     v_readfirstlane_b32 s35, v17
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_BARRIER
 
     ; === PASS 2: VARIANCE ===
     v_mov_b32          v10, 0
@@ -145,8 +143,8 @@ p2_loop:
     s_and_b32          exec_lo, s30, s31
     s_cbranch_execz    p2_end
     GN_DECODE_SRC_ADDR
-    global_load_b32    v13, v[8:9], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v13, v[8:9], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_subrev_f32       v13, s34, v13
     v_fma_f32          v10, v13, v13, v10
     v_add_nc_u32       v1, 256, v1
@@ -174,12 +172,12 @@ p3_loop:
     s_and_b32          exec_lo, s30, s31
     s_cbranch_execz    done
     GN_DECODE_SRC_ADDR
-    global_load_b32    v13, v[8:9], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v13, v[8:9], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_subrev_f32       v13, s34, v13
     v_mul_f32          v13, s36, v13
     GN_ADDR64          s6, s7, s18, s19
-    global_store_b32   v[8:9], v13, off scope:SCOPE_CU
+    global_store_b32   v[8:9], v13, off $(ARCH_SCOPE_CU)
     v_add_nc_u32       v1, 256, v1
     s_branch           p3_loop
 

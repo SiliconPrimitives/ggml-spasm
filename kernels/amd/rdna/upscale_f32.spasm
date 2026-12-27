@@ -3,7 +3,7 @@
 ; Supports ALIGN_CORNERS (via pixel_offset & sf0/sf1) and arbitrary 4D strides (transpose/permute).
 ; Launch per i3: grid = (align_up(ne0, 64), ne1, ne2_chunk), wg = (64, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .include "inc/recurrent_rdna4_common.inc"
 
@@ -45,20 +45,19 @@
     v_mul_hi_u32       v13, \x_v, s22
     v_add_co_u32       v12, vcc_lo, \base_lo, v12
     v_add_co_ci_u32    v13, vcc_lo, \base_hi, v13, vcc_lo
-    global_load_b32    \dst_v, v[12:13], off scope:SCOPE_CU
+    global_load_b32    \dst_v, v[12:13], off $(ARCH_SCOPE_CU)
 .endm
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ne0, ne00, ne01, ne02
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; i2_base, mode_id, sf0, sf1
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; sf2, pixel_offset, support0, support1
-    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; invscale0, invscale1, nb00, nb01
-    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; nb02, nbd0, nbd1, nbd2
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s28, s29
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; ne0, ne00, ne01, ne02
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; i2_base, mode_id, sf0, sf1
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; sf2, pixel_offset, support0, support1
+    s_load_b128        s[20:23], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; invscale0, invscale1, nb00, nb01
+    s_load_b128        s[24:27], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; nb02, nbd0, nbd1, nbd2
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s28, ttmp7, 0xffff  ; i1
-    s_lshr_b32         s29, ttmp7, 16
-    s_add_co_u32       s29, s29, s12       ; i2
+    ARCH_S_ADD_U32       s29, s29, s12       ; i2
 
     UPSCALE_NR_RCP     s30, s14            ; inv_sf0
     UPSCALE_NR_RCP     s31, s15            ; inv_sf1
@@ -70,7 +69,7 @@
     UPSCALE_DIV_NR     v9, v8, s16, s32, v10
     v_cvt_i32_f32      v9, v9
     v_readfirstlane_b32 s33, v9
-    s_sub_co_i32       s34, s11, 1
+    ARCH_S_SUB_I32       s34, s11, 1
     s_max_i32          s33, s33, 0
     s_min_i32          s33, s33, s34       ; i02
 
@@ -78,13 +77,13 @@
     PTR64_ADD_MUL      s6, s7, s28, s26, v8, v9, v10, s34, s35
     PTR64_ADD_MUL      s6, s7, s29, s27, v8, v9, v10, s34, s35
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s8, v1
     s_and_saveexec_b32 s36, vcc_lo
     s_cbranch_execz    done
 
-    s_sub_co_i32       s38, s9, 1          ; ne00 - 1
-    s_sub_co_i32       s39, s10, 1         ; ne01 - 1
+    ARCH_S_SUB_I32       s38, s9, 1          ; ne00 - 1
+    ARCH_S_SUB_I32       s39, s10, 1         ; ne01 - 1
 
     s_cmp_eq_u32       s13, 0
     s_cbranch_scc1     mode_nearest
@@ -116,8 +115,8 @@ mode_nearest:
     v_mul_hi_u32       v5, v3, s22
     v_add_co_u32       v4, vcc_lo, s42, v4
     v_add_co_ci_u32    v5, vcc_lo, s43, v5, vcc_lo
-    global_load_b32    v10, v[4:5], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v10, v[4:5], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_branch           store_val
 
 ; ==================== MODE 1: BILINEAR ====================
@@ -130,7 +129,7 @@ mode_bilinear:
     v_floor_f32        v10, v9
     v_cvt_i32_f32      v11, v10
     v_readfirstlane_b32 s40, v11
-    s_add_co_i32       s41, s40, 1
+    ARCH_S_ADD_I32       s41, s40, 1
     s_max_i32          s40, s40, 0
     s_min_i32          s40, s40, s39
     s_max_i32          s41, s41, 0
@@ -138,8 +137,8 @@ mode_bilinear:
     v_mov_b32          v11, s40
     v_cvt_f32_i32      v11, v11
     v_sub_f32          v11, v9, v11
-    v_max_num_f32      v11, 0, v11
-    v_min_num_f32      v11, 1.0, v11
+    ARCH_V_MAX_F32      v11, 0, v11
+    ARCH_V_MIN_F32      v11, 1.0, v11
     v_readfirstlane_b32 s44, v11           ; dy
     v_sub_f32          v11, 1.0, v11
     v_readfirstlane_b32 s45, v11           ; 1 - dy
@@ -160,8 +159,8 @@ mode_bilinear:
     v_min_i32          v6, s38, v6
     v_cvt_f32_i32      v7, v5
     v_sub_f32          v7, v3, v7
-    v_max_num_f32      v7, 0, v7
-    v_min_num_f32      v7, 1.0, v7         ; dx
+    ARCH_V_MAX_F32      v7, 0, v7
+    ARCH_V_MIN_F32      v7, 1.0, v7         ; dx
     v_sub_f32          v8, 1.0, v7         ; 1 - dx
 
     v_mul_lo_u32       v12, v5, s22
@@ -171,17 +170,17 @@ mode_bilinear:
 
     v_add_co_u32       v16, vcc_lo, s46, v12
     v_add_co_ci_u32    v17, vcc_lo, s47, v13, vcc_lo
-    global_load_b32    v20, v[16:17], off scope:SCOPE_CU
+    global_load_b32    v20, v[16:17], off $(ARCH_SCOPE_CU)
     v_add_co_u32       v16, vcc_lo, s46, v14
     v_add_co_ci_u32    v17, vcc_lo, s47, v15, vcc_lo
-    global_load_b32    v21, v[16:17], off scope:SCOPE_CU
+    global_load_b32    v21, v[16:17], off $(ARCH_SCOPE_CU)
     v_add_co_u32       v16, vcc_lo, s48, v12
     v_add_co_ci_u32    v17, vcc_lo, s49, v13, vcc_lo
-    global_load_b32    v22, v[16:17], off scope:SCOPE_CU
+    global_load_b32    v22, v[16:17], off $(ARCH_SCOPE_CU)
     v_add_co_u32       v16, vcc_lo, s48, v14
     v_add_co_ci_u32    v17, vcc_lo, s49, v15, vcc_lo
-    global_load_b32    v23, v[16:17], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v23, v[16:17], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     v_mul_f32          v20, v20, v8
     v_fma_f32          v20, v21, v7, v20
@@ -256,8 +255,8 @@ bc_row_loop:
     s_cmp_lt_u32       s48, 4
     s_cbranch_scc0     store_val
 
-    s_add_co_i32       s49, s40, s48
-    s_sub_co_i32       s49, s49, 1
+    ARCH_S_ADD_I32       s49, s40, s48
+    ARCH_S_SUB_I32       s49, s49, 1
     s_max_i32          s49, s49, 0
     s_min_i32          s49, s49, s39
 
@@ -272,7 +271,7 @@ bc_row_loop:
 .for _c, 0, 4
     UPSCALE_LOAD_PX    v$(14 + _c), v$(24 + _c), s50, s51
 .endfor
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 
     v_mul_f32          v14, v14, v20
 .for _c, 1, 4
@@ -280,7 +279,7 @@ bc_row_loop:
 .endfor
     v_fma_f32          v10, s52, v14, v10
 
-    s_add_co_u32       s48, s48, 1
+    ARCH_S_ADD_U32       s48, s48, 1
     s_branch           bc_row_loop
 
 ; ==================== MODE 3: BILINEAR + ANTIALIAS ====================
@@ -333,7 +332,7 @@ aa_loop_y:
     v_mul_f32          v8, s21, v8
     v_and_b32          v8, 0x7fffffff, v8
     v_sub_f32          v8, 1.0, v8
-    v_max_num_f32      v8, 0, v8
+    ARCH_V_MAX_F32      v8, 0, v8
     v_readfirstlane_b32 s45, v8
     s_cmp_eq_u32       s45, 0
     s_cbranch_scc1     aa_next_y
@@ -352,7 +351,7 @@ aa_loop_x:
     v_mul_f32          v12, s20, v12
     v_and_b32          v12, 0x7fffffff, v12
     v_sub_f32          v12, 1.0, v12
-    v_max_num_f32      v12, 0, v12
+    ARCH_V_MAX_F32      v12, 0, v12
     v_mul_f32          v12, s45, v12
 
     v_cmp_lt_f32       s49, 0, v12
@@ -363,8 +362,8 @@ aa_loop_x:
     v_mul_hi_u32       v15, v6, s22
     v_add_co_u32       v14, vcc_lo, s46, v14
     v_add_co_ci_u32    v15, vcc_lo, s47, v15, vcc_lo
-    global_load_b32    v16, v[14:15], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v16, v[14:15], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_fma_f32          v10, v16, v12, v10
     v_add_f32          v11, v11, v12
 
@@ -376,7 +375,7 @@ aa_next_x:
 aa_end_x:
     s_mov_b32          exec_lo, s43
 aa_next_y:
-    s_add_co_i32       s44, s44, 1
+    ARCH_S_ADD_I32       s44, s44, 1
     s_branch           aa_loop_y
 
 aa_finish:
@@ -395,7 +394,7 @@ store_val:
     v_mul_hi_u32       v15, v1, s25
     v_add_co_u32       v14, vcc_lo, s6, v14
     v_add_co_ci_u32    v15, vcc_lo, s7, v15, vcc_lo
-    global_store_b32   v[14:15], v10, off scope:SCOPE_CU
+    global_store_b32   v[14:15], v10, off $(ARCH_SCOPE_CU)
 
 done:
     s_endpgm

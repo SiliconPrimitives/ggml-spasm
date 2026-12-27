@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 8-Wave/WG LDS-Shared-X 2-Row/Wave Multi-Column (2..8 cols) MUL_MAT Q8_0 x Q8_1 -> F32
+.include "arch/ops.inc"
 .include "inc/mm_lds8_common.inc"
 
     MM_LDS8_PROLOGUE lds_bytes=5120, tid_v=46, wid_s=56
@@ -6,14 +7,14 @@
     s_cmp_lt_u32       s56, s50
     s_cselect_b32      s14, s56, 0
     s_mul_i32          s14, s14, s24
-    s_add_co_u32       s44, s18, s14
-    s_add_co_ci_u32    s45, s19, 0
+    ARCH_S_ADD_U32       s44, s18, s14
+    ARCH_S_ADDC_U32    s45, s19, 0
     v_lshlrev_b32      v6, 4, v0
     s_lshl_b32         s54, s56, 9
     s_lshl_b32         s55, s56, 9
-    s_add_co_u32       s55, s55, 4096
+    ARCH_S_ADD_U32       s55, s55, 4096
     v_lshrrev_b32      v47, 3, v46
-    s_sub_co_u32       s14, s50, 1
+    ARCH_S_SUB_U32       s14, s50, 1
     v_min_u32          v47, s14, v47
     v_mul_lo_u32       v47, v47, s9
     v_and_b32          v45, 7, v46
@@ -31,7 +32,7 @@
     v_lshlrev_b32      v4, 3, v4
     v_add_nc_u32       v4, 4096, v4
 
-    s_add_co_u32       s33, s24, 511
+    ARCH_S_ADD_U32       s33, s24, 511
     s_lshr_b32         s33, s33, 9
     s_and_b32          s57, s24, 511
 
@@ -47,17 +48,17 @@ k_loop:
 k_loop_full:
     s_cmp_lt_u32       s56, s50
     s_cbranch_scc0     skip_q
-    global_load_b128   v[34:37], v6, s[44:45] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[34:37], v6, s[44:45] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 skip_q:
     s_cmp_lt_u32       s56, 2
     s_cbranch_scc0     skip_ds_ld
-    global_load_b128   v[38:41], v7, s[20:21] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[38:41], v7, s[20:21] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 skip_ds_ld:
-    global_load_u16    v24,      v1, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[26:29], v2, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_u16    v25,      v1, s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[30:33], v2, s[6:7]   offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     4
+    global_load_u16    v24,      v1, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[26:29], v2, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v25,      v1, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v2, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     4
 k_loop_store_lds:
     s_cmp_lt_u32       s56, s50
     s_cbranch_scc0     skip_sq
@@ -69,10 +70,9 @@ skip_sq:
     v_add_nc_u32       v45, s55, v6
     ds_store_b128      v45, v[38:41] offset:0
 skip_ds_st:
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-    s_wait_loadcnt     0
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
+    ARCH_WAIT_LOAD     0
 
     ds_load_b128       v[34:37], v3 offset:0
     ds_load_b32        v38,      v4 offset:0
@@ -86,7 +86,7 @@ skip_ds_st:
     ds_load_b128       v[34:37], v3 offset:$(_c*512)
     ds_load_b32        v38,      v4 offset:$(_c*128)
         .endif
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
         .for _w, 0, 4
             .if _w == 0
     v_dot4_i32_i8      v42, v26, v34, 0
@@ -118,12 +118,12 @@ k_loop_tail:
     s_and_saveexec_b32 s58, vcc_lo
     s_cmp_lt_u32       s56, s50
     s_cbranch_scc0     tail_skip_q
-    global_load_b128   v[34:37], v6, s[44:45] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[34:37], v6, s[44:45] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 tail_skip_q:
-    global_load_u16    v24,      v1, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[26:29], v2, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_u16    v25,      v1, s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[30:33], v2, s[6:7]   offset:0 scope:SCOPE_CU
+    global_load_u16    v24,      v1, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[26:29], v2, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v25,      v1, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v2, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s58
 
     s_cmp_lt_u32       s56, 2
@@ -132,8 +132,8 @@ tail_skip_q:
     v_and_b32          v44, 7, v0
     v_cmp_gt_u32       vcc_lo, s59, v44
     s_and_saveexec_b32 s58, vcc_lo
-    global_load_b128   v[38:41], v7, s[20:21] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[38:41], v7, s[20:21] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s58
 tail_ds_done:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     s_branch           k_loop_store_lds

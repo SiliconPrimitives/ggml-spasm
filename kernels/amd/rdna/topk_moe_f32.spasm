@@ -1,18 +1,18 @@
 ; RDNA4 (gfx1201) Fused Top-K MoE Routing F32 (1 Wave32 per token, supports n_exp <= 512, n_used <= 32)
 ; Launch: grid = (32, n_tok, 1), wg = (32, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 .lds 2304
 .include "inc/recurrent_rdna4_common.inc"
 
 .macro W32_DPP_MAX_PERMLANE v_acc, v_tmp
-    v_max_num_f32_dpp  \v_acc, \v_acc, \v_acc quad_perm:[1,0,3,2]
-    v_max_num_f32_dpp  \v_acc, \v_acc, \v_acc quad_perm:[2,3,0,1]
-    v_max_num_f32_dpp  \v_acc, \v_acc, \v_acc row_xmask:4
-    v_max_num_f32_dpp  \v_acc, \v_acc, \v_acc row_xmask:8
+    ARCH_V_MAX_F32_DPP  \v_acc, \v_acc, \v_acc, quad_perm:[1,0,3,2]
+    ARCH_V_MAX_F32_DPP  \v_acc, \v_acc, \v_acc, quad_perm:[2,3,0,1]
+    ARCH_V_MAX_F32_DPP  \v_acc, \v_acc, \v_acc, row_xmask:4
+    ARCH_V_MAX_F32_DPP  \v_acc, \v_acc, \v_acc, row_xmask:8
     v_permlanex16_b32  \v_tmp, \v_acc, s36, s37
-    v_max_num_f32      \v_acc, \v_acc, \v_tmp
+    ARCH_V_MAX_F32      \v_acc, \v_acc, \v_tmp
 .endm
 
 .macro W32_DPP_MIN_U32_PERMLANE v_acc, v_tmp
@@ -31,10 +31,10 @@
     v_rcp_f32          \v_x, \v_x
 .endm
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s4, ttmp7, 0xffff   ; t (0..n_tok-1)
+    ARCH_WGID_Y        s4; t (0..n_tok-1)
 
     PTR64_ADD_MUL      s16, s17, s4, s26, v10, v11, v12, s6, s7
     PTR64_ADD_MUL_V    s20, s21, v10, s27,     v11, v12, s6, s7
@@ -52,13 +52,13 @@ load_loop:
     s_and_saveexec_b32 s6, vcc_lo
     s_cbranch_execz    load_skip
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[16:17] scope:SCOPE_CU
+    global_load_b32    v4, v3, s[16:17] $(ARCH_SCOPE_CU)
     s_and_b32          s7, s29, 1
     s_cmp_eq_u32       s7, 0
     s_cbranch_scc1     load_wait_only
-    global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
+    global_load_b32    v5, v3, s[18:19] $(ARCH_SCOPE_CU)
 load_wait_only:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     s_and_b32          s7, s29, 16
     s_cmp_eq_u32       s7, 0
     s_cbranch_scc1     load_no_sig
@@ -70,13 +70,13 @@ load_no_sig:
     v_add_f32          v4, v4, v5
 load_store_lds:
     ds_store_b32       v3, v4
-    v_max_num_f32      v1, v1, v4
+    ARCH_V_MAX_F32      v1, v1, v4
 load_skip:
     s_mov_b32          exec_lo, s6
-    s_add_co_u32       s5, s5, 32
+    ARCH_S_ADD_U32       s5, s5, 32
     s_cmp_lt_u32       s5, s24
     s_cbranch_scc1     load_loop
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     ; 2. Optional pre-softmax over all n_exp scores (flags & 2)
     s_and_b32          s7, s29, 2
@@ -94,7 +94,7 @@ presm_exp_loop:
     s_cbranch_execz    presm_exp_skip
     v_lshlrev_b32      v3, 2, v2
     ds_load_b32        v4, v3
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_sub_f32          v4, v4, v1
     v_mul_f32          v4, 0x3fb8aa3b, v4
     v_exp_f32          v4, v4
@@ -102,10 +102,10 @@ presm_exp_loop:
     ds_store_b32       v3, v4
 presm_exp_skip:
     s_mov_b32          exec_lo, s6
-    s_add_co_u32       s5, s5, 32
+    ARCH_S_ADD_U32       s5, s5, 32
     s_cmp_lt_u32       s5, s24
     s_cbranch_scc1     presm_exp_loop
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     W32_DPP_SUM_PERMLANE v6, v9, s36, s37
     v_rcp_f32          v6, v6
@@ -118,15 +118,15 @@ presm_norm_loop:
     s_cbranch_execz    presm_norm_skip
     v_lshlrev_b32      v3, 2, v2
     ds_load_b32        v4, v3
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_mul_f32          v4, v4, v6
     ds_store_b32       v3, v4
 presm_norm_skip:
     s_mov_b32          exec_lo, s6
-    s_add_co_u32       s5, s5, 32
+    ARCH_S_ADD_U32       s5, s5, 32
     s_cmp_lt_u32       s5, s24
     s_cbranch_scc1     presm_norm_loop
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     ; 3. Extract top-K (n_used) descending with exact lowest-index tie-breaking
 topk_start:
@@ -142,13 +142,13 @@ scan_loop:
     s_cbranch_execz    scan_skip
     v_lshlrev_b32      v3, 2, v2
     ds_load_b32        v4, v3
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_cmp_gt_f32       vcc_lo, v4, v1
     v_cndmask_b32      v1, v1, v4
     v_cndmask_b32      v7, v7, v2
 scan_skip:
     s_mov_b32          exec_lo, s6
-    s_add_co_u32       s5, s5, 32
+    ARCH_S_ADD_U32       s5, s5, 32
     s_cmp_lt_u32       s5, s24
     s_cbranch_scc1     scan_loop
 
@@ -178,9 +178,9 @@ scan_skip:
     ds_store_b32       v11, v12 offset:2048
     ds_store_b32       v11, v13 offset:2176
     s_mov_b32          exec_lo, s6
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
-    s_add_co_u32       s8, s8, 1
+    ARCH_S_ADD_U32       s8, s8, 1
     s_cmp_lt_u32       s8, s25
     s_cbranch_scc1     topk_loop
 
@@ -192,14 +192,14 @@ scan_skip:
     v_lshlrev_b32      v3, 2, v0
     ds_load_b32        v2, v3 offset:2048
     ds_load_b32        v4, v3 offset:2176
-    s_wait_dscnt       0
-    global_store_b32   v3, v2, s[20:21] scope:SCOPE_CU
+    ARCH_WAIT_DS       0
+    global_store_b32   v3, v2, s[20:21] $(ARCH_SCOPE_CU)
     s_and_b32          s7, s29, 32
     s_cmp_eq_u32       s7, 0
     s_cbranch_scc1     unbiased_done
     v_lshlrev_b32      v9, 2, v2
-    global_load_b32    v4, v9, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v9, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_and_b32          s7, s29, 16
     s_cmp_eq_u32       s7, 0
     s_cbranch_scc1     unbiased_done
@@ -243,11 +243,11 @@ check_renorm:
     v_add_f32          v6, s30, v6
     s_branch           renorm_div
 renorm_clamp:
-    v_max_num_f32      v6, s30, v6
+    ARCH_V_MAX_F32      v6, s30, v6
     s_and_b32          s7, s29, 64
     s_cmp_lg_u32       s7, 0
     s_cbranch_scc1     renorm_div
-    v_min_num_f32      v6, s31, v6
+    ARCH_V_MIN_F32      v6, s31, v6
 renorm_div:
     v_rcp_f32          v6, v6
     v_mul_f32          v4, v4, v6
@@ -262,7 +262,7 @@ store_weights:
     v_cmp_gt_u32       vcc_lo, s25, v0
     s_and_saveexec_b32 s6, vcc_lo
     v_lshlrev_b32      v3, 2, v0
-    global_store_b32   v3, v4, s[22:23] scope:SCOPE_CU
+    global_store_b32   v3, v4, s[22:23] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s6
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

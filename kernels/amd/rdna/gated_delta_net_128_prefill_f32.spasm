@@ -2,7 +2,7 @@
 ; 4 Wave32s per WG (wg_x = 128, 32 rows/WG -> 4 WGs/head = 192 WGs for H=48), 64 VGPRs, 9344 B LDS.
 ; Launch: grid = (512, H, 1), wg = (128, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 .lds 9344
 .include "inc/recurrent_rdna4_common.inc"
@@ -10,20 +10,20 @@
 
 .macro PREFILL_TOK_PTRS tok_s, tmp_s
     s_mul_i32          \tmp_s, \tok_s, s37
-    s_add_co_u32       s8,  s16, \tmp_s
-    s_add_co_ci_u32    s9,  s17, 0
+    ARCH_S_ADD_U32       s8,  s16, \tmp_s
+    ARCH_S_ADDC_U32    s9,  s17, 0
     s_mul_i32          \tmp_s, \tok_s, s39
-    s_add_co_u32       s10, s18, \tmp_s
-    s_add_co_ci_u32    s11, s19, 0
+    ARCH_S_ADD_U32       s10, s18, \tmp_s
+    ARCH_S_ADDC_U32    s11, s19, 0
     s_mul_i32          \tmp_s, \tok_s, s41
-    s_add_co_u32       s64, s20, \tmp_s
-    s_add_co_ci_u32    s65, s21, 0
+    ARCH_S_ADD_U32       s64, s20, \tmp_s
+    ARCH_S_ADDC_U32    s65, s21, 0
     s_mul_i32          \tmp_s, \tok_s, s43
-    s_add_co_u32       s66, s22, \tmp_s
-    s_add_co_ci_u32    s67, s23, 0
+    ARCH_S_ADD_U32       s66, s22, \tmp_s
+    ARCH_S_ADDC_U32    s67, s23, 0
     s_mul_i32          \tmp_s, \tok_s, s45
-    s_add_co_u32       s68, s24, \tmp_s
-    s_add_co_ci_u32    s69, s25, 0
+    ARCH_S_ADD_U32       s68, s24, \tmp_s
+    ARCH_S_ADDC_U32    s69, s25, 0
 .endm
 
 .macro PREFILL_DOT8 vb
@@ -53,17 +53,17 @@
 .endfor
 .endm
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b512        s[32:47], s[0:1], 0x40 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b512        s[32:47], s[0:1], 0x40 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_and_b32          s4, ttmp7, 0xffff   ; h (0..H-1)
+    ARCH_WGID_Y        s4; h (0..H-1)
     v_lshrrev_b32      v1, 5, v0
     v_readfirstlane_b32 s50, v1            ; wave_id (0..3)
     v_and_b32          v0, 31, v0          ; lane (0..31)
-    s_lshl_b32         s51, ttmp9, 5       ; wg_j0 = wg_x * 32 (0, 32, 64, 96)
+    s_lshl_b32         s51, $(ARCH_WGID_X), 5       ; wg_j0 = wg_x * 32 (0, 32, 64, 96)
     s_lshl_b32         s5, s50, 3          ; wave_id * 8
-    s_add_co_u32       s5, s51, s5         ; j0 = wg_j0 + wave_id * 8
+    ARCH_S_ADD_U32       s5, s51, s5         ; j0 = wg_j0 + wave_id * 8
 
     v_and_b32          v13, 15, v0
     v_lshlrev_b32      v14, 4, v13
@@ -87,25 +87,25 @@
     s_lshl_b32         s13, s4, 16
     s_lshr_b32         s14, s4, 16
     s_lshl_b32         s15, s5, 9
-    s_add_co_u32       s13, s13, s15
-    s_add_co_ci_u32    s14, s14, 0
-    s_add_co_u32       s26, s26, s13
-    s_add_co_ci_u32    s27, s27, s14
-    s_add_co_u32       s30, s30, s13
-    s_add_co_ci_u32    s31, s31, s14
+    ARCH_S_ADD_U32       s13, s13, s15
+    ARCH_S_ADDC_U32    s14, s14, 0
+    ARCH_S_ADD_U32       s26, s26, s13
+    ARCH_S_ADDC_U32    s27, s27, s14
+    ARCH_S_ADD_U32       s30, s30, s13
+    ARCH_S_ADDC_U32    s31, s31, s14
 
     ; ptr_attn_out += h * 512 + j0 * 4; attn_tok_stride (s7) = H * 512
     s_lshl_b32         s13, s4, 9
     s_lshl_b32         s14, s5, 2
-    s_add_co_u32       s13, s13, s14
+    ARCH_S_ADD_U32       s13, s13, s14
     PTR64_ADD_U32      s28, s29, s13
     s_lshl_b32         s7, s33, 9
 
     ; Load 8 state rows into v[16:47]
 .for _r, 0, 8
-    global_load_b128   v[$(16 + _r * 4):$(19 + _r * 4)], v1, s[26:27] offset:$(_r * 256) scope:SCOPE_CU
+    global_load_b128   v[$(16 + _r * 4):$(19 + _r * 4)], v1, s[26:27] offset:$(_r * 256) $(ARCH_SCOPE_CU)
 .endfor
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 
     ; 8-token chunk strides
 .for _i, 0, 5
@@ -115,37 +115,37 @@
     ; Wave LDS store/read bases
     s_lshl_b32         s57, s50, 10        ; wave_id * 1024
     s_lshl_b32         s58, s50, 8         ; wave_id * 256 + 8192
-    s_add_co_u32       s58, s58, 8192
+    ARCH_S_ADD_U32       s58, s58, 8192
     s_lshl_b32         s59, s50, 5         ; wave_id * 32 + 8192
-    s_add_co_u32       s59, s59, 8192
+    ARCH_S_ADD_U32       s59, s59, 8192
 
     s_mov_b32          s6, s32             ; t_rem = n_tokens
 
 chunk_loop:
     s_min_u32          s60, s6, 8          ; n_chunk
-    s_sub_co_u32       s48, s60, 1         ; max_t
+    ARCH_S_SUB_U32       s48, s60, 1         ; max_t
     s_lshl_b32         s49, s50, 1         ; wave_id * 2
     s_min_u32          s61, s49, s48       ; tA
-    s_add_co_u32       s49, s49, 1
+    ARCH_S_ADD_U32       s49, s49, 1
     s_min_u32          s62, s49, s48       ; tB
 
     PREFILL_TOK_PTRS   s61, s13
     v_lshlrev_b32      v2, 4, v0           ; lane * 16
     v_lshlrev_b32      v3, 2, v0           ; lane * 4
-    s_load_b32         s12, s[66:67], 0x0 scope:SCOPE_CU
-    s_load_b32         s13, s[68:69], 0x0 scope:SCOPE_CU
-    global_load_b128   v[48:51], v2, s[10:11] scope:SCOPE_CU
-    global_load_b128   v[52:55], v2, s[8:9]   scope:SCOPE_CU
-    global_load_b32    v8,       v3, s[64:65] scope:SCOPE_CU
+    s_load_b32         s12, s[66:67], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b32         s13, s[68:69], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[48:51], v2, s[10:11] $(ARCH_SCOPE_CU)
+    global_load_b128   v[52:55], v2, s[8:9]   $(ARCH_SCOPE_CU)
+    global_load_b32    v8,       v3, s[64:65] $(ARCH_SCOPE_CU)
 
     PREFILL_TOK_PTRS   s62, s14
-    s_load_b32         s14, s[66:67], 0x0 scope:SCOPE_CU
-    s_load_b32         s15, s[68:69], 0x0 scope:SCOPE_CU
-    global_load_b128   v[56:59], v2, s[10:11] scope:SCOPE_CU
-    global_load_b128   v[60:63], v2, s[8:9]   scope:SCOPE_CU
-    global_load_b32    v9,       v3, s[64:65] scope:SCOPE_CU
+    s_load_b32         s14, s[66:67], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b32         s15, s[68:69], 0x0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[56:59], v2, s[10:11] $(ARCH_SCOPE_CU)
+    global_load_b128   v[60:63], v2, s[8:9]   $(ARCH_SCOPE_CU)
+    global_load_b32    v9,       v3, s[64:65] $(ARCH_SCOPE_CU)
 
-    s_wait_kmcnt       0
+    ARCH_WAIT_KM       0
     v_mov_b32          v4, s12
     v_mov_b32          v5, s14
     v_mul_f32          v4, 0x3fb8aa3b, v4
@@ -156,7 +156,7 @@ chunk_loop:
     v_mov_b32          v7, s15             ; betaB
 
     s_lshl_b32         s48, s50, 3
-    s_add_co_u32       s48, s48, 9216
+    ARCH_S_ADD_U32       s48, s48, 9216
     v_mov_b32          v10, s48
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s48, vcc_lo
@@ -164,7 +164,7 @@ chunk_loop:
     ds_store_b64       v10, v[6:7] offset:32
     s_mov_b32          exec_lo, s48
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     v_add_nc_u32       v10, s57, v2
     v_add_nc_u32       v11, s58, v3
     ds_store_b128      v10, v[48:51] offset:0
@@ -173,9 +173,8 @@ chunk_loop:
     ds_store_b128      v10, v[56:59] offset:512
     ds_store_b128      v10, v[60:63] offset:4608
     ds_store_b32       v11, v9       offset:128
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     s_mov_b32          s68, 0
     s_mov_b32          s69, s59
@@ -195,13 +194,13 @@ inner_loop:
     ds_load_b128       v[56:59], v4 offset:4096
     ds_load_b128       v[60:63], v4 offset:4352
 
-    s_wait_dscnt       4
+    ARCH_WAIT_DS       4
     v_mov_b32          v3, v2
 .for _p, 0, 16
     v_dual_mul_f32     v$(16 + _p * 2), v2, v$(16 + _p * 2) :: v_dual_mul_f32 v$(17 + _p * 2), v3, v$(17 + _p * 2)
 .endfor
 
-    s_wait_dscnt       2
+    ARCH_WAIT_DS       2
     PREFILL_DOT8       48
     GDN128_DPP16_SUM4
 
@@ -214,7 +213,7 @@ inner_loop:
     PREFILL_RANK1_PAIR 16, v4, v5
     PREFILL_RANK1_PAIR 32, v6, v7
 
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     PREFILL_DOT8       56
     GDN128_DPP16_SUM4
 
@@ -224,30 +223,29 @@ inner_loop:
     v_dual_mul_f32     v6, v2, v6 :: v_dual_mul_f32 v7, v3, v7
     v_cmp_eq_u32       vcc_lo, 0, v13
     s_and_saveexec_b32 s48, vcc_lo
-    global_store_b128  v15, v[4:7], s[28:29] scope:SCOPE_CU
+    global_store_b128  v15, v[4:7], s[28:29] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s48
 
     PTR64_ADD_U32      s28, s29, s7
-    s_add_co_u32       s68, s68, 512
-    s_add_co_u32       s69, s69, 128
-    s_add_co_u32       s70, s70, 4
-    s_sub_co_u32       s71, s71, 1
+    ARCH_S_ADD_U32       s68, s68, 512
+    ARCH_S_ADD_U32       s69, s69, 128
+    ARCH_S_ADD_U32       s70, s70, 4
+    ARCH_S_SUB_U32       s71, s71, 1
     s_cmp_lg_u32       s71, 0
     s_cbranch_scc1     inner_loop
 
 .for _i, 0, 5
     PTR64_ADD_U32      s$(16 + _i * 2), s$(17 + _i * 2), s$(52 + _i)
 .endfor
-    s_sub_co_u32       s6, s6, s60
+    ARCH_S_SUB_U32       s6, s6, s60
     s_cmp_lg_u32       s6, 0
     s_cbranch_scc0     gdn_done
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_BARRIER
     s_branch           chunk_loop
 
 gdn_done:
 .for _r, 0, 8
-    global_store_b128  v1, v[$(16 + _r * 4):$(19 + _r * 4)], s[30:31] offset:$(_r * 256) scope:SCOPE_CU
+    global_store_b128  v1, v[$(16 + _r * 4):$(19 + _r * 4)], s[30:31] offset:$(_r * 256) $(ARCH_SCOPE_CU)
 .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

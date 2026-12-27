@@ -16,16 +16,14 @@
     ds_store_b32       v25, v6 offset:\lds_off
 \lbl_skip_ws:
     s_mov_b32          exec_lo, s50
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ds_load_b128       v[8:11],  v21 offset:\lds_off
     ds_load_b128       v[12:15], v21 offset:$(\lds_off + 16)
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 .if \post_barrier != 0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_BARRIER
 .endif
 
     v_mov_b32          v6, 0
@@ -54,7 +52,7 @@
     v_add_nc_u32       v4, v4, v7
     v_add_nc_u32       v4, s44, v4
     v_lshlrev_b32      v4, 2, v4
-    global_store_b32   v4, \v_out_idx, s[18:19] scope:SCOPE_CU
+    global_store_b32   v4, \v_out_idx, s[18:19] $(ARCH_SCOPE_CU)
 \lbl_skip_gt:
     s_mov_b32          exec_lo, s51
 
@@ -66,11 +64,11 @@
     s_cbranch_execz    \lbl_skip_eq
     v_add_nc_u32       v5, s35, v5
     v_lshlrev_b32      v5, 2, v5
-    global_store_b32   v5, \v_out_idx, s[18:19] scope:SCOPE_CU
+    global_store_b32   v5, \v_out_idx, s[18:19] $(ARCH_SCOPE_CU)
 \lbl_skip_eq:
     s_mov_b32          exec_lo, s51
 
-    s_add_co_u32       s44, s44, s49
-    s_add_co_u32       s45, s45, s50
-    s_add_co_u32       s37, s37, 256
+    ARCH_S_ADD_U32       s44, s44, s49
+    ARCH_S_ADD_U32       s45, s45, s50
+    ARCH_S_ADD_U32       s37, s37, 256
 .endm

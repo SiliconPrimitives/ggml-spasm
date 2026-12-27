@@ -59,7 +59,7 @@
     v_fma_f32          \acc, -v31, v30, \acc
 .endm
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
     MM_VEC_PROLOGUE    2, 1, 0
@@ -111,33 +111,33 @@ k_loop:
     s_cbranch_scc0     k_loop_done
 
 .for i, 0, 4
-    global_load_b128   v[$(16+i*4):$(19+i*4)], v3, s[18:19] offset:$(i*16) th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[$(16+i*4):$(19+i*4)], v3, s[18:19] offset:$(i*16) $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 .endfor
 .for i, 0, 4
-    global_load_b128   v[$(32+i*4):$(35+i*4)], v3, s[18:19] offset:$(128+i*16) th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b128   v[$(32+i*4):$(35+i*4)], v3, s[18:19] offset:$(128+i*16) $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 .endfor
-    global_load_b128   v[48:51], v1, s[16:17] offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    global_load_b128   v[52:55], v2, s[16:17] offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    global_load_b128   v[56:59], v1, s[6:7]   offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    global_load_b128   v[60:63], v2, s[6:7]   offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    s_wait_loadcnt     4
+    global_load_b128   v[48:51], v1, s[16:17] offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[52:55], v2, s[16:17] offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[56:59], v1, s[6:7]   offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[60:63], v2, s[6:7]   offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     4
 
-    v_max3_num_f32     v14, |v16|, |v17|, |v18|
-    v_max3_num_f32     v10, |v19|, |v20|, |v21|
-    v_max3_num_f32     v11, |v22|, |v23|, |v24|
-    v_max3_num_f32     v12, |v25|, |v26|, |v27|
-    v_max3_num_f32     v14, v14, |v28|, |v29|
-    v_max3_num_f32     v10, v10, |v30|, |v31|
-    v_max3_num_f32     v11, v11, |v32|, |v33|
-    v_max3_num_f32     v12, v12, |v34|, |v35|
-    v_max3_num_f32     v14, v14, |v36|, |v37|
-    v_max3_num_f32     v10, v10, |v38|, |v39|
-    v_max3_num_f32     v11, v11, |v40|, |v41|
-    v_max3_num_f32     v12, v12, |v42|, |v43|
-    v_max3_num_f32     v14, v14, |v44|, |v45|
-    v_max3_num_f32     v10, v10, |v46|, |v47|
-    v_max3_num_f32     v14, v14, v10, v11
-    v_max_num_f32      v14, v14, v12
+    ARCH_V_MAX3_F32     v14, |v16|, |v17|, |v18|
+    ARCH_V_MAX3_F32     v10, |v19|, |v20|, |v21|
+    ARCH_V_MAX3_F32     v11, |v22|, |v23|, |v24|
+    ARCH_V_MAX3_F32     v12, |v25|, |v26|, |v27|
+    ARCH_V_MAX3_F32     v14, v14, |v28|, |v29|
+    ARCH_V_MAX3_F32     v10, v10, |v30|, |v31|
+    ARCH_V_MAX3_F32     v11, v11, |v32|, |v33|
+    ARCH_V_MAX3_F32     v12, v12, |v34|, |v35|
+    ARCH_V_MAX3_F32     v14, v14, |v36|, |v37|
+    ARCH_V_MAX3_F32     v10, v10, |v38|, |v39|
+    ARCH_V_MAX3_F32     v11, v11, |v40|, |v41|
+    ARCH_V_MAX3_F32     v12, v12, |v42|, |v43|
+    ARCH_V_MAX3_F32     v14, v14, |v44|, |v45|
+    ARCH_V_MAX3_F32     v10, v10, |v46|, |v47|
+    ARCH_V_MAX3_F32     v14, v14, v10, v11
+    ARCH_V_MAX_F32      v14, v14, v12
     v_mul_f32          v11, s44, v14
     v_rcp_f32          v12, v14
     v_mul_f32          v12, s43, v12
@@ -160,19 +160,19 @@ k_loop:
 
     s_mov_b32          vcc_lo, s36
 
-    global_load_b128   v[32:35], v1, s[8:9]   offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    global_load_b128   v[36:39], v2, s[8:9]   offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    global_load_b128   v[40:43], v1, s[10:11] offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    global_load_b128   v[44:47], v2, s[10:11] offset:0 th:TH_LOAD_NT scope:SCOPE_CU
-    s_wait_loadcnt     4
+    global_load_b128   v[32:35], v1, s[8:9]   offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[36:39], v2, s[8:9]   offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[40:43], v1, s[10:11] offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[44:47], v2, s[10:11] offset:0 $(ARCH_TH_LOAD_NT) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     4
     Q4K_VEC2_ROW       v48, v49, v50, v51, v52, v53, v54, v55, v6
     Q4K_VEC2_ROW       v56, v57, v58, v59, v60, v61, v62, v63, v7
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     Q4K_VEC2_ROW       v32, v33, v34, v35, v36, v37, v38, v39, v8
     Q4K_VEC2_ROW       v40, v41, v42, v43, v44, v45, v46, v47, v9
 
     MM_VEC_STEP_ROW_PTRS 4, 576, 4096
-    s_add_co_u32       s33, s33, 4
+    ARCH_S_ADD_U32       s33, s33, 4
     s_branch           k_loop
 
 k_loop_done:

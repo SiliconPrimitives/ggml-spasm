@@ -7,7 +7,7 @@
 ;   0x14: f32 scale (1.0f / sqrtf(n_el))
 ;   0x18: u32 n_rows
 ;   0x1c: u32 pad
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 1
 
 .include "inc/fwht_rdna4_common.inc"
@@ -18,26 +18,26 @@ do_n\n_el:
     FWHT_INTRA_STAGE_OUTER \n_regs, s14, s15
     FWHT_XREG_ALL      \n_regs
     .for _i, 0, \n_regs
-    global_store_b32   v24, v$(8 + _i), s[6:7] offset:$(_i * 128) scope:SCOPE_CU
+    global_store_b32   v24, v$(8 + _i), s[6:7] offset:$(_i * 128) $(ARCH_SCOPE_CU)
     .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 .endm
 
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11], s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     s_lshl_b32         s12, s8, 2
-    v_mov_b32          v6, ttmp9
+    v_mov_b32          v6, $(ARCH_WGID_X)
     v_mul_lo_u32       v7, v6, s12
     v_mul_hi_u32       v8, v6, s12
     v_readfirstlane_b32 s12, v7
     v_readfirstlane_b32 s13, v8
-    s_add_co_u32       s4, s4, s12
-    s_add_co_ci_u32    s5, s5, s13
-    s_add_co_u32       s6, s6, s12
-    s_add_co_ci_u32    s7, s7, s13
+    ARCH_S_ADD_U32       s4, s4, s12
+    ARCH_S_ADDC_U32    s5, s5, s13
+    ARCH_S_ADD_U32       s6, s6, s12
+    ARCH_S_ADDC_U32    s7, s7, s13
 
     FWHT_SIGN_MASKS
     s_mov_b32          s14, 0x76543210

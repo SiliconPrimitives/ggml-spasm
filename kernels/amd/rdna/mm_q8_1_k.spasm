@@ -1,5 +1,6 @@
 ; Parameterized RDNA4 4-Row/Wave MUL_MAT / MUL_MAT_ID K-quants x Q8_1 -> F32
 ; Defines: QUANT={q2_k,q3_k,q4_k,q6_k}, IS_MMI={0,1}
+.include "arch/ops.inc"
 .include "inc/q8_1_k_bodies.inc"
 .ifeqs "$(QUANT)", "q2_k"
     Q8_1_KERNEL_Q2_K is_mmi=IS_MMI

@@ -10,19 +10,19 @@
 ;   0x24: u32 dst_nb1 (bytes per row in dst)
 ;   0x28: u32 idx_nb0 (bytes per index in idx)
 ;   0x2c: u32 pad
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
 .include "inc/fwht_rdna4_common.inc"
 
 .macro FWHT_QUANT_Q8_0_BLK src_v, off
     v_and_b32          v6, 0x7fffffff, \src_v
-    v_max_num_f32_dpp  v6, v6, v6 quad_perm:[1,0,3,2]
-    v_max_num_f32_dpp  v6, v6, v6 quad_perm:[2,3,0,1]
-    v_max_num_f32_dpp  v6, v6, v6 row_xmask:4
-    v_max_num_f32_dpp  v6, v6, v6 row_xmask:8
+    ARCH_V_MAX_F32_DPP  v6, v6, v6, quad_perm:[1,0,3,2]
+    ARCH_V_MAX_F32_DPP  v6, v6, v6, quad_perm:[2,3,0,1]
+    ARCH_V_MAX_F32_DPP  v6, v6, v6, row_xmask:4
+    ARCH_V_MAX_F32_DPP  v6, v6, v6, row_xmask:8
     v_permlanex16_b32  v7, v6, s20, s21
-    v_max_num_f32      v6, v6, v7
+    ARCH_V_MAX_F32      v6, v6, v7
     v_mul_f32          v28, s22, v6
     v_fma_f32          v7, -s23, v28, v6
     v_fma_f32          v28, v7, s22, v28
@@ -33,14 +33,14 @@
     v_cmp_lt_f32       vcc_lo, 0, v6
     v_cndmask_b32      v7, 0, v7
     v_mul_f32          \src_v, \src_v, v7
-    v_med3_num_f32     \src_v, \src_v, -s23, s23
+    ARCH_V_MED3_F32     \src_v, \src_v, -s23, s23
     v_and_or_b32       v7, \src_v, s24, v25
     v_add_f32          \src_v, \src_v, v7
     v_cvt_i32_f32      \src_v, \src_v
-    global_store_b8    v26, \src_v, s[8:9] offset:\off scope:SCOPE_CU
+    global_store_b8    v26, \src_v, s[8:9] offset:\off $(ARCH_SCOPE_CU)
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s25, vcc_lo
-    global_store_b16   v27, v28, s[8:9] offset:\off scope:SCOPE_CU
+    global_store_b16   v27, v28, s[8:9] offset:\off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s25
 .endm
 
@@ -52,7 +52,7 @@ do_n\n_el:
     .for _i, 0, \n_regs
     FWHT_QUANT_Q8_0_BLK v$(8 + _i), $(_i * 34)
     .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 .endm
 

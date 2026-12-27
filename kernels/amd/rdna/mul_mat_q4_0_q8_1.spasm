@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 8-Wave/WG LDS-Shared-X 2-Row/Wave Multi-Column (2..8 cols) MUL_MAT Q4_0 x Q8_1 -> F32
+.include "arch/ops.inc"
 .include "inc/mm_lds8_common.inc"
 
     MM_LDS8_PROLOGUE lds_bytes=10240, tid_v=58, wid_s=14
@@ -19,19 +20,19 @@
 
 k_loop:
     MM_LDS8_COOP_X_LOAD_10K q0_v=42, q4_v=46, ds_v=50
-    global_load_u16    v24,      v1, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[30:33], v2, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_u16    v25,      v1, s[6:7]   offset:0 scope:SCOPE_CU
-    global_load_b128   v[38:41], v2, s[6:7]   offset:0 scope:SCOPE_CU
+    global_load_u16    v24,      v1, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[30:33], v2, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v25,      v1, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[38:41], v2, s[6:7]   offset:0 $(ARCH_SCOPE_CU)
 
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
 
     v_add_nc_u32       v58, s54, v6
     s_cmp_lt_u32       s52, s50
     s_cbranch_scc0     skip_sq0
     ds_store_b128      v58, v[42:45] offset:0
 skip_sq0:
-    s_add_co_u32       s14, s52, 4
+    ARCH_S_ADD_U32       s14, s52, 4
     s_cmp_lt_u32       s14, s50
     s_cbranch_scc0     skip_sq4
     ds_store_b128      v58, v[46:49] offset:4096
@@ -42,10 +43,9 @@ skip_sq4:
     v_add_nc_u32       v59, s55, v59
     ds_store_b128      v59, v[50:53] offset:0
 skip_ds_st:
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-    s_wait_loadcnt     0
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
+    ARCH_WAIT_LOAD     0
 
     ds_load_b128       v[42:45], v3 offset:0
     ds_load_b128       v[46:49], v3 offset:16
@@ -75,7 +75,7 @@ skip_ds_st:
     ds_load_b128       v[46:49], v3 offset:$(_c*1024+16)
     ds_load_b64        v[50:51], v4 offset:$(_c*256)
         .endif
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_bfe_i32          v56, v51, 0, 16
     v_ashrrev_i32      v57, 16, v51
     v_add_nc_u32       v56, v56, v57

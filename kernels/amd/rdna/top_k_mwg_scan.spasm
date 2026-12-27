@@ -1,13 +1,13 @@
 ; RDNA 4 / RDNA 3.5 Multi-WG Parallel TOP_K Pass 2: 2048-bin Prefix Scan & Per-WG Offsets
 ; Launch: grid = (256, 1, 1), wg = (256, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 320
 .include "inc/recurrent_rdna4_common.inc"
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     v_and_b32          v23, 31, v0         ; lane (0..31)
     v_lshrrev_b32      v24, 5, v0
@@ -23,14 +23,14 @@
     s_mov_b32          s7, s21
     s_mov_b32          s32, 0
 sum_w_loop:
-    global_load_b128   v[0:3], v20, s[6:7] offset:0  scope:SCOPE_CU
-    global_load_b128   v[4:7], v20, s[6:7] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[0:3], v20, s[6:7] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[4:7], v20, s[6:7] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 .for _i, 0, 8
     v_add_nc_u32       v$(8 + _i), v$(8 + _i), v$(_i)
 .endfor
     PTR64_ADD_U32      s6, s7, 8192
-    s_add_co_u32       s32, s32, 1
+    ARCH_S_ADD_U32       s32, s32, 1
     s_cmp_lt_u32       s32, s28
     s_cbranch_scc1     sum_w_loop
 
@@ -64,13 +64,12 @@ sum_w_loop:
     v_mov_b32          v2, s33
     ds_store_b32       v1, v2 offset:0
     s_mov_b32          exec_lo, s34
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ds_load_b128       v[1:4], v25 offset:0
     ds_load_b96        v[5:7], v25 offset:16
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 .for _w, 0, 7
     v_readfirstlane_b32 s$(40 + _w), v$(1 + _w)
 .endfor
@@ -79,7 +78,7 @@ sum_w_loop:
 .for _w, 0, 7
     s_cmp_lt_u32       $(_w), s4
     s_cselect_b32      s36, s$(40 + _w), 0
-    s_add_co_u32       s35, s35, s36
+    ARCH_S_ADD_U32       s35, s35, s36
 .endfor
 
     v_sub_nc_u32       v17, v17, v16
@@ -103,19 +102,18 @@ sum_w_loop:
     v_sub_nc_u32       v3, s27, v17
     v_mov_b32          v4, v$(8 + _r)
     ds_store_b128      v25, v[1:4] offset:32
-    global_store_b128  v25, v[1:4], s[22:23] offset:0 scope:SCOPE_CU
+    global_store_b128  v25, v[1:4], s[22:23] offset:0 $(ARCH_SCOPE_CU)
 chk$(_r + 1):
     s_mov_b32          exec_lo, s34
 .if _r < 7
     v_mov_b32          v17, v18
 .endif
 .endfor
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ds_load_b32        v1, v25 offset:32
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_readfirstlane_b32 s40, v1
 
     ; Step 4: Compute wg_gt_cnt and wg_eq_cnt (8 threads per WG)
@@ -138,12 +136,12 @@ wg_sum_loop:
     s_cbranch_execz    wg_sum_next
     v_lshlrev_b32      v6, 2, v5
     v_add_nc_u32       v6, v3, v6
-    global_load_b32    v7, v6, s[20:21] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v7, v6, s[20:21] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_add_nc_u32       v4, v4, v7
 wg_sum_next:
     s_mov_b32          exec_lo, s38
-    s_add_co_u32       s32, s32, 8
+    ARCH_S_ADD_U32       s32, s32, 8
     s_branch           wg_sum_loop
 
 wg_sum_done:
@@ -158,17 +156,16 @@ wg_sum_done:
     ds_store_b32       v5, v4 offset:64
     s_lshl_b32         s41, s40, 2
     v_add_nc_u32       v6, s41, v3
-    global_load_b32    v7, v6, s[20:21] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v7, v6, s[20:21] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     ds_store_b32       v5, v7 offset:192
 wg_st_done:
     s_mov_b32          exec_lo, s38
 
 wg_cnt_done:
     s_mov_b32          exec_lo, s34
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ; Step 5: Wave 0 computes exclusive prefix of wg_gt_cnt and wg_eq_cnt
     s_cmp_eq_u32       s4, 0
@@ -181,7 +178,7 @@ wg_cnt_done:
     v_lshlrev_b32      v6, 2, v23
     ds_load_b32        v4, v6 offset:64
     ds_load_b32        v5, v6 offset:192
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     s_mov_b32          exec_lo, s34
 
     v_mov_b32          v6, v4
@@ -206,9 +203,9 @@ wg_cnt_done:
     v_sub_nc_u32       v7, v7, v5
 
     v_lshlrev_b32      v8, 2, v23
-    global_store_b32   v8, v6, s[22:23] offset:16  scope:SCOPE_CU
-    global_store_b32   v8, v7, s[22:23] offset:144 scope:SCOPE_CU
+    global_store_b32   v8, v6, s[22:23] offset:16  $(ARCH_SCOPE_CU)
+    global_store_b32   v8, v7, s[22:23] offset:144 $(ARCH_SCOPE_CU)
 
 done:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

@@ -1,5 +1,6 @@
 ; RDNA4 (gfx1201) Expert-Grouped 2-Row x 8-Col MUL_MAT_ID MXFP4 x Q8_1 -> F32
 ; Launch: grid = (((M + 1) / 2) * 32, max_tiles, 1), wg = (32, 1, 1)
+.include "arch/ops.inc"
 .include "inc/mmi_grp8_common.inc"
 MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=528
 
@@ -27,16 +28,16 @@ MMI_GRP8_PROLOGUE has_row1=1, lds_bytes=528
     MMI_GRP8_LOOP_INIT 5, 5, 31, 0
 
 k_loop:
-    global_load_u8     v46,      v1, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[70:73], v2, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_u8     v58,      v1, s[34:35] offset:0 scope:SCOPE_CU
-    global_load_b128   v[74:77], v2, s[34:35] offset:0 scope:SCOPE_CU
+    global_load_u8     v46,      v1, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[70:73], v2, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v58,      v1, s[34:35] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[74:77], v2, s[34:35] offset:0 $(ARCH_SCOPE_CU)
 
-    s_wait_loadcnt     2
+    ARCH_WAIT_LOAD     2
     MMI_GRP8_LDS_LUT_UNPACK4 70, 38, 42
     _MXFP4_E8M0_SCALE  46
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     MMI_GRP8_LDS_LUT_UNPACK4 74, 50, 54
     _MXFP4_E8M0_SCALE  58
 

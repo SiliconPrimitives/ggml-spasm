@@ -5,8 +5,8 @@
     v_mul_hi_u32       v10, \v_idx, \s_stride
     v_readfirstlane_b32 \t_lo, v9
     v_readfirstlane_b32 \t_hi, v10
-    s_add_co_u32       \p_lo, \p_lo, \t_lo
-    s_add_co_ci_u32    \p_hi, \p_hi, \t_hi
+    ARCH_S_ADD_U32       \p_lo, \p_lo, \t_lo
+    ARCH_S_ADDC_U32    \p_hi, \p_hi, \t_hi
 .endm
 
 .macro RMS_SUM_SQ_PAIR b0, b1, is_first=0
@@ -60,17 +60,16 @@
     v_lshlrev_b32      \v_off, 2, v2
     ds_store_b32       \v_off, v1
     s_mov_b32          exec_lo, \s_save
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     .if \wait_sc
-        s_wait_storecnt 0
+        ARCH_WAIT_STORE 0
     .endif
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_BARRIER
 
     v_mov_b32          v2, 0
     ds_load_b128       v[\lds_b:$(\lds_b + 3)], v2 offset:0
     ds_load_b128       v[$(\lds_b + 4):$(\lds_b + 7)], v2 offset:16
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_add_f32          v\lds_b,        v\lds_b,        v$(\lds_b + 1)
     v_add_f32          v$(\lds_b + 2), v$(\lds_b + 2), v$(\lds_b + 3)
     v_add_f32          v$(\lds_b + 4), v$(\lds_b + 4), v$(\lds_b + 5)
@@ -118,8 +117,8 @@
         v_add_nc_u32   v$(\v_off_base + 2), 8192,  v3
         v_add_nc_u32   v$(\v_off_base + 3), 12288, v3
     .else
-        s_add_co_u32   s\p_lo, s\src_lo, 16384
-        s_add_co_ci_u32 s\p_hi, s\src_hi, 0
+        ARCH_S_ADD_U32   s\p_lo, s\src_lo, 16384
+        ARCH_S_ADDC_U32 s\p_hi, s\src_hi, 0
     .endif
     .for _c, 0, 4
         .set _off_v, $(_c == 0 ? 3 : \v_off_base + _c)
@@ -130,7 +129,7 @@
             v_cmp_gt_u32 vcc_lo, \s_nvec, v2
         .endif
         s_and_saveexec_b32 \s_save, vcc_lo
-        global_load_b128 v[$(\v_dst + _c * 4):$(\v_dst + _c * 4 + 3)], v$(_off_v), s[\p_lo:\p_hi] scope:SCOPE_CU
+        global_load_b128 v[$(\v_dst + _c * 4):$(\v_dst + _c * 4 + 3)], v$(_off_v), s[\p_lo:\p_hi] $(ARCH_SCOPE_CU)
         s_mov_b32      exec_lo, \s_save
     .endfor
 .endm
@@ -147,14 +146,14 @@
     s_and_saveexec_b32 \s_save, vcc_lo
     s_cbranch_execz    \pfx()sum_vec_skip
     v_lshlrev_b32      v3, 4, v2
-    global_load_b128   v[4:7], v3, s[\p_lo:\p_hi] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7], v3, s[\p_lo:\p_hi] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     .for _i, 4, 8
         v_fma_f32      v1, v$(_i), v$(_i), v1
     .endfor
 \pfx()sum_vec_skip:
     s_mov_b32          exec_lo, \s_save
-    s_add_co_u32       \s_idx, \s_idx, \step
+    ARCH_S_ADD_U32       \s_idx, \s_idx, \step
     s_cmp_lt_u32       \s_idx, \s_nvec
     s_cbranch_scc1     \pfx()sum_vec_loop
 
@@ -166,8 +165,8 @@
     s_and_saveexec_b32 \s_save, vcc_lo
     s_cbranch_execz    \pfx()sum_tail_skip
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[\p_lo:\p_hi] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v3, s[\p_lo:\p_hi] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_fma_f32          v1, v4, v4, v1
 \pfx()sum_tail_skip:
     s_mov_b32          exec_lo, \s_save
@@ -186,11 +185,11 @@
     s_and_saveexec_b32 \s_save, vcc_lo
     s_cbranch_execz    \pfx()out_vec_skip
     v_lshlrev_b32      v3, 4, v2
-    global_load_b128   v[4:7], v3, s[\src_lo:\src_hi] scope:SCOPE_CU
+    global_load_b128   v[4:7], v3, s[\src_lo:\src_hi] $(ARCH_SCOPE_CU)
   .if \has_w
-    global_load_b128   v[8:11], v3, s[\w_lo:\w_hi] scope:SCOPE_CU
+    global_load_b128   v[8:11], v3, s[\w_lo:\w_hi] $(ARCH_SCOPE_CU)
   .endif
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
   .if \copy_v12
     v_mov_b32          v12, v1
   .endif
@@ -198,10 +197,10 @@
   .if \has_w
     RMS_MUL_W          4, 8, 4
   .endif
-    global_store_b128  v3, v[4:7], s[\dst_lo:\dst_hi] scope:SCOPE_CU
+    global_store_b128  v3, v[4:7], s[\dst_lo:\dst_hi] $(ARCH_SCOPE_CU)
 \pfx()out_vec_skip:
     s_mov_b32          exec_lo, \s_save
-    s_add_co_u32       \s_idx, \s_idx, \step
+    ARCH_S_ADD_U32       \s_idx, \s_idx, \step
     s_cmp_lt_u32       \s_idx, \s_nvec
     s_cbranch_scc1     \pfx()out_vec_loop
 
@@ -213,16 +212,16 @@
     s_and_saveexec_b32 \s_save, vcc_lo
     s_cbranch_execz    \pfx()out_tail_skip
     v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[\src_lo:\src_hi] scope:SCOPE_CU
+    global_load_b32    v4, v3, s[\src_lo:\src_hi] $(ARCH_SCOPE_CU)
   .if \has_w
-    global_load_b32    v5, v3, s[\w_lo:\w_hi] scope:SCOPE_CU
+    global_load_b32    v5, v3, s[\w_lo:\w_hi] $(ARCH_SCOPE_CU)
   .endif
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v4, v4, v1
   .if \has_w
     v_mul_f32          v4, v4, v5
   .endif
-    global_store_b32   v3, v4, s[\dst_lo:\dst_hi] scope:SCOPE_CU
+    global_store_b32   v3, v4, s[\dst_lo:\dst_hi] $(ARCH_SCOPE_CU)
 \pfx()out_tail_skip:
     s_mov_b32          exec_lo, \s_save
 

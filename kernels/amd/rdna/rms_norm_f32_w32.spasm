@@ -3,7 +3,7 @@
 ; Launch: grid = (((ne01 + 3) / 4) * 128, ne02, 1), wg = (128, 1, 1)
 ; Kernarg (s[0:1], 52 bytes): ptr_src, ptr_dst, ne00, eps, src_nb1, dst_nb1, inv_ne00, src_nb2, dst_nb2, nrows, post_scale
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
 .include "inc/rms_norm_rdna4_common.inc"
@@ -13,20 +13,20 @@
     RMS_RSQRT_SCALE    s9, s12, s24, v2, \copy_v, 1
 .endm
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
-    s_load_b32         s24,      s[0:1], 0x30 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    s_load_b32         s24,      s[0:1], 0x30 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     v_lshrrev_b32      v1, 5, v0
     v_readfirstlane_b32 s16, v1            ; wave_id (0..3)
-    s_lshl_b32         s17, ttmp9, 2
-    s_add_co_u32       s17, s17, s16       ; row = wgid_x * 4 + wave_id
+    s_lshl_b32         s17, $(ARCH_WGID_X), 2
+    ARCH_S_ADD_U32       s17, s17, s16       ; row = wgid_x * 4 + wave_id
     s_cmp_lt_u32       s17, s15
     s_cbranch_scc0     done
 
-    s_and_b32          s18, ttmp7, 0xffff  ; i2
+    ARCH_WGID_Y        s18; i2
     v_and_b32          v0, 31, v0          ; lane (0..31)
 
     v_mov_b32          v8, s17
@@ -43,32 +43,32 @@
     s_cmp_eq_u32       s8, 128
     s_cbranch_scc0     check_256
     v_lshlrev_b32      v3, 4, v0
-    global_load_b128   v[4:7], v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7], v3, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v1, v4, v4
     .for _i, 5, 8
         v_fma_f32      v1, v$(_i), v$(_i), v1
     .endfor
     RNW32_RSQRT_SCALE
     RMS_DUAL_SCALE     4, 2, v1, v2, 1
-    global_store_b128  v3, v[4:7], s[6:7] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v3, v[4:7], s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 check_256:
     s_cmp_eq_u32       s8, 256
     s_cbranch_scc0     check_512
     v_lshlrev_b32      v3, 4, v0
-    global_load_b128   v[4:7],  v3, s[4:5] offset:0   scope:SCOPE_CU
-    global_load_b128   v[8:11], v3, s[4:5] offset:512 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7],  v3, s[4:5] offset:0   $(ARCH_SCOPE_CU)
+    global_load_b128   v[8:11], v3, s[4:5] offset:512 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     RMS_SUM_SQ_PAIR    4, 8, 1
     v_add_f32          v1, v1, v2
     RNW32_RSQRT_SCALE
     RMS_DUAL_SCALE     4, 4, v1, v2, 1
-    global_store_b128  v3, v[4:7],  s[6:7] offset:0   scope:SCOPE_CU
-    global_store_b128  v3, v[8:11], s[6:7] offset:512 scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v3, v[4:7],  s[6:7] offset:0   $(ARCH_SCOPE_CU)
+    global_store_b128  v3, v[8:11], s[6:7] offset:512 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 check_512:
@@ -76,16 +76,16 @@ check_512:
     s_cbranch_scc0     check_unroll4
     v_lshlrev_b32      v3, 4, v0
     .for _c, 0, 4
-        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v3, s[4:5] offset:$(_c * 512) scope:SCOPE_CU
+        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v3, s[4:5] offset:$(_c * 512) $(ARCH_SCOPE_CU)
     .endfor
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     RMS_SUM_SQ_16
     RNW32_RSQRT_SCALE
     RMS_DUAL_SCALE     4, 8, v1, v2, 1
     .for _c, 0, 4
-        global_store_b128 v3, v[$(4 + _c * 4):$(7 + _c * 4)], s[6:7] offset:$(_c * 512) scope:SCOPE_CU
+        global_store_b128 v3, v[$(4 + _c * 4):$(7 + _c * 4)], s[6:7] offset:$(_c * 512) $(ARCH_SCOPE_CU)
     .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 check_unroll4:
@@ -104,14 +104,14 @@ check_unroll4:
     s_mov_b32          s23, s5
 u4_sum_loop:
     .for _c, 0, 4
-        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v3, s[22:23] offset:$(_c * 512) scope:SCOPE_CU
+        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v3, s[22:23] offset:$(_c * 512) $(ARCH_SCOPE_CU)
     .endfor
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     RMS_SUM_SQ_PAIR    4, 8, 0
     RMS_SUM_SQ_PAIR    12, 16, 0
-    s_add_co_u32       s22, s22, 2048
-    s_add_co_ci_u32    s23, s23, 0
-    s_add_co_u32       s19, s19, 1
+    ARCH_S_ADD_U32       s22, s22, 2048
+    ARCH_S_ADDC_U32    s23, s23, 0
+    ARCH_S_ADD_U32       s19, s19, 1
     s_cmp_lt_u32       s19, s21
     s_cbranch_scc1     u4_sum_loop
 
@@ -121,21 +121,21 @@ u4_sum_loop:
     s_mov_b32          s19, 0
 u4_out_loop:
     .for _c, 0, 4
-        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v3, s[4:5] offset:$(_c * 512) scope:SCOPE_CU
+        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v3, s[4:5] offset:$(_c * 512) $(ARCH_SCOPE_CU)
     .endfor
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     RMS_DUAL_SCALE     4, 8
     .for _c, 0, 4
-        global_store_b128 v3, v[$(4 + _c * 4):$(7 + _c * 4)], s[6:7] offset:$(_c * 512) scope:SCOPE_CU
+        global_store_b128 v3, v[$(4 + _c * 4):$(7 + _c * 4)], s[6:7] offset:$(_c * 512) $(ARCH_SCOPE_CU)
     .endfor
-    s_add_co_u32       s4, s4, 2048
-    s_add_co_ci_u32    s5, s5, 0
-    s_add_co_u32       s6, s6, 2048
-    s_add_co_ci_u32    s7, s7, 0
-    s_add_co_u32       s19, s19, 1
+    ARCH_S_ADD_U32       s4, s4, 2048
+    ARCH_S_ADDC_U32    s5, s5, 0
+    ARCH_S_ADD_U32       s6, s6, 2048
+    ARCH_S_ADDC_U32    s7, s7, 0
+    ARCH_S_ADD_U32       s19, s19, 1
     s_cmp_lt_u32       s19, s21
     s_cbranch_scc1     u4_out_loop
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 general_w32:
@@ -144,6 +144,6 @@ general_w32:
     RMS_GEN_SUM_PASS   32, s21, s22, s8, s19, s20, 4, 5, g_
     RNW32_RSQRT_SCALE  v12
     RMS_GEN_OUT_PASS   32, s21, s22, s8, s19, s20, 4, 5, 6, 7, 0, 0, 0, 0, 1, g_
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm
