@@ -7,6 +7,7 @@
     .error "mm_q4_0_1_wmma_rdna4.inc: caller must define MM4_IS_Q4_1 (0 or 1)"
 .endif
 .set MM4_T16, 0
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma_common.inc"
 
 .set Q4_BLK_BYTES, (MM4_IS_Q4_1 ? 20 : 18)
@@ -34,11 +35,11 @@
     s_cbranch_scc0     skip_aload_\@
     .endif
     .if MM4_IS_Q4_1
-    global_load_b32    v1, v10, s[16:17] scope:SCOPE_CU
+    global_load_b32    v1, v10, s[16:17] $(ARCH_SCOPE_CU)
     .else
-    global_load_u16    v1, v10, s[16:17] scope:SCOPE_CU
+    global_load_u16    v1, v10, s[16:17] $(ARCH_SCOPE_CU)
     .endif
-    global_load_b128   v[2:5], v11, s[16:17] scope:SCOPE_CU
+    global_load_b128   v[2:5], v11, s[16:17] $(ARCH_SCOPE_CU)
     .if MM4_A_GUARD
 skip_aload_\@:
     .endif
@@ -50,7 +51,7 @@ skip_aload_\@:
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_adeq_\@
     .endif
-    s_wait_loadcnt     MM4_B_LOADS
+    ARCH_WAIT_LOAD     MM4_B_LOADS
     .if MM4_IS_Q4_1
     v_lshrrev_b32      v$(Q4_BIAS), 16, v1
     v_cvt_f32_f16      v$(Q4_BIAS), v$(Q4_BIAS)
@@ -102,10 +103,10 @@ skip_adeq_\@:
     s_cmp_lt_u32       s12, s22
     s_cbranch_scc0     tail_buf0
 
-    s_add_co_u32       s16, s16, Q4_BLK_BYTES
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_S_ADD_U32       s16, s16, Q4_BLK_BYTES
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
 
 pipe_loop:
     .for _st, 0, 2
@@ -115,14 +116,14 @@ pipe_loop:
     Q4_UNPACK_A $(1 - _st)
     MM4_STORE_B_NO_ADV $(1 - _st)
 
-    s_add_co_u32       s12, s12, 1
+    ARCH_S_ADD_U32       s12, s12, 1
     s_cmp_lt_u32       s12, s22
     s_cbranch_scc0     tail_buf$(1 - _st)
 
-    s_add_co_u32       s16, s16, Q4_BLK_BYTES
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_S_ADD_U32       s16, s16, Q4_BLK_BYTES
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
     .endr
     s_branch           pipe_loop
 

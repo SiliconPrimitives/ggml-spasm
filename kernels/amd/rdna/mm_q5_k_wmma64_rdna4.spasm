@@ -4,6 +4,7 @@
 .ifndef MM4_T16
     .error "mm_q5_k_wmma64_rdna4.inc: caller must define MM4_T16 (0 or 1)"
 .endif
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma64_common.inc"
 
 .set Q5K64_MUL, (MM4_T16 ? 16 : 1)
@@ -37,9 +38,9 @@
     s_lshr_b32         s14, s22, 3
     s_mov_b32          s13, 0
 sb_loop:
-    global_load_b128   v[64:67], v10, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[96:99], v12, s[16:17] offset:$(16*Q5K64_MUL) scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[64:67], v10, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[96:99], v12, s[16:17] offset:$(16*Q5K64_MUL) $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_lshrrev_b32      v2, 16, v64
     v_cvt_f32_f16      v72, v64
     v_cvt_f32_f16      v73, v2
@@ -58,7 +59,7 @@ sb_loop:
 
     .for _sb, 0, 8
         .if (_sb & 1) == 0
-    global_load_b128   v[68:71], v12, s[16:17] offset:$((48 + (_sb/2)*32)*Q5K64_MUL) scope:SCOPE_CU
+    global_load_b128   v[68:71], v12, s[16:17] offset:$((48 + (_sb/2)*32)*Q5K64_MUL) $(ARCH_SCOPE_CU)
         .endif
     MM4_64_LOAD_STORE_B
         .set _sc_r, (_sb < 4 ? 74 : 76)
@@ -114,9 +115,9 @@ sb_loop:
     MM4_64_WMMA_STEP
     .endr
 
-    s_add_co_u32       s16, s16, $(Q5K64_SB)
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s13, s13, 1
+    ARCH_S_ADD_U32       s16, s16, $(Q5K64_SB)
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s13, s13, 1
     s_cmp_lt_u32       s13, s14
     s_cbranch_scc1     sb_loop
 

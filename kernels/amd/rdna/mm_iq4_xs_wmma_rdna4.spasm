@@ -3,6 +3,7 @@
 ;   .set MM4_TILE, 0 (128x128 lg) | 1 (128x64) | 2 (64x128)
 ;   .set MM4_T16,  0 (plain)      | 1 (T16 repacked)
 
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma_common.inc"
 
 .set IQ4_OFF_MUL, (MM4_T16 ? 16 : 1)
@@ -85,7 +86,7 @@
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_adeq_\@
     .endif
-    s_wait_loadcnt     MM4_B_LOADS
+    ARCH_WAIT_LOAD     MM4_B_LOADS
     .if $(\is_hdr)
     v_cvt_f32_f16      v$(IQ4_D), v$(IQ4_HDR)
     v_lshrrev_b32      v$(IQ4_SCH), 16, v$(IQ4_HDR)
@@ -111,8 +112,8 @@ skip_adeq_\@:
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_aload_0
     .endif
-    global_load_b64    v[$(IQ4_HDR):$(IQ4_HDR+1)], v10, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(IQ4_QS):$(IQ4_QS+3)], v$(IQ4_QOFF_V), s[16:17] offset:$(8*IQ4_OFF_MUL) scope:SCOPE_CU
+    global_load_b64    v[$(IQ4_HDR):$(IQ4_HDR+1)], v10, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(IQ4_QS):$(IQ4_QS+3)], v$(IQ4_QOFF_V), s[16:17] offset:$(8*IQ4_OFF_MUL) $(ARCH_SCOPE_CU)
     .if MM4_A_GUARD
 skip_aload_0:
     .endif
@@ -129,7 +130,7 @@ sb_loop:
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_aload_$(_sb+2)
         .endif
-    global_load_b128   v[$(IQ4_QS):$(IQ4_QS+3)], v$(IQ4_QOFF_V), s[16:17] offset:$((8 + _nxt_sb*16)*IQ4_OFF_MUL) scope:SCOPE_CU
+    global_load_b128   v[$(IQ4_QS):$(IQ4_QS+3)], v$(IQ4_QOFF_V), s[16:17] offset:$((8 + _nxt_sb*16)*IQ4_OFF_MUL) $(ARCH_SCOPE_CU)
         .if MM4_A_GUARD
 skip_aload_$(_sb+2):
         .endif
@@ -143,19 +144,19 @@ skip_aload_$(_sb+2):
         .endif
     .endr
 
-    s_sub_co_u32       s12, s12, 1
+    ARCH_S_SUB_U32       s12, s12, 1
     s_cmp_eq_u32       s12, 0
     s_cbranch_scc1     tail_buf1
-    s_add_co_u32       s16, s16, IQ4_SB_BYTES
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_S_ADD_U32       s16, s16, IQ4_SB_BYTES
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
     .if MM4_A_GUARD
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_aload_next
     .endif
-    global_load_b64    v[$(IQ4_HDR):$(IQ4_HDR+1)], v10, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_b128   v[$(IQ4_QS):$(IQ4_QS+3)], v$(IQ4_QOFF_V), s[16:17] offset:$(8*IQ4_OFF_MUL) scope:SCOPE_CU
+    global_load_b64    v[$(IQ4_HDR):$(IQ4_HDR+1)], v10, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(IQ4_QS):$(IQ4_QS+3)], v$(IQ4_QOFF_V), s[16:17] offset:$(8*IQ4_OFF_MUL) $(ARCH_SCOPE_CU)
     .if MM4_A_GUARD
 skip_aload_next:
     .endif

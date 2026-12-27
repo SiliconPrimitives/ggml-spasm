@@ -27,7 +27,7 @@
 .set MM4_LDS_B_HI,   (98 + MM4_R)
 
 .macro MM4_HEADER
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds $(MM4_TILE == 0 ? 32768 : 24576)
 .endm
@@ -36,8 +36,9 @@
 ; compute tile_m/tile_n/head/head_a, wave_id/wave_m/wave_n, and advance ptr_a/ptr_b/ptr_c.
 ; Ends with v1 = row (0..127), v2 = half (0..1), v3 = clamped row for A.
 .macro MM4_PROLOGUE_PTRS has_magic=0, magic_sub=0, is_bf16=0
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s5, s13
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
     .if \is_bf16
     s_mov_b32          s41, 0x07060302
     .endif
@@ -50,17 +51,15 @@
     .endif
 
     .if MM4_TILE == 2
-    s_lshl_b32         s4, ttmp9, 6        ; tile_m = wg_x * 64
+    s_lshl_b32         s4, $(ARCH_WGID_X), 6        ; tile_m = wg_x * 64
     .else
-    s_lshl_b32         s4, ttmp9, 7        ; tile_m = wg_x * 128
+    s_lshl_b32         s4, $(ARCH_WGID_X), 7        ; tile_m = wg_x * 128
     .endif
-    s_and_b32          s5, ttmp7, 0xffff
     .if MM4_TILE == 1
     s_lshl_b32         s5, s5, 6           ; tile_n = wg_y * 64
     .else
     s_lshl_b32         s5, s5, 7           ; tile_n = wg_y * 128
     .endif
-    s_lshr_b32         s13, ttmp7, 16      ; head = wg_z
 
     s_mov_b32          s14, s13
     s_cmp_eq_u32       s29, 0
@@ -94,55 +93,55 @@ head_a_done:
     v_mul_hi_u32       v3, v1, s23
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       s16, s16, s8
-    s_add_co_ci_u32    s17, s17, s9
+    ARCH_S_ADD_U32       s16, s16, s8
+    ARCH_S_ADDC_U32    s17, s17, s9
     v_mov_b32          v1, s14
     v_mul_lo_u32       v2, v1, s24
     v_mul_hi_u32       v3, v1, s24
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       s16, s16, s8
-    s_add_co_ci_u32    s17, s17, s9
+    ARCH_S_ADD_U32       s16, s16, s8
+    ARCH_S_ADDC_U32    s17, s17, s9
     ; ptr_b += tile_n * nb11 + head * nb12
     v_mov_b32          v1, s5
     v_mul_lo_u32       v2, v1, s25
     v_mul_hi_u32       v3, v1, s25
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       s18, s18, s8
-    s_add_co_ci_u32    s19, s19, s9
+    ARCH_S_ADD_U32       s18, s18, s8
+    ARCH_S_ADDC_U32    s19, s19, s9
     v_mov_b32          v1, s13
     v_mul_lo_u32       v2, v1, s26
     v_mul_hi_u32       v3, v1, s26
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       s18, s18, s8
-    s_add_co_ci_u32    s19, s19, s9
+    ARCH_S_ADD_U32       s18, s18, s8
+    ARCH_S_ADDC_U32    s19, s19, s9
     ; ptr_c += tile_n * nb1 + head * nb2 + tile_m * 4
     v_mov_b32          v1, s5
     v_mul_lo_u32       v2, v1, s27
     v_mul_hi_u32       v3, v1, s27
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       s20, s20, s8
-    s_add_co_ci_u32    s21, s21, s9
+    ARCH_S_ADD_U32       s20, s20, s8
+    ARCH_S_ADDC_U32    s21, s21, s9
     v_mov_b32          v1, s13
     v_mul_lo_u32       v2, v1, s28
     v_mul_hi_u32       v3, v1, s28
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       s20, s20, s8
-    s_add_co_ci_u32    s21, s21, s9
+    ARCH_S_ADD_U32       s20, s20, s8
+    ARCH_S_ADDC_U32    s21, s21, s9
     s_lshl_b32         s8, s4, 2
     s_lshr_b32         s9, s4, 30
-    s_add_co_u32       s20, s20, s8
-    s_add_co_ci_u32    s21, s21, s9
+    ARCH_S_ADD_U32       s20, s20, s8
+    ARCH_S_ADDC_U32    s21, s21, s9
 
     v_lshrrev_b32      v1, 1, v0           ; row (0..127)
     v_and_b32          v2, 1, v0           ; half (0..1)
 
-    s_sub_co_u32       s8, s30, 1
-    s_sub_co_u32       s8, s8, s4
+    ARCH_S_SUB_U32       s8, s30, 1
+    ARCH_S_SUB_U32       s8, s8, s4
     v_cmp_gt_u32       vcc_lo, s8, v1
     v_cndmask_b32      v3, s8, v1
 .endm
@@ -153,8 +152,8 @@ head_a_done:
     .if MM4_TILE == 1
     v_lshrrev_b32      v3, 2, v0
     v_and_b32          v4, 3, v0
-    s_sub_co_u32       s8, s31, 1
-    s_sub_co_u32       s8, s8, s5
+    ARCH_S_SUB_U32       s8, s31, 1
+    ARCH_S_SUB_U32       s8, s8, s5
     v_cmp_gt_u32       vcc_lo, s8, v3
     v_cndmask_b32      v5, s8, v3, vcc_lo
     v_mul_lo_u32       v12, v5, s25
@@ -166,8 +165,8 @@ head_a_done:
     v_add_nc_u32       v6, 8192, v6
     v_lshl_add_u32     v68, v5, 4, v6
     .else
-    s_sub_co_u32       s8, s31, 1
-    s_sub_co_u32       s8, s8, s5
+    ARCH_S_SUB_U32       s8, s31, 1
+    ARCH_S_SUB_U32       s8, s8, s5
     v_cmp_gt_u32       vcc_lo, s8, v1
     v_cndmask_b32      v3, s8, v1
     v_mul_lo_u32       v12, v3, s25
@@ -188,10 +187,33 @@ head_a_done:
     v_add_nc_u32       v14, v7, v6         ; lds_st_c1
 
     v_and_b32          v1, 15, v0          ; idx
-    v_lshrrev_b32      v2, 4, v0
-    v_and_b32          v2, 1, v2           ; kh
     v_lshrrev_b32      v3, 1, v1
     v_and_b32          v3, 3, v3           ; swiz
+    .if ARCH_IS_RDNA35
+    ; RDNA 3.5 needs all 4 swizzled k-chunk addresses per lane: (0..3 ^ swiz) * 16
+    v_lshlrev_b32      v4, 4, v3           ; (0 ^ swiz) * 16
+    v_xor_b32          v5, 1, v3
+    v_lshlrev_b32      v5, 4, v5           ; (1 ^ swiz) * 16
+    v_xor_b32          v8, 2, v3
+    v_lshlrev_b32      v8, 4, v8           ; (2 ^ swiz) * 16
+    v_xor_b32          v9, 3, v3
+    v_lshlrev_b32      v9, 4, v9           ; (3 ^ swiz) * 16
+    v_add_nc_u32       v6, s6, v1
+    v_lshlrev_b32      v6, 6, v6
+    v_add_nc_u32       v15, v6, v4         ; lds_a_k0
+    v_add_nc_u32       v144, v6, v5        ; lds_a_k1
+    v_add_nc_u32       v$(MM4_LDS_A_HI), v6, v8 ; lds_a_k2
+    v_add_nc_u32       v145, v6, v9        ; lds_a_k3
+    v_add_nc_u32       v6, s7, v1
+    v_lshlrev_b32      v6, 6, v6
+    v_add_nc_u32       v6, $(MM4_B_LDS_OFF), v6
+    v_add_nc_u32       v$(MM4_LDS_B_LO), v6, v4 ; lds_b_k0
+    v_add_nc_u32       v146, v6, v5        ; lds_b_k1
+    v_add_nc_u32       v$(MM4_LDS_B_HI), v6, v8 ; lds_b_k2
+    v_add_nc_u32       v147, v6, v9        ; lds_b_k3
+    .else
+    v_lshrrev_b32      v2, 4, v0
+    v_and_b32          v2, 1, v2           ; kh
     v_xor_b32          v4, v2, v3
     v_lshlrev_b32      v4, 4, v4
     v_add_nc_u32       v5, 2, v2
@@ -206,6 +228,7 @@ head_a_done:
     v_add_nc_u32       v6, $(MM4_B_LDS_OFF), v6
     v_add_nc_u32       v$(MM4_LDS_B_LO), v6, v4
     v_add_nc_u32       v$(MM4_LDS_B_HI), v6, v5
+    .endif
 .endm
 
 .macro MM4_ZERO_ACC
@@ -221,18 +244,18 @@ head_a_done:
 
 ; Issue B F32 loads (2 x b128 for 128x64, 4 x b128 for 128x128 / 64x128).
 .macro MM4_LOAD_B
-    global_load_b128   v[$(MM4_B_BASE):$(MM4_B_BASE+3)], v12, s[18:19] offset:0  scope:SCOPE_CU
-    global_load_b128   v[$(MM4_B_BASE+4):$(MM4_B_BASE+7)], v12, s[18:19] offset:16 scope:SCOPE_CU
+    global_load_b128   v[$(MM4_B_BASE):$(MM4_B_BASE+3)], v12, s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(MM4_B_BASE+4):$(MM4_B_BASE+7)], v12, s[18:19] offset:16 $(ARCH_SCOPE_CU)
     .if MM4_TILE != 1
-    global_load_b128   v[$(MM4_B_BASE+8):$(MM4_B_BASE+11)], v12, s[18:19] offset:32 scope:SCOPE_CU
-    global_load_b128   v[$(MM4_B_BASE+12):$(MM4_B_BASE+15)], v12, s[18:19] offset:48 scope:SCOPE_CU
+    global_load_b128   v[$(MM4_B_BASE+8):$(MM4_B_BASE+11)], v12, s[18:19] offset:32 $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(MM4_B_BASE+12):$(MM4_B_BASE+15)], v12, s[18:19] offset:48 $(ARCH_SCOPE_CU)
     .endif
 .endm
 
 ; Wait for B loads, convert F32 -> packed F16, store to LDS buffer (buf=0|1),
 ; barrier, and advance B pointer by 128 bytes (32 floats).
 .macro MM4_STORE_B_NO_ADV buf, is_bf16=0
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     .if \is_bf16
         .for _p, 0, 4
     v_add_nc_u32       v$(MM4_B_BASE+_p*2), 0x7fff, v$(MM4_B_BASE+_p*2)
@@ -263,15 +286,14 @@ head_a_done:
         .endif
     ds_store_b128      v14, v[6:9] offset:$(\buf * MM4_BUF_STRIDE + MM4_B_LDS_OFF)
     .endif
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 .endm
 
 .macro MM4_STORE_B_AND_SYNC buf, is_bf16=0
     MM4_STORE_B_NO_ADV \buf, is_bf16=\is_bf16
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
 .endm
 
 ; Compute one BK=32 K-block from LDS buffer (buf=0|1): 2 x K16 halves.
@@ -280,6 +302,58 @@ head_a_done:
     .for _kh, 0, 2
         .set _la, (_kh == 0 ? 15 : MM4_LDS_A_HI)
         .set _lb, (_kh == 0 ? MM4_LDS_B_LO : MM4_LDS_B_HI)
+    .if ARCH_IS_RDNA35
+        .set _la1, (_kh == 0 ? 144 : 145)
+        .set _lb1, (_kh == 0 ? 146 : 147)
+    ds_load_b128       v[16:19],   v$(_la)  offset:$(_boff)
+    ds_load_b128       v[20:23],   v$(_la1) offset:$(_boff)
+    ds_load_b128       v[148:151], v$(_la)  offset:$(_boff+1024)
+    ds_load_b128       v[152:155], v$(_la1) offset:$(_boff+1024)
+    ds_load_b128       v[24:27],   v$(_lb)  offset:$(_boff)
+    ds_load_b128       v[28:31],   v$(_lb1) offset:$(_boff)
+    ds_load_b128       v[156:159], v$(_lb)  offset:$(_boff+1024)
+    ds_load_b128       v[160:163], v$(_lb1) offset:$(_boff+1024)
+        .if MM4_TILE == 0
+    ds_load_b128       v[164:167], v$(_lb)  offset:$(_boff+2048)
+    ds_load_b128       v[168:171], v$(_lb1) offset:$(_boff+2048)
+    ds_load_b128       v[172:175], v$(_lb)  offset:$(_boff+3072)
+    ds_load_b128       v[176:179], v$(_lb1) offset:$(_boff+3072)
+        .endif
+    ARCH_WAIT_DS       0
+        .if MM4_TILE == 0
+            .if \is_bf16
+    v_wmma_f32_16x16x16_bf16 v[32:39], v[16:23],   v[24:31],   v[32:39]
+    v_wmma_f32_16x16x16_bf16 v[40:47], v[16:23],   v[156:163], v[40:47]
+    v_wmma_f32_16x16x16_bf16 v[48:55], v[16:23],   v[164:171], v[48:55]
+    v_wmma_f32_16x16x16_bf16 v[56:63], v[16:23],   v[172:179], v[56:63]
+    v_wmma_f32_16x16x16_bf16 v[64:71], v[148:155], v[24:31],   v[64:71]
+    v_wmma_f32_16x16x16_bf16 v[72:79], v[148:155], v[156:163], v[72:79]
+    v_wmma_f32_16x16x16_bf16 v[80:87], v[148:155], v[164:171], v[80:87]
+    v_wmma_f32_16x16x16_bf16 v[88:95], v[148:155], v[172:179], v[88:95]
+            .else
+    v_wmma_f32_16x16x16_f16  v[32:39], v[16:23],   v[24:31],   v[32:39]
+    v_wmma_f32_16x16x16_f16  v[40:47], v[16:23],   v[156:163], v[40:47]
+    v_wmma_f32_16x16x16_f16  v[48:55], v[16:23],   v[164:171], v[48:55]
+    v_wmma_f32_16x16x16_f16  v[56:63], v[16:23],   v[172:179], v[56:63]
+    v_wmma_f32_16x16x16_f16  v[64:71], v[148:155], v[24:31],   v[64:71]
+    v_wmma_f32_16x16x16_f16  v[72:79], v[148:155], v[156:163], v[72:79]
+    v_wmma_f32_16x16x16_f16  v[80:87], v[148:155], v[164:171], v[80:87]
+    v_wmma_f32_16x16x16_f16  v[88:95], v[148:155], v[172:179], v[88:95]
+            .endif
+        .else
+            .if \is_bf16
+    v_wmma_f32_16x16x16_bf16 v[32:39], v[16:23],   v[24:31],   v[32:39]
+    v_wmma_f32_16x16x16_bf16 v[40:47], v[16:23],   v[156:163], v[40:47]
+    v_wmma_f32_16x16x16_bf16 v[48:55], v[148:155], v[24:31],   v[48:55]
+    v_wmma_f32_16x16x16_bf16 v[56:63], v[148:155], v[156:163], v[56:63]
+            .else
+    v_wmma_f32_16x16x16_f16  v[32:39], v[16:23],   v[24:31],   v[32:39]
+    v_wmma_f32_16x16x16_f16  v[40:47], v[16:23],   v[156:163], v[40:47]
+    v_wmma_f32_16x16x16_f16  v[48:55], v[148:155], v[24:31],   v[48:55]
+    v_wmma_f32_16x16x16_f16  v[56:63], v[148:155], v[156:163], v[56:63]
+            .endif
+        .endif
+    .else
     ds_load_b128       v[16:19],   v$(_la) offset:$(_boff)
     ds_load_b128       v[20:23],   v$(_la) offset:$(_boff+1024)
     ds_load_b128       v[24:27],   v$(_lb) offset:$(_boff)
@@ -288,7 +362,7 @@ head_a_done:
     ds_load_b128       v[100:103], v$(_lb) offset:$(_boff+2048)
     ds_load_b128       v[104:107], v$(_lb) offset:$(_boff+3072)
         .endif
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
         .if MM4_TILE == 0
             .if \is_bf16
     v_wmma_f32_16x16x16_bf16 v[32:39], v[16:19], v[24:27],   v[32:39]
@@ -300,14 +374,14 @@ head_a_done:
     v_wmma_f32_16x16x16_bf16 v[80:87], v[20:23], v[100:103], v[80:87]
     v_wmma_f32_16x16x16_bf16 v[88:95], v[20:23], v[104:107], v[88:95]
             .else
-    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27],   v[32:39]
-    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31],   v[40:47]
-    v_wmma_f32_16x16x16_f16 v[48:55], v[16:19], v[100:103], v[48:55]
-    v_wmma_f32_16x16x16_f16 v[56:63], v[16:19], v[104:107], v[56:63]
-    v_wmma_f32_16x16x16_f16 v[64:71], v[20:23], v[24:27],   v[64:71]
-    v_wmma_f32_16x16x16_f16 v[72:79], v[20:23], v[28:31],   v[72:79]
-    v_wmma_f32_16x16x16_f16 v[80:87], v[20:23], v[100:103], v[80:87]
-    v_wmma_f32_16x16x16_f16 v[88:95], v[20:23], v[104:107], v[88:95]
+    v_wmma_f32_16x16x16_f16  v[32:39], v[16:19], v[24:27],   v[32:39]
+    v_wmma_f32_16x16x16_f16  v[40:47], v[16:19], v[28:31],   v[40:47]
+    v_wmma_f32_16x16x16_f16  v[48:55], v[16:19], v[100:103], v[48:55]
+    v_wmma_f32_16x16x16_f16  v[56:63], v[16:19], v[104:107], v[56:63]
+    v_wmma_f32_16x16x16_f16  v[64:71], v[20:23], v[24:27],   v[64:71]
+    v_wmma_f32_16x16x16_f16  v[72:79], v[20:23], v[28:31],   v[72:79]
+    v_wmma_f32_16x16x16_f16  v[80:87], v[20:23], v[100:103], v[80:87]
+    v_wmma_f32_16x16x16_f16  v[88:95], v[20:23], v[104:107], v[88:95]
             .endif
         .else
             .if \is_bf16
@@ -316,18 +390,20 @@ head_a_done:
     v_wmma_f32_16x16x16_bf16 v[48:55], v[20:23], v[24:27],   v[48:55]
     v_wmma_f32_16x16x16_bf16 v[56:63], v[20:23], v[28:31],   v[56:63]
             .else
-    v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27],   v[32:39]
-    v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31],   v[40:47]
-    v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27],   v[48:55]
-    v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31],   v[56:63]
+    v_wmma_f32_16x16x16_f16  v[32:39], v[16:19], v[24:27],   v[32:39]
+    v_wmma_f32_16x16x16_f16  v[40:47], v[16:19], v[28:31],   v[40:47]
+    v_wmma_f32_16x16x16_f16  v[48:55], v[20:23], v[24:27],   v[48:55]
+    v_wmma_f32_16x16x16_f16  v[56:63], v[20:23], v[28:31],   v[56:63]
             .endif
         .endif
+    .endif
     .endr
 .endm
 
 ; Epilogue shared by all 3 tile geometries (lg: 4 col groups, 128x64 & 64x128: 2 col groups).
 .macro MM4_EPILOGUE
 epilogue:
+    ARCH_WMMA_ACC_SHUFFLE 32, $(MM4_TILE == 0 ? 8 : 4)
     v_and_b32          v1, 15, v0          ; lane_n (0..15)
     v_lshrrev_b32      v2, 4, v0
     v_and_b32          v2, 1, v2
@@ -339,16 +415,16 @@ epilogue:
     v_add_nc_u32       v6, s4, v4          ; global_m0
     v_lshlrev_b32      v8, 2, v4           ; local_m0 * 4
 
-    s_add_co_u32       s8, s4, s6
-    s_add_co_u32       s8, s8, 32
+    ARCH_S_ADD_U32       s8, s4, s6
+    ARCH_S_ADD_U32       s8, s8, 32
     s_cmp_ge_u32       s30, s8
     s_cbranch_scc0     epilogue_edge
 
-    s_add_co_u32       s8, s5, s7
+    ARCH_S_ADD_U32       s8, s5, s7
     .if MM4_TILE == 0
-    s_add_co_u32       s8, s8, 64
+    ARCH_S_ADD_U32       s8, s8, 64
     .else
-    s_add_co_u32       s8, s8, 32
+    ARCH_S_ADD_U32       s8, s8, 32
     .endif
     s_cmp_ge_u32       s31, s8
     s_cbranch_scc0     epilogue_edge
@@ -361,12 +437,12 @@ epilogue:
         .endif
     v_mul_lo_u32       v7, v3, s27
     v_add_nc_u32       v7, v7, v8
-    global_store_b128  v7, v[$(32+_c*8):$(35+_c*8)], s[20:21] offset:0  scope:SCOPE_CU
-    global_store_b128  v7, v[$(36+_c*8):$(39+_c*8)], s[20:21] offset:16 scope:SCOPE_CU
-    global_store_b128  v7, v[$(_m1+_c*8):$(_m1+3+_c*8)], s[20:21] offset:64 scope:SCOPE_CU
-    global_store_b128  v7, v[$(_m1+4+_c*8):$(_m1+7+_c*8)], s[20:21] offset:80 scope:SCOPE_CU
+    global_store_b128  v7, v[$(32+_c*8):$(35+_c*8)], s[20:21] offset:0  $(ARCH_SCOPE_CU)
+    global_store_b128  v7, v[$(36+_c*8):$(39+_c*8)], s[20:21] offset:16 $(ARCH_SCOPE_CU)
+    global_store_b128  v7, v[$(_m1+_c*8):$(_m1+3+_c*8)], s[20:21] offset:64 $(ARCH_SCOPE_CU)
+    global_store_b128  v7, v[$(_m1+4+_c*8):$(_m1+7+_c*8)], s[20:21] offset:80 $(ARCH_SCOPE_CU)
     .endr
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 epilogue_edge:
@@ -444,14 +520,14 @@ edge_do_store:
     v_cmp_gt_u32       vcc_lo, s30, v9
         .endif
     s_and_saveexec_b32 s9, vcc_lo
-    global_store_b32   v7, v$(16+_i), s[20:21] offset:$(_i*4) scope:SCOPE_CU
+    global_store_b32   v7, v$(16+_i), s[20:21] offset:$(_i*4) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s9
     .endr
     .for _i, 0, 8
     v_add_nc_u32       v9, $(16+_i), v6
     v_cmp_gt_u32       vcc_lo, s30, v9
     s_and_saveexec_b32 s9, vcc_lo
-    global_store_b32   v7, v$(24+_i), s[20:21] offset:$(64+_i*4) scope:SCOPE_CU
+    global_store_b32   v7, v$(24+_i), s[20:21] offset:$(64+_i*4) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s9
     .endr
 
@@ -459,10 +535,10 @@ edge_col_next:
     s_mov_b32          exec_lo, s8
     v_add_nc_u32       v3, 16, v3
     v_add_nc_u32       v5, 16, v5
-    s_add_co_u32       s12, s12, 1
+    ARCH_S_ADD_U32       s12, s12, 1
     s_cmp_lt_u32       s12, $(_nc)
     s_cbranch_scc1     edge_col_loop
 
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 .endm

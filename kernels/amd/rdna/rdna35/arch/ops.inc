@@ -50,19 +50,19 @@
 .endm
 
 .macro ARCH_WAIT_KM n=0
-    s_waitcnt          lgkmcnt(\n)
+    s_waitcnt          lgkmcnt($(\n))
 .endm
 
 .macro ARCH_WAIT_LOAD n=0
-    s_waitcnt          vmcnt(\n)
+    s_waitcnt          vmcnt($(\n))
 .endm
 
 .macro ARCH_WAIT_DS n=0
-    s_waitcnt          lgkmcnt(\n)
+    s_waitcnt          lgkmcnt($(\n))
 .endm
 
 .macro ARCH_WAIT_STORE n=0
-    s_waitcnt_vscnt    null, \n
+    s_waitcnt_vscnt    null, $(\n)
 .endm
 
 .macro ARCH_BARRIER
@@ -159,4 +159,36 @@
 
 .macro ARCH_GLOBAL_STORE_B128_SYS vaddr, data, saddr
     global_store_b128  \vaddr, \data, \saddr glc
+.endm
+
+; Convert RDNA 3.5 Wave32 WMMA D[0..7] (half=0: even rows, half=1: odd rows)
+; into RDNA 4 layout (half=0: rows 0..7, half=1: rows 8..15) so epilogues stay identical.
+; Clobbers v[16:27], vcc_lo, and s[54:55].
+.macro ARCH_WMMA_ACC_SHUFFLE base, n_tiles
+    s_mov_b32          s54, 0x76543210
+    s_mov_b32          s55, 0xfedcba98
+    v_and_b32          v16, 16, v0
+    v_cmp_ne_u32       vcc_lo, 0, v16
+    .for _wt, 0, \n_tiles
+        .set _wa, (\base + _wt * 8)
+    v_cndmask_b32      v16, v$(_wa+4), v$(_wa+0), vcc_lo
+    v_cndmask_b32      v17, v$(_wa+5), v$(_wa+1), vcc_lo
+    v_cndmask_b32      v18, v$(_wa+6), v$(_wa+2), vcc_lo
+    v_cndmask_b32      v19, v$(_wa+7), v$(_wa+3), vcc_lo
+    v_permlanex16_b32  v16, v16, s54, s55
+    v_permlanex16_b32  v17, v17, s54, s55
+    v_permlanex16_b32  v18, v18, s54, s55
+    v_permlanex16_b32  v19, v19, s54, s55
+    v_cndmask_b32      v20, v$(_wa+0), v16, vcc_lo
+    v_cndmask_b32      v21, v16, v$(_wa+4), vcc_lo
+    v_cndmask_b32      v22, v$(_wa+1), v17, vcc_lo
+    v_cndmask_b32      v23, v17, v$(_wa+5), vcc_lo
+    v_cndmask_b32      v24, v$(_wa+2), v18, vcc_lo
+    v_cndmask_b32      v25, v18, v$(_wa+6), vcc_lo
+    v_cndmask_b32      v26, v$(_wa+3), v19, vcc_lo
+    v_cndmask_b32      v27, v19, v$(_wa+7), vcc_lo
+        .for _wk, 0, 8
+    v_mov_b32          v$(_wa+_wk), v$(20+_wk)
+        .endr
+    .endr
 .endm

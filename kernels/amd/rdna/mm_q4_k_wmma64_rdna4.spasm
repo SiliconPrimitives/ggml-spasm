@@ -5,6 +5,7 @@
 .ifndef MM4_T16
     .error "mm_q4_k_wmma64_rdna4.inc: caller must define MM4_T16 (0 or 1)"
 .endif
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma64_common.inc"
 
     MM4_64_PROLOGUE_HEADONLY magic_sub=0xe400e400
@@ -34,10 +35,10 @@
     .endif
 
 k_loop:
-    global_load_b128   v[80:83], v11, s[18:19] offset:0  scope:SCOPE_CU
-    global_load_b128   v[84:87], v11, s[18:19] offset:16 scope:SCOPE_CU
-    global_load_b128   v[88:91], v11, s[18:19] offset:32 scope:SCOPE_CU
-    global_load_b128   v[92:95], v11, s[18:19] offset:48 scope:SCOPE_CU
+    global_load_b128   v[80:83], v11, s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[84:87], v11, s[18:19] offset:16 $(ARCH_SCOPE_CU)
+    global_load_b128   v[88:91], v11, s[18:19] offset:32 $(ARCH_SCOPE_CU)
+    global_load_b128   v[92:95], v11, s[18:19] offset:48 $(ARCH_SCOPE_CU)
     s_and_b32          s43, s13, 7         ; sb (0..7)
     s_and_b32          s44, s43, 1         ; sb & 1
     s_cmp_lg_u32       s44, 0              ; odd sb -> qs & hdr already cached!
@@ -45,19 +46,19 @@ k_loop:
     s_lshr_b32         s44, s43, 1         ; g = sb >> 1 (0..3)
     .if MM4_T16
     s_lshl_b32         s44, s44, 9         ; g * 512 (Q4_K_T16)
-    s_add_co_u32       s44, s44, 256       ; 256 + g * 512
+    ARCH_S_ADD_U32       s44, s44, 256       ; 256 + g * 512
     .else
     s_lshl_b32         s44, s44, 5         ; g * 32
-    s_add_co_u32       s44, s44, 16        ; 16 + g * 32
+    ARCH_S_ADD_U32       s44, s44, 16        ; 16 + g * 32
     .endif
     v_add_nc_u32       v2, v10, v77        ; a_row_off + h * 16
     v_add_nc_u32       v2, s44, v2         ; qs gmem offset
-    global_load_b128   v[68:71], v2,  s[16:17] offset:0 scope:SCOPE_CU
+    global_load_b128   v[68:71], v2,  s[16:17] offset:0 $(ARCH_SCOPE_CU)
     s_cmp_lg_u32       s43, 0              ; sb == 0 -> also load hdr
     s_cbranch_scc1     q4k_loads_wait
-    global_load_b128   v[64:67], v10, s[16:17] offset:0 scope:SCOPE_CU
+    global_load_b128   v[64:67], v10, s[16:17] offset:0 $(ARCH_SCOPE_CU)
 q4k_loads_wait:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     MM4_64_PACK_STORE_B src_base=80, lds_off=5120
 
     s_cmp_lg_u32       s43, 0
@@ -115,12 +116,12 @@ q4k_sc_sel:
     .endr
     s_cmp_eq_u32       s43, 7
     s_cbranch_scc0     q4k_no_adv
-    s_add_co_u32       s16, s16, $(MM4_T16 ? 2304 : 144)
-    s_add_co_ci_u32    s17, s17, 0
+    ARCH_S_ADD_U32       s16, s16, $(MM4_T16 ? 2304 : 144)
+    ARCH_S_ADDC_U32    s17, s17, 0
 q4k_no_adv:
 
     MM4_64_WMMA_STEP
-    s_add_co_u32       s13, s13, 1
+    ARCH_S_ADD_U32       s13, s13, 1
     s_cmp_lt_u32       s13, s22
     s_cbranch_scc1     k_loop
 

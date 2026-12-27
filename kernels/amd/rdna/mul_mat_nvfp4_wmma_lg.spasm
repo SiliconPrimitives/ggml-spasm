@@ -1,6 +1,7 @@
 ; RDNA4 (gfx1201) Large 128x128x32 Double-Buffered XOR-Swizzled WMMA MUL_MAT NVFP4 x F32 -> F32
 .set MM4_TILE, 0
 .set MM4_T16, 0
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma_common.inc"
 
     MM4_HEADER
@@ -25,16 +26,16 @@
     s_lshr_b32         s12, s22, 1
 
 .macro NVFP4_LOAD_A
-    global_load_b32    v132, v10, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b64    v[134:135], v11, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b64    v[136:137], v11, s[16:17] offset:16 scope:SCOPE_CU
+    global_load_b32    v132, v10, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b64    v[134:135], v11, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b64    v[136:137], v11, s[16:17] offset:16 $(ARCH_SCOPE_CU)
 .endm
 
 .macro NVFP4_UNPACK_SUB sub, buf
     .set _off, (\buf * MM4_BUF_STRIDE)
     .set _q0, (134 + \sub * 2)
     .if \sub == 0
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
     v_lshrrev_b32      v132, v124, v132
     v_and_b32          v2, 255, v132
     .else
@@ -95,13 +96,13 @@ nv_loop:
     NVFP4_UNPACK_SUB 1, 1
     MM4_STORE_B_NO_ADV 1
 
-    s_sub_co_u32       s12, s12, 1
+    ARCH_S_SUB_U32       s12, s12, 1
     s_cmp_eq_u32       s12, 0
     s_cbranch_scc1     tail_buf1
-    s_add_co_u32       s16, s16, 36
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_S_ADD_U32       s16, s16, 36
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
 
     NVFP4_LOAD_A
     MM4_LOAD_B

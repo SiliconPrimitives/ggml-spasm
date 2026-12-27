@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) 64x64x32 WMMA MUL_MAT Q3_K x F32 -> F32
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma64_common.inc"
 
     MM4_64_PROLOGUE_PTRS
@@ -19,13 +20,13 @@
     s_lshr_b32         s14, s22, 3
     s_mov_b32          s13, 0
 sb_loop:
-    global_load_b128   v[96:99], v12, s[16:17] offset:0   scope:SCOPE_CU ; hmask
-    global_load_b128   v[68:71], v12, s[16:17] offset:32  scope:SCOPE_CU ; qs[0..31]
-    global_load_b32    v64,      v10, s[16:17] offset:96  scope:SCOPE_CU ; sc0
-    global_load_b32    v65,      v10, s[16:17] offset:100 scope:SCOPE_CU ; sc1
-    global_load_b32    v66,      v10, s[16:17] offset:104 scope:SCOPE_CU ; sc2
-    global_load_u16    v73,      v10, s[16:17] offset:108 scope:SCOPE_CU ; d
-    s_wait_loadcnt     0
+    global_load_b128   v[96:99], v12, s[16:17] offset:0   $(ARCH_SCOPE_CU) ; hmask
+    global_load_b128   v[68:71], v12, s[16:17] offset:32  $(ARCH_SCOPE_CU) ; qs[0..31]
+    global_load_b32    v64,      v10, s[16:17] offset:96  $(ARCH_SCOPE_CU) ; sc0
+    global_load_b32    v65,      v10, s[16:17] offset:100 $(ARCH_SCOPE_CU) ; sc1
+    global_load_b32    v66,      v10, s[16:17] offset:104 $(ARCH_SCOPE_CU) ; sc2
+    global_load_u16    v73,      v10, s[16:17] offset:108 $(ARCH_SCOPE_CU) ; d
+    ARCH_WAIT_LOAD     0
     v_mov_b32          v1, v73
     v_cvt_f32_f16      v72, v1
     v_lshrrev_b32      v3, 4, v64
@@ -51,7 +52,7 @@ sb_loop:
         .set _sh_r, (100 + (_sb & 1))
         .set _qsh,  ((_sb & 3) * 2)
         .if _sb == 4
-    global_load_b128   v[68:71], v12, s[16:17] offset:64 scope:SCOPE_CU ; qs[32..63]
+    global_load_b128   v[68:71], v12, s[16:17] offset:64 $(ARCH_SCOPE_CU) ; qs[32..63]
         .endif
     MM4_64_LOAD_STORE_B
     v_bfe_u32          v3, v$(_sc_r), v$(_sh_r), 8
@@ -93,9 +94,9 @@ sb_loop:
     MM4_64_WMMA_STEP
     .endr
 
-    s_add_co_u32       s16, s16, 110
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s13, s13, 1
+    ARCH_S_ADD_U32       s16, s16, 110
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s13, s13, 1
     s_cmp_lt_u32       s13, s14
     s_cbranch_scc1     sb_loop
 

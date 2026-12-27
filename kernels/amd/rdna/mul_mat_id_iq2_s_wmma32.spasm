@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) Expert-Grouped 64x32x32 BF16 WMMA MUL_MAT_ID IQ2_S x F32 -> F32
+.include "arch/ops.inc"
 .include "inc/iq_sign_macros.inc"
 .equ IQ_BLK_BYTES, 82
 .equ IQ_HALF_MUL,  2
@@ -6,31 +7,31 @@
 
 .macro iq_wmma32_subblock
     s_lshl_b32         s46, s14, 2
-    s_add_co_u32       s46, s46, 2         ; 2 + ib*4
-    s_add_co_u32       s47, s14, 66        ; 66 + ib
+    ARCH_S_ADD_U32       s46, s46, 2         ; 2 + ib*4
+    ARCH_S_ADD_U32       s47, s14, 66        ; 66 + ib
     v_add_nc_u32       v1, s46, v10
     v_add_nc_u32       v1, v1, v58         ; + a_half*2
     v_add_nc_u32       v2, s47, v10
-    global_load_u16    v16, v1, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_u16    v18, v1, s[16:17] offset:32 scope:SCOPE_CU
-    global_load_u8     v17, v2, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_u8     v19, v2, s[16:17] offset:8  scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v16, v1, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_u16    v18, v1, s[16:17] offset:32 $(ARCH_SCOPE_CU)
+    global_load_u8     v17, v2, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_u8     v19, v2, s[16:17] offset:8  $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_lshrrev_b32      v17, v57, v17       ; qh >> (a_half*4)
 .for p, 0, 2
     v_bfe_u32          v2, v16, $(p * 8), 8
     v_bfe_u32          v3, v17, $(p * 2), 2
     v_lshl_or_b32      v2, v3, 8, v2
     v_lshlrev_b32      v2, 3, v2
-    global_load_b64    v[$(20 + p*2):$(21 + p*2)], v2, s[44:45] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[$(20 + p*2):$(21 + p*2)], v2, s[44:45] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
 .endr
-    global_load_b128   v[48:51], v11, s[18:19] offset:0  scope:SCOPE_CU
-    global_load_b128   v[52:55], v11, s[18:19] offset:16 scope:SCOPE_CU
+    global_load_b128   v[48:51], v11, s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[52:55], v11, s[18:19] offset:16 $(ARCH_SCOPE_CU)
     v_bfe_u32          v19, v19, v57, 4    ; sc nibble for a_half
     v_lshl_or_b32      v19, v19, 1, 1
     v_cvt_f32_u32      v19, v19
     v_mul_f32          v1, v56, v19        ; dl
-    s_wait_loadcnt     2
+    ARCH_WAIT_LOAD     2
 .for j, 0, 4
     iq_sign4_apply     v$(20 + j), v18, $(j * 4), v2, v3, v4, s40, s41, s42
 .endr

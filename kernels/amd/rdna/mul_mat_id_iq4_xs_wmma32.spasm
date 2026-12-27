@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) MUL_MAT_ID IQ4_XS x F32 -> F32 via 2x1 WMMA (64x32 tile, 4 waves/WG = 128 threads)
+.include "arch/ops.inc"
 .include "inc/mmi_wmma32_common.inc"
 MMI32_PROLOGUE_HEAD mode=STD
     v_lshlrev_b32      v61, 2, v5
@@ -18,12 +19,12 @@ MMI32_PROLOGUE_B
 sb_loop:
 .for _sb, 0, 8
 .if _sb == 0
-    global_load_b64    v[62:63], v10, s[16:17] offset:0 scope:SCOPE_CU
+    global_load_b64    v[62:63], v10, s[16:17] offset:0 $(ARCH_SCOPE_CU)
 .endif
-    global_load_b128   v[64:67], v10, s[16:17] offset:$(8 + _sb * 16) scope:SCOPE_CU
-    global_load_b128   v[48:51], v11, s[18:19] offset:0  scope:SCOPE_CU
-    global_load_b128   v[52:55], v11, s[18:19] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     2
+    global_load_b128   v[64:67], v10, s[16:17] offset:$(8 + _sb * 16) $(ARCH_SCOPE_CU)
+    global_load_b128   v[48:51], v11, s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[52:55], v11, s[18:19] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     2
 .if _sb == 0
     v_cvt_f32_f16      v68, v62
 .endif
@@ -61,9 +62,9 @@ sb_loop:
 .endr
     MMI32_B_STORE_AND_WMMA adv_b=1
 .endr
-    s_add_co_u32       s16, s16, 136
-    s_add_co_ci_u32    s17, s17, 0
-    s_sub_co_u32       s12, s12, 1
+    ARCH_S_ADD_U32       s16, s16, 136
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_SUB_U32       s12, s12, 1
     s_cmp_gt_u32       s12, 0
     s_cbranch_scc1     sb_loop
 MMI32_EPILOGUE

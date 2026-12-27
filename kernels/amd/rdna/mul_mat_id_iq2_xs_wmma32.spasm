@@ -1,4 +1,5 @@
 ; RDNA4 (gfx1201) Expert-Grouped 64x32x32 BF16 WMMA MUL_MAT_ID IQ2_XS x F32 -> F32
+.include "arch/ops.inc"
 .include "inc/iq_sign_macros.inc"
 .equ IQ_BLK_BYTES, 74
 .equ IQ_HALF_MUL,  2
@@ -6,27 +7,27 @@
 
 .macro iq_wmma32_subblock
     s_lshl_b32         s46, s14, 3
-    s_add_co_u32       s46, s46, 2         ; 2 + ib*8
-    s_add_co_u32       s47, s14, 66        ; 66 + ib
+    ARCH_S_ADD_U32       s46, s46, 2         ; 2 + ib*8
+    ARCH_S_ADD_U32       s47, s14, 66        ; 66 + ib
     v_add_nc_u32       v1, s46, v10
     v_add_nc_u32       v1, v1, v57         ; + a_half*4
     v_add_nc_u32       v2, s47, v10
-    global_load_b32    v16, v1, s[16:17] offset:0 scope:SCOPE_CU
-    global_load_u8     v19, v2, s[16:17] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v16, v1, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v19, v2, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_u32          v2, v16, 0, 9
     v_lshlrev_b32      v2, 3, v2
-    global_load_b64    v[20:21], v2, s[44:45] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[20:21], v2, s[44:45] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     v_bfe_u32          v2, v16, 16, 9
     v_lshlrev_b32      v2, 3, v2
-    global_load_b64    v[22:23], v2, s[44:45] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b128   v[48:51], v11, s[18:19] offset:0  scope:SCOPE_CU
-    global_load_b128   v[52:55], v11, s[18:19] offset:16 scope:SCOPE_CU
+    global_load_b64    v[22:23], v2, s[44:45] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b128   v[48:51], v11, s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[52:55], v11, s[18:19] offset:16 $(ARCH_SCOPE_CU)
     v_bfe_u32          v19, v19, v57, 4
     v_lshl_or_b32      v19, v19, 1, 1
     v_cvt_f32_u32      v19, v19
     v_mul_f32          v1, v56, v19        ; dl
-    s_wait_loadcnt     2
+    ARCH_WAIT_LOAD     2
     iq_sign7_pair_apply v20, v21, v16, 9,  v2, v3, v4, v5, v2, s40, s41, s42
     iq_sign7_pair_apply v22, v23, v16, 25, v2, v3, v4, v5, v2, s40, s41, s42
 .endm

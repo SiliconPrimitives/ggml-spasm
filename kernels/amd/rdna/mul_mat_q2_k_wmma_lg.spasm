@@ -1,6 +1,7 @@
 ; RDNA4 (gfx1201) Large 128x128x32 Double-Buffered XOR-Swizzled WMMA MUL_MAT Q2_K x F32 -> F32
 .set MM4_TILE, 0
 .set MM4_T16, 0
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma_common.inc"
 
     MM4_HEADER
@@ -23,9 +24,9 @@
     s_lshr_b32         s12, s22, 3
 
 .macro Q2K_LOAD_HDR
-    global_load_b128   v[124:127], v10, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b32    v130,       v10, s[16:17] offset:80 scope:SCOPE_CU
-    global_load_b128   v[134:137], v11, s[16:17] offset:16 scope:SCOPE_CU
+    global_load_b128   v[124:127], v10, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b32    v130,       v10, s[16:17] offset:80 $(ARCH_SCOPE_CU)
+    global_load_b128   v[134:137], v11, s[16:17] offset:16 $(ARCH_SCOPE_CU)
 .endm
 
 .macro Q2K_DEQ_SB sb, buf, is_hdr=0
@@ -34,7 +35,7 @@
     .set _sh_r, (142 + (\sb & 1))
     .set _qsh,  ((\sb & 3) * 2)
     .if \is_hdr || \sb == 4
-    s_wait_loadcnt     4
+    ARCH_WAIT_LOAD     4
     .endif
     .if \is_hdr
     v_mov_b32          v1, v130
@@ -87,7 +88,7 @@ sb_loop:
         .set _nxt_buf, (1 - _cur_buf)
         .set _nxt_sb,  (_sb + 1)
         .if _nxt_sb == 4
-    global_load_b128   v[134:137], v11, s[16:17] offset:48 scope:SCOPE_CU
+    global_load_b128   v[134:137], v11, s[16:17] offset:48 $(ARCH_SCOPE_CU)
         .endif
     MM4_LOAD_B
     MM4_WMMA_STEP _cur_buf
@@ -99,13 +100,13 @@ sb_loop:
         .endif
     .endr
 
-    s_sub_co_u32       s12, s12, 1
+    ARCH_S_SUB_U32       s12, s12, 1
     s_cmp_eq_u32       s12, 0
     s_cbranch_scc1     tail_buf1
-    s_add_co_u32       s16, s16, 84
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_S_ADD_U32       s16, s16, 84
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
     Q2K_LOAD_HDR
     MM4_LOAD_B
     MM4_WMMA_STEP 1

@@ -65,8 +65,8 @@ MMI32_PROLOGUE_B
     s_lshr_b32         s12, s24, 3         ; n_sb = K / 256
 sb_loop:
 .if IQ_IS_IQ1_M
-    global_load_b64    v[16:17], v10, s[16:17] offset:48 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b64    v[16:17], v10, s[16:17] offset:48 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_u32          v56, v16, 12, 4
     v_lshrrev_b32      v2, 24, v16
     v_and_b32          v2, 0x00f0, v2
@@ -80,8 +80,8 @@ sb_loop:
     v_cvt_f32_f16      v56, v56
     v_mul_f32          v56, s43, v56
 .else
-    global_load_u16    v56, v10, s[16:17] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v56, v10, s[16:17] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v56, v56
 .ifdef IQ_SCALE_HEX
     v_mul_f32          v56, s43, v56
@@ -100,35 +100,26 @@ ib_loop:
     ds_store_b128      v13, v[6:9] offset:16
 
     ; Wait for B loads, convert 8 F32 -> 8 BF16 -> LDS B_tile, barrier, 4x BF16 WMMA
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 .for k, 0, 4
     v_add_nc_u32       v$(48 + k*2), 0x7fff, v$(48 + k*2)
     v_add_nc_u32       v$(49 + k*2), 0x7fff, v$(49 + k*2)
     v_perm_b32         v$(6 + k), v$(49 + k*2), v$(48 + k*2), s51
 .endr
     ds_store_b128      v28, v[6:9] offset:0
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-.for ksub, 0, 2
-    ds_load_b128       v[16:19], v14 offset:$(ksub * 32)
-    ds_load_b128       v[20:23], v14 offset:$(1280 + ksub * 32)
-    ds_load_b128       v[24:27], v15 offset:$(ksub * 32)
-    s_wait_dscnt       0
-    v_wmma_f32_16x16x16_bf16 v[32:39], v[16:19], v[24:27], v[32:39]
-    v_wmma_f32_16x16x16_bf16 v[40:47], v[20:23], v[24:27], v[40:47]
-.endr
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-    s_add_co_u32       s18, s18, 128
-    s_add_co_ci_u32    s19, s19, 0
-    s_add_co_u32       s14, s14, 1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
+    MMI32_WMMA_STEP    is_bf16=1
+    ARCH_BARRIER
+    ARCH_S_ADD_U32       s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
+    ARCH_S_ADD_U32       s14, s14, 1
     s_cmp_lt_u32       s14, 8
     s_cbranch_scc1     ib_loop
 
-    s_add_co_u32       s16, s16, IQ_BLK_BYTES
-    s_add_co_ci_u32    s17, s17, 0
-    s_sub_co_u32       s12, s12, 1
+    ARCH_S_ADD_U32       s16, s16, IQ_BLK_BYTES
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_SUB_U32       s12, s12, 1
     s_cmp_gt_u32       s12, 0
     s_cbranch_scc1     sb_loop
 

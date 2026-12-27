@@ -3,6 +3,7 @@
 ;   .set MM4_TILE, 0 (128x128 lg) | 1 (128x64) | 2 (64x128)
 ;   .set MM4_T16,  0 (plain)      | 1 (T16 repacked)
 
+.include "arch/ops.inc"
 .include "inc/mm_rdna4_wmma_common.inc"
 
 .set Q4K_OFF_MUL, (MM4_T16 ? 16 : 1)
@@ -72,7 +73,7 @@
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     \lbl_skip
     .endif
-    s_wait_loadcnt     $(MM4_B_LOADS)
+    ARCH_WAIT_LOAD     $(MM4_B_LOADS)
     v_lshrrev_b32      v2, 16, v$(Q4K_HDR)
     v_cvt_f32_f16      v$(Q4K_D), v$(Q4K_HDR)
     v_cvt_f32_f16      v$(Q4K_DMIN), v2
@@ -108,7 +109,7 @@
     s_cbranch_scc0     \lbl_skip
     .endif
     .if \need_wait
-    s_wait_loadcnt     $(MM4_B_LOADS)
+    ARCH_WAIT_LOAD     $(MM4_B_LOADS)
     .endif
     .set _sc_r, (\sb < 4 ? Q4K_SC0 : Q4K_SC4)
     .set _m_r,  (\sb < 4 ? Q4K_M0  : Q4K_M4)
@@ -141,8 +142,8 @@
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_aload_0
     .endif
-    global_load_b128   v[$(Q4K_HDR):$(Q4K_HDR+3)], v10, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[$(Q4K_QS):$(Q4K_QS+3)], v11, s[16:17] offset:$(16*Q4K_OFF_MUL) scope:SCOPE_CU
+    global_load_b128   v[$(Q4K_HDR):$(Q4K_HDR+3)], v10, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(Q4K_QS):$(Q4K_QS+3)], v11, s[16:17] offset:$(16*Q4K_OFF_MUL) $(ARCH_SCOPE_CU)
     .if MM4_A_GUARD
 skip_aload_0:
     .endif
@@ -161,7 +162,7 @@ sb_loop:
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_aload_$(_sb)
             .endif
-    global_load_b128   v[$(Q4K_QS):$(Q4K_QS+3)], v11, s[16:17] offset:$((16 + (_nxt_sb/2)*32)*Q4K_OFF_MUL) scope:SCOPE_CU
+    global_load_b128   v[$(Q4K_QS):$(Q4K_QS+3)], v11, s[16:17] offset:$((16 + (_nxt_sb/2)*32)*Q4K_OFF_MUL) $(ARCH_SCOPE_CU)
             .if MM4_A_GUARD
 skip_aload_$(_sb):
             .endif
@@ -173,17 +174,17 @@ skip_aload_$(_sb):
     .endr
 
     ; --- sb=7 (WMMAs from buf1) + prefetch next superblock sb=0 into buf0 if more remain ---
-    s_sub_co_u32       s12, s12, 1
+    ARCH_S_SUB_U32       s12, s12, 1
     s_cmp_eq_u32       s12, 0
     s_cbranch_scc1     tail_buf1
-    s_add_co_u32       s16, s16, $(Q4K_SB_BYTES)
-    s_add_co_ci_u32    s17, s17, 0
+    ARCH_S_ADD_U32       s16, s16, $(Q4K_SB_BYTES)
+    ARCH_S_ADDC_U32    s17, s17, 0
     .if MM4_A_GUARD
     s_cmp_lt_u32       s10, 4
     s_cbranch_scc0     skip_aload_next
     .endif
-    global_load_b128   v[$(Q4K_HDR):$(Q4K_HDR+3)], v10, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[$(Q4K_QS):$(Q4K_QS+3)], v11, s[16:17] offset:$(16*Q4K_OFF_MUL) scope:SCOPE_CU
+    global_load_b128   v[$(Q4K_HDR):$(Q4K_HDR+3)], v10, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[$(Q4K_QS):$(Q4K_QS+3)], v11, s[16:17] offset:$(16*Q4K_OFF_MUL) $(ARCH_SCOPE_CU)
     .if MM4_A_GUARD
 skip_aload_next:
     .endif

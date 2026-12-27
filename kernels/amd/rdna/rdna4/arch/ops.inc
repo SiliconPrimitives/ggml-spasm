@@ -161,3 +161,7 @@
 .macro ARCH_GLOBAL_STORE_B128_SYS vaddr, data, saddr
     global_store_b128  \vaddr, \data, \saddr scope:SCOPE_SYS
 .endm
+
+; No-op on RDNA 4: Wave32 WMMA accumulators are already in linear (0..7 / 8..15) row order.
+.macro ARCH_WMMA_ACC_SHUFFLE base, n_tiles
+.endm
