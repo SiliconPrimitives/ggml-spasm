@@ -41,7 +41,7 @@
 ; MC16 (32-Row x 16-Col) shared prologue, loop helpers, and epilogue
 ; ============================================================================
 
-.macro MC16_PROLOGUE sb_bytes, is_t16, has_lut, s44_early
+.macro MC16_PROLOGUE sb_bytes, is_t16, has_lut
     s_mov_b32          s36, s2                      ; wgid_x
     s_mov_b32          s11, s3                      ; wgid_y
     s_mov_b32          s12, s4                      ; wgid_z (head)
@@ -163,9 +163,6 @@ head_a_done:
     .for _m, 0, 16
     s_mov_b32          s$(48+_m), $(_m * 0x11111111)
     .endr
-    .if \s44_early
-    s_mov_b32          s44, 0x0f0f0f0f
-    .endif
 
     s_lshr_b32         s40, s24, 8                  ; n_sb = K / 256
     s_mov_b32          s41, s34                     ; sb_idx = k_wid (0..1)
@@ -243,25 +240,6 @@ ptr_init_done:
     .endr
 .endm
 
-.macro MC16_ACCUM_PERMLANE nv_regs, ds_lo, ds_hi, s_idx, src_base, has_m
-    .if \has_m
-    v_mov_b32          v90, v79
-    .endif
-    .for _p, 0, (\nv_regs / 2)
-        .set _ds_reg, (_p < 2 ? \ds_lo : \ds_hi)
-        .set _sm0, ((_p & 1) == 0 ? 48 + \s_idx : 56 + \s_idx)
-        .set _sm1, ((_p & 1) == 0 ? 52 + \s_idx : 60 + \s_idx)
-    v_permlane16_b32   v88, v$(_ds_reg), s$(_sm0), s$(_sm0)
-    v_permlane16_b32   v89, v$(_ds_reg), s$(_sm1), s$(_sm1)
-    v_dual_fmac_f32    v$(8+_p*2), v88, v$(\src_base+_p*2) :: v_dual_fmac_f32 v$(9+_p*2), v89, v$(\src_base+_p*2+1)
-        .if \has_m
-    v_permlane16_b32   v88, v$(_ds_reg+1), s$(_sm0), s$(_sm0)
-    v_permlane16_b32   v89, v$(_ds_reg+1), s$(_sm1), s$(_sm1)
-    v_dual_fmac_f32    v$(16+_p*2), v88, v90 :: v_dual_fmac_f32 v$(17+_p*2), v89, v79
-        .endif
-    .endr
-.endm
-
 ; Dynamic permlane accumulation reading running masks from s[64:71] (swapped between .rfor halves).
 .macro MC16_ACCUM_PERMLANE_DYN nv_regs, ds_lo, ds_hi, s_off, src_base, has_m
     .if \has_m
@@ -283,13 +261,13 @@ ptr_init_done:
 .endm
 
 ; Byte-parallel repack of Q4_K/Q5_K upper 4 subblock scales (v27 + top 2 bits of v25/v26 -> v25/v26).
-.macro MC16_REPACK_K4_SCALES_HI
-    v_and_b32          v88, s44, v27
+.macro MC16_REPACK_K4_SCALES_HI m0f=s44
+    v_and_b32          v88, \m0f, v27
     v_lshrrev_b32      v89, 2, v25
     v_and_b32          v89, 0x30303030, v89
     v_or_b32           v25, v88, v89
     v_lshrrev_b32      v88, 4, v27
-    v_and_b32          v88, s44, v88
+    v_and_b32          v88, \m0f, v88
     v_lshrrev_b32      v89, 2, v26
     v_and_b32          v89, 0x30303030, v89
     v_or_b32           v26, v88, v89
@@ -312,21 +290,6 @@ ptr_init_done:
     v_dual_fmac_f32    v$(_p*2), v90, v$(16+_p*2) :: v_dual_fmac_f32 v$(_p*2+1), v91, v$(17+_p*2)
         .endif
     .endr
-.endm
-
-.macro MC16_K_STEP sb_step, loop_lbl, is_last
-    s_add_u32          s41, s41, 2
-    s_add_u32          s16, s16, $(\sb_step)
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s18, s18, 512                ; 2 * 256 B
-    s_addc_u32         s19, s19, 0
-    s_add_u32          s20, s20, 128                ; 2 * 64 B
-    s_addc_u32         s21, s21, 0
-    s_cmp_lt_u32       s41, s40
-    s_cbranch_scc1     \loop_lbl
-    .if \is_last == 0
-    s_branch           k_loop_done
-    .endif
 .endm
 
 .macro MC16_EPILOGUE lds_base

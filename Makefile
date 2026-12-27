@@ -18,7 +18,7 @@ LDFLAGS := -shared \
            -L$(abspath $(LLAMA_BUILD_DIR)/bin) -Wl,-rpath,$(abspath $(LLAMA_BUILD_DIR)/bin) -lggml-base -lm
 
 KERNELS  := $(wildcard kernels/*.spasm)
-INCLUDES := $(wildcard kernels/inc/*.inc)
+INCLUDES := $(wildcard kernels/inc/*.inc kernels/inc/*/*.inc)
 TARGET   := build/libggml-spasm.so
 BENCH_DEEP_CTX := build/bench_deep_ctx
 

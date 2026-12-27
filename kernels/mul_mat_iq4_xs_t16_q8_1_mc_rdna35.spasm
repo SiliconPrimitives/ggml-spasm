@@ -1,3 +1,4 @@
-; RDNA 3.5 (gfx1150) 32-Row x 16-Col INT8 WMMA MUL_MAT IQ4_XS_T16 x Q8_1 -> F32
-.set MC_T16, 1
-.include "inc/mm_iq4_xs_mc_rdna35.inc"
+; RDNA 3.5 (gfx1150) 32x16 INT8 WMMA MUL_MAT IQ4_XS_T16 x Q8_1 -> F32
+.setstr MC_QUANT, "iq4_xs"
+.set    MC_T16,   1
+.include "inc/algo/mm_mc16_k256_rdna35.inc"
