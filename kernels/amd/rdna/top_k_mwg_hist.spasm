@@ -13,15 +13,15 @@
 ;   [0x30] n_wg     : u32 (1..32)
 ;   [0x34] chunk    : u32 (multiple of 4)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 8192
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     ; s[16:17]=ptr_src, s[20:21]=ptr_hist, s26=ne0, s28=n_wg, s29=chunk
-    s_mov_b32          s4, ttmp9           ; wg_id
+    s_mov_b32          s4, $(ARCH_WGID_X)           ; wg_id
 
     ; Clear 2048 u32 LDS histogram (8 stores per thread)
     v_lshlrev_b32      v20, 2, v0          ; tid * 4
@@ -35,28 +35,27 @@
     ds_store_b32       v20, v21 offset:5120
     ds_store_b32       v20, v21 offset:6144
     ds_store_b32       v20, v21 offset:7168
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ; Compute slice [start (s32), end (s33))
     s_mul_i32          s32, s4, s29        ; wg_id * chunk
     s_min_u32          s32, s32, s26       ; start
-    s_add_co_u32       s33, s32, s29
+    ARCH_S_ADD_U32       s33, s32, s29
     s_min_u32          s33, s33, s26       ; end
 
     v_lshlrev_b32      v23, 4, v0          ; tid * 16 bytes (4 floats)
 
     ; Fast 4-wide b128 loop (1024 floats / iter)
 loop_x4:
-    s_add_co_u32       s34, s32, 1024
+    ARCH_S_ADD_U32       s34, s32, 1024
     s_cmp_le_u32       s34, s33
     s_cbranch_scc0     loop_x1
 
     s_lshl_b32         s35, s32, 2         ; base * 4
     v_add_nc_u32       v1, s35, v23
-    global_load_b128   v[4:7], v1, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[4:7], v1, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     ; Element 0 (v4)
     v_cmp_eq_u32       vcc_lo, 0x80000000, v4
@@ -102,7 +101,7 @@ loop_x4:
     v_lshlrev_b32      v8, 2, v8
     ds_add_u32         v8, v22
 
-    s_add_co_u32       s32, s32, 1024
+    ARCH_S_ADD_U32       s32, s32, 1024
     s_branch           loop_x4
 
     ; Scalar tail loop (<= 256 floats / iter)
@@ -114,8 +113,8 @@ loop_x1:
     s_and_saveexec_b32 s35, vcc_lo
     s_cbranch_execz    tail_next
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v4, v2, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v4, v2, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cmp_eq_u32       vcc_lo, 0x80000000, v4
     v_cndmask_b32      v4, v4, v21, vcc_lo
     v_ashrrev_i32      v8, 31, v4
@@ -127,24 +126,23 @@ loop_x1:
     ds_add_u32         v8, v22
 tail_next:
     s_mov_b32          exec_lo, s35
-    s_add_co_u32       s32, s32, 256
+    ARCH_S_ADD_U32       s32, s32, 256
     s_branch           loop_x1
 
 hist_store:
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ; Store LDS[0..8191] -> ptr_hist + wg_id * 8192 (2 x b128 per thread!)
     s_lshl_b32         s34, s4, 13         ; wg_id * 8192
-    s_add_co_u32       s20, s20, s34
-    s_add_co_ci_u32    s21, s21, 0
+    ARCH_S_ADD_U32       s20, s20, s34
+    ARCH_S_ADDC_U32    s21, s21, 0
 
     ds_load_b128       v[4:7],  v23 offset:0
     ds_load_b128       v[8:11], v23 offset:4096
-    s_wait_dscnt       0
-    global_store_b128  v23, v[4:7],  s[20:21] offset:0 scope:SCOPE_CU
+    ARCH_WAIT_DS       0
+    global_store_b128  v23, v[4:7],  s[20:21] offset:0 $(ARCH_SCOPE_CU)
     v_add_nc_u32       v24, 4096, v23
-    global_store_b128  v24, v[8:11], s[20:21] offset:0 scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v24, v[8:11], s[20:21] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm

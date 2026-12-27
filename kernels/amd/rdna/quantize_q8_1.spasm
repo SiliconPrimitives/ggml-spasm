@@ -16,17 +16,16 @@
 ;   [0x28] k_bytes : u32 (K)
 ;   [0x2c] pad     : u32
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b256        s[16:23], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b128        s[24:27], s[0:1], 0x20 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b256        s[16:23], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b128        s[24:27], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     ; s[16:17]=ptr_src, s[18:19]=ptr_qs, s[20:21]=ptr_ds
     ; s22=n_blks, s23=nb11, s24=nb12, s25=n_cols, s26=k_bytes
-    s_and_b32          s4, ttmp7, 0xffff   ; col (0..N-1)
-    s_lshr_b32         s5, ttmp7, 16       ; head (0..ne12-1)
+    ARCH_WGID_YZ       s4, s5
 
     ; ptr_src += col * nb11 + head * nb12
     v_mov_b32          v1, s4
@@ -34,22 +33,22 @@
     v_mul_hi_u32       v3, v1, s23
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
 
     v_mov_b32          v1, s5
     v_mul_lo_u32       v2, v1, s24
     v_mul_hi_u32       v3, v1, s24
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
 
     ; col_idx = head * n_cols + col
     v_mov_b32          v1, s5
     v_mul_lo_u32       v2, v1, s25
     v_readfirstlane_b32 s8, v2
-    s_add_co_u32       s8, s8, s4          ; col_idx
+    ARCH_S_ADD_U32       s8, s8, s4          ; col_idx
 
     ; ptr_qs += col_idx * k_bytes
     v_mov_b32          v1, s8
@@ -57,8 +56,8 @@
     v_mul_hi_u32       v3, v1, s26
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    ARCH_S_ADD_U32       s18, s18, s6
+    ARCH_S_ADDC_U32    s19, s19, s7
 
     ; ptr_ds += col_idx * (n_blks * 8)
     s_lshl_b32         s9, s22, 3          ; n_blks * 8
@@ -66,11 +65,11 @@
     v_mul_hi_u32       v3, v1, s9
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s20, s20, s6
-    s_add_co_ci_u32    s21, s21, s7
+    ARCH_S_ADD_U32       s20, s20, s6
+    ARCH_S_ADDC_U32    s21, s21, s7
 
     ; blk = wgid_x * 32 + (tid >> 2), sub = tid & 3
-    s_lshl_b32         s10, ttmp9, 5       ; wgid_x * 32
+    s_lshl_b32         s10, $(ARCH_WGID_X), 5       ; wgid_x * 32
     v_lshrrev_b32      v1, 2, v0           ; local_blk (0..31)
     v_add_nc_u32       v1, s10, v1         ; blk
     v_and_b32          v2, 3, v0           ; sub (0..3)
@@ -84,17 +83,17 @@
     v_lshlrev_b32      v4, 5, v2
     v_add_nc_u32       v3, v3, v4
 
-    global_load_b128   v[8:11],  v3, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[12:15], v3, s[16:17] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[8:11],  v3, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[12:15], v3, s[16:17] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     ; Block amax across 4 sub-lanes (0..3)
-    v_max3_num_f32     v4, |v8|,  |v9|,  |v10|
-    v_max3_num_f32     v5, |v11|, |v12|, |v13|
-    v_max3_num_f32     v4, v4,    |v14|, |v15|
-    v_max_num_f32      v4, v4,    v5
-    v_max_num_f32_dpp  v4, v4, v4 quad_perm:[1,0,3,2]
-    v_max_num_f32_dpp  v4, v4, v4 quad_perm:[2,3,0,1]
+    ARCH_V_MAX3_F32     v4, |v8|,  |v9|,  |v10|
+    ARCH_V_MAX3_F32     v5, |v11|, |v12|, |v13|
+    ARCH_V_MAX3_F32     v4, v4,    |v14|, |v15|
+    ARCH_V_MAX_F32      v4, v4,    v5
+    ARCH_V_MAX_F32_DPP  v4, v4, v4, quad_perm:[1,0,3,2]
+    ARCH_V_MAX_F32_DPP  v4, v4, v4, quad_perm:[2,3,0,1]
 
     s_mov_b32          s30, 0x3c010204     ; 1/127.0f
     s_mov_b32          s31, 0x42fe0000     ; 127.0f
@@ -113,14 +112,14 @@
     v_dual_mul_f32     v10, v10, v6 :: v_dual_mul_f32 v11, v11, v7
     v_dual_mul_f32     v12, v12, v6 :: v_dual_mul_f32 v13, v13, v7
     v_dual_mul_f32     v14, v14, v6 :: v_dual_mul_f32 v15, v15, v7
-    v_med3_num_f32     v8,  v8,  -s31, s31
-    v_med3_num_f32     v9,  v9,  -s31, s31
-    v_med3_num_f32     v10, v10, -s31, s31
-    v_med3_num_f32     v11, v11, -s31, s31
-    v_med3_num_f32     v12, v12, -s31, s31
-    v_med3_num_f32     v13, v13, -s31, s31
-    v_med3_num_f32     v14, v14, -s31, s31
-    v_med3_num_f32     v15, v15, -s31, s31
+    ARCH_V_MED3_F32     v8,  v8,  -s31, s31
+    ARCH_V_MED3_F32     v9,  v9,  -s31, s31
+    ARCH_V_MED3_F32     v10, v10, -s31, s31
+    ARCH_V_MED3_F32     v11, v11, -s31, s31
+    ARCH_V_MED3_F32     v12, v12, -s31, s31
+    ARCH_V_MED3_F32     v13, v13, -s31, s31
+    ARCH_V_MED3_F32     v14, v14, -s31, s31
+    ARCH_V_MED3_F32     v15, v15, -s31, s31
     v_rndne_f32        v8,  v8
     v_rndne_f32        v9,  v9
     v_rndne_f32        v10, v10
@@ -149,7 +148,7 @@
     v_lshlrev_b32      v4, 5, v1
     v_lshlrev_b32      v5, 3, v2
     v_add_nc_u32       v4, v4, v5
-    global_store_b64   v4, v[16:17], s[18:19] scope:SCOPE_CU
+    global_store_b64   v4, v[16:17], s[18:19] $(ARCH_SCOPE_CU)
 
     ; Compute sum_lo16 (sub 0+1) and sum_hi16 (sub 2+3)
     v_dot4_i32_i8      v6, s34, v16, 0
@@ -162,9 +161,9 @@
     v_cmp_eq_u32       vcc_lo, 0, v2
     s_and_saveexec_b32 s12, vcc_lo
     v_lshlrev_b32      v4, 3, v1           ; blk * 8
-    global_store_b64   v4, v[20:21], s[20:21] scope:SCOPE_CU
+    global_store_b64   v4, v[20:21], s[20:21] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s12
 
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm

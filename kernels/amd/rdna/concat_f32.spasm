@@ -18,20 +18,19 @@
 ;   [0x44] d_nb2 : u32 (s33)
 ;   [0x48..0x4f] pad[2]
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b64         s[32:33], s[0:1], 0x40 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b64         s[32:33], s[0:1], 0x40 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s22, v1
     s_and_saveexec_b32 s8, vcc_lo
     s_cbranch_execz    done
 
-    s_and_b32          s4, ttmp7, 0xffff   ; i1
-    s_lshr_b32         s5, ttmp7, 16       ; i2
+    ARCH_WGID_YZ       s4, s5
 
     ; ptr_d += i1 * d_nb1 + i2 * d_nb2
     v_mov_b32          v8, s4
@@ -39,15 +38,15 @@
     v_mul_hi_u32       v10, v8, s32
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s20, s20, s6
-    s_add_co_ci_u32    s21, s21, s7
+    ARCH_S_ADD_U32       s20, s20, s6
+    ARCH_S_ADDC_U32    s21, s21, s7
     v_mov_b32          v8, s5
     v_mul_lo_u32       v9, v8, s33
     v_mul_hi_u32       v10, v8, s33
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s20, s20, s6
-    s_add_co_ci_u32    s21, s21, s7
+    ARCH_S_ADD_U32       s20, s20, s6
+    ARCH_S_ADDC_U32    s21, s21, s7
 
     v_mul_lo_u32       v2, v1, s31         ; dst byte off
 
@@ -60,14 +59,14 @@
     ; dim == 1: compare i1 (s4) < split (s23)
     s_cmp_lt_u32       s4, s23
     s_cbranch_scc1     use_a
-    s_sub_co_u32       s4, s4, s23
+    ARCH_S_SUB_U32       s4, s4, s23
     s_branch           use_b
 
 dim2_sel:
     ; dim == 2: compare i2 (s5) < split (s23)
     s_cmp_lt_u32       s5, s23
     s_cbranch_scc1     use_a
-    s_sub_co_u32       s5, s5, s23
+    ARCH_S_SUB_U32       s5, s5, s23
 
 use_b:
     ; ptr_b += s4 * b_nb1 + s5 * b_nb2
@@ -76,20 +75,20 @@ use_b:
     v_mul_hi_u32       v10, v8, s29
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    ARCH_S_ADD_U32       s18, s18, s6
+    ARCH_S_ADDC_U32    s19, s19, s7
     v_mov_b32          v8, s5
     v_mul_lo_u32       v9, v8, s30
     v_mul_hi_u32       v10, v8, s30
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    ARCH_S_ADD_U32       s18, s18, s6
+    ARCH_S_ADDC_U32    s19, s19, s7
     v_mul_lo_u32       v3, v1, s28
-    global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    global_store_b32   v2, v5, s[20:21] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_load_b32    v5, v3, s[18:19] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
+    global_store_b32   v2, v5, s[20:21] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 use_a:
@@ -99,20 +98,20 @@ use_a:
     v_mul_hi_u32       v10, v8, s26
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
     v_mov_b32          v8, s5
     v_mul_lo_u32       v9, v8, s27
     v_mul_hi_u32       v10, v8, s27
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
     v_mul_lo_u32       v3, v1, s25
-    global_load_b32    v5, v3, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    global_store_b32   v2, v5, s[20:21] scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_load_b32    v5, v3, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
+    global_store_b32   v2, v5, s[20:21] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 dim0_path:
@@ -122,30 +121,30 @@ dim0_path:
     v_mul_hi_u32       v10, v8, s26
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
     v_mov_b32          v8, s5
     v_mul_lo_u32       v9, v8, s27
     v_mul_hi_u32       v10, v8, s27
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
 
     v_mov_b32          v8, s4
     v_mul_lo_u32       v9, v8, s29
     v_mul_hi_u32       v10, v8, s29
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    ARCH_S_ADD_U32       s18, s18, s6
+    ARCH_S_ADDC_U32    s19, s19, s7
     v_mov_b32          v8, s5
     v_mul_lo_u32       v9, v8, s30
     v_mul_hi_u32       v10, v8, s30
     v_readfirstlane_b32 s6, v9
     v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    ARCH_S_ADD_U32       s18, s18, s6
+    ARCH_S_ADDC_U32    s19, s19, s7
 
     ; Per-lane split on v1 < split (s23)
     v_cmp_gt_u32       vcc_lo, s23, v1
@@ -153,17 +152,17 @@ dim0_path:
     s_and_b32          exec_lo, s9, vcc_lo
     s_cbranch_execz    dim0_b
     v_mul_lo_u32       v3, v1, s25
-    global_load_b32    v5, v3, s[16:17] scope:SCOPE_CU
+    global_load_b32    v5, v3, s[16:17] $(ARCH_SCOPE_CU)
 dim0_b:
     s_and_not1_b32     exec_lo, s9, vcc_lo
     s_cbranch_execz    dim0_store
     v_subrev_nc_u32    v4, s23, v1
     v_mul_lo_u32       v3, v4, s28
-    global_load_b32    v5, v3, s[18:19] scope:SCOPE_CU
+    global_load_b32    v5, v3, s[18:19] $(ARCH_SCOPE_CU)
 dim0_store:
     s_mov_b32          exec_lo, s9
-    s_wait_loadcnt     0
-    global_store_b32   v2, v5, s[20:21] scope:SCOPE_CU
-    s_wait_storecnt    0
+    ARCH_WAIT_LOAD     0
+    global_store_b32   v2, v5, s[20:21] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm

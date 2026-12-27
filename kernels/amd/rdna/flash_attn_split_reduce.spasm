@@ -3,7 +3,7 @@
 ; into final normalized output dst[DV, HQ, NQ, B] (applying optional sinks and optional output gate).
 ; Launch: grid = (nq * 32, hq, b), wg = (32, 1, 1)
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
 .macro SR_PTR_ADD64 plo, phi, idx, stride
@@ -12,27 +12,26 @@
     v_mul_hi_u32       v4, v2, \stride
     v_readfirstlane_b32 s24, v3
     v_readfirstlane_b32 s25, v4
-    s_add_co_u32       \plo, \plo, s24
-    s_add_co_ci_u32    \phi, \phi, s25
+    ARCH_S_ADD_U32       \plo, \plo, s24
+    ARCH_S_ADDC_U32    \phi, \phi, s25
 .endm
 
-    s_load_b128        s[4:7],   s[0:1], 0x00 scope:SCOPE_CU
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU
-    s_load_b128        s[40:43], s[0:1], 0x40 scope:SCOPE_CU
-    s_load_b64         s[44:45], s[0:1], 0x50 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s21, s22
+    s_load_b128        s[4:7],   s[0:1], 0x00 $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU)
+    s_load_b128        s[40:43], s[0:1], 0x40 $(ARCH_SCOPE_CU)
+    s_load_b64         s[44:45], s[0:1], 0x50 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_mov_b32          s20, ttmp9          ; iq1 (0..nq-1)
-    s_and_b32          s21, ttmp7, 0xffff  ; iq2 (0..hq-1)
-    s_lshr_b32         s22, ttmp7, 16      ; iq3 (0..b-1)
+    s_mov_b32          s20, $(ARCH_WGID_X)          ; iq1 (0..nq-1)
 
     ; base_slot = ((iq3 * hq + iq2) * nq + iq1) * n_splits
     s_mul_i32          s23, s22, s12
-    s_add_co_u32       s23, s23, s21
+    ARCH_S_ADD_U32       s23, s23, s21
     s_mul_i32          s23, s23, s11
-    s_add_co_u32       s23, s23, s20
+    ARCH_S_ADD_U32       s23, s23, s20
     s_mul_i32          s23, s23, s13
     SR_PTR_ADD64       s4, s5, s23, s14
 
@@ -62,10 +61,10 @@ gate_ptr_done:
     s_cmp_eq_u32       s24, 0
     s_cbranch_scc1     no_sink_load
     s_lshl_b32         s24, s21, 2
-    s_add_co_u32       s6, s6, s24
-    s_add_co_ci_u32    s7, s7, 0
-    s_load_b32         s25, s[6:7], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_S_ADD_U32       s6, s6, s24
+    ARCH_S_ADDC_U32    s7, s7, 0
+    s_load_b32         s25, s[6:7], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
     v_mov_b32          v19, s25
     v_mov_b32          v18, v19
 no_sink_load:
@@ -81,23 +80,23 @@ max_loop:
     v_mov_b32          v3, 0
     v_cmp_gt_u32       vcc_lo, s13, v5
     s_and_saveexec_b32 s24, vcc_lo
-    global_load_b64    v[2:3], v1, s[26:27] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b64    v[2:3], v1, s[26:27] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_mov_b32          exec_lo, s24
     v_cmp_lt_f32       vcc_lo, 0, v3
-    v_max_num_f32      v4, v18, v2
+    ARCH_V_MAX_F32      v4, v18, v2
     v_cndmask_b32      v18, v18, v4, vcc_lo
-    s_add_co_u32       s26, s26, s34
-    s_add_co_ci_u32    s27, s27, 0
-    s_add_co_u32       s28, s28, 32
+    ARCH_S_ADD_U32       s26, s26, s34
+    ARCH_S_ADDC_U32    s27, s27, 0
+    ARCH_S_ADD_U32       s28, s28, 32
     s_branch           max_loop
 max_done:
-    v_max_num_f32_dpp  v18, v18, v18 quad_perm:[1,0,3,2]
-    v_max_num_f32_dpp  v18, v18, v18 quad_perm:[2,3,0,1]
-    v_max_num_f32_dpp  v18, v18, v18 row_xmask:4
-    v_max_num_f32_dpp  v18, v18, v18 row_xmask:8
+    ARCH_V_MAX_F32_DPP  v18, v18, v18, quad_perm:[1,0,3,2]
+    ARCH_V_MAX_F32_DPP  v18, v18, v18, quad_perm:[2,3,0,1]
+    ARCH_V_MAX_F32_DPP  v18, v18, v18, row_xmask:4
+    ARCH_V_MAX_F32_DPP  v18, v18, v18, row_xmask:8
     v_permlanex16_b32  v4, v18, s30, s31
-    v_max_num_f32      v18, v18, v4
+    ARCH_V_MAX_F32      v18, v18, v4
 
     ; Pass 2: accumulate S_final and O[0..15]
     .for _i, 0, 4
@@ -130,8 +129,8 @@ acc_chunk_loop:
     v_mov_b32          v3, 0
     v_cmp_gt_u32       vcc_lo, s13, v5
     s_and_saveexec_b32 s24, vcc_lo
-    global_load_b64    v[2:3], v1, s[26:27] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b64    v[2:3], v1, s[26:27] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_mov_b32          exec_lo, s24
 
     v_sub_f32          v23, v2, v18
@@ -150,7 +149,7 @@ acc_chunk_loop:
     v_add_f32          v4, v4, v5
     v_add_f32          v20, v20, v4
 
-    s_sub_co_u32       s33, s13, s28
+    ARCH_S_SUB_U32       s33, s13, s28
     s_min_u32          s33, s33, 32
     s_mov_b32          s32, 0
     s_mov_b32          s36, s26
@@ -165,7 +164,7 @@ acc_inner_loop:
 
     .for _c, 0, 16
     .set _tr, (_c < 8) ? (24 + _c) : (32 + _c)
-    global_load_b32    v$(_tr), v22, s[36:37] offset:$(_c * 128) scope:SCOPE_CU
+    global_load_b32    v$(_tr), v22, s[36:37] offset:$(_c * 128) $(ARCH_SCOPE_CU)
     .if (_c < 4) || (_c == 7)
     s_cmp_ge_u32       $((_c + 1) * 32), s10
     s_cbranch_scc1     acc_wait
@@ -173,7 +172,7 @@ acc_inner_loop:
     .endfor
 
 acc_wait:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     v_mov_b32          v4, s29
     .for _c, 0, 16
     .set _or, (_c < 8) ? (10 + _c) : (24 + _c)
@@ -186,15 +185,15 @@ acc_wait:
     .endfor
 
 acc_inner_next:
-    s_add_co_u32       s36, s36, s14
-    s_add_co_ci_u32    s37, s37, 0
-    s_add_co_u32       s32, s32, 1
+    ARCH_S_ADD_U32       s36, s36, s14
+    ARCH_S_ADDC_U32    s37, s37, 0
+    ARCH_S_ADD_U32       s32, s32, 1
     s_branch           acc_inner_loop
 
 acc_chunk_next:
-    s_add_co_u32       s26, s26, s34
-    s_add_co_ci_u32    s27, s27, 0
-    s_add_co_u32       s28, s28, 32
+    ARCH_S_ADD_U32       s26, s26, s34
+    ARCH_S_ADDC_U32    s27, s27, 0
+    ARCH_S_ADD_U32       s28, s28, 32
     s_branch           acc_chunk_loop
 
 acc_done:
@@ -217,7 +216,7 @@ acc_done:
     v_cmp_gt_u32       vcc_lo, s10, v2
     .endif
     s_and_saveexec_b32 s24, vcc_lo
-    global_store_b32   v21, v$(_or), s[8:9] offset:$(_c * 128) scope:SCOPE_CU
+    global_store_b32   v21, v$(_or), s[8:9] offset:$(_c * 128) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s24
     .if _c < 15
     s_cmp_ge_u32       $((_c + 1) * 32), s10
@@ -236,7 +235,7 @@ epilogue_gated:
     v_cmp_gt_u32       vcc_lo, s10, v2
     .endif
     s_and_saveexec_b32 s24, vcc_lo
-    global_load_b32    v$(_gr), v21, s[40:41] offset:$(_c * 128) scope:SCOPE_CU
+    global_load_b32    v$(_gr), v21, s[40:41] offset:$(_c * 128) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s24
     .if _c < 15
     s_cmp_ge_u32       $((_c + 1) * 32), s10
@@ -245,7 +244,7 @@ epilogue_gated:
     .endfor
 
 gate_wait:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     .for _c, 0, 16
     .set _or, (_c < 8) ? (10 + _c) : (24 + _c)
     .set _gr, (_c < 8) ? (24 + _c) : (32 + _c)
@@ -262,7 +261,7 @@ gate_wait:
     v_cmp_gt_u32       vcc_lo, s10, v2
     .endif
     s_and_saveexec_b32 s24, vcc_lo
-    global_store_b32   v21, v$(_or), s[8:9] offset:$(_c * 128) scope:SCOPE_CU
+    global_store_b32   v21, v$(_or), s[8:9] offset:$(_c * 128) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s24
     .if _c < 15
     s_cmp_ge_u32       $((_c + 1) * 32), s10
@@ -271,5 +270,5 @@ gate_wait:
     .endfor
 
 done:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

@@ -3,12 +3,14 @@
 .once
 
 .arch gfx1201
+.set ARCH_IS_RDNA35, 0
 
 ; On GFX12 (RDNA 4), hardware delivers wgid_x in ttmp9 and (wgid_y | (wgid_z << 16)) in ttmp7.
 .setstr ARCH_WGID_X, "ttmp9"
 .setstr ARCH_WGID_Y_RAW, "ttmp7"
 .setstr ARCH_SCOPE_CU, "scope:SCOPE_CU"
 .setstr ARCH_TH_LOAD_HT, "th:TH_LOAD_HT"
+.setstr ARCH_TH_LOAD_NT, "th:TH_LOAD_NT"
 
 .macro ARCH_WGID_Y dst_y
     s_and_b32          \dst_y, ttmp7, 0xffff
@@ -82,6 +84,14 @@
 
 .macro ARCH_S_SUBB_U32 dst, src0, src1
     s_sub_co_ci_u32    \dst, \src0, \src1
+.endm
+
+.macro ARCH_S_ADD_I32 dst, src0, src1
+    s_add_co_i32       \dst, \src0, \src1
+.endm
+
+.macro ARCH_S_SUB_I32 dst, src0, src1
+    s_sub_co_i32       \dst, \src0, \src1
 .endm
 
 .macro ARCH_S_LOAD_B32 dst, base, off=0x0

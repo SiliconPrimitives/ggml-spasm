@@ -36,24 +36,23 @@
 ;   [0x88] nbd_h      : u32
 ;   [0x8c] nbd_oc     : u32
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_knl, ptr_src
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; ptr_dst, dst_w, oc_base
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; IC, KW, KH, KD
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; IW, IH, ID, knl_f16
-    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; s0, s1, p0, p1
-    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; d0, d1, d2, dz_s2_m_p2
-    s_load_b128        s[28:31], s[0:1], 0x60 scope:SCOPE_CU ; nbs_w, nbs_h, nbs_d, nbs_ic
-    s_load_b128        s[32:35], s[0:1], 0x70 scope:SCOPE_CU ; nbk_w, nbk_h, nbk_d, nbk_ic
-    s_load_b128        s[36:39], s[0:1], 0x80 scope:SCOPE_CU ; nbk_oc, nbd_w, nbd_h, nbd_oc
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s40, s41
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; ptr_knl, ptr_src
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; ptr_dst, dst_w, oc_base
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; IC, KW, KH, KD
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; IW, IH, ID, knl_f16
+    s_load_b128        s[20:23], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; s0, s1, p0, p1
+    s_load_b128        s[24:27], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; d0, d1, d2, dz_s2_m_p2
+    s_load_b128        s[28:31], s[0:1], 0x60 $(ARCH_SCOPE_CU) ; nbs_w, nbs_h, nbs_d, nbs_ic
+    s_load_b128        s[32:35], s[0:1], 0x70 $(ARCH_SCOPE_CU) ; nbk_w, nbk_h, nbk_d, nbk_ic
+    s_load_b128        s[36:39], s[0:1], 0x80 $(ARCH_SCOPE_CU) ; nbk_oc, nbd_w, nbd_h, nbd_oc
+    ARCH_WAIT_KM       0
 
     ; dy = ttmp7 & 0xffff, ioc = oc_base + (ttmp7 >> 16)
-    s_and_b32          s40, ttmp7, 0xffff  ; dy
-    s_lshr_b32         s41, ttmp7, 16
-    s_add_co_u32       s41, s41, s11       ; ioc
+    ARCH_S_ADD_U32       s41, s41, s11       ; ioc
 
     ; ptr_knl += ioc * nbk_oc (s36)
     v_mov_b32          v8, s41
@@ -61,8 +60,8 @@
     v_mul_hi_u32       v10, v8, s36
     v_readfirstlane_b32 s42, v9
     v_readfirstlane_b32 s43, v10
-    s_add_co_u32       s4, s4, s42
-    s_add_co_ci_u32    s5, s5, s43
+    ARCH_S_ADD_U32       s4, s4, s42
+    ARCH_S_ADDC_U32    s5, s5, s43
 
     ; ptr_dst += dy * nbd_h (s38) + ioc * nbd_oc (s39)
     v_mov_b32          v8, s40
@@ -70,18 +69,18 @@
     v_mul_hi_u32       v10, v8, s38
     v_readfirstlane_b32 s42, v9
     v_readfirstlane_b32 s43, v10
-    s_add_co_u32       s8, s8, s42
-    s_add_co_ci_u32    s9, s9, s43
+    ARCH_S_ADD_U32       s8, s8, s42
+    ARCH_S_ADDC_U32    s9, s9, s43
     v_mov_b32          v8, s41
     v_mul_lo_u32       v9, v8, s39
     v_mul_hi_u32       v10, v8, s39
     v_readfirstlane_b32 s42, v9
     v_readfirstlane_b32 s43, v10
-    s_add_co_u32       s8, s8, s42
-    s_add_co_ci_u32    s9, s9, s43
+    ARCH_S_ADD_U32       s8, s8, s42
+    ARCH_S_ADDC_U32    s9, s9, s43
 
     ; dx = ttmp9 * 64 + v0
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s10, v1
     s_and_saveexec_b32 s44, vcc_lo
     s_cbranch_execz    done
@@ -92,7 +91,7 @@
 
     ; sy_base (s45) = dy * s1 - p1
     s_mul_i32          s45, s40, s21
-    s_sub_co_i32       s45, s45, s23
+    ARCH_S_SUB_I32       s45, s45, s23
 
     v_mov_b32          v10, 0              ; sum = 0.0f
     v_mov_b32          v15, 0              ; zero vaddr for uniform kernel loads
@@ -109,16 +108,16 @@ loop_ic:
     v_mul_hi_u32       v11, v8, s31
     v_readfirstlane_b32 s48, v9
     v_readfirstlane_b32 s49, v11
-    s_add_co_u32       s48, s6, s48
-    s_add_co_ci_u32    s49, s7, s49
+    ARCH_S_ADD_U32       s48, s6, s48
+    ARCH_S_ADDC_U32    s49, s7, s49
 
     ; knl_ic (s[50:51]) = ptr_knl + ic * nbk_ic (s35)
     v_mul_lo_u32       v9, v8, s35
     v_mul_hi_u32       v11, v8, s35
     v_readfirstlane_b32 s50, v9
     v_readfirstlane_b32 s51, v11
-    s_add_co_u32       s50, s4, s50
-    s_add_co_ci_u32    s51, s5, s51
+    ARCH_S_ADD_U32       s50, s4, s50
+    ARCH_S_ADDC_U32    s51, s5, s51
 
     ; Loop kz = 0..KD-1 (s52)
     s_mov_b32          s52, 0
@@ -128,7 +127,7 @@ loop_kz:
 
     ; sz = dz_s2_m_p2 (s27) + kz * d2 (s26)
     s_mul_i32          s53, s52, s26
-    s_add_co_i32       s53, s53, s27
+    ARCH_S_ADD_I32       s53, s53, s27
     s_cmp_lt_u32       s53, s18            ; unsigned sz < ID
     s_cbranch_scc0     next_kz
 
@@ -138,8 +137,8 @@ loop_kz:
     v_mul_hi_u32       v11, v8, s30
     v_readfirstlane_b32 s54, v9
     v_readfirstlane_b32 s55, v11
-    s_add_co_u32       s54, s48, s54
-    s_add_co_ci_u32    s55, s49, s55
+    ARCH_S_ADD_U32       s54, s48, s54
+    ARCH_S_ADDC_U32    s55, s49, s55
 
     ; knl_z (s[56:57]) = knl_ic + kz * nbk_d (s34)
     v_mov_b32          v8, s52
@@ -147,8 +146,8 @@ loop_kz:
     v_mul_hi_u32       v11, v8, s34
     v_readfirstlane_b32 s56, v9
     v_readfirstlane_b32 s57, v11
-    s_add_co_u32       s56, s50, s56
-    s_add_co_ci_u32    s57, s51, s57
+    ARCH_S_ADD_U32       s56, s50, s56
+    ARCH_S_ADDC_U32    s57, s51, s57
 
     ; Loop ky = 0..KH-1 (s58)
     s_mov_b32          s58, 0
@@ -158,7 +157,7 @@ loop_ky:
 
     ; sy = sy_base (s45) + ky * d1 (s25)
     s_mul_i32          s59, s58, s25
-    s_add_co_i32       s59, s59, s45
+    ARCH_S_ADD_I32       s59, s59, s45
     s_cmp_lt_u32       s59, s17            ; unsigned sy < IH
     s_cbranch_scc0     next_ky
 
@@ -168,8 +167,8 @@ loop_ky:
     v_mul_hi_u32       v11, v8, s29
     v_readfirstlane_b32 s60, v9
     v_readfirstlane_b32 s61, v11
-    s_add_co_u32       s60, s54, s60
-    s_add_co_ci_u32    s61, s55, s61
+    ARCH_S_ADD_U32       s60, s54, s60
+    ARCH_S_ADDC_U32    s61, s55, s61
 
     ; knl_y (s[62:63]) = knl_z + ky * nbk_h (s33)
     v_mov_b32          v8, s58
@@ -177,8 +176,8 @@ loop_ky:
     v_mul_hi_u32       v11, v8, s33
     v_readfirstlane_b32 s62, v9
     v_readfirstlane_b32 s63, v11
-    s_add_co_u32       s62, s56, s62
-    s_add_co_ci_u32    s63, s57, s63
+    ARCH_S_ADD_U32       s62, s56, s62
+    ARCH_S_ADDC_U32    s63, s57, s63
 
     ; Loop kx = 0..KW-1 (s64)
     s_mov_b32          s64, 0
@@ -191,13 +190,13 @@ loop_kx:
     v_mov_b32          v14, s65
     s_cmp_lg_u32       s19, 0
     s_cbranch_scc1     ld_knl_f16
-    global_load_b32    v13, v14, s[62:63] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v13, v14, s[62:63] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_readfirstlane_b32 s68, v13
     s_branch           do_sx
 ld_knl_f16:
-    global_load_u16    v13, v14, s[62:63] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v13, v14, s[62:63] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v13, v13
     v_readfirstlane_b32 s68, v13
 
@@ -210,31 +209,31 @@ do_sx:
     s_cbranch_execz    after_kx
 
     v_mul_lo_u32       v13, v12, s28       ; sx * nbs_w
-    global_load_b32    v14, v13, s[60:61] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v14, v13, s[60:61] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_fma_f32          v10, s68, v14, v10
 
 after_kx:
     s_mov_b32          exec_lo, s67
-    s_add_co_u32       s64, s64, 1
+    ARCH_S_ADD_U32       s64, s64, 1
     s_branch           loop_kx
 
 next_ky:
-    s_add_co_u32       s58, s58, 1
+    ARCH_S_ADD_U32       s58, s58, 1
     s_branch           loop_ky
 
 next_kz:
-    s_add_co_u32       s52, s52, 1
+    ARCH_S_ADD_U32       s52, s52, 1
     s_branch           loop_kz
 
 next_ic:
-    s_add_co_u32       s46, s46, 1
+    ARCH_S_ADD_U32       s46, s46, 1
     s_branch           loop_ic
 
 end_ic:
     ; Store dst[dx] at ptr_dst + dx * nbd_w (s37)
     v_mul_lo_u32       v12, v1, s37
-    global_store_b32   v12, v10, s[8:9] scope:SCOPE_CU
+    global_store_b32   v12, v10, s[8:9] $(ARCH_SCOPE_CU)
 
 done:
     s_endpgm

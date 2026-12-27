@@ -31,27 +31,26 @@
 ;   [0x70] nb_ic       : u32
 ;   [0x74] pad[3]
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; col_size, OW, iow_base, flags
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; KW, KH, KD, IW
-    s_load_b128        s[16:19], s[0:1], 0x30 scope:SCOPE_CU ; IH, ID, inv_KW, inv_KH
-    s_load_b128        s[20:23], s[0:1], 0x40 scope:SCOPE_CU ; inv_KD, s0, s1, p0
-    s_load_b128        s[24:27], s[0:1], 0x50 scope:SCOPE_CU ; p1, d0, d1, d2
-    s_load_b128        s[28:31], s[0:1], 0x60 scope:SCOPE_CU ; iod_s2_m_p2, nb_w, nb_h, nb_d
-    s_load_b32         s32,      s[0:1], 0x70 scope:SCOPE_CU ; nb_ic
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s34, s35
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; col_size, OW, iow_base, flags
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; KW, KH, KD, IW
+    s_load_b128        s[16:19], s[0:1], 0x30 $(ARCH_SCOPE_CU) ; IH, ID, inv_KW, inv_KH
+    s_load_b128        s[20:23], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; inv_KD, s0, s1, p0
+    s_load_b128        s[24:27], s[0:1], 0x50 $(ARCH_SCOPE_CU) ; p1, d0, d1, d2
+    s_load_b128        s[28:31], s[0:1], 0x60 $(ARCH_SCOPE_CU) ; iod_s2_m_p2, nb_w, nb_h, nb_d
+    s_load_b32         s32,      s[0:1], 0x70 $(ARCH_SCOPE_CU) ; nb_ic
+    ARCH_WAIT_KM       0
 
     ; iow = iow_base + (ttmp7 & 0xffff), ioh = ttmp7 >> 16
-    s_and_b32          s34, ttmp7, 0xffff
-    s_add_co_u32       s34, s34, s10       ; iow
-    s_lshr_b32         s35, ttmp7, 16      ; ioh
+    ARCH_S_ADD_U32       s34, s34, s10       ; iow
 
     ; row_idx = ioh * OW + iow
     s_mul_i32          s36, s35, s9
-    s_add_co_u32       s36, s36, s34       ; row_idx
+    ARCH_S_ADD_U32       s36, s36, s34       ; row_idx
 
     ; dst_row_bytes = col_size * (dst_f16 ? 2 : 4)
     s_and_b32          s37, s11, 2
@@ -63,11 +62,11 @@
     v_mul_hi_u32       v10, v8, s39
     v_readfirstlane_b32 s40, v9
     v_readfirstlane_b32 s41, v10
-    s_add_co_u32       s6, s6, s40
-    s_add_co_ci_u32    s7, s7, s41         ; ptr_dst += row_idx * col_size * dst_eb
+    ARCH_S_ADD_U32       s6, s6, s40
+    ARCH_S_ADDC_U32    s7, s7, s41         ; ptr_dst += row_idx * col_size * dst_eb
 
     ; col_idx = ttmp9 * 64 + v0
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s8, v1
     s_and_saveexec_b32 s42, vcc_lo
     s_cbranch_execz    done
@@ -127,13 +126,13 @@
     ; Compute input coords:
     ; iiw (v6) = iow*s0 - p0 + ikw*d0
     s_mul_i32          s44, s34, s21
-    s_sub_co_i32       s44, s44, s23
+    ARCH_S_SUB_I32       s44, s44, s23
     v_mul_lo_u32       v6, v2, s25
     v_add_nc_u32       v6, s44, v6
 
     ; iih (v7) = ioh*s1 - p1 + ikh*d1
     s_mul_i32          s45, s35, s22
-    s_sub_co_i32       s45, s45, s24
+    ARCH_S_SUB_I32       s45, s45, s24
     v_mul_lo_u32       v7, v3, s26
     v_add_nc_u32       v7, s45, v7
 
@@ -173,13 +172,13 @@
     s_cmp_lg_u32       s49, 0
     s_cbranch_scc1     load_f16
 
-    global_load_b32    v9, v[10:11], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v9, v[10:11], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     s_branch           after_load
 
 load_f16:
-    global_load_u16    v9, v[10:11], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v9, v[10:11], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     ; If dst is F32 (dst_f16 == 0), convert F16 -> F32 now
     s_cmp_eq_u32       s37, 0
     s_cbranch_scc0     after_load
@@ -194,7 +193,7 @@ after_load:
 
     ; dst is F32 (v9 is already F32)
     v_lshlrev_b32      v14, 2, v1
-    global_store_b32   v14, v9, s[6:7] scope:SCOPE_CU
+    global_store_b32   v14, v9, s[6:7] $(ARCH_SCOPE_CU)
     s_branch           done
 
 store_f16:
@@ -205,7 +204,7 @@ store_f16:
     v_cvt_f16_f32      v9, v9
 do_store_f16:
     v_lshlrev_b32      v14, 1, v1
-    global_store_b16   v14, v9, s[6:7] scope:SCOPE_CU
+    global_store_b16   v14, v9, s[6:7] $(ARCH_SCOPE_CU)
 
 done:
     s_endpgm

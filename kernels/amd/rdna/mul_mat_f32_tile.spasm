@@ -9,8 +9,8 @@
     v_mul_hi_u32       v3, v1, \stride
     v_readfirstlane_b32 s8, v2
     v_readfirstlane_b32 s9, v3
-    s_add_co_u32       \ptr_lo, \ptr_lo, s8
-    s_add_co_ci_u32    \ptr_hi, \ptr_hi, s9
+    ARCH_S_ADD_U32       \ptr_lo, \ptr_lo, s8
+    ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, s9
 .endm
 
 .macro F32_TILE_LOAD_LDS lbl_edge, lbl_edge_end, lbl_done, rem_s, off_v, stride_s, ptr, lds_base
@@ -23,7 +23,7 @@
 .if r > 0
     v_add_nc_u32       v1, \stride_s, v1
 .endif
-    global_load_b32    v$(4+r), v1, \ptr scope:SCOPE_CU
+    global_load_b32    v$(4+r), v1, \ptr $(ARCH_SCOPE_CU)
 .endfor
     s_branch           \lbl_done
 \lbl_edge:
@@ -43,29 +43,28 @@
 .endif
     v_cmp_gt_u32       vcc_lo, \rem_s, v2
     s_and_saveexec_b32 s11, vcc_lo
-    global_load_b32    v$(4+r), v1, \ptr scope:SCOPE_CU
+    global_load_b32    v$(4+r), v1, \ptr $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s11
 .endfor
 \lbl_edge_end:
     s_mov_b32          exec_lo, s10
 \lbl_done:
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 .for r, 0, 8
     ds_store_b32       v12, v$(4+r) offset:$(\lds_base+r*16)
 .endfor
 .endm
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 4608
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s5, s6
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_lshl_b32         s4, ttmp9, 5        ; m0 = wg_x * 32
-    s_and_b32          s5, ttmp7, 0xffff
+    s_lshl_b32         s4, $(ARCH_WGID_X), 5        ; m0 = wg_x * 32
     s_lshl_b32         s5, s5, 5           ; n0 = wg_y * 32
-    s_lshr_b32         s6, ttmp7, 16       ; head_b
     s_mov_b32          s7, s6              ; head_a
     s_cmp_eq_u32       s29, 0
     s_cbranch_scc1     head_a_done
@@ -82,11 +81,11 @@ head_a_done:
     F32_TILE_ADD64_MUL s20, s21, s6, s28
     s_lshl_b32         s8, s4, 2
     s_lshr_b32         s9, s4, 30
-    s_add_co_u32       s20, s20, s8
-    s_add_co_ci_u32    s21, s21, s9
+    ARCH_S_ADD_U32       s20, s20, s8
+    ARCH_S_ADDC_U32    s21, s21, s9
 
-    s_sub_co_u32       s32, s30, s4        ; m_rem = M - m0
-    s_sub_co_u32       s33, s31, s5        ; n_rem = N - n0
+    ARCH_S_SUB_U32       s32, s30, s4        ; m_rem = M - m0
+    ARCH_S_SUB_U32       s33, s31, s5        ; n_rem = N - n0
     s_lshl_b32         s35, s23, 2         ; nb01 * 4
     s_lshl_b32         s36, s25, 2         ; nb11 * 4
 
@@ -114,14 +113,13 @@ k_loop:
     F32_TILE_LOAD_LDS  load_a_edge, load_a_edge_end, load_a_done, s32, v34, s35, s[16:17], 0
     F32_TILE_LOAD_LDS  load_b_edge, load_b_edge_end, load_b_done, s33, v35, s36, s[18:19], 2304
 
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
 .for k, 0, 16
     ds_load_b128       v[4:7],  v14 offset:$(k*144)
     ds_load_b128       v[8:11], v15 offset:$(k*144)
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 .for c, 0, 4
 .for r, 0, 4
     v_fma_f32          v$(16+c*4+r), v$(4+r), v$(8+c), v$(16+c*4+r)
@@ -129,15 +127,14 @@ k_loop:
 .endfor
 .endfor
 
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-    s_add_co_u32       s16, s16, 64
-    s_add_co_ci_u32    s17, s17, 0
-    s_add_co_u32       s18, s18, 64
-    s_add_co_ci_u32    s19, s19, 0
+    ARCH_BARRIER
+    ARCH_S_ADD_U32       s16, s16, 64
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32       s18, s18, 64
+    ARCH_S_ADDC_U32    s19, s19, 0
     s_cmp_gt_u32       s34, 16
     s_cbranch_scc0     epilogue
-    s_sub_co_u32       s34, s34, 16
+    ARCH_S_SUB_U32       s34, s34, 16
     s_branch           k_loop
 
 epilogue:
@@ -153,9 +150,9 @@ epilogue:
 .if c > 0
     v_add_nc_u32       v3, s27, v3
 .endif
-    global_store_b128  v3, v[$(16+c*4):$(19+c*4)], s[20:21] scope:SCOPE_CU
+    global_store_b128  v3, v[$(16+c*4):$(19+c*4)], s[20:21] $(ARCH_SCOPE_CU)
 .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 epi_edge:
@@ -177,11 +174,11 @@ epi_edge:
 .endif
     v_cmp_gt_u32       vcc_lo, s32, v5
     s_and_saveexec_b32 s11, vcc_lo
-    global_store_b32   v3, v$(16+c*4+r), s[20:21] offset:$(r*4) scope:SCOPE_CU
+    global_store_b32   v3, v$(16+c*4+r), s[20:21] offset:$(r*4) $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s11
 .endfor
 epi_c$(c)_done:
     s_mov_b32          exec_lo, s10
 .endfor
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

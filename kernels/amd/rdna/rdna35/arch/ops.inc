@@ -3,12 +3,14 @@
 .once
 
 .arch gfx1150
+.set ARCH_IS_RDNA35, 1
 
 ; On GFX11.5 (RDNA 3.5), hardware delivers wgid_x/y/z in s2/s3/s4 (after s[0:1] kernarg).
 .setstr ARCH_WGID_X, "s2"
 .setstr ARCH_WGID_Y_RAW, "s3"
 .setstr ARCH_SCOPE_CU, ""
 .setstr ARCH_TH_LOAD_HT, ""
+.setstr ARCH_TH_LOAD_NT, "slc"
 
 .macro ARCH_WGID_Y dst_y
     s_mov_b32          \dst_y, s3
@@ -81,6 +83,14 @@
 
 .macro ARCH_S_SUBB_U32 dst, src0, src1
     s_subb_u32         \dst, \src0, \src1
+.endm
+
+.macro ARCH_S_ADD_I32 dst, src0, src1
+    s_add_i32          \dst, \src0, \src1
+.endm
+
+.macro ARCH_S_SUB_I32 dst, src0, src1
+    s_sub_i32          \dst, \src0, \src1
 .endm
 
 .macro ARCH_S_LOAD_B32 dst, base, off=0x0

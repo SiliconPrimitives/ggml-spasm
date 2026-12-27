@@ -15,25 +15,25 @@
 ;   [0x30] oc_base   : u32
 ;   [0x34] pad[3]
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
-    s_load_b128        s[4:7],   s[0:1], 0x0  scope:SCOPE_CU ; ptr_src, ptr_dst
-    s_load_b128        s[8:11],  s[0:1], 0x10 scope:SCOPE_CU ; T_out, T_in, K, K_OC
-    s_load_b128        s[12:15], s[0:1], 0x20 scope:SCOPE_CU ; s0, p0, inv_s0, elem_type
-    s_load_b32         s16,      s[0:1], 0x30 scope:SCOPE_CU ; oc_base
-    s_wait_kmcnt       0
+    s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; ptr_src, ptr_dst
+    s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU) ; T_out, T_in, K, K_OC
+    s_load_b128        s[12:15], s[0:1], 0x20 $(ARCH_SCOPE_CU) ; s0, p0, inv_s0, elem_type
+    s_load_b32         s16,      s[0:1], 0x30 $(ARCH_SCOPE_CU) ; oc_base
+    ARCH_WAIT_KM       0
 
     ; oc = oc_base + (ttmp7 & 0xffff)
-    s_and_b32          s17, ttmp7, 0xffff
-    s_add_co_u32       s17, s17, s16       ; oc
+    ARCH_WGID_Y        s17
+    ARCH_S_ADD_U32       s17, s17, s16       ; oc
     s_mul_i32          s18, s17, s10       ; oc * K
     s_mul_i32          s19, s17, s8        ; oc * T_out
     s_cmp_eq_u32       s15, 0
     s_cselect_b32      s20, 2, 1           ; elem_shift (2 for F32, 1 for F16/BF16)
 
     ; t_out = ttmp9 * 64 + v0
-    v_lshl_add_u32     v1, ttmp9, 6, v0
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
     v_cmp_gt_u32       vcc_lo, s8, v1
     s_and_saveexec_b32 s22, vcc_lo
     s_cbranch_execz    done
@@ -50,9 +50,9 @@
     ; Fast path when s0 == 1 (exact for full 32-bit T_out, e.g. > 2^24)
     s_cmp_eq_u32       s12, 1
     s_cbranch_scc0     div_s0
-    s_sub_co_i32       s26, s9, 1          ; T_in - 1
+    ARCH_S_SUB_I32       s26, s9, 1          ; T_in - 1
     v_min_i32          v3, s26, v2         ; t_in_max = min(t_abs, T_in - 1)
-    s_sub_co_i32       s27, 1, s10         ; 1 - K
+    ARCH_S_SUB_I32       s27, 1, s10         ; 1 - K
     v_add_nc_u32       v6, s27, v2         ; t_abs - K + 1
     v_max_i32          v6, 0, v6           ; t_in_min = max(0, t_abs - K + 1)
     s_branch           init_loop
@@ -72,13 +72,13 @@ div_s0:
     v_cmp_le_u32       vcc_lo, s12, v6
     v_add_nc_u32       v5, 1, v3
     v_cndmask_b32      v3, v3, v5, vcc_lo
-    s_sub_co_i32       s26, s9, 1          ; T_in - 1
+    ARCH_S_SUB_I32       s26, s9, 1          ; T_in - 1
     v_min_i32          v3, s26, v3         ; t_in_max
 
     ; num = t_abs - K + 1; if num <= 0 -> t_in_min = 0 else (num + s0 - 1) / s0
-    s_sub_co_i32       s27, 1, s10         ; 1 - K
+    ARCH_S_SUB_I32       s27, 1, s10         ; 1 - K
     v_add_nc_u32       v4, s27, v2         ; num = t_abs - K + 1 (signed)
-    s_sub_co_u32       s28, s12, 1         ; s0 - 1
+    ARCH_S_SUB_U32       s28, s12, 1         ; s0 - 1
     v_add_nc_u32       v5, s28, v4         ; num_up = num + s0 - 1
     v_max_i32          v5, 0, v5           ; clamp >= 0 for unsigned div
     v_cvt_f32_u32      v6, v5
@@ -134,20 +134,20 @@ addr_add:
     s_cbranch_scc1     ld_f16
 
     ; BF16
-    global_load_u16    v13, v[11:12], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v13, v[11:12], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_lshlrev_b32      v13, 16, v13
     s_branch           acc_sum
 
 ld_f16:
-    global_load_u16    v13, v[11:12], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v13, v[11:12], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v13, v13
     s_branch           acc_sum
 
 ld_f32:
-    global_load_b32    v13, v[11:12], off scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v13, v[11:12], off $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
 acc_sum:
     v_add_f32          v10, v10, v13
@@ -189,16 +189,16 @@ dst_add:
     v_cmp_lt_u32       vcc_lo, 0x7f800000, v19
     v_or_b32           v17, 0x0040, v17
     v_cndmask_b32      v18, v18, v17, vcc_lo
-    global_store_b16   v[15:16], v18, off scope:SCOPE_CU
+    global_store_b16   v[15:16], v18, off $(ARCH_SCOPE_CU)
     s_branch           done
 
 st_f16:
     v_cvt_f16_f32      v18, v10
-    global_store_b16   v[15:16], v18, off scope:SCOPE_CU
+    global_store_b16   v[15:16], v18, off $(ARCH_SCOPE_CU)
     s_branch           done
 
 st_f32:
-    global_store_b32   v[15:16], v10, off scope:SCOPE_CU
+    global_store_b32   v[15:16], v10, off $(ARCH_SCOPE_CU)
 
 done:
     s_endpgm

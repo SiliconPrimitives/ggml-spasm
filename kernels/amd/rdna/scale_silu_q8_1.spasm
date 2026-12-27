@@ -20,16 +20,16 @@
 ;   [0x38] nb_sc1    : u32
 ;   [0x3c] nb_si1    : u32
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 
-    s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     ; s[16:17]=ptr_src, s[18:19]=ptr_scale, s[20:21]=ptr_silu, s[22:23]=ptr_qs
     ; s[24:25]=ptr_ds, s26=scale_val, s27=n_scale, s28=n_silu
     ; s29=nb_src1, s30=nb_sc1, s31=nb_si1
-    s_and_b32          s4, ttmp7, 0xffff   ; row (0..N-1)
+    ARCH_WGID_Y        s4
     s_lshr_b32         s5, s28, 5          ; n_blks = n_silu / 32
     s_or_b32           s35, s18, s19       ; has_scale_out = (ptr_scale != 0)
 
@@ -39,8 +39,8 @@
     v_mul_hi_u32       v3, v1, s29
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    ARCH_S_ADD_U32       s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
 
     s_cmp_eq_u32       s35, 0
     s_cbranch_scc1     skip_sc_row
@@ -48,24 +48,24 @@
     v_mul_hi_u32       v3, v1, s30
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    ARCH_S_ADD_U32       s18, s18, s6
+    ARCH_S_ADDC_U32    s19, s19, s7
 skip_sc_row:
 
     v_mul_lo_u32       v2, v1, s31
     v_mul_hi_u32       v3, v1, s31
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s20, s20, s6
-    s_add_co_ci_u32    s21, s21, s7
+    ARCH_S_ADD_U32       s20, s20, s6
+    ARCH_S_ADDC_U32    s21, s21, s7
 
     ; ptr_qs += row * n_silu
     v_mul_lo_u32       v2, v1, s28
     v_mul_hi_u32       v3, v1, s28
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s22, s22, s6
-    s_add_co_ci_u32    s23, s23, s7
+    ARCH_S_ADD_U32       s22, s22, s6
+    ARCH_S_ADDC_U32    s23, s23, s7
 
     ; ptr_ds += row * (n_blks * 8)
     s_lshl_b32         s9, s5, 3
@@ -73,11 +73,11 @@ skip_sc_row:
     v_mul_hi_u32       v3, v1, s9
     v_readfirstlane_b32 s6, v2
     v_readfirstlane_b32 s7, v3
-    s_add_co_u32       s24, s24, s6
-    s_add_co_ci_u32    s25, s25, s7
+    ARCH_S_ADD_U32       s24, s24, s6
+    ARCH_S_ADDC_U32    s25, s25, s7
 
     ; blk = wgid_x * 32 + (tid >> 2), sub = tid & 3
-    s_lshl_b32         s10, ttmp9, 5
+    s_lshl_b32         s10, $(ARCH_WGID_X), 5
     v_lshrrev_b32      v1, 2, v0
     v_add_nc_u32       v1, s10, v1         ; blk
     v_and_b32          v2, 3, v0           ; sub (0..3)
@@ -91,9 +91,9 @@ skip_sc_row:
     v_lshlrev_b32      v4, 5, v2
     v_add_nc_u32       v3, v3, v4
 
-    global_load_b128   v[8:11],  v3, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[12:15], v3, s[16:17] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[8:11],  v3, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[12:15], v3, s[16:17] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     ; Scale by s26
     v_mul_f32          v8,  s26, v8
@@ -108,8 +108,8 @@ skip_sc_row:
     ; Store scaled output if ptr_scale != 0
     s_cmp_eq_u32       s35, 0
     s_cbranch_scc1     skip_sc_store
-    global_store_b128  v3, v[8:11],  s[18:19] offset:0  scope:SCOPE_CU
-    global_store_b128  v3, v[12:15], s[18:19] offset:16 scope:SCOPE_CU
+    global_store_b128  v3, v[8:11],  s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_store_b128  v3, v[12:15], s[18:19] offset:16 $(ARCH_SCOPE_CU)
 skip_sc_store:
 
     ; SiLU(x) = x / (1 + exp2(-log2(e) * x))
@@ -163,16 +163,16 @@ skip_sc_store:
     v_mul_f32          v15, v15, v4
 
     ; Store SiLU output
-    global_store_b128  v3, v[8:11],  s[20:21] offset:0  scope:SCOPE_CU
-    global_store_b128  v3, v[12:15], s[20:21] offset:16 scope:SCOPE_CU
+    global_store_b128  v3, v[8:11],  s[20:21] offset:0  $(ARCH_SCOPE_CU)
+    global_store_b128  v3, v[12:15], s[20:21] offset:16 $(ARCH_SCOPE_CU)
 
     ; Q8_1 quantization (exact match to quantize_q8_1.spasm)
-    v_max3_num_f32     v4, |v8|,  |v9|,  |v10|
-    v_max3_num_f32     v5, |v11|, |v12|, |v13|
-    v_max3_num_f32     v4, v4,    |v14|, |v15|
-    v_max_num_f32      v4, v4,    v5
-    v_max_num_f32_dpp  v4, v4, v4 quad_perm:[1,0,3,2]
-    v_max_num_f32_dpp  v4, v4, v4 quad_perm:[2,3,0,1]
+    ARCH_V_MAX3_F32     v4, |v8|,  |v9|,  |v10|
+    ARCH_V_MAX3_F32     v5, |v11|, |v12|, |v13|
+    ARCH_V_MAX3_F32     v4, v4,    |v14|, |v15|
+    ARCH_V_MAX_F32      v4, v4,    v5
+    ARCH_V_MAX_F32_DPP  v4, v4, v4, quad_perm:[1,0,3,2]
+    ARCH_V_MAX_F32_DPP  v4, v4, v4, quad_perm:[2,3,0,1]
 
     s_mov_b32          s36, 0x3c010204     ; 1/127.0f
     s_mov_b32          s37, 0x42fe0000     ; 127.0f
@@ -191,14 +191,14 @@ skip_sc_store:
     v_dual_mul_f32     v10, v10, v6 :: v_dual_mul_f32 v11, v11, v7
     v_dual_mul_f32     v12, v12, v6 :: v_dual_mul_f32 v13, v13, v7
     v_dual_mul_f32     v14, v14, v6 :: v_dual_mul_f32 v15, v15, v7
-    v_med3_num_f32     v8,  v8,  -s37, s37
-    v_med3_num_f32     v9,  v9,  -s37, s37
-    v_med3_num_f32     v10, v10, -s37, s37
-    v_med3_num_f32     v11, v11, -s37, s37
-    v_med3_num_f32     v12, v12, -s37, s37
-    v_med3_num_f32     v13, v13, -s37, s37
-    v_med3_num_f32     v14, v14, -s37, s37
-    v_med3_num_f32     v15, v15, -s37, s37
+    ARCH_V_MED3_F32     v8,  v8,  -s37, s37
+    ARCH_V_MED3_F32     v9,  v9,  -s37, s37
+    ARCH_V_MED3_F32     v10, v10, -s37, s37
+    ARCH_V_MED3_F32     v11, v11, -s37, s37
+    ARCH_V_MED3_F32     v12, v12, -s37, s37
+    ARCH_V_MED3_F32     v13, v13, -s37, s37
+    ARCH_V_MED3_F32     v14, v14, -s37, s37
+    ARCH_V_MED3_F32     v15, v15, -s37, s37
     v_rndne_f32        v8,  v8
     v_rndne_f32        v9,  v9
     v_rndne_f32        v10, v10
@@ -226,7 +226,7 @@ skip_sc_store:
     v_lshlrev_b32      v4, 5, v1
     v_lshlrev_b32      v5, 3, v2
     v_add_nc_u32       v4, v4, v5
-    global_store_b64   v4, v[16:17], s[22:23] scope:SCOPE_CU
+    global_store_b64   v4, v[16:17], s[22:23] $(ARCH_SCOPE_CU)
 
     v_dot4_i32_i8      v6, s40, v16, 0
     v_dot4_i32_i8      v6, s40, v17, v6
@@ -237,14 +237,14 @@ skip_sc_store:
     v_cmp_eq_u32       vcc_lo, 0, v2
     s_and_saveexec_b32 s12, vcc_lo
     v_lshlrev_b32      v4, 3, v1
-    global_store_b64   v4, v[20:21], s[24:25] scope:SCOPE_CU
+    global_store_b64   v4, v[20:21], s[24:25] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s12
 
 handle_tail:
     s_mov_b32          exec_lo, s11
     s_cmp_eq_u32       s35, 0
     s_cbranch_scc1     wait_done
-    s_cmp_eq_u32       ttmp9, 0
+    s_cmp_eq_u32       $(ARCH_WGID_X), 0
     s_cbranch_scc0     wait_done
     s_cmp_gt_u32       s27, s28            ; n_scale > n_silu?
     s_cbranch_scc0     wait_done
@@ -254,13 +254,13 @@ handle_tail:
     s_and_saveexec_b32 s12, vcc_lo
     s_cbranch_execz    tail_restore
     v_lshlrev_b32      v2, 2, v1
-    global_load_b32    v3, v2, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v3, v2, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_f32          v3, s26, v3
-    global_store_b32   v2, v3, s[18:19] scope:SCOPE_CU
+    global_store_b32   v2, v3, s[18:19] $(ARCH_SCOPE_CU)
 tail_restore:
     s_mov_b32          exec_lo, s12
 
 wait_done:
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm

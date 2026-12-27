@@ -14,22 +14,21 @@
 ;   [0x24] d_nb2   : u32 (s25)
 ; LDS: 32 * 33 * 4 = 4224 bytes
 
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 4224
 
-    s_load_b256        s[16:23], s[0:1], 0x0  scope:SCOPE_CU
-    s_load_b64         s[24:25], s[0:1], 0x20 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    ARCH_WGID_YZ       s5, s6
+    s_load_b256        s[16:23], s[0:1], 0x0  $(ARCH_SCOPE_CU)
+    s_load_b64         s[24:25], s[0:1], 0x20 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
-    s_mov_b32          s4, ttmp9           ; bx
-    s_and_b32          s5, ttmp7, 0xffff   ; by
-    s_lshr_b32         s6, ttmp7, 16       ; i2
+    s_mov_b32          s4, $(ARCH_WGID_X)           ; bx
 
     ; Bijective diagonal tile swizzle: bx' = (bx + by) % gx_tiles
-    s_add_co_u32       s7, s20, 31
+    ARCH_S_ADD_U32       s7, s20, 31
     s_lshr_b32         s7, s7, 5           ; gx_tiles >= 1
-    s_add_co_u32       s8, s4, s5          ; sum = bx + by
+    ARCH_S_ADD_U32       s8, s4, s5          ; sum = bx + by
     v_cvt_f32_u32      v2, s8
     v_cvt_f32_u32      v3, s7
     v_rcp_f32          v3, v3
@@ -39,12 +38,12 @@
     s_mul_i32          s10, s9, s7
     s_cmp_lt_u32       s8, s10
     s_cbranch_scc0     swiz_fix1
-    s_sub_co_u32       s10, s10, s7
+    ARCH_S_SUB_U32       s10, s10, s7
 swiz_fix1:
-    s_sub_co_u32       s4, s8, s10
+    ARCH_S_SUB_U32       s4, s8, s10
     s_cmp_ge_u32       s4, s7
     s_cbranch_scc0     swiz_done
-    s_sub_co_u32       s4, s4, s7
+    ARCH_S_SUB_U32       s4, s4, s7
 swiz_done:
 
     s_lshl_b32         s4, s4, 5           ; x0 = bx' * 32
@@ -58,14 +57,14 @@ swiz_done:
     v_mul_hi_u32       v3, v1, s23
     v_readfirstlane_b32 s7, v2
     v_readfirstlane_b32 s8, v3
-    s_add_co_u32       s16, s16, s7
-    s_add_co_ci_u32    s17, s17, s8
+    ARCH_S_ADD_U32       s16, s16, s7
+    ARCH_S_ADDC_U32    s17, s17, s8
     v_mul_lo_u32       v2, v1, s25
     v_mul_hi_u32       v3, v1, s25
     v_readfirstlane_b32 s7, v2
     v_readfirstlane_b32 s8, v3
-    s_add_co_u32       s18, s18, s7
-    s_add_co_ci_u32    s19, s19, s8
+    ARCH_S_ADD_U32       s18, s18, s7
+    ARCH_S_ADDC_U32    s19, s19, s8
 slice_off_done:
 
     v_and_b32          v1, 31, v0          ; tx (0..31)
@@ -105,25 +104,25 @@ slice_off_done:
 
     ; Issue all 4 global_load_b32 into v13..v16 BEFORE waiting!
     s_and_saveexec_b32 s15, s11
-    global_load_b32    v13, v[7:8], off scope:SCOPE_CU
+    global_load_b32    v13, v[7:8], off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     v_add_co_u32       v7, vcc_lo, s26, v7
     v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
     s_and_saveexec_b32 s15, s12
-    global_load_b32    v14, v[7:8], off scope:SCOPE_CU
+    global_load_b32    v14, v[7:8], off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     v_add_co_u32       v7, vcc_lo, s26, v7
     v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
     s_and_saveexec_b32 s15, s13
-    global_load_b32    v15, v[7:8], off scope:SCOPE_CU
+    global_load_b32    v15, v[7:8], off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     v_add_co_u32       v7, vcc_lo, s26, v7
     v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
     s_and_saveexec_b32 s15, s14
-    global_load_b32    v16, v[7:8], off scope:SCOPE_CU
+    global_load_b32    v16, v[7:8], off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     ; LDS store offset: (ty * 33 + tx) * 4
@@ -132,16 +131,15 @@ slice_off_done:
     v_add_nc_u32       v5, v5, v1
     v_lshlrev_b32      v5, 2, v5
 
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 
     ds_store_b32       v5, v13 offset:0
     ds_store_b32       v5, v14 offset:1056
     ds_store_b32       v5, v15 offset:2112
     ds_store_b32       v5, v16 offset:3168
 
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ; --- Step 2: 4x batched LDS loads + 4x batched coalesced global stores ---
     v_mul_lo_u32       v5, v1, s10
@@ -181,28 +179,28 @@ slice_off_done:
     v_cmp_gt_u32       s14, s21, v6
     s_and_b32          s14, s14, s9
 
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
 
     s_and_saveexec_b32 s15, s11
-    global_store_b32   v[7:8], v13, off scope:SCOPE_CU
+    global_store_b32   v[7:8], v13, off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     v_add_co_u32       v7, vcc_lo, s26, v7
     v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
     s_and_saveexec_b32 s15, s12
-    global_store_b32   v[7:8], v14, off scope:SCOPE_CU
+    global_store_b32   v[7:8], v14, off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     v_add_co_u32       v7, vcc_lo, s26, v7
     v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
     s_and_saveexec_b32 s15, s13
-    global_store_b32   v[7:8], v15, off scope:SCOPE_CU
+    global_store_b32   v[7:8], v15, off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     v_add_co_u32       v7, vcc_lo, s26, v7
     v_add_co_ci_u32    v8, vcc_lo, s27, v8, vcc_lo
     s_and_saveexec_b32 s15, s14
-    global_store_b32   v[7:8], v16, off scope:SCOPE_CU
+    global_store_b32   v[7:8], v16, off $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s15
 
     s_endpgm
