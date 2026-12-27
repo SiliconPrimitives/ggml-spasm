@@ -35,9 +35,12 @@
 ; Load kernargs, optional magic f16 unpack constants (if has_magic != 0),
 ; compute tile_m/tile_n/head/head_a, wave_id/wave_m/wave_n, and advance ptr_a/ptr_b/ptr_c.
 ; Ends with v1 = row (0..127), v2 = half (0..1), v3 = clamped row for A.
-.macro MM4_PROLOGUE_PTRS has_magic=0, magic_sub=0
+.macro MM4_PROLOGUE_PTRS has_magic=0, magic_sub=0, is_bf16=0
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
+    .if \is_bf16
+    s_mov_b32          s41, 0x07060302
+    .endif
 
     .if \has_magic
     s_mov_b32          s50, 0x64646464
@@ -228,20 +231,36 @@ head_a_done:
 
 ; Wait for B loads, convert F32 -> packed F16, store to LDS buffer (buf=0|1),
 ; barrier, and advance B pointer by 128 bytes (32 floats).
-.macro MM4_STORE_B_NO_ADV buf
+.macro MM4_STORE_B_NO_ADV buf, is_bf16=0
     s_wait_loadcnt     0
+    .if \is_bf16
+        .for _p, 0, 4
+    v_add_nc_u32       v$(MM4_B_BASE+_p*2), 0x7fff, v$(MM4_B_BASE+_p*2)
+    v_add_nc_u32       v$(MM4_B_BASE+_p*2+1), 0x7fff, v$(MM4_B_BASE+_p*2+1)
+    v_perm_b32         v$(6+_p), v$(MM4_B_BASE+_p*2+1), v$(MM4_B_BASE+_p*2), s41
+        .endr
+    .else
     v_cvt_pk_rtz_f16_f32 v6, v$(MM4_B_BASE),   v$(MM4_B_BASE+1)
     v_cvt_pk_rtz_f16_f32 v7, v$(MM4_B_BASE+2), v$(MM4_B_BASE+3)
     v_cvt_pk_rtz_f16_f32 v8, v$(MM4_B_BASE+4), v$(MM4_B_BASE+5)
     v_cvt_pk_rtz_f16_f32 v9, v$(MM4_B_BASE+6), v$(MM4_B_BASE+7)
+    .endif
     .if MM4_TILE == 1
     ds_store_b128      v68, v[6:9] offset:$(\buf * MM4_BUF_STRIDE)
     .else
     ds_store_b128      v13, v[6:9] offset:$(\buf * MM4_BUF_STRIDE + MM4_B_LDS_OFF)
+        .if \is_bf16
+            .for _p, 0, 4
+    v_add_nc_u32       v$(MM4_B_BASE+8+_p*2), 0x7fff, v$(MM4_B_BASE+8+_p*2)
+    v_add_nc_u32       v$(MM4_B_BASE+8+_p*2+1), 0x7fff, v$(MM4_B_BASE+8+_p*2+1)
+    v_perm_b32         v$(6+_p), v$(MM4_B_BASE+8+_p*2+1), v$(MM4_B_BASE+8+_p*2), s41
+            .endr
+        .else
     v_cvt_pk_rtz_f16_f32 v6, v$(MM4_B_BASE+8),  v$(MM4_B_BASE+9)
     v_cvt_pk_rtz_f16_f32 v7, v$(MM4_B_BASE+10), v$(MM4_B_BASE+11)
     v_cvt_pk_rtz_f16_f32 v8, v$(MM4_B_BASE+12), v$(MM4_B_BASE+13)
     v_cvt_pk_rtz_f16_f32 v9, v$(MM4_B_BASE+14), v$(MM4_B_BASE+15)
+        .endif
     ds_store_b128      v14, v[6:9] offset:$(\buf * MM4_BUF_STRIDE + MM4_B_LDS_OFF)
     .endif
     s_wait_dscnt       0
@@ -249,14 +268,14 @@ head_a_done:
     s_barrier_wait     -1
 .endm
 
-.macro MM4_STORE_B_AND_SYNC buf
-    MM4_STORE_B_NO_ADV \buf
+.macro MM4_STORE_B_AND_SYNC buf, is_bf16=0
+    MM4_STORE_B_NO_ADV \buf, is_bf16=\is_bf16
     s_add_co_u32       s18, s18, 128
     s_add_co_ci_u32    s19, s19, 0
 .endm
 
 ; Compute one BK=32 K-block from LDS buffer (buf=0|1): 2 x K16 halves.
-.macro MM4_WMMA_STEP buf
+.macro MM4_WMMA_STEP buf, is_bf16=0
     .set _boff, (\buf * MM4_BUF_STRIDE)
     .for _kh, 0, 2
         .set _la, (_kh == 0 ? 15 : MM4_LDS_A_HI)
@@ -271,6 +290,16 @@ head_a_done:
         .endif
     s_wait_dscnt       0
         .if MM4_TILE == 0
+            .if \is_bf16
+    v_wmma_f32_16x16x16_bf16 v[32:39], v[16:19], v[24:27],   v[32:39]
+    v_wmma_f32_16x16x16_bf16 v[40:47], v[16:19], v[28:31],   v[40:47]
+    v_wmma_f32_16x16x16_bf16 v[48:55], v[16:19], v[100:103], v[48:55]
+    v_wmma_f32_16x16x16_bf16 v[56:63], v[16:19], v[104:107], v[56:63]
+    v_wmma_f32_16x16x16_bf16 v[64:71], v[20:23], v[24:27],   v[64:71]
+    v_wmma_f32_16x16x16_bf16 v[72:79], v[20:23], v[28:31],   v[72:79]
+    v_wmma_f32_16x16x16_bf16 v[80:87], v[20:23], v[100:103], v[80:87]
+    v_wmma_f32_16x16x16_bf16 v[88:95], v[20:23], v[104:107], v[88:95]
+            .else
     v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27],   v[32:39]
     v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31],   v[40:47]
     v_wmma_f32_16x16x16_f16 v[48:55], v[16:19], v[100:103], v[48:55]
@@ -279,11 +308,19 @@ head_a_done:
     v_wmma_f32_16x16x16_f16 v[72:79], v[20:23], v[28:31],   v[72:79]
     v_wmma_f32_16x16x16_f16 v[80:87], v[20:23], v[100:103], v[80:87]
     v_wmma_f32_16x16x16_f16 v[88:95], v[20:23], v[104:107], v[88:95]
+            .endif
         .else
+            .if \is_bf16
+    v_wmma_f32_16x16x16_bf16 v[32:39], v[16:19], v[24:27],   v[32:39]
+    v_wmma_f32_16x16x16_bf16 v[40:47], v[16:19], v[28:31],   v[40:47]
+    v_wmma_f32_16x16x16_bf16 v[48:55], v[20:23], v[24:27],   v[48:55]
+    v_wmma_f32_16x16x16_bf16 v[56:63], v[20:23], v[28:31],   v[56:63]
+            .else
     v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27],   v[32:39]
     v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31],   v[40:47]
     v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27],   v[48:55]
     v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31],   v[56:63]
+            .endif
         .endif
     .endr
 .endm

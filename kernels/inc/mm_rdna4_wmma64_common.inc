@@ -108,7 +108,7 @@ head_a_done:
 
 ; Alternative 64x64x32 prologue (used by q4_k / q6_k): advances only head offsets on ptr_a/b/c
 ; and clamps global row/col indices directly against M / N.
-.macro MM4_64_PROLOGUE_HEADONLY magic_sub
+.macro MM4_64_PROLOGUE_HEADONLY magic_sub=0, has_magic=1
 .arch gfx1201
 .wg_dims 3
 .lds 10240
@@ -116,10 +116,12 @@ head_a_done:
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
 
+    .if \has_magic
     s_mov_b32          s50, 0x64646464
     s_mov_b32          s51, 0x04010400
     s_mov_b32          s52, 0x04030402
     s_mov_b32          s53, $(\magic_sub)
+    .endif
 
     s_lshl_b32         s4, ttmp9, 6        ; row0 = wgid_x * 64
     s_and_b32          s5, ttmp7, 0xffff   ; wgid_y
@@ -243,7 +245,7 @@ head_a_done:
     MM4_64_PACK_STORE_B src_base=80, lds_off=5120
 .endm
 
-.macro MM4_64_WMMA_BODY lds_off=0
+.macro MM4_64_WMMA_BODY lds_off=0, is_bf16=0
     .for _kh, 0, 2
         .set _ko, ($(\lds_off) + _kh * 32)
     ds_load_b128       v[16:19], v14 offset:$(_ko)
@@ -251,10 +253,17 @@ head_a_done:
     ds_load_b128       v[24:27], v15 offset:$(_ko)
     ds_load_b128       v[28:31], v15 offset:$(1280+_ko)
     s_wait_dscnt       0
+        .if \is_bf16
+    v_wmma_f32_16x16x16_bf16 v[32:39], v[16:19], v[24:27], v[32:39]
+    v_wmma_f32_16x16x16_bf16 v[40:47], v[16:19], v[28:31], v[40:47]
+    v_wmma_f32_16x16x16_bf16 v[48:55], v[20:23], v[24:27], v[48:55]
+    v_wmma_f32_16x16x16_bf16 v[56:63], v[20:23], v[28:31], v[56:63]
+        .else
     v_wmma_f32_16x16x16_f16 v[32:39], v[16:19], v[24:27], v[32:39]
     v_wmma_f32_16x16x16_f16 v[40:47], v[16:19], v[28:31], v[40:47]
     v_wmma_f32_16x16x16_f16 v[48:55], v[20:23], v[24:27], v[48:55]
     v_wmma_f32_16x16x16_f16 v[56:63], v[20:23], v[28:31], v[56:63]
+        .endif
     .endr
 .endm
 
