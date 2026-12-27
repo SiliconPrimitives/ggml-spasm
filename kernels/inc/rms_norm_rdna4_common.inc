@@ -97,3 +97,134 @@
         v_mul_f32      v$(\vb + _i), v$(\vb + _i), v$(\wb + _i)
     .endfor
 .endm
+
+.macro RMS_RSQRT_SCALE s_eps, s_inv, s_scale, v_eps=v2, v_copy=v2, do_copy=1
+    v_mov_b32          \v_eps, \s_eps
+    v_fma_f32          v1, v1, \s_inv, \v_eps
+    v_rsq_f32          v1, v1
+    v_mul_f32          v1, \s_scale, v1
+  .if \do_copy
+    v_mov_b32          \v_copy, v1
+  .endif
+.endm
+
+.macro RMS_MASKED_LOAD_4 v_dst, v_off_base, c_off, s_nvec, s_save, p_lo, p_hi, src_lo=0, src_hi=0
+    .for _v, \v_dst, $(\v_dst + 16)
+        v_mov_b32      v$(_v), 0
+    .endfor
+    .if \c_off == 0
+        v_lshlrev_b32  v3,  4, v0
+        v_add_nc_u32   v$(\v_off_base + 1), 4096,  v3
+        v_add_nc_u32   v$(\v_off_base + 2), 8192,  v3
+        v_add_nc_u32   v$(\v_off_base + 3), 12288, v3
+    .else
+        s_add_co_u32   s\p_lo, s\src_lo, 16384
+        s_add_co_ci_u32 s\p_hi, s\src_hi, 0
+    .endif
+    .for _c, 0, 4
+        .set _off_v, $(_c == 0 ? 3 : \v_off_base + _c)
+        .if (\c_off == 0) && (_c == 0)
+            v_cmp_gt_u32 vcc_lo, \s_nvec, v0
+        .else
+            v_add_nc_u32 v2, $(\c_off + _c * 256), v0
+            v_cmp_gt_u32 vcc_lo, \s_nvec, v2
+        .endif
+        s_and_saveexec_b32 \s_save, vcc_lo
+        global_load_b128 v[$(\v_dst + _c * 4):$(\v_dst + _c * 4 + 3)], v$(_off_v), s[\p_lo:\p_hi] scope:SCOPE_CU
+        s_mov_b32      exec_lo, \s_save
+    .endfor
+.endm
+
+.macro RMS_GEN_SUM_PASS step, s_nvec, s_vend, s_ne00, s_idx, s_save, p_lo, p_hi, pfx=
+    v_mov_b32          v1, 0
+    s_cmp_eq_u32       \s_nvec, 0
+    s_cbranch_scc1     \pfx()sum_vec_done
+
+    s_mov_b32          \s_idx, 0
+\pfx()sum_vec_loop:
+    v_add_nc_u32       v2, \s_idx, v0
+    v_cmp_gt_u32       vcc_lo, \s_nvec, v2
+    s_and_saveexec_b32 \s_save, vcc_lo
+    s_cbranch_execz    \pfx()sum_vec_skip
+    v_lshlrev_b32      v3, 4, v2
+    global_load_b128   v[4:7], v3, s[\p_lo:\p_hi] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    .for _i, 4, 8
+        v_fma_f32      v1, v$(_i), v$(_i), v1
+    .endfor
+\pfx()sum_vec_skip:
+    s_mov_b32          exec_lo, \s_save
+    s_add_co_u32       \s_idx, \s_idx, \step
+    s_cmp_lt_u32       \s_idx, \s_nvec
+    s_cbranch_scc1     \pfx()sum_vec_loop
+
+\pfx()sum_vec_done:
+    s_cmp_lt_u32       \s_vend, \s_ne00
+    s_cbranch_scc0     \pfx()sum_tail_done
+    v_add_nc_u32       v2, \s_vend, v0
+    v_cmp_gt_u32       vcc_lo, \s_ne00, v2
+    s_and_saveexec_b32 \s_save, vcc_lo
+    s_cbranch_execz    \pfx()sum_tail_skip
+    v_lshlrev_b32      v3, 2, v2
+    global_load_b32    v4, v3, s[\p_lo:\p_hi] scope:SCOPE_CU
+    s_wait_loadcnt     0
+    v_fma_f32          v1, v4, v4, v1
+\pfx()sum_tail_skip:
+    s_mov_b32          exec_lo, \s_save
+
+\pfx()sum_tail_done:
+.endm
+
+.macro RMS_GEN_OUT_PASS step, s_nvec, s_vend, s_ne00, s_idx, s_save, src_lo, src_hi, dst_lo, dst_hi, has_w=0, w_lo=0, w_hi=0, copy_v12=0, scale_rev=1, pfx=
+    s_cmp_eq_u32       \s_nvec, 0
+    s_cbranch_scc1     \pfx()out_vec_done
+
+    s_mov_b32          \s_idx, 0
+\pfx()out_vec_loop:
+    v_add_nc_u32       v2, \s_idx, v0
+    v_cmp_gt_u32       vcc_lo, \s_nvec, v2
+    s_and_saveexec_b32 \s_save, vcc_lo
+    s_cbranch_execz    \pfx()out_vec_skip
+    v_lshlrev_b32      v3, 4, v2
+    global_load_b128   v[4:7], v3, s[\src_lo:\src_hi] scope:SCOPE_CU
+  .if \has_w
+    global_load_b128   v[8:11], v3, s[\w_lo:\w_hi] scope:SCOPE_CU
+  .endif
+    s_wait_loadcnt     0
+  .if \copy_v12
+    v_mov_b32          v12, v1
+  .endif
+    RMS_DUAL_SCALE     4, 2, v1, v12, \scale_rev
+  .if \has_w
+    RMS_MUL_W          4, 8, 4
+  .endif
+    global_store_b128  v3, v[4:7], s[\dst_lo:\dst_hi] scope:SCOPE_CU
+\pfx()out_vec_skip:
+    s_mov_b32          exec_lo, \s_save
+    s_add_co_u32       \s_idx, \s_idx, \step
+    s_cmp_lt_u32       \s_idx, \s_nvec
+    s_cbranch_scc1     \pfx()out_vec_loop
+
+\pfx()out_vec_done:
+    s_cmp_lt_u32       \s_vend, \s_ne00
+    s_cbranch_scc0     \pfx()out_tail_done
+    v_add_nc_u32       v2, \s_vend, v0
+    v_cmp_gt_u32       vcc_lo, \s_ne00, v2
+    s_and_saveexec_b32 \s_save, vcc_lo
+    s_cbranch_execz    \pfx()out_tail_skip
+    v_lshlrev_b32      v3, 2, v2
+    global_load_b32    v4, v3, s[\src_lo:\src_hi] scope:SCOPE_CU
+  .if \has_w
+    global_load_b32    v5, v3, s[\w_lo:\w_hi] scope:SCOPE_CU
+  .endif
+    s_wait_loadcnt     0
+    v_mul_f32          v4, v4, v1
+  .if \has_w
+    v_mul_f32          v4, v4, v5
+  .endif
+    global_store_b32   v3, v4, s[\dst_lo:\dst_hi] scope:SCOPE_CU
+\pfx()out_tail_skip:
+    s_mov_b32          exec_lo, \s_save
+
+\pfx()out_tail_done:
+.endm

@@ -52,11 +52,7 @@ fast_4096:
     RMS_W32_SUM_DPP    v2, s30, s31, 1
     RMS_WG256_LDS_REDUCE s20, v20, v21, 20
 
-    v_mov_b32          v2, s9
-    v_fma_f32          v1, v1, s12, v2
-    v_rsq_f32          v1, v1
-    v_mul_f32          v1, s24, v1
-    v_mov_b32          v2, v1
+    RMS_RSQRT_SCALE    s9, s12, s24
     RMS_DUAL_SCALE     4, 8
     global_store_b128  v3,  v[4:7],   s[6:7] scope:SCOPE_CU
     global_store_b128  v28, v[8:11],  s[6:7] scope:SCOPE_CU
@@ -65,37 +61,14 @@ fast_4096:
     s_endpgm
 
 fast_le4096:
-    .for _v, 4, 20
-        v_mov_b32      v$(_v), 0
-    .endfor
-    v_lshlrev_b32      v3,  4, v0
-    v_add_nc_u32       v28, 4096,  v3
-    v_add_nc_u32       v29, 8192,  v3
-    v_add_nc_u32       v30, 12288, v3
-
-    .for _c, 0, 4
-        .set _off_v, $(_c == 0 ? 3 : 27 + _c)
-        .if _c == 0
-            v_cmp_gt_u32 vcc_lo, s21, v0
-        .else
-            v_add_nc_u32 v2, $(_c * 256), v0
-            v_cmp_gt_u32 vcc_lo, s21, v2
-        .endif
-        s_and_saveexec_b32 s20, vcc_lo
-        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v$(_off_v), s[4:5] scope:SCOPE_CU
-        s_mov_b32      exec_lo, s20
-    .endfor
+    RMS_MASKED_LOAD_4  4, 27, 0, s21, s20, 4, 5
 
     s_wait_loadcnt     0
     RMS_SUM_SQ_16
     RMS_W32_SUM_DPP    v2, s30, s31, 1
     RMS_WG256_LDS_REDUCE s20, v20, v21, 20
 
-    v_mov_b32          v2, s9
-    v_fma_f32          v1, v1, s12, v2
-    v_rsq_f32          v1, v1
-    v_mul_f32          v1, s24, v1
-    v_mov_b32          v2, v1
+    RMS_RSQRT_SCALE    s9, s12, s24
     RMS_DUAL_SCALE     4, 8
 
     .for _c, 0, 4
@@ -122,31 +95,14 @@ fast_8192:
     global_load_b128   v[12:15], v37, s[4:5] scope:SCOPE_CU
     global_load_b128   v[16:19], v38, s[4:5] scope:SCOPE_CU
 
-    .for _v, 20, 36
-        v_mov_b32      v$(_v), 0
-    .endfor
-    s_add_co_u32       s26, s4, 16384
-    s_add_co_ci_u32    s27, s5, 0
-
-    .for _c, 0, 4
-        .set _off_v, $(_c == 0 ? 3 : 35 + _c)
-        v_add_nc_u32   v2, $(1024 + _c * 256), v0
-        v_cmp_gt_u32   vcc_lo, s21, v2
-        s_and_saveexec_b32 s20, vcc_lo
-        global_load_b128 v[$(20 + _c * 4):$(23 + _c * 4)], v$(_off_v), s[26:27] scope:SCOPE_CU
-        s_mov_b32      exec_lo, s20
-    .endfor
+    RMS_MASKED_LOAD_4  20, 35, 1024, s21, s20, 26, 27, 4, 5
 
     s_wait_loadcnt     0
     RMS_SUM_SQ_32
     RMS_W32_SUM_DPP    v2, s30, s31, 1
     RMS_WG256_LDS_REDUCE s20, v39, v40, 39
 
-    v_mov_b32          v2, s9
-    v_fma_f32          v1, v1, s12, v2
-    v_rsq_f32          v1, v1
-    v_mul_f32          v1, s24, v1
-    v_mov_b32          v2, v1
+    RMS_RSQRT_SCALE    s9, s12, s24
 
     RMS_DUAL_SCALE     4, 8
     global_store_b128  v3,  v[4:7],   s[6:7] scope:SCOPE_CU
@@ -168,86 +124,9 @@ fast_8192:
     s_endpgm
 
 general_path:
-    v_mov_b32          v1, 0
-    s_cmp_eq_u32       s21, 0
-    s_cbranch_scc1     sum_vec_done
-
-    s_mov_b32          s19, 0
-sum_vec_loop:
-    v_add_nc_u32       v2, s19, v0
-    v_cmp_gt_u32       vcc_lo, s21, v2
-    s_and_saveexec_b32 s20, vcc_lo
-    s_cbranch_execz    sum_vec_skip
-    v_lshlrev_b32      v3, 4, v2
-    global_load_b128   v[4:7], v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    .for _i, 4, 8
-        v_fma_f32      v1, v$(_i), v$(_i), v1
-    .endfor
-sum_vec_skip:
-    s_mov_b32          exec_lo, s20
-    s_add_co_u32       s19, s19, 256
-    s_cmp_lt_u32       s19, s21
-    s_cbranch_scc1     sum_vec_loop
-
-sum_vec_done:
-    s_cmp_lt_u32       s22, s8
-    s_cbranch_scc0     sum_tail_done
-    v_add_nc_u32       v2, s22, v0
-    v_cmp_gt_u32       vcc_lo, s8, v2
-    s_and_saveexec_b32 s20, vcc_lo
-    s_cbranch_execz    sum_tail_skip
-    v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_fma_f32          v1, v4, v4, v1
-sum_tail_skip:
-    s_mov_b32          exec_lo, s20
-
-sum_tail_done:
+    RMS_GEN_SUM_PASS   256, s21, s22, s8, s19, s20, 4, 5
     RMS_W32_SUM_DPP    v5, s30, s31, 1
     RMS_WG256_LDS_REDUCE s20, v3, v4, 4
-
-    v_mov_b32          v6, s9
-    v_fma_f32          v1, v1, s12, v6
-    v_rsq_f32          v1, v1
-    v_mul_f32          v1, s24, v1
-
-    s_cmp_eq_u32       s21, 0
-    s_cbranch_scc1     out_vec_done
-
-    s_mov_b32          s19, 0
-out_vec_loop:
-    v_add_nc_u32       v2, s19, v0
-    v_cmp_gt_u32       vcc_lo, s21, v2
-    s_and_saveexec_b32 s20, vcc_lo
-    s_cbranch_execz    out_vec_skip
-    v_lshlrev_b32      v3, 4, v2
-    global_load_b128   v[4:7], v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_mov_b32          v12, v1
-    RMS_DUAL_SCALE     4, 2, v1, v12, 1
-    global_store_b128  v3, v[4:7], s[6:7] scope:SCOPE_CU
-out_vec_skip:
-    s_mov_b32          exec_lo, s20
-    s_add_co_u32       s19, s19, 256
-    s_cmp_lt_u32       s19, s21
-    s_cbranch_scc1     out_vec_loop
-
-out_vec_done:
-    s_cmp_lt_u32       s22, s8
-    s_cbranch_scc0     out_tail_done
-    v_add_nc_u32       v2, s22, v0
-    v_cmp_gt_u32       vcc_lo, s8, v2
-    s_and_saveexec_b32 s20, vcc_lo
-    s_cbranch_execz    out_tail_skip
-    v_lshlrev_b32      v3, 2, v2
-    global_load_b32    v4, v3, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
-    v_mul_f32          v4, v4, v1
-    global_store_b32   v3, v4, s[6:7] scope:SCOPE_CU
-out_tail_skip:
-    s_mov_b32          exec_lo, s20
-
-out_tail_done:
+    RMS_RSQRT_SCALE    s9, s12, s24, v6, v2, 0
+    RMS_GEN_OUT_PASS   256, s21, s22, s8, s19, s20, 4, 5, 6, 7, 0, 0, 0, 1, 1
     s_endpgm
