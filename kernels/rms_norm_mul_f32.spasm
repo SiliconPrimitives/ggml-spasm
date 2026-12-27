@@ -1,78 +1,73 @@
 ; RDNA4 (gfx1201) 2D-Batched Vectorized Fused RMS_NORM + broadcast MUL F32
 ; out[i0, i1, i2] = rms_norm(src[i0, i1, i2]) * w[i0]
-; 8 Wave32s per workgroup (wg_x = 256), global_load_b128/store_b128 (1024 floats/iter) + 32B LDS reduction.
 ; Launch: grid = (ne01 * 256, ne02, 1), wg = (256, 1, 1)
-; Kernarg (s[0:1], 64 bytes):
-;   [0x00] ptr_src  : u64
-;   [0x08] ptr_w    : u64
-;   [0x10] ptr_dst  : u64
-;   [0x18] ne00     : u32
-;   [0x1c] eps      : f32
-;   [0x20] src_nb1  : u32
-;   [0x24] dst_nb1  : u32
-;   [0x28] inv_ne00 : f32
-;   [0x2c] src_nb2  : u32
-;   [0x30] dst_nb2  : u32
-;   [0x34] scale    : f32 (s29, default 1.0f; fused RMS_NORM + SCALE + MUL)
-;   [0x38] w_nb1    : u32 (s30, 0 for 1D broadcast w[ne00], else byte stride per i1)
-;   [0x3c] pad0     : u32
+; Kernarg (s[0:1], 64 bytes): ptr_src, ptr_w, ptr_dst, ne00, eps, src_nb1, dst_nb1, inv_ne00, src_nb2, dst_nb2, scale, w_nb1
 
 .arch gfx1201
 .wg_dims 2
 .lds 32
+
+.include "inc/rms_norm_rdna4_common.inc"
+
+.macro RNM_MASKED_LOAD_STORE_PAIR c0, c1, off0, off1, vb, wb, w_lo, w_hi, d_lo, d_hi, v_tmp
+    .if \c0 == 0
+        v_cmp_gt_u32   vcc_lo, s10, v0
+    .else
+        v_add_nc_u32   \v_tmp, $(\c0 * 256), v0
+        v_cmp_gt_u32   vcc_lo, s10, \v_tmp
+    .endif
+    s_and_saveexec_b32 s9, vcc_lo
+    global_load_b128   v[\wb:$(\wb + 3)], \off0, s[\w_lo:\w_hi] scope:SCOPE_CU
+    s_mov_b32          exec_lo, s9
+
+    v_add_nc_u32       \v_tmp, $(\c1 * 256), v0
+    v_cmp_gt_u32       vcc_lo, s10, \v_tmp
+    s_and_saveexec_b32 s9, vcc_lo
+    global_load_b128   v[$(\wb + 4):$(\wb + 7)], \off1, s[\w_lo:\w_hi] scope:SCOPE_CU
+    s_mov_b32          exec_lo, s9
+
+    RMS_DUAL_SCALE     \vb, 4
+    s_wait_loadcnt     0
+    RMS_MUL_W          \vb, \wb, 8
+
+    .if \c0 == 0
+        v_cmp_gt_u32   vcc_lo, s10, v0
+    .else
+        v_add_nc_u32   \v_tmp, $(\c0 * 256), v0
+        v_cmp_gt_u32   vcc_lo, s10, \v_tmp
+    .endif
+    s_and_saveexec_b32 s9, vcc_lo
+    global_store_b128  \off0, v[\vb:$(\vb + 3)], s[\d_lo:\d_hi] scope:SCOPE_CU
+    s_mov_b32          exec_lo, s9
+
+    v_add_nc_u32       \v_tmp, $(\c1 * 256), v0
+    v_cmp_gt_u32       vcc_lo, s10, \v_tmp
+    s_and_saveexec_b32 s9, vcc_lo
+    global_store_b128  \off1, v[$(\vb + 4):$(\vb + 7)], s[\d_lo:\d_hi] scope:SCOPE_CU
+    s_mov_b32          exec_lo, s9
+.endm
 
     s_load_b512        s[16:31], s[0:1], 0x0 scope:SCOPE_CU
     s_wait_kmcnt       0
 
     s_and_b32          s4, ttmp7, 0xffff   ; i2
 
-    ; ptr_src (s[16:17]) += ttmp9 * src_nb1 (s24) + i2 * src_nb2 (s27)
     v_mov_b32          v8, ttmp9
-    v_mul_lo_u32       v9, v8, s24
-    v_mul_hi_u32       v10, v8, s24
-    v_readfirstlane_b32 s6, v9
-    v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
+    RMS_ADD_PTR_OFF    s16, s17, v8, s24, s6, s7
 
-    ; ptr_w (s[18:19]) += ttmp9 * w_nb1 (s30)
     s_cmp_eq_u32       s30, 0
     s_cbranch_scc1     w_off_done
-    v_mul_lo_u32       v9, v8, s30
-    v_mul_hi_u32       v10, v8, s30
-    v_readfirstlane_b32 s6, v9
-    v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s18, s18, s6
-    s_add_co_ci_u32    s19, s19, s7
+    RMS_ADD_PTR_OFF    s18, s19, v8, s30, s6, s7
 w_off_done:
 
     v_mov_b32          v11, s4
-    v_mul_lo_u32       v9, v11, s27
-    v_mul_hi_u32       v10, v11, s27
-    v_readfirstlane_b32 s6, v9
-    v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s16, s16, s6
-    s_add_co_ci_u32    s17, s17, s7
-
-    ; ptr_dst (s[20:21]) += ttmp9 * dst_nb1 (s25) + i2 * dst_nb2 (s28)
-    v_mul_lo_u32       v9, v8, s25
-    v_mul_hi_u32       v10, v8, s25
-    v_readfirstlane_b32 s6, v9
-    v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s20, s20, s6
-    s_add_co_ci_u32    s21, s21, s7
-
-    v_mul_lo_u32       v9, v11, s28
-    v_mul_hi_u32       v10, v11, s28
-    v_readfirstlane_b32 s6, v9
-    v_readfirstlane_b32 s7, v10
-    s_add_co_u32       s20, s20, s6
-    s_add_co_ci_u32    s21, s21, s7
+    RMS_ADD_PTR_OFF    s16, s17, v11, s27, s6, s7
+    RMS_ADD_PTR_OFF    s20, s21, v8,  s25, s6, s7
+    RMS_ADD_PTR_OFF    s20, s21, v11, s28, s6, s7
 
     s_lshr_b32         s10, s22, 2         ; n_vec4 = ne00 / 4
     s_lshl_b32         s11, s10, 2         ; vec_end = n_vec4 * 4
 
-    ; Single-pass register-cached fast paths for ne00 <= 8192 (ne00 % 4 == 0)
     s_and_b32          s12, s22, 3
     s_cmp_eq_u32       s12, 0
     s_cbranch_scc0     general_path
@@ -81,101 +76,32 @@ w_off_done:
     s_cmp_gt_u32       s22, 4096
     s_cbranch_scc1     fast_8192
 
-    ; --- Single-pass ne00 <= 4096 (up to 4 x b128 src cached in v[4:19]) ---
-    v_mov_b32          v4,  0
-    v_mov_b32          v5,  0
-    v_mov_b32          v6,  0
-    v_mov_b32          v7,  0
-    v_mov_b32          v8,  0
-    v_mov_b32          v9,  0
-    v_mov_b32          v10, 0
-    v_mov_b32          v11, 0
-    v_mov_b32          v12, 0
-    v_mov_b32          v13, 0
-    v_mov_b32          v14, 0
-    v_mov_b32          v15, 0
-    v_mov_b32          v16, 0
-    v_mov_b32          v17, 0
-    v_mov_b32          v18, 0
-    v_mov_b32          v19, 0
-    v_lshlrev_b32      v3, 4, v0
-    v_add_nc_u32       v28, 4096, v3
-    v_add_nc_u32       v29, 8192, v3
+    ; --- Single-pass ne00 <= 4096 ---
+    .for _v, 4, 20
+        v_mov_b32      v$(_v), 0
+    .endfor
+    v_lshlrev_b32      v3,  4, v0
+    v_add_nc_u32       v28, 4096,  v3
+    v_add_nc_u32       v29, 8192,  v3
     v_add_nc_u32       v30, 12288, v3
 
-    v_cmp_gt_u32       vcc_lo, s10, v0
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[4:7], v3, s[16:17] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v2, 256, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[8:11], v28, s[16:17] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v2, 512, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[12:15], v29, s[16:17] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v2, 768, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[16:19], v30, s[16:17] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
+    .for _c, 0, 4
+        .set _off_v, $(_c == 0 ? 3 : 27 + _c)
+        .if _c == 0
+            v_cmp_gt_u32 vcc_lo, s10, v0
+        .else
+            v_add_nc_u32 v2, $(_c * 256), v0
+            v_cmp_gt_u32 vcc_lo, s10, v2
+        .endif
+        s_and_saveexec_b32 s9, vcc_lo
+        global_load_b128 v[$(4 + _c * 4):$(7 + _c * 4)], v$(_off_v), s[16:17] scope:SCOPE_CU
+        s_mov_b32      exec_lo, s9
+    .endfor
 
     s_wait_loadcnt     0
-    v_mul_f32          v1, v4, v4
-    v_mul_f32          v2, v8, v8
-    v_fma_f32          v1, v5, v5, v1
-    v_fma_f32          v2, v9, v9, v2
-    v_fma_f32          v1, v6, v6, v1
-    v_fma_f32          v2, v10, v10, v2
-    v_fma_f32          v1, v7, v7, v1
-    v_fma_f32          v2, v11, v11, v2
-    v_fma_f32          v1, v12, v12, v1
-    v_fma_f32          v2, v16, v16, v2
-    v_fma_f32          v1, v13, v13, v1
-    v_fma_f32          v2, v17, v17, v2
-    v_fma_f32          v1, v14, v14, v1
-    v_fma_f32          v2, v18, v18, v2
-    v_fma_f32          v1, v15, v15, v1
-    v_fma_f32          v2, v19, v19, v2
-    v_add_f32          v1, v1, v2
-
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2]
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1]
-    v_add_f32_dpp      v1, v1, v1 row_xmask:4
-    v_add_f32_dpp      v1, v1, v1 row_xmask:8
-    s_mov_b32          s30, 0x76543210
-    s_mov_b32          s31, 0xfedcba98
-    v_permlanex16_b32  v2, v1, s30, s31
-    v_add_f32          v1, v1, v2
-
-    v_lshrrev_b32      v2, 5, v0
-    v_and_b32          v20, 31, v0
-    v_cmp_eq_u32       vcc_lo, 0, v20
-    s_and_saveexec_b32 s9, vcc_lo
-    v_lshlrev_b32      v21, 2, v2
-    ds_store_b32       v21, v1
-    s_mov_b32          exec_lo, s9
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-
-    v_mov_b32          v2, 0
-    ds_load_b128       v[20:23], v2 offset:0
-    ds_load_b128       v[24:27], v2 offset:16
-    s_wait_dscnt       0
-    v_add_f32          v20, v20, v21
-    v_add_f32          v22, v22, v23
-    v_add_f32          v24, v24, v25
-    v_add_f32          v26, v26, v27
-    v_add_f32          v20, v20, v22
-    v_add_f32          v24, v24, v26
-    v_add_f32          v1, v20, v24
+    RMS_SUM_SQ_16
+    RMS_W32_SUM_DPP    v2, s30, s31, 1
+    RMS_WG256_LDS_REDUCE s9, v20, v21, 20
 
     v_mov_b32          v2, s23
     v_fma_f32          v1, v1, s26, v2
@@ -183,203 +109,39 @@ w_off_done:
     v_mul_f32          v1, s29, v1
     v_mov_b32          v2, v1
 
-    ; Load weights w[0..3] in parallel and write dst (ZERO second read of src!)
-    v_cmp_gt_u32       vcc_lo, s10, v0
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[20:23], v3, s[18:19] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v27, 256, v0
-    v_cmp_gt_u32       vcc_lo, s10, v27
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[24:27], v28, s[18:19] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_dual_mul_f32     v4,  v4,  v1 :: v_dual_mul_f32 v5,  v5,  v2
-    v_dual_mul_f32     v6,  v6,  v1 :: v_dual_mul_f32 v7,  v7,  v2
-    v_dual_mul_f32     v8,  v8,  v1 :: v_dual_mul_f32 v9,  v9,  v2
-    v_dual_mul_f32     v10, v10, v1 :: v_dual_mul_f32 v11, v11, v2
-    s_wait_loadcnt     0
-    v_mul_f32          v4,  v4,  v20
-    v_mul_f32          v5,  v5,  v21
-    v_mul_f32          v6,  v6,  v22
-    v_mul_f32          v7,  v7,  v23
-    v_mul_f32          v8,  v8,  v24
-    v_mul_f32          v9,  v9,  v25
-    v_mul_f32          v10, v10, v26
-    v_mul_f32          v11, v11, v27
-
-    v_cmp_gt_u32       vcc_lo, s10, v0
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v3, v[4:7], s[20:21] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v27, 256, v0
-    v_cmp_gt_u32       vcc_lo, s10, v27
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v28, v[8:11], s[20:21] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v27, 512, v0
-    v_cmp_gt_u32       vcc_lo, s10, v27
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[20:23], v29, s[18:19] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v27, 768, v0
-    v_cmp_gt_u32       vcc_lo, s10, v27
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[24:27], v30, s[18:19] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_dual_mul_f32     v12, v12, v1 :: v_dual_mul_f32 v13, v13, v2
-    v_dual_mul_f32     v14, v14, v1 :: v_dual_mul_f32 v15, v15, v2
-    v_dual_mul_f32     v16, v16, v1 :: v_dual_mul_f32 v17, v17, v2
-    v_dual_mul_f32     v18, v18, v1 :: v_dual_mul_f32 v19, v19, v2
-    s_wait_loadcnt     0
-    v_mul_f32          v12, v12, v20
-    v_mul_f32          v13, v13, v21
-    v_mul_f32          v14, v14, v22
-    v_mul_f32          v15, v15, v23
-    v_mul_f32          v16, v16, v24
-    v_mul_f32          v17, v17, v25
-    v_mul_f32          v18, v18, v26
-    v_mul_f32          v19, v19, v27
-
-    v_add_nc_u32       v27, 512, v0
-    v_cmp_gt_u32       vcc_lo, s10, v27
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v29, v[12:15], s[20:21] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v27, 768, v0
-    v_cmp_gt_u32       vcc_lo, s10, v27
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v30, v[16:19], s[20:21] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
+    RNM_MASKED_LOAD_STORE_PAIR 0, 1, v3,  v28, 4,  20, 18, 19, 20, 21, v27
+    RNM_MASKED_LOAD_STORE_PAIR 2, 3, v29, v30, 12, 20, 18, 19, 20, 21, v27
     s_endpgm
 
 fast_8192:
-    ; --- Single-pass 4096 < ne00 <= 8192 (e.g. 5120, 5376, 8192; 8 x b128 src in v[4:35]) ---
-    v_lshlrev_b32      v3, 4, v0
-    v_add_nc_u32       v36, 4096, v3
-    v_add_nc_u32       v37, 8192, v3
+    v_lshlrev_b32      v3,  4, v0
+    v_add_nc_u32       v36, 4096,  v3
+    v_add_nc_u32       v37, 8192,  v3
     v_add_nc_u32       v38, 12288, v3
     global_load_b128   v[4:7],   v3,  s[16:17] scope:SCOPE_CU
     global_load_b128   v[8:11],  v36, s[16:17] scope:SCOPE_CU
     global_load_b128   v[12:15], v37, s[16:17] scope:SCOPE_CU
     global_load_b128   v[16:19], v38, s[16:17] scope:SCOPE_CU
 
-    v_mov_b32          v20, 0
-    v_mov_b32          v21, 0
-    v_mov_b32          v22, 0
-    v_mov_b32          v23, 0
-    v_mov_b32          v24, 0
-    v_mov_b32          v25, 0
-    v_mov_b32          v26, 0
-    v_mov_b32          v27, 0
-    v_mov_b32          v28, 0
-    v_mov_b32          v29, 0
-    v_mov_b32          v30, 0
-    v_mov_b32          v31, 0
-    v_mov_b32          v32, 0
-    v_mov_b32          v33, 0
-    v_mov_b32          v34, 0
-    v_mov_b32          v35, 0
-
+    .for _v, 20, 36
+        v_mov_b32      v$(_v), 0
+    .endfor
     s_add_co_u32       s6, s16, 16384
     s_add_co_ci_u32    s7, s17, 0
 
-    v_add_nc_u32       v2, 1024, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[20:23], v3, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v2, 1280, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[24:27], v36, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v2, 1536, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[28:31], v37, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v2, 1792, v0
-    v_cmp_gt_u32       vcc_lo, s10, v2
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[32:35], v38, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
+    .for _c, 0, 4
+        .set _off_v, $(_c == 0 ? 3 : 35 + _c)
+        v_add_nc_u32   v2, $(1024 + _c * 256), v0
+        v_cmp_gt_u32   vcc_lo, s10, v2
+        s_and_saveexec_b32 s9, vcc_lo
+        global_load_b128 v[$(20 + _c * 4):$(23 + _c * 4)], v$(_off_v), s[6:7] scope:SCOPE_CU
+        s_mov_b32      exec_lo, s9
+    .endfor
 
     s_wait_loadcnt     0
-    v_mul_f32          v1, v4, v4
-    v_mul_f32          v2, v8, v8
-    v_fma_f32          v1, v5, v5, v1
-    v_fma_f32          v2, v9, v9, v2
-    v_fma_f32          v1, v6, v6, v1
-    v_fma_f32          v2, v10, v10, v2
-    v_fma_f32          v1, v7, v7, v1
-    v_fma_f32          v2, v11, v11, v2
-    v_fma_f32          v1, v12, v12, v1
-    v_fma_f32          v2, v16, v16, v2
-    v_fma_f32          v1, v13, v13, v1
-    v_fma_f32          v2, v17, v17, v2
-    v_fma_f32          v1, v14, v14, v1
-    v_fma_f32          v2, v18, v18, v2
-    v_fma_f32          v1, v15, v15, v1
-    v_fma_f32          v2, v19, v19, v2
-    v_fma_f32          v1, v20, v20, v1
-    v_fma_f32          v2, v24, v24, v2
-    v_fma_f32          v1, v21, v21, v1
-    v_fma_f32          v2, v25, v25, v2
-    v_fma_f32          v1, v22, v22, v1
-    v_fma_f32          v2, v26, v26, v2
-    v_fma_f32          v1, v23, v23, v1
-    v_fma_f32          v2, v27, v27, v2
-    v_fma_f32          v1, v28, v28, v1
-    v_fma_f32          v2, v32, v32, v2
-    v_fma_f32          v1, v29, v29, v1
-    v_fma_f32          v2, v33, v33, v2
-    v_fma_f32          v1, v30, v30, v1
-    v_fma_f32          v2, v34, v34, v2
-    v_fma_f32          v1, v31, v31, v1
-    v_fma_f32          v2, v35, v35, v2
-    v_add_f32          v1, v1, v2
-
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2]
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1]
-    v_add_f32_dpp      v1, v1, v1 row_xmask:4
-    v_add_f32_dpp      v1, v1, v1 row_xmask:8
-    s_mov_b32          s30, 0x76543210
-    s_mov_b32          s31, 0xfedcba98
-    v_permlanex16_b32  v2, v1, s30, s31
-    v_add_f32          v1, v1, v2
-
-    v_lshrrev_b32      v2, 5, v0
-    v_and_b32          v39, 31, v0
-    v_cmp_eq_u32       vcc_lo, 0, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    v_lshlrev_b32      v40, 2, v2
-    ds_store_b32       v40, v1
-    s_mov_b32          exec_lo, s9
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-
-    v_mov_b32          v2, 0
-    ds_load_b128       v[39:42], v2 offset:0
-    ds_load_b128       v[43:46], v2 offset:16
-    s_wait_dscnt       0
-    v_add_f32          v39, v39, v40
-    v_add_f32          v41, v41, v42
-    v_add_f32          v43, v43, v44
-    v_add_f32          v45, v45, v46
-    v_add_f32          v39, v39, v41
-    v_add_f32          v43, v43, v45
-    v_add_f32          v1, v39, v43
+    RMS_SUM_SQ_32
+    RMS_W32_SUM_DPP    v2, s30, s31, 1
+    RMS_WG256_LDS_REDUCE s9, v39, v40, 39
 
     v_mov_b32          v2, s23
     v_fma_f32          v1, v1, s26, v2
@@ -387,129 +149,31 @@ fast_8192:
     v_mul_f32          v1, s29, v1
     v_mov_b32          v2, v1
 
-    ; Chunks 0..1 (0..2047)
-    global_load_b128   v[40:43], v3,  s[18:19] scope:SCOPE_CU
-    global_load_b128   v[44:47], v36, s[18:19] scope:SCOPE_CU
-    v_dual_mul_f32     v4,  v4,  v1 :: v_dual_mul_f32 v5,  v5,  v2
-    v_dual_mul_f32     v6,  v6,  v1 :: v_dual_mul_f32 v7,  v7,  v2
-    v_dual_mul_f32     v8,  v8,  v1 :: v_dual_mul_f32 v9,  v9,  v2
-    v_dual_mul_f32     v10, v10, v1 :: v_dual_mul_f32 v11, v11, v2
-    s_wait_loadcnt     0
-    v_mul_f32          v4,  v4,  v40
-    v_mul_f32          v5,  v5,  v41
-    v_mul_f32          v6,  v6,  v42
-    v_mul_f32          v7,  v7,  v43
-    v_mul_f32          v8,  v8,  v44
-    v_mul_f32          v9,  v9,  v45
-    v_mul_f32          v10, v10, v46
-    v_mul_f32          v11, v11, v47
-    global_store_b128  v3,  v[4:7],  s[20:21] scope:SCOPE_CU
-    global_store_b128  v36, v[8:11], s[20:21] scope:SCOPE_CU
+    ; Chunks 0..3 (unmasked)
+    .for _p, 0, 2
+        .set _o0, $(_p == 0 ? 3 : 37)
+        .set _o1, $(_p == 0 ? 36 : 38)
+        .set _vb, $(4 + _p * 8)
+        global_load_b128 v[40:43], v$(_o0), s[18:19] scope:SCOPE_CU
+        global_load_b128 v[44:47], v$(_o1), s[18:19] scope:SCOPE_CU
+        RMS_DUAL_SCALE $(_vb), 4
+        s_wait_loadcnt 0
+        RMS_MUL_W      $(_vb), 40, 8
+        global_store_b128 v$(_o0), v[$(_vb):$(_vb + 3)],     s[20:21] scope:SCOPE_CU
+        global_store_b128 v$(_o1), v[$(_vb + 4):$(_vb + 7)], s[20:21] scope:SCOPE_CU
+    .endfor
 
-    ; Chunks 2..3 (2048..4095)
-    global_load_b128   v[40:43], v37, s[18:19] scope:SCOPE_CU
-    global_load_b128   v[44:47], v38, s[18:19] scope:SCOPE_CU
-    v_dual_mul_f32     v12, v12, v1 :: v_dual_mul_f32 v13, v13, v2
-    v_dual_mul_f32     v14, v14, v1 :: v_dual_mul_f32 v15, v15, v2
-    v_dual_mul_f32     v16, v16, v1 :: v_dual_mul_f32 v17, v17, v2
-    v_dual_mul_f32     v18, v18, v1 :: v_dual_mul_f32 v19, v19, v2
-    s_wait_loadcnt     0
-    v_mul_f32          v12, v12, v40
-    v_mul_f32          v13, v13, v41
-    v_mul_f32          v14, v14, v42
-    v_mul_f32          v15, v15, v43
-    v_mul_f32          v16, v16, v44
-    v_mul_f32          v17, v17, v45
-    v_mul_f32          v18, v18, v46
-    v_mul_f32          v19, v19, v47
-    global_store_b128  v37, v[12:15], s[20:21] scope:SCOPE_CU
-    global_store_b128  v38, v[16:19], s[20:21] scope:SCOPE_CU
-
-    ; Chunks 4..7 (4096..8191, masked)
-    s_add_co_u32       s6, s18, 16384
-    s_add_co_ci_u32    s7, s19, 0
+    ; Chunks 4..7 (masked)
+    s_add_co_u32       s6,  s18, 16384
+    s_add_co_ci_u32    s7,  s19, 0
     s_add_co_u32       s14, s20, 16384
     s_add_co_ci_u32    s15, s21, 0
-
-    v_add_nc_u32       v39, 1024, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[40:43], v3, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v39, 1280, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[44:47], v36, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_dual_mul_f32     v20, v20, v1 :: v_dual_mul_f32 v21, v21, v2
-    v_dual_mul_f32     v22, v22, v1 :: v_dual_mul_f32 v23, v23, v2
-    v_dual_mul_f32     v24, v24, v1 :: v_dual_mul_f32 v25, v25, v2
-    v_dual_mul_f32     v26, v26, v1 :: v_dual_mul_f32 v27, v27, v2
-    s_wait_loadcnt     0
-    v_mul_f32          v20, v20, v40
-    v_mul_f32          v21, v21, v41
-    v_mul_f32          v22, v22, v42
-    v_mul_f32          v23, v23, v43
-    v_mul_f32          v24, v24, v44
-    v_mul_f32          v25, v25, v45
-    v_mul_f32          v26, v26, v46
-    v_mul_f32          v27, v27, v47
-
-    v_add_nc_u32       v39, 1024, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v3, v[20:23], s[14:15] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v39, 1280, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v36, v[24:27], s[14:15] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v39, 1536, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[40:43], v37, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v39, 1792, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_load_b128   v[44:47], v38, s[6:7] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_dual_mul_f32     v28, v28, v1 :: v_dual_mul_f32 v29, v29, v2
-    v_dual_mul_f32     v30, v30, v1 :: v_dual_mul_f32 v31, v31, v2
-    v_dual_mul_f32     v32, v32, v1 :: v_dual_mul_f32 v33, v33, v2
-    v_dual_mul_f32     v34, v34, v1 :: v_dual_mul_f32 v35, v35, v2
-    s_wait_loadcnt     0
-    v_mul_f32          v28, v28, v40
-    v_mul_f32          v29, v29, v41
-    v_mul_f32          v30, v30, v42
-    v_mul_f32          v31, v31, v43
-    v_mul_f32          v32, v32, v44
-    v_mul_f32          v33, v33, v45
-    v_mul_f32          v34, v34, v46
-    v_mul_f32          v35, v35, v47
-
-    v_add_nc_u32       v39, 1536, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v37, v[28:31], s[14:15] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
-
-    v_add_nc_u32       v39, 1792, v0
-    v_cmp_gt_u32       vcc_lo, s10, v39
-    s_and_saveexec_b32 s9, vcc_lo
-    global_store_b128  v38, v[32:35], s[14:15] scope:SCOPE_CU
-    s_mov_b32          exec_lo, s9
+    RNM_MASKED_LOAD_STORE_PAIR 4, 5, v3,  v36, 20, 40, 6, 7, 14, 15, v39
+    RNM_MASKED_LOAD_STORE_PAIR 6, 7, v37, v38, 28, 40, 6, 7, 14, 15, v39
     s_endpgm
 
 general_path:
-    v_mov_b32          v1, 0               ; sum_sq = 0.0f
+    v_mov_b32          v1, 0
     s_cmp_eq_u32       s10, 0
     s_cbranch_scc1     sum_vec_done
 
@@ -522,10 +186,9 @@ sum_vec_loop:
     v_lshlrev_b32      v3, 4, v2
     global_load_b128   v[4:7], v3, s[16:17] scope:SCOPE_CU
     s_wait_loadcnt     0
-    v_fma_f32          v1, v4, v4, v1
-    v_fma_f32          v1, v5, v5, v1
-    v_fma_f32          v1, v6, v6, v1
-    v_fma_f32          v1, v7, v7, v1
+    .for _i, 4, 8
+        v_fma_f32      v1, v$(_i), v$(_i), v1
+    .endfor
 sum_vec_skip:
     s_mov_b32          exec_lo, s9
     s_add_co_u32       s8, s8, 256
@@ -533,7 +196,6 @@ sum_vec_skip:
     s_cbranch_scc1     sum_vec_loop
 
 sum_vec_done:
-    ; Scalar tail (ne00 & 3)
     s_cmp_lt_u32       s11, s22
     s_cbranch_scc0     sum_tail_done
     v_add_nc_u32       v2, s11, v0
@@ -548,44 +210,13 @@ sum_tail_skip:
     s_mov_b32          exec_lo, s9
 
 sum_tail_done:
-    ; Intra-wave Wave32 butterfly reduction
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[1,0,3,2]
-    v_add_f32_dpp      v1, v1, v1 quad_perm:[2,3,0,1]
-    v_add_f32_dpp      v1, v1, v1 row_xmask:4
-    v_add_f32_dpp      v1, v1, v1 row_xmask:8
-    s_mov_b32          s30, 0x76543210
-    s_mov_b32          s31, 0xfedcba98
-    v_permlanex16_b32  v5, v1, s30, s31
-    v_add_f32          v1, v1, v5
+    RMS_W32_SUM_DPP    v5, s30, s31, 1
+    RMS_WG256_LDS_REDUCE s9, v3, v4, 4
 
-    ; Cross-wave reduction via 32-byte LDS
-    v_lshrrev_b32      v2, 5, v0           ; wave_id (0..7)
-    v_and_b32          v3, 31, v0          ; lane (0..31)
-    v_cmp_eq_u32       vcc_lo, 0, v3
-    s_and_saveexec_b32 s9, vcc_lo
-    v_lshlrev_b32      v4, 2, v2
-    ds_store_b32       v4, v1
-    s_mov_b32          exec_lo, s9
-    s_wait_dscnt       0
-    s_barrier_signal   -1
-    s_barrier_wait     -1
-
-    v_mov_b32          v2, 0
-    ds_load_b128       v[4:7], v2 offset:0
-    ds_load_b128       v[8:11], v2 offset:16
-    s_wait_dscnt       0
-    v_add_f32          v4, v4, v5
-    v_add_f32          v6, v6, v7
-    v_add_f32          v8, v8, v9
-    v_add_f32          v10, v10, v11
-    v_add_f32          v4, v4, v6
-    v_add_f32          v8, v8, v10
-    v_add_f32          v1, v4, v8
-
-    v_mov_b32          v6, s23             ; eps
-    v_fma_f32          v1, v1, s26, v6     ; mean_sq + eps
-    v_rsq_f32          v1, v1              ; rsqrt
-    v_mul_f32          v1, s29, v1         ; rsqrt * scale
+    v_mov_b32          v6, s23
+    v_fma_f32          v1, v1, s26, v6
+    v_rsq_f32          v1, v1
+    v_mul_f32          v1, s29, v1
 
     s_cmp_eq_u32       s10, 0
     s_cbranch_scc1     out_vec_done
@@ -597,16 +228,12 @@ out_vec_loop:
     s_and_saveexec_b32 s9, vcc_lo
     s_cbranch_execz    out_vec_skip
     v_lshlrev_b32      v3, 4, v2
-    global_load_b128   v[4:7], v3, s[16:17] scope:SCOPE_CU
+    global_load_b128   v[4:7],  v3, s[16:17] scope:SCOPE_CU
     global_load_b128   v[8:11], v3, s[18:19] scope:SCOPE_CU
     s_wait_loadcnt     0
     v_mov_b32          v12, v1
-    v_dual_mul_f32     v4, v1, v4 :: v_dual_mul_f32 v5, v12, v5
-    v_dual_mul_f32     v6, v1, v6 :: v_dual_mul_f32 v7, v12, v7
-    v_mul_f32          v4, v4, v8
-    v_mul_f32          v5, v5, v9
-    v_mul_f32          v6, v6, v10
-    v_mul_f32          v7, v7, v11
+    RMS_DUAL_SCALE     4, 2, v1, v12, 1
+    RMS_MUL_W          4, 8, 4
     global_store_b128  v3, v[4:7], s[20:21] scope:SCOPE_CU
 out_vec_skip:
     s_mov_b32          exec_lo, s9
