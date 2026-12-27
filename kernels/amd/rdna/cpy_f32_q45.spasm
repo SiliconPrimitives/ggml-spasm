@@ -1,0 +1,14 @@
+; Parameterized RDNA4 3D-Batched F32 -> Q4_0/Q4_1/Q5_0/Q5_1 Quantize
+; Defines: QUANT={q4_0,q4_1,q5_0,q5_1}
+.include "inc/cpy_common.inc"
+.ifeqs "$(QUANT)", "q4_0"
+    CPY_F32_Q45_QUANT_KERNEL 0, 0, 18, 2, 0xbe000000, 0x41080000, 0x41700000
+.elifeqs "$(QUANT)", "q4_1"
+    CPY_F32_Q45_QUANT_KERNEL 1, 0, 20, 4, 0x3d888889, 0x3f000000, 0x41700000
+.elifeqs "$(QUANT)", "q5_0"
+    CPY_F32_Q45_QUANT_KERNEL 0, 1, 22, 6, 0xbd800000, 0x41840000, 0x41f80000
+.elifeqs "$(QUANT)", "q5_1"
+    CPY_F32_Q45_QUANT_KERNEL 1, 1, 24, 8, 0x3d042108, 0x3f000000, 0x41f80000
+.else
+    .error "unknown QUANT=$(QUANT)"
+.endif

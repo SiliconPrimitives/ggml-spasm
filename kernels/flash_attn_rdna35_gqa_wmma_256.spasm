@@ -1,4 +1,0 @@
-; RDNA 3.5 (gfx1150) GQA WMMA Split-KV FlashAttention (DK, DV <= 256, F16 + Q8_0 KV)
-.set FA_IS_512,   0
-.set FA_F16_ONLY, 0
-.include "inc/algo/fa_gqa_wmma_rdna35.inc"

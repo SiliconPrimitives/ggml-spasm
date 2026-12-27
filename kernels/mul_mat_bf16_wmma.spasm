@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) Double-Buffered 64x64x32 WMMA MUL_MAT BF16 x F32 -> F32
-.set MM4_IS_BF16, 1
-.include "inc/mm_f16_bf16_wmma64_rdna4.inc"

@@ -1,0 +1,9 @@
+; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave Expert-Grouped MUL_MAT_ID Q4_K / Q5_K x Q8_1 -> F32
+; Defines: IS_Q5K={0,1}
+.arch gfx1150
+.wave64
+.wgp_mode
+.wg_dims 2
+
+.include "inc/mmi_grp8_rdna35_w64_common.inc"
+    GRP8_1ROW_Q4K_Q5K  IS_Q5K

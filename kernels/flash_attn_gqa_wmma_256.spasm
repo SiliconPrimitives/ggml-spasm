@@ -1,7 +1,0 @@
-; RDNA4 (gfx1201) GQA + Query-Token-Folded WMMA Split-KV FlashAttention (DK, DV <= 256, mult of 16)
-; wg=(128,1,1): 4 Wave32s (4 independent KV stripes, 0 barriers in KV loop), Br=16 folded (iq1,local_q), BKV=32/wave.
-; Launch: grid = (n_splits * 128, hkv * ceil(nq * rk2 / 16), b), wg = (128, 1, 1)
-; Kernarg: ka_flash_attn (224 bytes)
-
-.equ FA_RDNA4_512, 0
-.include "inc/fa_rdna4_gqa_wmma_common.inc"

@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) GPU MoE Expert Bucketing into 8-Column Tiles
-.set TILE_SHIFT, 3
-.include "inc/moe_group_ids_common.inc"

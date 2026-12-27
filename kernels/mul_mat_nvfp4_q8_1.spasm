@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) 4-Row/Wave MUL_MAT NVFP4 x Q8_1 -> F32
-.include "inc/q8_1_iq_bodies.inc"
-    Q8_1_KERNEL_NVFP4 is_mmi=0

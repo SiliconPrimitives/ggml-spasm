@@ -27929,61 +27929,64 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         return NULL;
     }
 
-#define load_embedded_kernel(lbl) load_pack_kernel(dctx, (lbl), NULL)
-#define load_wmma_mm_kernel(lbl)  (bctx->has_wmma_mm ? load_pack_kernel(dctx, (lbl), NULL) : NULL)
-#define load_wmma_r4_kernel(lbl)  (bctx->has_wmma_rdna4 ? load_pack_kernel(dctx, (lbl), NULL) : NULL)
+#define load_embedded_kernel(lbl)       load_pack_kernel(dctx, (lbl), NULL)
+#define load_embedded_kernel_d(lbl, d)  load_pack_kernel(dctx, (lbl), (d))
+#define load_wmma_mm_kernel(lbl)        (bctx->has_wmma_mm ? load_pack_kernel(dctx, (lbl), NULL) : NULL)
+#define load_wmma_mm_kernel_d(lbl, d)   (bctx->has_wmma_mm ? load_pack_kernel(dctx, (lbl), (d)) : NULL)
+#define load_wmma_r4_kernel(lbl)        (bctx->has_wmma_rdna4 ? load_pack_kernel(dctx, (lbl), NULL) : NULL)
+#define load_wmma_r4_kernel_d(lbl, d)   (bctx->has_wmma_rdna4 ? load_pack_kernel(dctx, (lbl), (d)) : NULL)
 
     bctx->k_quantize_q8_1    = load_embedded_kernel("quantize_q8_1");
-    bctx->k_mul_mat_f32      = load_embedded_kernel("mul_mat_f32");
+    bctx->k_mul_mat_f32      = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=0,IS_ID=0");
     bctx->k_mul_mat_f32_vec4 = load_embedded_kernel("mul_mat_f32_vec4");
     bctx->k_mul_mat_f32_sk   = load_embedded_kernel("mul_mat_f32_sk");
     bctx->k_mul_mat_f32_tile = load_embedded_kernel("mul_mat_f32_tile");
     bctx->k_mul_mat_f32_small_k = load_embedded_kernel("mul_mat_f32_small_k");
-    bctx->k_mul_mat_f16      = load_embedded_kernel("mul_mat_f16");
+    bctx->k_mul_mat_f16      = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=1,IS_ID=0");
     bctx->k_mul_mat_f16_vec  = load_embedded_kernel("mul_mat_f16_vec");
-    bctx->k_mul_mat_f16_vec4 = load_embedded_kernel("mul_mat_f16_vec4");
+    bctx->k_mul_mat_f16_vec4 = load_embedded_kernel_d("mm_f16_bf16_vec4_rdna4", "IS_BF16=0");
     bctx->k_mul_mat_f16_vec1  = load_embedded_kernel("mul_mat_f16_vec1");
     bctx->k_mul_mat_f16_k4_m1 = load_embedded_kernel("mul_mat_f16_k4_m1");
-    bctx->k_mul_mat_f16_wmma = load_wmma_mm_kernel("mul_mat_f16_wmma");
-    bctx->k_mul_mat_f16_wmma_lg = load_wmma_mm_kernel("mul_mat_f16_wmma_lg");
-    bctx->k_mul_mat_q8_0      = load_embedded_kernel("mul_mat_q8_0");
+    bctx->k_mul_mat_f16_wmma = load_wmma_mm_kernel_d("mm_f16_bf16_wmma64_rdna4", "MM4_IS_BF16=0");
+    bctx->k_mul_mat_f16_wmma_lg = load_wmma_mm_kernel_d("mm_f16_bf16_wmma_rdna4", "MM4_IS_BF16=0");
+    bctx->k_mul_mat_q8_0      = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=4,IS_ID=0");
     bctx->k_mul_mat_q8_0_vec  = load_embedded_kernel("mul_mat_q8_0_vec");
-    bctx->k_mul_mat_q8_0_vec4    = load_embedded_kernel("mul_mat_q8_0_vec4");
+    bctx->k_mul_mat_q8_0_vec4    = load_embedded_kernel_d("mm_q8_0_vec4_rdna4", "IS_ID=0");
     bctx->k_mul_mat_q8_0_q8_1    = load_embedded_kernel("mul_mat_q8_0_q8_1");
-    bctx->k_mul_mat_q8_0_wmma    = load_wmma_mm_kernel("mul_mat_q8_0_wmma");
-    bctx->k_mul_mat_q8_0_wmma_lg = load_wmma_mm_kernel("mul_mat_q8_0_wmma_lg");
-    bctx->k_mul_mat_q8_0_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q8_0_wmma_128x64");
-    bctx->k_mul_mat_q8_0_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q8_0_wmma_64x128");
-    bctx->k_mul_mat_q4_0         = load_embedded_kernel("mul_mat_q4_0");
+    bctx->k_mul_mat_q8_0_wmma    = load_wmma_mm_kernel_d("mm_q8_0_wmma64_rdna4", "MM4_T16=0");
+    bctx->k_mul_mat_q8_0_wmma_lg = load_wmma_mm_kernel_d("mm_q8_0_wmma_rdna4", "MM4_TILE=0,MM4_T16=0");
+    bctx->k_mul_mat_q8_0_wmma_128x64 = load_wmma_mm_kernel_d("mm_q8_0_wmma_rdna4", "MM4_TILE=1,MM4_T16=0");
+    bctx->k_mul_mat_q8_0_wmma_64x128 = load_wmma_mm_kernel_d("mm_q8_0_wmma_rdna4", "MM4_TILE=2,MM4_T16=0");
+    bctx->k_mul_mat_q4_0         = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=3,IS_ID=0");
     bctx->k_mul_mat_q4_0_vec4    = load_embedded_kernel("mul_mat_q4_0_vec4");
-    bctx->k_mul_mat_q4_0_vec8    = load_embedded_kernel("mul_mat_q4_0_vec8");
-    bctx->k_mul_mat_q4_0_q8_1_v1 = load_embedded_kernel("mul_mat_q4_0_q8_1_v1");
+    bctx->k_mul_mat_q4_0_vec8    = load_embedded_kernel_d("mm_q4_0_vec8_rdna4", "IS_ID=0");
+    bctx->k_mul_mat_q4_0_q8_1_v1 = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q4_0,IS_MMI=0");
     bctx->k_mul_mat_q4_0_q8_1    = load_embedded_kernel("mul_mat_q4_0_q8_1");
-    bctx->k_mul_mat_q4_0_wmma    = load_wmma_mm_kernel("mul_mat_q4_0_wmma");
-    bctx->k_mul_mat_q4_0_wmma_lg = load_wmma_mm_kernel("mul_mat_q4_0_wmma_lg");
-    bctx->k_mul_mat_q4_0_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q4_0_wmma_128x64");
-    bctx->k_mul_mat_q4_0_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q4_0_wmma_64x128");
-    bctx->k_mul_mat_q4_1_wmma    = load_wmma_mm_kernel("mul_mat_q4_1_wmma");
-    bctx->k_mul_mat_q4_1_wmma_lg = load_wmma_mm_kernel("mul_mat_q4_1_wmma_lg");
-    bctx->k_mul_mat_q4_1_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q4_1_wmma_128x64");
-    bctx->k_mul_mat_q4_1_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q4_1_wmma_64x128");
-    bctx->k_mul_mat_q4_k_vec     = load_embedded_kernel("mul_mat_q4_k_vec");
+    bctx->k_mul_mat_q4_0_wmma    = load_wmma_mm_kernel_d("mm_q4_0_1_wmma64_rdna4", "MM4_IS_Q4_1=0");
+    bctx->k_mul_mat_q4_0_wmma_lg = load_wmma_mm_kernel_d("mm_q4_0_1_wmma_rdna4", "MM4_TILE=0,MM4_IS_Q4_1=0");
+    bctx->k_mul_mat_q4_0_wmma_128x64 = load_wmma_mm_kernel_d("mm_q4_0_1_wmma_rdna4", "MM4_TILE=1,MM4_IS_Q4_1=0");
+    bctx->k_mul_mat_q4_0_wmma_64x128 = load_wmma_mm_kernel_d("mm_q4_0_1_wmma_rdna4", "MM4_TILE=2,MM4_IS_Q4_1=0");
+    bctx->k_mul_mat_q4_1_wmma    = load_wmma_mm_kernel_d("mm_q4_0_1_wmma64_rdna4", "MM4_IS_Q4_1=1");
+    bctx->k_mul_mat_q4_1_wmma_lg = load_wmma_mm_kernel_d("mm_q4_0_1_wmma_rdna4", "MM4_TILE=0,MM4_IS_Q4_1=1");
+    bctx->k_mul_mat_q4_1_wmma_128x64 = load_wmma_mm_kernel_d("mm_q4_0_1_wmma_rdna4", "MM4_TILE=1,MM4_IS_Q4_1=1");
+    bctx->k_mul_mat_q4_1_wmma_64x128 = load_wmma_mm_kernel_d("mm_q4_0_1_wmma_rdna4", "MM4_TILE=2,MM4_IS_Q4_1=1");
+    bctx->k_mul_mat_q4_k_vec     = load_embedded_kernel_d("mm_q4_k_vec_rdna4", "IS_ID=0");
     bctx->k_mul_mat_q4_k_vec2    = load_embedded_kernel("mul_mat_q4_k_vec2");
-    bctx->k_mul_mat_q4_k_q8_1_v1 = load_embedded_kernel("mul_mat_q4_k_q8_1_v1");
+    bctx->k_mul_mat_q4_k_q8_1_v1 = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q4_k,IS_MMI=0");
     bctx->k_mul_mat_q4_k_q8_1    = load_embedded_kernel("mul_mat_q4_k_q8_1");
     bctx->k_mul_mat_q4_k_q8_1_mc = load_wmma_r4_kernel("mul_mat_q4_k_q8_1_mc");
-    bctx->k_mul_mat_q4_k_wmma    = load_wmma_mm_kernel("mul_mat_q4_k_wmma");
-    bctx->k_mul_mat_q4_k_wmma_lg = load_wmma_mm_kernel("mul_mat_q4_k_wmma_lg");
-    bctx->k_mul_mat_q4_k_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q4_k_wmma_128x64");
-    bctx->k_mul_mat_q4_k_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q4_k_wmma_64x128");
-    bctx->k_mul_mat_q6_k_vec     = load_embedded_kernel("mul_mat_q6_k_vec");
+    bctx->k_mul_mat_q4_k_wmma    = load_wmma_mm_kernel_d("mm_q4_k_wmma64_rdna4", "MM4_T16=0");
+    bctx->k_mul_mat_q4_k_wmma_lg = load_wmma_mm_kernel_d("mm_q4_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=0");
+    bctx->k_mul_mat_q4_k_wmma_128x64 = load_wmma_mm_kernel_d("mm_q4_k_wmma_rdna4", "MM4_TILE=1,MM4_T16=0");
+    bctx->k_mul_mat_q4_k_wmma_64x128 = load_wmma_mm_kernel_d("mm_q4_k_wmma_rdna4", "MM4_TILE=2,MM4_T16=0");
+    bctx->k_mul_mat_q6_k_vec     = load_embedded_kernel_d("mm_q6_k_vec_rdna4", "IS_ID=0");
     bctx->k_mul_mat_q6_k_vec2    = load_embedded_kernel("mul_mat_q6_k_vec2");
-    bctx->k_mul_mat_q6_k_q8_1_v1 = load_embedded_kernel("mul_mat_q6_k_q8_1_v1");
+    bctx->k_mul_mat_q6_k_q8_1_v1 = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q6_k,IS_MMI=0");
     bctx->k_mul_mat_q6_k_q8_1    = load_embedded_kernel("mul_mat_q6_k_q8_1");
-    bctx->k_mul_mat_q6_k_wmma    = load_wmma_mm_kernel("mul_mat_q6_k_wmma");
-    bctx->k_mul_mat_q6_k_wmma_lg = load_wmma_mm_kernel("mul_mat_q6_k_wmma_lg");
-    bctx->k_mul_mat_q6_k_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q6_k_wmma_128x64");
-    bctx->k_mul_mat_q6_k_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q6_k_wmma_64x128");
+    bctx->k_mul_mat_q6_k_wmma    = load_wmma_mm_kernel_d("mm_q6_k_wmma64_rdna4", "MM4_T16=0");
+    bctx->k_mul_mat_q6_k_wmma_lg = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=0");
+    bctx->k_mul_mat_q6_k_wmma_128x64 = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=1,MM4_T16=0");
+    bctx->k_mul_mat_q6_k_wmma_64x128 = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=2,MM4_T16=0");
     bctx->k_add_f32          = load_embedded_kernel("add_f32");
     bctx->k_binop_vec_f32        = load_embedded_kernel("binop_vec_f32");
     bctx->k_binop_bcast0_vec_f32 = load_embedded_kernel("binop_bcast0_vec_f32");
@@ -28021,24 +28024,24 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_cpy_f16_bf16  = load_embedded_kernel("cpy_f16_bf16");
     bctx->k_cpy_bf16_f16  = load_embedded_kernel("cpy_bf16_f16");
     bctx->k_cpy_f32_i32   = load_embedded_kernel("cpy_f32_i32");
-    bctx->k_cpy_f32_q4_0  = load_embedded_kernel("cpy_f32_q4_0");
-    bctx->k_cpy_f32_q4_1  = load_embedded_kernel("cpy_f32_q4_1");
-    bctx->k_cpy_f32_q5_0  = load_embedded_kernel("cpy_f32_q5_0");
-    bctx->k_cpy_f32_q5_1  = load_embedded_kernel("cpy_f32_q5_1");
-    bctx->k_cpy_q4_0_f32  = load_embedded_kernel("cpy_q4_0_f32");
-    bctx->k_cpy_q4_1_f32  = load_embedded_kernel("cpy_q4_1_f32");
-    bctx->k_cpy_q5_0_f32  = load_embedded_kernel("cpy_q5_0_f32");
-    bctx->k_cpy_q5_1_f32  = load_embedded_kernel("cpy_q5_1_f32");
+    bctx->k_cpy_f32_q4_0  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q4_0");
+    bctx->k_cpy_f32_q4_1  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q4_1");
+    bctx->k_cpy_f32_q5_0  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q5_0");
+    bctx->k_cpy_f32_q5_1  = load_embedded_kernel_d("cpy_f32_q45", "QUANT=q5_1");
+    bctx->k_cpy_q4_0_f32  = load_embedded_kernel_d("cpy_q45_f32", "QUANT=q4_0");
+    bctx->k_cpy_q4_1_f32  = load_embedded_kernel_d("cpy_q45_f32", "QUANT=q4_1");
+    bctx->k_cpy_q5_0_f32  = load_embedded_kernel_d("cpy_q45_f32", "QUANT=q5_0");
+    bctx->k_cpy_q5_1_f32  = load_embedded_kernel_d("cpy_q45_f32", "QUANT=q5_1");
     bctx->k_rms_norm_f32         = load_embedded_kernel("rms_norm_f32");
     bctx->k_rms_norm_f32_w32     = load_embedded_kernel("rms_norm_f32_w32");
     bctx->k_rms_norm_mul_f32     = load_embedded_kernel("rms_norm_mul_f32");
     bctx->k_rms_norm_mul_f32_w32 = load_embedded_kernel("rms_norm_mul_f32_w32");
     bctx->k_rms_norm_mul_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("rms_norm_mul_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("rms_norm_mul_q8_1_w64", "IS_ADD=0")
         : NULL;
     bctx->k_add_rms_norm_mul_f32 = load_embedded_kernel("add_rms_norm_mul_f32");
     bctx->k_add_rms_norm_mul_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("add_rms_norm_mul_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("rms_norm_mul_q8_1_w64", "IS_ADD=1")
         : NULL;
     bctx->k_rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64")
@@ -28072,10 +28075,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_set_rows_f32_bf16 = load_embedded_kernel("set_rows_f32_bf16");
     bctx->k_set_rows_f32_f32  = load_embedded_kernel("set_rows_f32_f32");
     bctx->k_set_rows_f32_q8_0 = load_embedded_kernel("set_rows_f32_q8_0");
-    bctx->k_set_rows_f32_q4_0 = load_embedded_kernel("set_rows_f32_q4_0");
-    bctx->k_set_rows_f32_q4_1 = load_embedded_kernel("set_rows_f32_q4_1");
-    bctx->k_set_rows_f32_q5_0 = load_embedded_kernel("set_rows_f32_q5_0");
-    bctx->k_set_rows_f32_q5_1 = load_embedded_kernel("set_rows_f32_q5_1");
+    bctx->k_set_rows_f32_q4_0 = load_embedded_kernel_d("set_rows_f32_q45", "QUANT=q4_0");
+    bctx->k_set_rows_f32_q4_1 = load_embedded_kernel_d("set_rows_f32_q45", "QUANT=q4_1");
+    bctx->k_set_rows_f32_q5_0 = load_embedded_kernel_d("set_rows_f32_q45", "QUANT=q5_0");
+    bctx->k_set_rows_f32_q5_1 = load_embedded_kernel_d("set_rows_f32_q45", "QUANT=q5_1");
     bctx->k_swiglu_f32       = load_embedded_kernel("swiglu_f32");
     bctx->k_fill_f32         = load_embedded_kernel("fill_f32");
     bctx->k_fill_f16         = load_embedded_kernel("fill_f16");
@@ -28090,15 +28093,15 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_gdn_128_prefill_f32 = load_embedded_kernel("gated_delta_net_128_prefill_f32");
     bctx->k_gdn_gen_f32         = load_embedded_kernel("gated_delta_net_gen_f32");
     bctx->k_flash_attn_f16_vec       = load_embedded_kernel("flash_attn_f16_vec");
-    bctx->k_flash_attn_f16_wmma_128  = load_wmma_r4_kernel("flash_attn_f16_wmma_128");
-    bctx->k_flash_attn_f16_wmma_256  = load_wmma_r4_kernel("flash_attn_f16_wmma_256");
-    bctx->k_flash_attn_f16_wmma_512  = load_wmma_r4_kernel("flash_attn_f16_wmma_512");
+    bctx->k_flash_attn_f16_wmma_128  = load_wmma_r4_kernel_d("fa_bkv32_wmma", "FA4_DMAX=128,FA4_HAS_Q8=0");
+    bctx->k_flash_attn_f16_wmma_256  = load_wmma_r4_kernel_d("fa_f16_wmma", "FA_RDNA4_F16_512=0");
+    bctx->k_flash_attn_f16_wmma_512  = load_wmma_r4_kernel_d("fa_f16_wmma", "FA_RDNA4_F16_512=1");
     bctx->k_flash_attn_f16_wmma_576  = load_wmma_r4_kernel("flash_attn_f16_wmma_576");
     bctx->k_flash_attn_rdna35_wmma_128 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_rdna35_wmma_128")
+        ? load_embedded_kernel_d("fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1")
         : NULL;
     bctx->k_flash_attn_rdna35_wmma_256 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_rdna35_wmma_256")
+        ? load_embedded_kernel_d("fa_wmma_bq64", "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0")
         : NULL;
     bctx->k_flash_attn_rdna35_wmma_512 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("flash_attn_rdna35_wmma_512")
@@ -28106,71 +28109,71 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_flash_attn_rdna35_wmma_512_bq32 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("flash_attn_rdna35_wmma_512_bq32")
         : NULL;
-    bctx->k_flash_attn_q8_0_vec      = load_embedded_kernel("flash_attn_q8_0_vec");
-    bctx->k_flash_attn_q8_0_wmma_128 = load_wmma_r4_kernel("flash_attn_q8_0_wmma_128");
-    bctx->k_flash_attn_q8_0_wmma_256 = load_wmma_r4_kernel("flash_attn_q8_0_wmma_256");
+    bctx->k_flash_attn_q8_0_vec      = load_embedded_kernel_d("fa_q8_0_vec", "D_MAX=256");
+    bctx->k_flash_attn_q8_0_wmma_128 = load_wmma_r4_kernel_d("fa_bkv32_wmma", "FA4_DMAX=128,FA4_HAS_Q8=1");
+    bctx->k_flash_attn_q8_0_wmma_256 = load_wmma_r4_kernel_d("fa_bkv32_wmma", "FA4_DMAX=256,FA4_HAS_Q8=1");
     bctx->k_flash_attn_q8_0_wmma_512 = load_wmma_r4_kernel("flash_attn_q8_0_wmma_512");
-    bctx->k_flash_attn_gen_vec       = load_embedded_kernel("flash_attn_gen_vec");
-    bctx->k_flash_attn_large_d       = load_embedded_kernel("flash_attn_large_d");
+    bctx->k_flash_attn_gen_vec       = load_embedded_kernel_d("fa_gen", "IS_LARGE_D=0");
+    bctx->k_flash_attn_large_d       = load_embedded_kernel_d("fa_gen", "IS_LARGE_D=1");
     bctx->k_flash_attn_split_reduce  = load_embedded_kernel("flash_attn_split_reduce");
     bctx->k_fa_sparse_compact        = load_embedded_kernel("fa_sparse_compact");
     bctx->k_fa_top_k_to_idx          = load_embedded_kernel("fa_top_k_to_idx");
     bctx->k_flash_attn_rdna35_sparse_wmma_256 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_rdna35_sparse_wmma_256")
+        ? load_embedded_kernel_d("fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1")
         : NULL;
     bctx->k_flash_attn_rdna35_sparse_wmma_512 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_rdna35_sparse_wmma_512")
+        ? load_embedded_kernel_d("fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_vec = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("flash_attn_f16_rdna35_vec")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa4_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_f16_rdna35_gqa4_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa_wmma_256 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_f16_rdna35_gqa_wmma_256")
+        ? load_embedded_kernel_d("fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=1")
         : NULL;
     bctx->k_flash_attn_rdna35_gqa_wmma_128 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("flash_attn_rdna35_gqa_wmma_128")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa8_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_f16_rdna35_gqa8_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=0,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
         : NULL;
     bctx->k_flash_attn_q8_0_rdna35_gqa8_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_q8_0_rdna35_gqa8_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=1,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
         : NULL;
     bctx->k_flash_attn_k8v4_rdna35_gqa8_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_k8v4_rdna35_gqa8_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=0,HAS_D512=1,HAS_BIAS=0")
         : NULL;
     bctx->k_flash_attn_k4v4_rdna35_gqa8_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_k4v4_rdna35_gqa8_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=1,HAS_D512=1,HAS_BIAS=0")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa6_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_f16_rdna35_gqa6_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
         : NULL;
     bctx->k_flash_attn_q8_0_rdna35_gqa6_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_q8_0_rdna35_gqa6_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=1,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
         : NULL;
     bctx->k_flash_attn_k8v4_rdna35_gqa6_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_k8v4_rdna35_gqa6_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=0,HAS_D512=0,HAS_BIAS=0")
         : NULL;
     bctx->k_flash_attn_k4v4_rdna35_gqa6_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_k4v4_rdna35_gqa6_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=1,HAS_D512=0,HAS_BIAS=0")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa3_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_f16_rdna35_gqa3_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=3,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=3,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=2")
         : NULL;
     bctx->k_flash_attn_q8_0_rdna35_gqa3_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_q8_0_rdna35_gqa3_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,V_IS_Q8=1,HAS_D512=0,HAS_BIAS=1")
         : NULL;
     bctx->k_flash_attn_k8v4_rdna35_gqa3_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_k8v4_rdna35_gqa3_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,HAS_D512=0,HAS_BIAS=1")
         : NULL;
     bctx->k_flash_attn_k4v4_rdna35_gqa3_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_k4v4_rdna35_gqa3_vec")
+        ? load_embedded_kernel_d("fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=1,HAS_D512=0,HAS_BIAS=1")
         : NULL;
     bctx->k_flash_attn_f16_rdna35_gqa2_vec = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_f16_rdna35_gqa2_vec")
+        ? load_embedded_kernel_d("fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0")
         : NULL;
     bctx->k_mul_mat_q4_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q4_k_rdna35_w64")
@@ -28179,71 +28182,71 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         ? load_embedded_kernel("mul_mat_q4_k_q8_1_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_q4_k_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q4_k_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0")
         : NULL;
     bctx->k_mul_mat_q4_k_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q4_k_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_t16_w64_k256", "MC_QUANT=q4_k")
         : NULL;
     bctx->k_mul_mat_gate_up_glu_q4_k_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_gate_up_glu_q4_k_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k")
         : NULL;
     bctx->k_mul_mat_gate_up_glu_q5_k_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_gate_up_glu_q5_k_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k")
         : NULL;
     bctx->k_mul_mat_gate_up_glu_iq4_xs_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_gate_up_glu_iq4_xs_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs")
         : NULL;
     bctx->k_logit_softcap_f32 = load_embedded_kernel("logit_softcap_f32");
     bctx->k_hc_write_mix_f32 = load_embedded_kernel("hc_write_mix_f32");
     bctx->k_hc_read_rms_norm_mul_f32 = load_embedded_kernel("hc_read_rms_norm_mul_f32");
     bctx->k_mul_mat_q4_k_t16_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q4_k_t16_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=1")
         : NULL;
     bctx->k_mul_mat_q4_k_t16_q8_1_mc32_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q4_k_t16_q8_1_mc32_rdna35")
+        ? load_embedded_kernel_d("mm_mc32_k256", "MC_QUANT=q4_k")
         : NULL;
-    bctx->k_mul_mat_q4_k_t16_wmma        = load_wmma_mm_kernel("mul_mat_q4_k_t16_wmma");
-    bctx->k_mul_mat_q4_k_t16_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q4_k_t16_wmma_64x128");
-    bctx->k_mul_mat_q4_k_t16_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q4_k_t16_wmma_128x64");
-    bctx->k_mul_mat_q4_k_t16_wmma_lg     = load_wmma_mm_kernel("mul_mat_q4_k_t16_wmma_lg");
+    bctx->k_mul_mat_q4_k_t16_wmma        = load_wmma_mm_kernel_d("mm_q4_k_wmma64_rdna4", "MM4_T16=1");
+    bctx->k_mul_mat_q4_k_t16_wmma_64x128 = load_wmma_mm_kernel_d("mm_q4_k_wmma_rdna4", "MM4_TILE=2,MM4_T16=1");
+    bctx->k_mul_mat_q4_k_t16_wmma_128x64 = load_wmma_mm_kernel_d("mm_q4_k_wmma_rdna4", "MM4_TILE=1,MM4_T16=1");
+    bctx->k_mul_mat_q4_k_t16_wmma_lg     = load_wmma_mm_kernel_d("mm_q4_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=1");
     bctx->k_mul_mat_q5_k_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q5_k_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_t16_w64_k256", "MC_QUANT=q5_k")
         : NULL;
     bctx->k_mul_mat_q5_k_t16_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q5_k_t16_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=1")
         : NULL;
     bctx->k_mul_mat_q5_k_t16_q8_1_mc32_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q5_k_t16_q8_1_mc32_rdna35")
+        ? load_embedded_kernel_d("mm_mc32_k256", "MC_QUANT=q5_k")
         : NULL;
-    bctx->k_mul_mat_q5_k_t16_wmma        = load_wmma_mm_kernel("mul_mat_q5_k_t16_wmma");
-    bctx->k_mul_mat_q5_k_t16_wmma_lg     = load_wmma_mm_kernel("mul_mat_q5_k_t16_wmma_lg");
+    bctx->k_mul_mat_q5_k_t16_wmma        = load_wmma_mm_kernel_d("mm_q5_k_wmma64_rdna4", "MM4_T16=1");
+    bctx->k_mul_mat_q5_k_t16_wmma_lg     = load_wmma_mm_kernel_d("mm_q5_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=1");
     bctx->k_mul_mat_iq4_xs_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq4_xs_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_t16_w64_k256", "MC_QUANT=iq4_xs")
         : NULL;
-    bctx->k_mul_mat_iq4_xs_t16_q8_1_v8 = load_embedded_kernel("mul_mat_iq4_xs_t16_q8_1_v8");
+    bctx->k_mul_mat_iq4_xs_t16_q8_1_v8 = load_embedded_kernel_d("mm_iq4_xs_q8_1_v8", "MM_T16=1");
     bctx->k_mul_mat_iq4_xs_t16_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq4_xs_t16_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=1")
         : NULL;
     bctx->k_mul_mat_iq4_xs_t16_q8_1_mc32_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq4_xs_t16_q8_1_mc32_rdna35")
+        ? load_embedded_kernel_d("mm_mc32_k256", "MC_QUANT=iq4_xs")
         : NULL;
-    bctx->k_mul_mat_iq4_xs_t16_wmma        = load_wmma_mm_kernel("mul_mat_iq4_xs_t16_wmma");
-    bctx->k_mul_mat_iq4_xs_t16_wmma_64x128 = load_wmma_mm_kernel("mul_mat_iq4_xs_t16_wmma_64x128");
-    bctx->k_mul_mat_iq4_xs_t16_wmma_128x64 = load_wmma_mm_kernel("mul_mat_iq4_xs_t16_wmma_128x64");
-    bctx->k_mul_mat_iq4_xs_t16_wmma_lg     = load_wmma_mm_kernel("mul_mat_iq4_xs_t16_wmma_lg");
+    bctx->k_mul_mat_iq4_xs_t16_wmma        = load_wmma_mm_kernel_d("mm_iq4_xs_wmma64_rdna4", "MM4_T16=1");
+    bctx->k_mul_mat_iq4_xs_t16_wmma_64x128 = load_wmma_mm_kernel_d("mm_iq4_xs_wmma_rdna4", "MM4_TILE=2,MM4_T16=1");
+    bctx->k_mul_mat_iq4_xs_t16_wmma_128x64 = load_wmma_mm_kernel_d("mm_iq4_xs_wmma_rdna4", "MM4_TILE=1,MM4_T16=1");
+    bctx->k_mul_mat_iq4_xs_t16_wmma_lg     = load_wmma_mm_kernel_d("mm_iq4_xs_wmma_rdna4", "MM4_TILE=0,MM4_T16=1");
     bctx->k_mul_mat_q6_k_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q6_k_t16_q8_1_rdna35_w64")
+        ? load_embedded_kernel_d("mm_t16_w64_k256", "MC_QUANT=q6_k")
         : NULL;
     bctx->k_mul_mat_q6_k_t16_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q6_k_t16_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=1")
         : NULL;
     bctx->k_mul_mat_q6_k_t16_q8_1_mc32_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q6_k_t16_q8_1_mc32_rdna35")
+        ? load_embedded_kernel_d("mm_mc32_k256", "MC_QUANT=q6_k")
         : NULL;
-    bctx->k_mul_mat_q6_k_t16_wmma        = load_wmma_mm_kernel("mul_mat_q6_k_t16_wmma");
-    bctx->k_mul_mat_q6_k_t16_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q6_k_t16_wmma_64x128");
-    bctx->k_mul_mat_q6_k_t16_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q6_k_t16_wmma_128x64");
-    bctx->k_mul_mat_q6_k_t16_wmma_lg     = load_wmma_mm_kernel("mul_mat_q6_k_t16_wmma_lg");
+    bctx->k_mul_mat_q6_k_t16_wmma        = load_wmma_mm_kernel_d("mm_q6_k_wmma64_rdna4", "MM4_T16=1");
+    bctx->k_mul_mat_q6_k_t16_wmma_64x128 = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=2,MM4_T16=1");
+    bctx->k_mul_mat_q6_k_t16_wmma_128x64 = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=1,MM4_T16=1");
+    bctx->k_mul_mat_q6_k_t16_wmma_lg     = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=1");
     bctx->k_mul_mat_q8_0_t16_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q8_0_t16_q8_1_rdna35_w64")
         : NULL;
@@ -28256,24 +28259,24 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_q8_0_t16_q8_1_mc32_rdna35 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q8_0_t16_q8_1_mc32_rdna35")
         : NULL;
-    bctx->k_mul_mat_q8_0_t16_wmma        = load_wmma_mm_kernel("mul_mat_q8_0_t16_wmma");
-    bctx->k_mul_mat_q8_0_t16_wmma_64x128 = load_wmma_mm_kernel("mul_mat_q8_0_t16_wmma_64x128");
-    bctx->k_mul_mat_q8_0_t16_wmma_128x64 = load_wmma_mm_kernel("mul_mat_q8_0_t16_wmma_128x64");
-    bctx->k_mul_mat_q8_0_t16_wmma_lg     = load_wmma_mm_kernel("mul_mat_q8_0_t16_wmma_lg");
+    bctx->k_mul_mat_q8_0_t16_wmma        = load_wmma_mm_kernel_d("mm_q8_0_wmma64_rdna4", "MM4_T16=1");
+    bctx->k_mul_mat_q8_0_t16_wmma_64x128 = load_wmma_mm_kernel_d("mm_q8_0_wmma_rdna4", "MM4_TILE=2,MM4_T16=1");
+    bctx->k_mul_mat_q8_0_t16_wmma_128x64 = load_wmma_mm_kernel_d("mm_q8_0_wmma_rdna4", "MM4_TILE=1,MM4_T16=1");
+    bctx->k_mul_mat_q8_0_t16_wmma_lg     = load_wmma_mm_kernel_d("mm_q8_0_wmma_rdna4", "MM4_TILE=0,MM4_T16=1");
     bctx->k_mul_mat_q5_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q5_k_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_q5_k_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q5_k_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0")
         : NULL;
     bctx->k_mul_mat_q6_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q6_k_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_q6_k_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q6_k_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0")
         : NULL;
     bctx->k_mul_mat_q8_0_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_q8_0_rdna35_w64")
+        ? load_embedded_kernel_d("mm_q8_0_w64", "IS_MMI=0")
         : NULL;
     bctx->k_mul_mat_q8_0_q8_1_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q8_0_q8_1_rdna35_w64")
@@ -28286,25 +28289,25 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         ? load_embedded_kernel("mul_mat_iq4_xs_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_iq4_xs_q8_1_mc_rdna35 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq4_xs_q8_1_mc_rdna35")
+        ? load_embedded_kernel_d("mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0")
         : NULL;
     bctx->k_mul_mat_q2_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q2_k_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_iq3_s_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq3_s_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=0,IQ_TYPE=3")
         : NULL;
     bctx->k_mul_mat_iq3_xxs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq3_xxs_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=0,IQ_TYPE=4")
         : NULL;
     bctx->k_mul_mat_iq2_s_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq2_s_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=0,IQ_TYPE=0")
         : NULL;
     bctx->k_mul_mat_iq2_xs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq2_xs_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=0,IQ_TYPE=1")
         : NULL;
     bctx->k_mul_mat_iq2_xxs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_iq2_xxs_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=0,IQ_TYPE=2")
         : NULL;
     bctx->k_mul_mat_iq3_s_mc_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_iq3_s_mc_rdna35_w64")
@@ -28355,8 +28358,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_argsort_bitonic_local4096 = load_embedded_kernel("argsort_bitonic_local4096");
     bctx->k_argsort_bitonic_step      = load_embedded_kernel("argsort_bitonic_step");
     bctx->k_arange_f32                = load_embedded_kernel("arange_f32");
-    bctx->k_top_k_stage1              = load_embedded_kernel("top_k_stage1");
-    bctx->k_top_k_stage2              = load_embedded_kernel("top_k_stage2");
+    bctx->k_top_k_stage1              = load_embedded_kernel_d("top_k_stage", "IS_STAGE2=0");
+    bctx->k_top_k_stage2              = load_embedded_kernel_d("top_k_stage", "IS_STAGE2=1");
     bctx->k_top_k_smallk_f32          = load_embedded_kernel("top_k_smallk_f32");
     bctx->k_top_k_radix_f32           = load_embedded_kernel("top_k_radix_f32");
     bctx->k_top_k_mwg_hist            = load_embedded_kernel("top_k_mwg_hist");
@@ -28415,43 +28418,43 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_ce_loss_back_f32          = load_embedded_kernel("cross_entropy_loss_back_f32");
     bctx->k_opt_step_adamw_f32        = load_embedded_kernel("opt_step_adamw_f32");
     bctx->k_opt_step_sgd_f32          = load_embedded_kernel("opt_step_sgd_f32");
-    bctx->k_mul_mat_id_f32       = load_embedded_kernel("mul_mat_id_f32");
-    bctx->k_mul_mat_id_f16       = load_embedded_kernel("mul_mat_id_f16");
-    bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel("mul_mat_id_f16_vec");
-    bctx->k_mul_mat_id_q8_0      = load_embedded_kernel("mul_mat_id_q8_0");
-    bctx->k_mul_mat_id_q8_0_vec4 = load_embedded_kernel("mul_mat_id_q8_0_vec4");
-    bctx->k_mul_mat_id_q4_0      = load_embedded_kernel("mul_mat_id_q4_0");
-    bctx->k_mul_mat_id_q4_0_vec8 = load_embedded_kernel("mul_mat_id_q4_0_vec8");
-    bctx->k_mul_mat_id_q4_0_q8_1 = load_embedded_kernel("mul_mat_id_q4_0_q8_1");
-    bctx->k_mul_mat_id_q4_k_vec  = load_embedded_kernel("mul_mat_id_q4_k_vec");
-    bctx->k_mul_mat_id_q4_k_q8_1 = load_embedded_kernel("mul_mat_id_q4_k_q8_1");
-    bctx->k_mul_mat_id_q6_k_vec  = load_embedded_kernel("mul_mat_id_q6_k_vec");
-    bctx->k_mul_mat_id_q6_k_q8_1 = load_embedded_kernel("mul_mat_id_q6_k_q8_1");
+    bctx->k_mul_mat_id_f32       = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=0,IS_ID=1");
+    bctx->k_mul_mat_id_f16       = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=1,IS_ID=1");
+    bctx->k_mul_mat_id_f16_vec   = load_embedded_kernel_d("mmi_f16_bf16_vec_rdna4", "IS_BF16=0");
+    bctx->k_mul_mat_id_q8_0      = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=4,IS_ID=1");
+    bctx->k_mul_mat_id_q8_0_vec4 = load_embedded_kernel_d("mm_q8_0_vec4_rdna4", "IS_ID=1");
+    bctx->k_mul_mat_id_q4_0      = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=3,IS_ID=1");
+    bctx->k_mul_mat_id_q4_0_vec8 = load_embedded_kernel_d("mm_q4_0_vec8_rdna4", "IS_ID=1");
+    bctx->k_mul_mat_id_q4_0_q8_1 = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q4_0,IS_MMI=1");
+    bctx->k_mul_mat_id_q4_k_vec  = load_embedded_kernel_d("mm_q4_k_vec_rdna4", "IS_ID=1");
+    bctx->k_mul_mat_id_q4_k_q8_1 = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q4_k,IS_MMI=1");
+    bctx->k_mul_mat_id_q6_k_vec  = load_embedded_kernel_d("mm_q6_k_vec_rdna4", "IS_ID=1");
+    bctx->k_mul_mat_id_q6_k_q8_1 = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q6_k,IS_MMI=1");
     bctx->k_get_rows_bf16   = load_embedded_kernel("get_rows_bf16");
     bctx->k_get_rows_q5_k   = load_embedded_kernel("get_rows_q5_k");
     bctx->k_get_rows_q3_k   = load_embedded_kernel("get_rows_q3_k");
     bctx->k_get_rows_q2_k   = load_embedded_kernel("get_rows_q2_k");
     bctx->k_get_rows_iq4_xs = load_embedded_kernel("get_rows_iq4_xs");
     bctx->k_get_rows_mxfp4  = load_embedded_kernel("get_rows_mxfp4");
-    bctx->k_mul_mat_bf16        = load_embedded_kernel("mul_mat_bf16");
+    bctx->k_mul_mat_bf16        = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=2,IS_ID=0");
     bctx->k_mul_mat_bf16_vec    = load_embedded_kernel("mul_mat_bf16_vec");
-    bctx->k_mul_mat_bf16_vec4   = load_embedded_kernel("mul_mat_bf16_vec4");
-    bctx->k_mul_mat_bf16_wmma   = load_wmma_mm_kernel("mul_mat_bf16_wmma");
-    bctx->k_mul_mat_bf16_wmma_lg = load_wmma_mm_kernel("mul_mat_bf16_wmma_lg");
+    bctx->k_mul_mat_bf16_vec4   = load_embedded_kernel_d("mm_f16_bf16_vec4_rdna4", "IS_BF16=1");
+    bctx->k_mul_mat_bf16_wmma   = load_wmma_mm_kernel_d("mm_f16_bf16_wmma64_rdna4", "MM4_IS_BF16=1");
+    bctx->k_mul_mat_bf16_wmma_lg = load_wmma_mm_kernel_d("mm_f16_bf16_wmma_rdna4", "MM4_IS_BF16=1");
     bctx->k_mul_mat_q5_k_q8_1      = load_embedded_kernel("mul_mat_q5_k_q8_1");
     bctx->k_mul_mat_q5_k_q8_1_mc   = load_wmma_r4_kernel("mul_mat_q5_k_q8_1_mc");
     bctx->k_mul_mat_q5_k_q8_1_v8   = load_embedded_kernel("mul_mat_q5_k_q8_1_v8");
-    bctx->k_mul_mat_q3_k_q8_1      = load_embedded_kernel("mul_mat_q3_k_q8_1");
-    bctx->k_mul_mat_q2_k_q8_1      = load_embedded_kernel("mul_mat_q2_k_q8_1");
+    bctx->k_mul_mat_q3_k_q8_1      = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q3_k,IS_MMI=0");
+    bctx->k_mul_mat_q2_k_q8_1      = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q2_k,IS_MMI=0");
     bctx->k_mul_mat_iq4_xs_q8_1    = load_embedded_kernel("mul_mat_iq4_xs_q8_1");
     bctx->k_mul_mat_iq4_xs_q8_1_mc = load_wmma_r4_kernel("mul_mat_iq4_xs_q8_1_mc");
-    bctx->k_mul_mat_iq4_xs_q8_1_v8 = load_embedded_kernel("mul_mat_iq4_xs_q8_1_v8");
+    bctx->k_mul_mat_iq4_xs_q8_1_v8 = load_embedded_kernel_d("mm_iq4_xs_q8_1_v8", "MM_T16=0");
     bctx->k_mul_mat_mxfp4_q8_1  = load_embedded_kernel("mul_mat_mxfp4_q8_1");
-    bctx->k_mul_mat_id_bf16        = load_embedded_kernel("mul_mat_id_bf16");
-    bctx->k_mul_mat_id_bf16_vec    = load_embedded_kernel("mul_mat_id_bf16_vec");
+    bctx->k_mul_mat_id_bf16        = load_embedded_kernel_d("mm_basic_w32", "MM_FMT=2,IS_ID=1");
+    bctx->k_mul_mat_id_bf16_vec    = load_embedded_kernel_d("mmi_f16_bf16_vec_rdna4", "IS_BF16=1");
     bctx->k_mul_mat_id_q5_k_q8_1      = load_embedded_kernel("mul_mat_id_q5_k_q8_1");
-    bctx->k_mul_mat_id_q3_k_q8_1      = load_embedded_kernel("mul_mat_id_q3_k_q8_1");
-    bctx->k_mul_mat_id_q2_k_q8_1      = load_embedded_kernel("mul_mat_id_q2_k_q8_1");
+    bctx->k_mul_mat_id_q3_k_q8_1      = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q3_k,IS_MMI=1");
+    bctx->k_mul_mat_id_q2_k_q8_1      = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q2_k,IS_MMI=1");
     bctx->k_mul_mat_id_q5_k_q8_1_k512 = load_embedded_kernel("mul_mat_id_q5_k_q8_1_k512");
     bctx->k_mul_mat_id_q6_k_q8_1_k512 = load_embedded_kernel("mul_mat_id_q6_k_q8_1_k512");
     bctx->k_mul_mat_id_iq4_xs_q8_1 = load_embedded_kernel("mul_mat_id_iq4_xs_q8_1");
@@ -28464,17 +28467,17 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_swiglu_oai_f32         = load_embedded_kernel("swiglu_oai_f32");
     bctx->k_pad_f32                = load_embedded_kernel("pad_f32");
     bctx->k_mul_mat_id_scale_f32   = load_embedded_kernel("mul_mat_id_scale_f32");
-    bctx->k_flash_attn_q8_0_vec_512 = load_embedded_kernel("flash_attn_q8_0_vec_512");
-    bctx->k_flash_attn_gqa8_vec_64  = load_embedded_kernel("flash_attn_gqa8_vec_64");
-    bctx->k_flash_attn_gqa8_vec_128 = load_embedded_kernel("flash_attn_gqa8_vec_128");
-    bctx->k_flash_attn_gqa8_vec     = load_embedded_kernel("flash_attn_gqa8_vec");
-    bctx->k_flash_attn_gqa8_vec_512 = load_embedded_kernel("flash_attn_gqa8_vec_512");
+    bctx->k_flash_attn_q8_0_vec_512 = load_embedded_kernel_d("fa_q8_0_vec", "D_MAX=512");
+    bctx->k_flash_attn_gqa8_vec_64  = load_embedded_kernel_d("fa_gqa8_vec", "D_MAX=64");
+    bctx->k_flash_attn_gqa8_vec_128 = load_embedded_kernel_d("fa_gqa8_vec", "D_MAX=128");
+    bctx->k_flash_attn_gqa8_vec     = load_embedded_kernel_d("fa_gqa8_vec", "D_MAX=256");
+    bctx->k_flash_attn_gqa8_vec_512 = load_embedded_kernel_d("fa_gqa8_vec", "D_MAX=512");
     bctx->k_flash_attn_gqa_wmma_256 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_rdna35_gqa_wmma_256")
-        : load_wmma_r4_kernel("flash_attn_gqa_wmma_256");
+        ? load_embedded_kernel_d("fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0")
+        : load_wmma_r4_kernel_d("fa_gqa_wmma", "FA_RDNA4_512=0");
     bctx->k_flash_attn_gqa_wmma_512 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("flash_attn_rdna35_gqa_wmma_512")
-        : load_wmma_r4_kernel("flash_attn_gqa_wmma_512");
+        ? load_embedded_kernel_d("fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0")
+        : load_wmma_r4_kernel_d("fa_gqa_wmma", "FA_RDNA4_512=1");
     bctx->k_get_rows_q4_1          = load_embedded_kernel("get_rows_q4_1");
     bctx->k_get_rows_q5_0          = load_embedded_kernel("get_rows_q5_0");
     bctx->k_get_rows_q5_1          = load_embedded_kernel("get_rows_q5_1");
@@ -28497,49 +28500,49 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_dequant_iq1_m_f16      = load_embedded_kernel("dequant_iq1_m_f16");
     bctx->k_get_rows_iq1_s         = load_embedded_kernel("get_rows_iq1_s");
     bctx->k_get_rows_iq1_m         = load_embedded_kernel("get_rows_iq1_m");
-    bctx->k_mul_mat_q4_1_q8_1      = load_embedded_kernel("mul_mat_q4_1_q8_1");
-    bctx->k_mul_mat_q5_0_q8_1      = load_embedded_kernel("mul_mat_q5_0_q8_1");
-    bctx->k_mul_mat_q5_1_q8_1      = load_embedded_kernel("mul_mat_q5_1_q8_1");
-    bctx->k_mul_mat_iq4_nl_q8_1    = load_embedded_kernel("mul_mat_iq4_nl_q8_1");
-    bctx->k_mul_mat_nvfp4_q8_1     = load_embedded_kernel("mul_mat_nvfp4_q8_1");
-    bctx->k_mul_mat_q1_0_q8_1      = load_embedded_kernel("mul_mat_q1_0_q8_1");
-    bctx->k_mul_mat_q2_0_q8_1      = load_embedded_kernel("mul_mat_q2_0_q8_1");
-    bctx->k_mul_mat_tq1_0_q8_1     = load_embedded_kernel("mul_mat_tq1_0_q8_1");
-    bctx->k_mul_mat_tq2_0_q8_1     = load_embedded_kernel("mul_mat_tq2_0_q8_1");
-    bctx->k_mul_mat_iq2_xxs_q8_1   = load_embedded_kernel("mul_mat_iq2_xxs_q8_1");
-    bctx->k_mul_mat_iq2_xs_q8_1    = load_embedded_kernel("mul_mat_iq2_xs_q8_1");
-    bctx->k_mul_mat_iq2_s_q8_1     = load_embedded_kernel("mul_mat_iq2_s_q8_1");
-    bctx->k_mul_mat_iq3_xxs_q8_1   = load_embedded_kernel("mul_mat_iq3_xxs_q8_1");
-    bctx->k_mul_mat_iq3_s_q8_1     = load_embedded_kernel("mul_mat_iq3_s_q8_1");
-    bctx->k_mul_mat_iq1_s_q8_1     = load_embedded_kernel("mul_mat_iq1_s_q8_1");
-    bctx->k_mul_mat_iq1_m_q8_1     = load_embedded_kernel("mul_mat_iq1_m_q8_1");
-    bctx->k_mul_mat_id_q4_1_q8_1   = load_embedded_kernel("mul_mat_id_q4_1_q8_1");
-    bctx->k_mul_mat_id_q5_0_q8_1   = load_embedded_kernel("mul_mat_id_q5_0_q8_1");
-    bctx->k_mul_mat_id_q5_1_q8_1   = load_embedded_kernel("mul_mat_id_q5_1_q8_1");
-    bctx->k_mul_mat_id_iq4_nl_q8_1 = load_embedded_kernel("mul_mat_id_iq4_nl_q8_1");
-    bctx->k_mul_mat_id_nvfp4_q8_1  = load_embedded_kernel("mul_mat_id_nvfp4_q8_1");
-    bctx->k_mul_mat_id_q1_0_q8_1   = load_embedded_kernel("mul_mat_id_q1_0_q8_1");
-    bctx->k_mul_mat_id_q2_0_q8_1   = load_embedded_kernel("mul_mat_id_q2_0_q8_1");
-    bctx->k_mul_mat_id_tq1_0_q8_1  = load_embedded_kernel("mul_mat_id_tq1_0_q8_1");
-    bctx->k_mul_mat_id_tq2_0_q8_1  = load_embedded_kernel("mul_mat_id_tq2_0_q8_1");
-    bctx->k_mul_mat_id_iq2_xxs_q8_1 = load_embedded_kernel("mul_mat_id_iq2_xxs_q8_1");
-    bctx->k_mul_mat_id_iq2_xs_q8_1  = load_embedded_kernel("mul_mat_id_iq2_xs_q8_1");
-    bctx->k_mul_mat_id_iq2_s_q8_1   = load_embedded_kernel("mul_mat_id_iq2_s_q8_1");
-    bctx->k_mul_mat_id_iq3_xxs_q8_1 = load_embedded_kernel("mul_mat_id_iq3_xxs_q8_1");
-    bctx->k_mul_mat_id_iq3_s_q8_1   = load_embedded_kernel("mul_mat_id_iq3_s_q8_1");
-    bctx->k_mul_mat_id_iq1_s_q8_1   = load_embedded_kernel("mul_mat_id_iq1_s_q8_1");
-    bctx->k_mul_mat_id_iq1_m_q8_1   = load_embedded_kernel("mul_mat_id_iq1_m_q8_1");
-    bctx->k_moe_group_ids               = load_embedded_kernel("moe_group_ids");
+    bctx->k_mul_mat_q4_1_q8_1      = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q4_1,IS_MMI=0");
+    bctx->k_mul_mat_q5_0_q8_1      = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q5_0,IS_MMI=0");
+    bctx->k_mul_mat_q5_1_q8_1      = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q5_1,IS_MMI=0");
+    bctx->k_mul_mat_iq4_nl_q8_1    = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq4_nl,IS_MMI=0");
+    bctx->k_mul_mat_nvfp4_q8_1     = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=nvfp4,IS_MMI=0");
+    bctx->k_mul_mat_q1_0_q8_1      = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q1_0,IS_MMI=0");
+    bctx->k_mul_mat_q2_0_q8_1      = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q2_0,IS_MMI=0");
+    bctx->k_mul_mat_tq1_0_q8_1     = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=tq1_0,IS_MMI=0");
+    bctx->k_mul_mat_tq2_0_q8_1     = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=tq2_0,IS_MMI=0");
+    bctx->k_mul_mat_iq2_xxs_q8_1   = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq2_xxs,IS_MMI=0");
+    bctx->k_mul_mat_iq2_xs_q8_1    = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq2_xs,IS_MMI=0");
+    bctx->k_mul_mat_iq2_s_q8_1     = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq2_s,IS_MMI=0");
+    bctx->k_mul_mat_iq3_xxs_q8_1   = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq3_xxs,IS_MMI=0");
+    bctx->k_mul_mat_iq3_s_q8_1     = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq3_s,IS_MMI=0");
+    bctx->k_mul_mat_iq1_s_q8_1     = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq1_s,IS_MMI=0");
+    bctx->k_mul_mat_iq1_m_q8_1     = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq1_m,IS_MMI=0");
+    bctx->k_mul_mat_id_q4_1_q8_1   = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q4_1,IS_MMI=1");
+    bctx->k_mul_mat_id_q5_0_q8_1   = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q5_0,IS_MMI=1");
+    bctx->k_mul_mat_id_q5_1_q8_1   = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q5_1,IS_MMI=1");
+    bctx->k_mul_mat_id_iq4_nl_q8_1 = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq4_nl,IS_MMI=1");
+    bctx->k_mul_mat_id_nvfp4_q8_1  = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=nvfp4,IS_MMI=1");
+    bctx->k_mul_mat_id_q1_0_q8_1   = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q1_0,IS_MMI=1");
+    bctx->k_mul_mat_id_q2_0_q8_1   = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=q2_0,IS_MMI=1");
+    bctx->k_mul_mat_id_tq1_0_q8_1  = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=tq1_0,IS_MMI=1");
+    bctx->k_mul_mat_id_tq2_0_q8_1  = load_embedded_kernel_d("mm_q8_1_legacy", "QUANT=tq2_0,IS_MMI=1");
+    bctx->k_mul_mat_id_iq2_xxs_q8_1 = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq2_xxs,IS_MMI=1");
+    bctx->k_mul_mat_id_iq2_xs_q8_1  = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq2_xs,IS_MMI=1");
+    bctx->k_mul_mat_id_iq2_s_q8_1   = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq2_s,IS_MMI=1");
+    bctx->k_mul_mat_id_iq3_xxs_q8_1 = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq3_xxs,IS_MMI=1");
+    bctx->k_mul_mat_id_iq3_s_q8_1   = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq3_s,IS_MMI=1");
+    bctx->k_mul_mat_id_iq1_s_q8_1   = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq1_s,IS_MMI=1");
+    bctx->k_mul_mat_id_iq1_m_q8_1   = load_embedded_kernel_d("mm_q8_1_iq", "QUANT=iq1_m,IS_MMI=1");
+    bctx->k_moe_group_ids               = load_embedded_kernel_d("moe_group_ids", "TILE_SHIFT=3");
     bctx->k_mul_mat_id_mxfp4_q8_1_grp8  = load_embedded_kernel("mul_mat_id_mxfp4_q8_1_grp8");
     bctx->k_mul_mat_id_iq4_xs_q8_1_grp8 = load_embedded_kernel("mul_mat_id_iq4_xs_q8_1_grp8");
     bctx->k_mul_mat_id_q4_k_q8_1_grp8   = load_embedded_kernel("mul_mat_id_q4_k_q8_1_grp8");
     bctx->k_mul_mat_id_q4_k_q8_1_grp8_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_q4_k_q8_1_grp8_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_grp8_w64", "IS_Q5K=0")
         : NULL;
     bctx->k_mul_mat_id_q6_k_q8_1_grp8   = load_embedded_kernel("mul_mat_id_q6_k_q8_1_grp8");
     bctx->k_mul_mat_id_q5_k_q8_1_grp8   = load_embedded_kernel("mul_mat_id_q5_k_q8_1_grp8");
     bctx->k_mul_mat_id_q5_k_q8_1_grp8_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_q5_k_q8_1_grp8_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_grp8_w64", "IS_Q5K=1")
         : NULL;
     bctx->k_mul_mat_id_q5_k_k512_grp8_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_id_q5_k_k512_grp8_rdna35_w64")
@@ -28559,32 +28562,32 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_iq1_m_q8_1_grp8  = load_embedded_kernel("mul_mat_id_iq1_m_q8_1_grp8");
     bctx->k_mul_mat_q5_0_wmma           = load_wmma_mm_kernel("mul_mat_q5_0_wmma");
     bctx->k_mul_mat_q5_0_wmma_lg        = load_wmma_mm_kernel("mul_mat_q5_0_wmma_lg");
-    bctx->k_mul_mat_iq4_nl_wmma         = load_wmma_mm_kernel("mul_mat_iq4_nl_wmma");
-    bctx->k_mul_mat_iq4_nl_wmma_lg      = load_wmma_mm_kernel("mul_mat_iq4_nl_wmma_lg");
-    bctx->k_mul_mat_mxfp4_wmma          = load_wmma_mm_kernel("mul_mat_mxfp4_wmma");
-    bctx->k_mul_mat_mxfp4_wmma_lg       = load_wmma_mm_kernel("mul_mat_mxfp4_wmma_lg");
+    bctx->k_mul_mat_iq4_nl_wmma         = load_wmma_mm_kernel_d("mm_lut4_wmma64_rdna4", "MM4_IS_MXFP4=0");
+    bctx->k_mul_mat_iq4_nl_wmma_lg      = load_wmma_mm_kernel_d("mm_lut4_wmma_rdna4", "MM4_IS_MXFP4=0");
+    bctx->k_mul_mat_mxfp4_wmma          = load_wmma_mm_kernel_d("mm_lut4_wmma64_rdna4", "MM4_IS_MXFP4=1");
+    bctx->k_mul_mat_mxfp4_wmma_lg       = load_wmma_mm_kernel_d("mm_lut4_wmma_rdna4", "MM4_IS_MXFP4=1");
     bctx->k_mul_mat_nvfp4_wmma          = load_wmma_mm_kernel("mul_mat_nvfp4_wmma");
     bctx->k_mul_mat_nvfp4_wmma_lg       = load_wmma_mm_kernel("mul_mat_nvfp4_wmma_lg");
-    bctx->k_mul_mat_q5_k_wmma           = load_wmma_mm_kernel("mul_mat_q5_k_wmma");
-    bctx->k_mul_mat_q5_k_wmma_lg        = load_wmma_mm_kernel("mul_mat_q5_k_wmma_lg");
+    bctx->k_mul_mat_q5_k_wmma           = load_wmma_mm_kernel_d("mm_q5_k_wmma64_rdna4", "MM4_T16=0");
+    bctx->k_mul_mat_q5_k_wmma_lg        = load_wmma_mm_kernel_d("mm_q5_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=0");
     bctx->k_mul_mat_q2_k_wmma           = load_wmma_mm_kernel("mul_mat_q2_k_wmma");
     bctx->k_mul_mat_q2_k_wmma_lg        = load_wmma_mm_kernel("mul_mat_q2_k_wmma_lg");
     bctx->k_mul_mat_q3_k_wmma           = load_wmma_mm_kernel("mul_mat_q3_k_wmma");
     bctx->k_mul_mat_q3_k_wmma_lg        = load_wmma_mm_kernel("mul_mat_q3_k_wmma_lg");
-    bctx->k_mul_mat_iq4_xs_wmma         = load_wmma_mm_kernel("mul_mat_iq4_xs_wmma");
-    bctx->k_mul_mat_iq4_xs_wmma_lg      = load_wmma_mm_kernel("mul_mat_iq4_xs_wmma_lg");
-    bctx->k_mul_mat_iq4_xs_wmma_128x64  = load_wmma_mm_kernel("mul_mat_iq4_xs_wmma_128x64");
-    bctx->k_mul_mat_iq4_xs_wmma_64x128  = load_wmma_mm_kernel("mul_mat_iq4_xs_wmma_64x128");
-    bctx->k_moe_group_ids_32            = load_embedded_kernel("moe_group_ids_32");
-    bctx->k_moe_group_ids_64            = load_embedded_kernel("moe_group_ids_64");
+    bctx->k_mul_mat_iq4_xs_wmma         = load_wmma_mm_kernel_d("mm_iq4_xs_wmma64_rdna4", "MM4_T16=0");
+    bctx->k_mul_mat_iq4_xs_wmma_lg      = load_wmma_mm_kernel_d("mm_iq4_xs_wmma_rdna4", "MM4_TILE=0,MM4_T16=0");
+    bctx->k_mul_mat_iq4_xs_wmma_128x64  = load_wmma_mm_kernel_d("mm_iq4_xs_wmma_rdna4", "MM4_TILE=1,MM4_T16=0");
+    bctx->k_mul_mat_iq4_xs_wmma_64x128  = load_wmma_mm_kernel_d("mm_iq4_xs_wmma_rdna4", "MM4_TILE=2,MM4_T16=0");
+    bctx->k_moe_group_ids_32            = load_embedded_kernel_d("moe_group_ids", "TILE_SHIFT=5");
+    bctx->k_moe_group_ids_64            = load_embedded_kernel_d("moe_group_ids", "TILE_SHIFT=6");
     bctx->k_mul_mat_id_q8_0_wmma32      = load_wmma_mm_kernel("mul_mat_id_q8_0_wmma32");
     bctx->k_mul_mat_id_q4_0_wmma32      = load_wmma_mm_kernel("mul_mat_id_q4_0_wmma32");
     bctx->k_mul_mat_id_q5_0_wmma32      = load_wmma_mm_kernel("mul_mat_id_q5_0_wmma32");
     bctx->k_mul_mat_id_iq4_nl_wmma32    = load_wmma_mm_kernel("mul_mat_id_iq4_nl_wmma32");
     bctx->k_mul_mat_id_mxfp4_wmma32     = load_wmma_mm_kernel("mul_mat_id_mxfp4_wmma32");
-    bctx->k_mul_mat_id_mxfp4_wmma64     = load_wmma_mm_kernel("mul_mat_id_mxfp4_wmma64");
+    bctx->k_mul_mat_id_mxfp4_wmma64     = load_wmma_mm_kernel_d("mmi_fp4_wmma64", "MMI_IS_NVFP4=0");
     bctx->k_mul_mat_id_nvfp4_wmma32     = load_wmma_mm_kernel("mul_mat_id_nvfp4_wmma32");
-    bctx->k_mul_mat_id_nvfp4_wmma64     = load_wmma_mm_kernel("mul_mat_id_nvfp4_wmma64");
+    bctx->k_mul_mat_id_nvfp4_wmma64     = load_wmma_mm_kernel_d("mmi_fp4_wmma64", "MMI_IS_NVFP4=1");
     bctx->k_mul_mat_id_q4_k_wmma32      = load_wmma_mm_kernel("mul_mat_id_q4_k_wmma32");
     bctx->k_mul_mat_id_q5_k_wmma32      = load_wmma_mm_kernel("mul_mat_id_q5_k_wmma32");
     bctx->k_mul_mat_id_q2_k_wmma32      = load_wmma_mm_kernel("mul_mat_id_q2_k_wmma32");
@@ -28602,46 +28605,46 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q8_0_f32         = load_embedded_kernel("mul_mat_id_q8_0_f32");
     bctx->k_mul_mat_id_q5_0_f32         = load_embedded_kernel("mul_mat_id_q5_0_f32");
     bctx->k_mul_mat_id_q8_0_rdna35_w64  = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_q8_0_rdna35_w64")
+        ? load_embedded_kernel_d("mm_q8_0_w64", "IS_MMI=1")
         : NULL;
     bctx->k_mul_mat_id_q6_k_rdna35_w64  = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_id_q6_k_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_id_q4_k_rdna35_w64  = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_q4_k_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_q4_k_w64", "IS_SWIGLU=0")
         : NULL;
     bctx->k_mul_mat_id_q5_k_rdna35_w64  = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_q5_k_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_q5_k_w64", "IS_SWIGLU=0")
         : NULL;
     bctx->k_mul_mat_id_iq4_xs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_iq4_xs_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_iq4_xs_w64", "IS_SWIGLU=0")
         : NULL;
     bctx->k_mul_mat_id_gate_up_swiglu_q4_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_gate_up_swiglu_q4_k_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_q4_k_w64", "IS_SWIGLU=1")
         : NULL;
     bctx->k_mul_mat_id_gate_up_swiglu_q5_k_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_gate_up_swiglu_q5_k_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_q5_k_w64", "IS_SWIGLU=1")
         : NULL;
     bctx->k_mul_mat_id_gate_up_swiglu_iq4_xs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_gate_up_swiglu_iq4_xs_rdna35_w64")
+        ? load_embedded_kernel_d("mmi_iq4_xs_w64", "IS_SWIGLU=1")
         : NULL;
     bctx->k_mul_mat_id_q2_k_rdna35_w64  = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_id_q2_k_rdna35_w64")
         : NULL;
     bctx->k_mul_mat_id_iq3_s_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_iq3_s_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3")
         : NULL;
     bctx->k_mul_mat_id_iq3_xxs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_iq3_xxs_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4")
         : NULL;
     bctx->k_mul_mat_id_iq2_s_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_iq2_s_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0")
         : NULL;
     bctx->k_mul_mat_id_iq2_xs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_iq2_xs_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1")
         : NULL;
     bctx->k_mul_mat_id_iq2_xxs_rdna35_w64 = arch_is_rdna35(dctx->arch)
-        ? load_embedded_kernel("mul_mat_id_iq2_xxs_rdna35_w64")
+        ? load_embedded_kernel_d("mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2")
         : NULL;
     bctx->k_mul_mat_id_iq1_m_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_id_iq1_m_rdna35_w64")
@@ -28661,20 +28664,23 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_nvfp4_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_id_nvfp4_rdna35_w64")
         : NULL;
-    bctx->k_rms_norm_mul_rope_f32       = load_embedded_kernel("rms_norm_mul_rope_f32");
-    bctx->k_rms_norm_mul_mrope_f32      = load_embedded_kernel("rms_norm_mul_mrope_f32");
-    bctx->k_rope_set_rows_f16           = load_embedded_kernel("rope_set_rows_f16");
-    bctx->k_rope_set_rows_q8_0          = load_embedded_kernel("rope_set_rows_q8_0");
-    bctx->k_mrope_set_rows_f16          = load_embedded_kernel("mrope_set_rows_f16");
-    bctx->k_mrope_set_rows_q8_0         = load_embedded_kernel("mrope_set_rows_q8_0");
+    bctx->k_rms_norm_mul_rope_f32       = load_embedded_kernel_d("rope_fused_rdna4", "IS_MROPE=0,DST_FMT=0");
+    bctx->k_rms_norm_mul_mrope_f32      = load_embedded_kernel_d("rope_fused_rdna4", "IS_MROPE=1,DST_FMT=0");
+    bctx->k_rope_set_rows_f16           = load_embedded_kernel_d("rope_fused_rdna4", "IS_MROPE=0,DST_FMT=1");
+    bctx->k_rope_set_rows_q8_0          = load_embedded_kernel_d("rope_fused_rdna4", "IS_MROPE=0,DST_FMT=2");
+    bctx->k_mrope_set_rows_f16          = load_embedded_kernel_d("rope_fused_rdna4", "IS_MROPE=1,DST_FMT=1");
+    bctx->k_mrope_set_rows_q8_0         = load_embedded_kernel_d("rope_fused_rdna4", "IS_MROPE=1,DST_FMT=2");
     bctx->k_fwht_f32                    = load_embedded_kernel("fwht_f32");
     bctx->k_fwht_set_rows_q8_0          = load_embedded_kernel("fwht_set_rows_q8_0");
     bctx->k_fwht_set_rows_q4_0          = load_embedded_kernel("fwht_set_rows_q4_0");
     bctx->k_attn_qkv_prep_f32           = load_embedded_kernel("attn_qkv_prep_f32");
 
 #undef load_embedded_kernel
+#undef load_embedded_kernel_d
 #undef load_wmma_mm_kernel
+#undef load_wmma_mm_kernel_d
 #undef load_wmma_r4_kernel
+#undef load_wmma_r4_kernel_d
 
     const bool missing_wmma_mm = bctx->has_wmma_mm && (
         !bctx->k_mul_mat_f16_wmma || !bctx->k_mul_mat_f16_wmma_lg || !bctx->k_mul_mat_bf16_wmma || !bctx->k_mul_mat_bf16_wmma_lg ||

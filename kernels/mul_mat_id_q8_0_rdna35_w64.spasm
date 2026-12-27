@@ -1,3 +1,0 @@
-; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave Direct-F32 Aligned 2x-Pipelined MUL_MAT_ID Q8_0 x F32 -> F32
-.set IS_MMI, 1
-.include "inc/mm_q8_0_rdna35_w64.inc"

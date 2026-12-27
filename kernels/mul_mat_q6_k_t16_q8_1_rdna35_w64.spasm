@@ -1,3 +1,0 @@
-; RDNA 3.5 (gfx1150) Wave64 Multi-Column (1..4 cols) MUL_MAT Q6_K_T16 x Q8_1 -> F32
-.setstr MC_QUANT, "q6_k"
-.include "inc/algo/mm_t16_w64_k256_rdna35.inc"

@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) Large 128x128x32 Double-Buffered XOR-Swizzled WMMA MUL_MAT MXFP4 x F32 -> F32
-.set MM4_IS_MXFP4, 1
-.include "inc/mm_lut4_wmma_rdna4.inc"

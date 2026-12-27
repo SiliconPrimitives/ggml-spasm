@@ -1,3 +1,0 @@
-; RDNA 3.5 (gfx1150) Wave64 Fused Dense Q4_K_T16 gate + up + SwiGLU/GeGLU -> Q8_1 (N=1)
-.setstr MC_QUANT, "q4_k"
-.include "inc/algo/mm_gate_up_glu_t16_w64_k256_rdna35.inc"

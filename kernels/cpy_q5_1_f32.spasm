@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) 3D-Batched Q5_1 -> F32 Copy/Dequantize (16 lanes/blk, 4 blks/WG)
-.include "inc/cpy_common.inc"
-    CPY_Q45_F32_DEQUANT_KERNEL 1, 1, 24, 8, 0

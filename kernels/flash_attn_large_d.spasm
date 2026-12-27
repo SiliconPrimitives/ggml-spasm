@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) General Large-D FlashAttention-2 (unlimited DK & DV, all 11 KV types, F32/F16 Q)
-.set IS_LARGE_D, 1
-.include "inc/fa_gen_common.inc"

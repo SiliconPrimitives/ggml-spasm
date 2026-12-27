@@ -1,4 +1,0 @@
-; RDNA4 (gfx1201) 128x128x32 Double-Buffered XOR-Swizzled WMMA MUL_MAT Q8_0_T16 x F32 -> F32
-.set MM4_TILE, 0
-.set MM4_T16,  1
-.include "inc/mm_q8_0_wmma_rdna4.inc"

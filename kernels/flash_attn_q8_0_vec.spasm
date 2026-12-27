@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) FlashAttention-2 Q8_0/Q4_0/Mixed KV General/Decode Kernel (DK <= 256, DV <= 256)
-.set D_MAX, 256
-.include "inc/fa_q8_0_vec.inc"

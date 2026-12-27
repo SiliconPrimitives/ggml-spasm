@@ -49,12 +49,8 @@ $(BENCH_DEEP_CTX): tools/bench_deep_ctx.cpp
 		-L$(abspath $(LLAMA_BUILD_DIR)/bin) -Wl,-rpath,$(abspath $(LLAMA_BUILD_DIR)/bin) \
 		-lllama -lggml -lggml-base -lggml-cpu -o $@
 
-check-kernels:
-	@for k in $(KERNELS); do \
-		echo "=== $$k ==="; \
-		$(SPASM_CLI) check "$$k" >/dev/null || exit 1; \
-	done
-	@echo "All kernels assembled cleanly."
+check-kernels: $(SPASM_CLI)
+	python3 tools/check_kernels.py $(SPASM_CLI) kernels
 
 clean:
 	rm -rf build

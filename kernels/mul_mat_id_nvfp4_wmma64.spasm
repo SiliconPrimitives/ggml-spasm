@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) Expert-Grouped 128x64x32 Double-Buffered XOR-Swizzled WMMA MUL_MAT_ID NVFP4 x F32 -> F32
-.set MMI_IS_NVFP4, 1
-.include "inc/mmi_fp4_wmma64.inc"

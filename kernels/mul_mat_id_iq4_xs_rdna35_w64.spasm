@@ -1,3 +1,0 @@
-; RDNA 3.5 (gfx1150) Wave64 4-Row/Wave Register-LUT v_dot4 MUL_MAT_ID IQ4_XS x Q8_1 -> F32
-.set IS_SWIGLU, 0
-.include "inc/mmi_iq4_xs_rdna35_w64.inc"

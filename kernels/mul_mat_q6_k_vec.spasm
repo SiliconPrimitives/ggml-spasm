@@ -1,6 +1,0 @@
-; RDNA4 (gfx1201) 4-Row/Wave Exact FP32 (1-Superblock/Iter) MUL_MAT Q6_K x F32 -> F32
-; Requires K >= 256 and K % 256 == 0 (always true for Q6_K).
-; Launch: grid = (((M + 3) / 4) * 32, N, ne12), wg = (32, 1, 1)
-
-.set IS_ID, 0
-.include "inc/mm_q6_k_vec_rdna4.inc"

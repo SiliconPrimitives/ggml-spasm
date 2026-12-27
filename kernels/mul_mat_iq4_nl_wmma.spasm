@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) 64x64x32 WMMA MUL_MAT IQ4_NL x F32 -> F32
-.set MM4_IS_MXFP4, 0
-.include "inc/mm_lut4_wmma64_rdna4.inc"

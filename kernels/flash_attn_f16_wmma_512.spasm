@@ -1,6 +1,0 @@
-; RDNA4 (gfx1201) WMMA FlashAttention-2 F16 KV Prefill Kernel (DK, DV <= 512, mult of 16)
-; BQ=16 (2 Wave32s x 2 D-halves), BKV=32, zero-LDS K (global_load_b128), zero-LDS V (global_load_tr_b128).
-; Launch: grid = (ceil(nq / 16) * 64, hq, b), wg = (64, 1, 1)
-
-.equ FA_RDNA4_F16_512, 1
-.include "inc/fa_rdna4_f16_wmma_common.inc"

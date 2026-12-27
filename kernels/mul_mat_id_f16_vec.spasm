@@ -1,5 +1,0 @@
-; AUTO-DERIVED MUL_MAT_ID from mul_mat_f16_vec.spasm
-; RDNA4 (gfx1201) Vectorized Software-Pipelined MUL_MAT_ID F16 x F32 -> F32
-
-.set IS_BF16, 0
-.include "inc/mmi_f16_bf16_vec_rdna4.inc"

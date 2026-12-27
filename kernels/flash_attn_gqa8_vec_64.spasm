@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) High-GQA Multi-Q-Head FlashAttention-2 Decode Kernel (DK <= 64, DV <= 64, BKV=32)
-.set D_MAX, 64
-.include "inc/fa_gqa8_vec.inc"

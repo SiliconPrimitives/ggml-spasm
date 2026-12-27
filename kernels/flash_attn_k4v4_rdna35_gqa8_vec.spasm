@@ -1,6 +1,0 @@
-; RDNA 3.5 (gfx1150) 1-Wave64/WG GQA-8 2x-Pipelined K4V4 FlashAttention Decode
-.equ GQA,      8
-.equ IS_K4V4,  1
-.equ HAS_D512, 1
-.equ HAS_BIAS, 0
-.include "inc/fa_k8v4_k4v4_rdna35_gqa_vec.inc"

@@ -1,5 +1,0 @@
-; RDNA4 (gfx1201) 4-Row/Wave Vectorized MUL_MAT BF16 x F32 -> F32 (ANY K % 8 == 0)
-; Launch: grid = (((M + 3) / 4) * 32, N, ne12), wg = (32, 1, 1)
-
-.set IS_BF16, 1
-.include "inc/mm_f16_bf16_vec4_rdna4.inc"

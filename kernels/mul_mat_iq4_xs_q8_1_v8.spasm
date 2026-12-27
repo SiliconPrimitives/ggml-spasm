@@ -1,2 +1,0 @@
-.set MM_T16, 0
-.include "inc/mm_iq4_xs_q8_1_v8.inc"

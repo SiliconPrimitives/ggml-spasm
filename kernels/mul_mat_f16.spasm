@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) 3D-Batched MUL_MAT F16 x F32 -> F32 (general K >= 1)
-.include "inc/mm_basic_w32_common.inc"
-    MM_BASIC_W32_KERNEL 1, is_id=0

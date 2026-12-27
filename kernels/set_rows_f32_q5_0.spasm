@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> Q5_0 (16 lanes/blk, 2 blks/iter)
-.include "inc/set_rows_common.inc"
-    SET_ROWS_F32_Q45_KERNEL 0, 1, 22, 6, 0xbd800000, 0x41840000, 0x41f80000

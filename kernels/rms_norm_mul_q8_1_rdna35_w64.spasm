@@ -1,3 +1,0 @@
-; RDNA 3.5 (gfx1150) Wave64 Fused RMS_NORM + MUL (+ scalar scale) + Q8_1 Quantizer
-.set IS_ADD, 0
-.include "inc/rms_norm_mul_q8_1_rdna35_w64_common.inc"

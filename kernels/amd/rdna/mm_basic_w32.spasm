@@ -1,0 +1,4 @@
+; Parameterized RDNA4 Wave32 basic MUL_MAT / MUL_MAT_ID x F32 -> F32
+; Defines: MM_FMT={0:f32,1:f16,2:bf16,3:q4_0,4:q8_0}, IS_ID={0,1}
+.include "inc/mm_basic_w32_common.inc"
+    MM_BASIC_W32_KERNEL MM_FMT, is_id=IS_ID

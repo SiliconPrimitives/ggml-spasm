@@ -1,0 +1,24 @@
+; Parameterized RDNA4 4-Row/Wave MUL_MAT / MUL_MAT_ID IQ* x Q8_1 -> F32
+; Defines: QUANT={iq1_m,iq1_s,iq2_s,iq2_xs,iq2_xxs,iq3_s,iq3_xxs,iq4_nl,nvfp4}, IS_MMI={0,1}
+.include "inc/q8_1_iq_bodies.inc"
+.ifeqs "$(QUANT)", "iq1_m"
+    Q8_1_KERNEL_IQ1_M is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq1_s"
+    Q8_1_KERNEL_IQ1_S is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq2_s"
+    Q8_1_KERNEL_IQ2_S is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq2_xs"
+    Q8_1_KERNEL_IQ2_XS is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq2_xxs"
+    Q8_1_KERNEL_IQ2_XXS is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq3_s"
+    Q8_1_KERNEL_IQ3_S is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq3_xxs"
+    Q8_1_KERNEL_IQ3_XXS is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "iq4_nl"
+    Q8_1_KERNEL_IQ4_NL is_mmi=IS_MMI
+.elifeqs "$(QUANT)", "nvfp4"
+    Q8_1_KERNEL_NVFP4 is_mmi=IS_MMI
+.else
+    .error "unknown QUANT=$(QUANT)"
+.endif

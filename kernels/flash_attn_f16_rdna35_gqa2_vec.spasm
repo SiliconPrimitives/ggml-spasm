@@ -1,9 +1,0 @@
-; RDNA 3.5 (gfx1150) 1-Wave64/WG GQA-2 2x-Pipelined F16 FlashAttention Decode
-.equ GQA,              2
-.equ IS_Q8,            0
-.equ O_AFTER_TMP,      0
-.equ WGX_MODE,         0
-.equ SKIP_LOOP,        1
-.equ SPLIT_SKIP_EMPTY, 1
-.equ MAP_D_OFF,        0
-.include "inc/fa_f16_q8_rdna35_gqa_vec.inc"

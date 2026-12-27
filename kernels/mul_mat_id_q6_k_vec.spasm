@@ -1,5 +1,0 @@
-; AUTO-DERIVED MUL_MAT_ID from mul_mat_q6_k_vec.spasm
-; RDNA4 (gfx1201) 4-Row/Wave Exact FP32 (1-Superblock/Iter) MUL_MAT_ID Q6_K x F32 -> F32
-
-.set IS_ID, 1
-.include "inc/mm_q6_k_vec_rdna4.inc"

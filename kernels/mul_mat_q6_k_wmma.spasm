@@ -1,2 +1,0 @@
-.set MM4_T16, 0
-.include "inc/mm_q6_k_wmma64_rdna4.inc"

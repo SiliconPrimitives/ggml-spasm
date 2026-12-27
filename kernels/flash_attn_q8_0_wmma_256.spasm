@@ -1,6 +1,0 @@
-; RDNA4 (gfx1201) WMMA FlashAttention-2 Q8_0/Mixed KV Prefill Kernel (DK, DV <= 256, mult of 16)
-; BQ=64 (4 Wave32s x 16 Q rows), BKV=32, Q in VGPRs, shared K/V LDS (20736 B), 248 VGPRs.
-
-.set FA4_DMAX,   256
-.set FA4_HAS_Q8, 1
-.include "inc/fa_rdna4_bkv32_wmma.inc"

@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) General 4-Wave FlashAttention-2 (unlimited DK, DV <= 512, all 11 KV types, F32/F16 Q, split-KV)
-.set IS_LARGE_D, 0
-.include "inc/fa_gen_common.inc"

@@ -1,3 +1,0 @@
-; RDNA4 (gfx1201) 3D-Batched Fast TOP_K Stage 2 (<= 2048 candidates/WG, k <= 32)
-.set IS_STAGE2, 1
-.include "inc/top_k_stage_common.inc"

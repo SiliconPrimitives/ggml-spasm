@@ -1,4 +1,0 @@
-; RDNA 3.5 (gfx1150) Wave64 4-Row/Wave LDS-LUT Overlapped MUL_MAT_ID IQ3_S x Q8_1 -> F32
-.set IS_MMI,  1
-.set IQ_TYPE, 3
-.include "inc/mm_iq_lds_rdna35_w64.inc"
