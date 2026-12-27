@@ -84,14 +84,20 @@
     v_cvt_f16_i16      \dst1.h, \tmp1.l
 .endm
 
-; Dequant 8 Q8_0 bytes (src0, src1) with packed scale dreg into v[50:53] and WMMA into acc with qreg
-.macro FA4_KQ8_DEQUANT_WMMA src0, src1, dreg, acc, qreg
+; Dequant 8 Q8_0 bytes (src0, src1) with packed scale dreg into v[50:53] (outlined) and WMMA
+.macro FA4_KQ8_DEQ_SUB src0, src1, dreg
+sub_fa4_kq8_deq_\src0:
     FA4_Q8_UNPACK4     v50, v51, \src0, v54, v55
     FA4_Q8_UNPACK4     v52, v53, \src1, v54, v55
     v_pk_mul_f16       v50, v50, \dreg
     v_pk_mul_f16       v51, v51, \dreg
     v_pk_mul_f16       v52, v52, \dreg
     v_pk_mul_f16       v53, v53, \dreg
+    s_setpc_b64        s[96:97]
+.endm
+
+.macro FA4_KQ8_DEQUANT_WMMA src0, src1, dreg, acc, qreg
+    s_call_b64         s[96:97], sub_fa4_kq8_deq_\src0
     v_wmma_f32_16x16x16_f16 \acc, v[50:53], \qreg, \acc
 .endm
 
@@ -127,19 +133,9 @@
     ds_store_b32       v10, v47, offset:$(\base_off + 240)
 .endm
 
-; Rescale O accumulators v120..v247 by (scale_lo, scale_hi) with early exit to done_lbl
+; Rescale O accumulators v120..v247 by (v50, v51) via outlined subroutine
 .macro FA4_RESCALE_O scale_lo, scale_hi, done_lbl
-    s_cmp_eq_u32       s85, 0
-    s_cbranch_scc1     \done_lbl
-.for __i, 0, 16
-    .for __j, 0, 4
-    v_dual_mul_f32 v$(120 + __i * 8 + __j * 2), \scale_lo, v$(120 + __i * 8 + __j * 2) :: v_dual_mul_f32 v$(120 + __i * 8 + __j * 2 + 1), \scale_hi, v$(120 + __i * 8 + __j * 2 + 1)
-    .endr
-    .if __i < 15
-    s_cmp_ge_u32       $((__i + 1) * 16), s85
-    s_cbranch_scc1     \done_lbl
-    .endif
-.endr
+    s_call_b64         s[96:97], sub_fa4_rescale_o
 .endm
 
 ; Load 4 pairs of Q8_0 V rows into v28..v43 at byte offset off
@@ -647,34 +643,26 @@ k_q8_tail:
     v_add_nc_u32       v48, 16, v48
     v_cmp_gt_u32       vcc_lo, s53, v48
     s_mov_b32          s95, vcc_lo
+    s_mov_b32          s98, 0
 .for i, 0, 8
-    v_dual_mov_b32 v40, 0 :: v_dual_mov_b32 v41, 0
-    v_dual_mov_b32 v42, 0 :: v_dual_mov_b32 v43, 0
-    v_dual_mov_b32 v44, 0 :: v_dual_mov_b32 v45, 0
-    v_dual_mov_b32 v46, 0 :: v_dual_mov_b32 v47, 0
-    v_dual_mov_b32 v48, 0 :: v_dual_mov_b32 v49, 0
-    s_and_saveexec_b32 s64, s94
-    global_load_u16    v40, v6, s[6:7], offset:$(i * 34) scope:SCOPE_CU
-    global_load_b64    v[42:43], v7, s[6:7], offset:$(i * 34) scope:SCOPE_CU
-    global_load_b64    v[44:45], v7, s[6:7], offset:$(i * 34 + 16) scope:SCOPE_CU
-    s_mov_b32          exec_lo, s64
-    s_and_saveexec_b32 s64, s95
-    global_load_u16    v41, v6, s[88:89], offset:$(i * 34) scope:SCOPE_CU
-    global_load_b64    v[46:47], v7, s[88:89], offset:$(i * 34) scope:SCOPE_CU
-    global_load_b64    v[48:49], v7, s[88:89], offset:$(i * 34 + 16) scope:SCOPE_CU
-    s_mov_b32          exec_lo, s64
-    s_wait_loadcnt     0
-    v_pack_b32_f16     v40, v40, v40
+    .if i > 0
+    s_cmp_ge_u32       $(i * 32), s84
+    s_cbranch_scc1     k_q8_tail_restore
+    s_add_co_u32       s6, s6, 34
+    s_add_co_ci_u32    s7, s7, 0
+    s_add_co_u32       s88, s88, 34
+    s_add_co_ci_u32    s89, s89, 0
+    s_add_co_u32       s98, s98, 34
+    .endif
+    s_call_b64         s[96:97], sub_fa4_kq8_tail_load
     FA4_KQ8_DEQUANT_WMMA v42, v43, v40, v[16:23], v[$(56 + i * 8):$(59 + i * 8)]
     FA4_KQ8_DEQUANT_WMMA v44, v45, v40, v[16:23], v[$(60 + i * 8):$(63 + i * 8)]
-    v_pack_b32_f16     v41, v41, v41
     FA4_KQ8_DEQUANT_WMMA v46, v47, v41, v[24:31], v[$(56 + i * 8):$(59 + i * 8)]
     FA4_KQ8_DEQUANT_WMMA v48, v49, v41, v[24:31], v[$(60 + i * 8):$(63 + i * 8)]
-    .if i < 7
-    s_cmp_ge_u32       $((i + 1) * 32), s84
-    s_cbranch_scc1     wmma1_done
-    .endif
 .endr
+k_q8_tail_restore:
+    s_sub_co_u32       s6, s6, s98
+    s_sub_co_ci_u32    s7, s7, 0
 wmma1_done:
 .if FA_RDNA4_512
 
@@ -944,29 +932,24 @@ v_f16_tail:
     v_add_nc_u32       v20, s54, v20  ; k0 + 2*kr_pair
     v_and_b32          v21, 7, v1
     v_lshlrev_b32      v21, 2, v21  ; c_v * 4
+    s_mov_b32          s98, 0
+    s_mov_b32          s99, 0
 .for i, 0, 8
-    v_add_nc_u32       v48, $(i * 32), v21
-    v_cmp_gt_u32       vcc_lo, s85, v48
-    s_mov_b32          s94, vcc_lo  ; dim_valid
-    .for z, 0, 8
-    v_dual_mov_b32 v$(28 + z * 2), 0 :: v_dual_mov_b32 v$(29 + z * 2), 0
-    .endr
-    FA4_VF16_TAIL_LOAD 0, 28, 29, v8, s[8:9], $(i * 64)
-    FA4_VF16_TAIL_LOAD 1, 30, 31, v9, s[8:9], $(i * 64)
-    FA4_VF16_TAIL_LOAD 8, 32, 33, v8, s[88:89], $(i * 64)
-    FA4_VF16_TAIL_LOAD 9, 34, 35, v9, s[88:89], $(i * 64)
-    FA4_VF16_TAIL_LOAD 16, 36, 37, v8, s[90:91], $(i * 64)
-    FA4_VF16_TAIL_LOAD 17, 38, 39, v9, s[90:91], $(i * 64)
-    FA4_VF16_TAIL_LOAD 24, 40, 41, v8, s[92:93], $(i * 64)
-    FA4_VF16_TAIL_LOAD 25, 42, 43, v9, s[92:93], $(i * 64)
-    s_wait_loadcnt     0
-    s_and_saveexec_b32 s64, s94
-    FA4_VF16_TRANSPOSE_STORE v28, v29, v30, v31, 0
-    FA4_VF16_TRANSPOSE_STORE v32, v33, v34, v35, 16
-    FA4_VF16_TRANSPOSE_STORE v36, v37, v38, v39, 32
-    FA4_VF16_TRANSPOSE_STORE v40, v41, v42, v43, 48
-    s_mov_b32          exec_lo, s64
-    s_wait_dscnt       0
+    .if i > 0
+    s_cmp_ge_u32       $(i * 32), s85
+    s_cbranch_scc1     vf16_tail_restore
+    s_add_co_u32       s8, s8, 64
+    s_add_co_ci_u32    s9, s9, 0
+    s_add_co_u32       s88, s88, 64
+    s_add_co_ci_u32    s89, s89, 0
+    s_add_co_u32       s90, s90, 64
+    s_add_co_ci_u32    s91, s91, 0
+    s_add_co_u32       s92, s92, 64
+    s_add_co_ci_u32    s93, s93, 0
+    s_add_co_u32       s98, s98, 64
+    s_add_co_u32       s99, s99, 32
+    .endif
+    s_call_b64         s[96:97], sub_fa4_vf16_tail_step
     ds_load_b128       v[40:43], v11, offset:0
     ds_load_b128       v[44:47], v11, offset:32
     s_wait_dscnt       1
@@ -974,20 +957,18 @@ v_f16_tail:
     s_wait_dscnt       0
     v_wmma_f32_16x16x16_f16 v[$(120 + i * 16):$(127 + i * 16)], v[44:47], v[24:27], v[$(120 + i * 16):$(127 + i * 16)]
     s_cmp_ge_u32       $(i * 32 + 16), s85
-    s_cbranch_scc1     wmma2_done
+    s_cbranch_scc1     vf16_tail_restore
     ds_load_b128       v[48:51], v11, offset:1280
     ds_load_b128       v[52:55], v11, offset:1312
     s_wait_dscnt       1
     v_wmma_f32_16x16x16_f16 v[$(128 + i * 16):$(135 + i * 16)], v[48:51], v[16:19], v[$(128 + i * 16):$(135 + i * 16)]
     s_wait_dscnt       0
     v_wmma_f32_16x16x16_f16 v[$(128 + i * 16):$(135 + i * 16)], v[52:55], v[24:27], v[$(128 + i * 16):$(135 + i * 16)]
-    .if i < 7
-    s_cmp_ge_u32       $((i + 1) * 32), s85
-    s_cbranch_scc1     wmma2_done
-    .else
-    s_branch           wmma2_done
-    .endif
 .endr
+vf16_tail_restore:
+    s_sub_co_u32       s8, s8, s98
+    s_sub_co_ci_u32    s9, s9, 0
+    s_branch           wmma2_done
 
 v_q8_path:
     v_add_nc_u32       v20, s39, v15  ; v_v_soff1 = v_v_soff0 + v_nb1
@@ -996,14 +977,7 @@ v_q8_path:
     s_cbranch_scc0     v_q8_tail
     FA4_VQ8_LOAD_BLOCK 0
 .for i, 0, 8
-    s_wait_loadcnt     12
-    FA4_VQ8_DEQUANT_STORE v28, v29, v30, v31, 0
-    s_wait_loadcnt     8
-    FA4_VQ8_DEQUANT_STORE v32, v33, v34, v35, 16
-    s_wait_loadcnt     4
-    FA4_VQ8_DEQUANT_STORE v36, v37, v38, v39, 32
-    s_wait_loadcnt     0
-    FA4_VQ8_DEQUANT_STORE v40, v41, v42, v43, 48
+    s_call_b64         s[96:97], sub_fa4_vq8_deq_all
     .if i < 7
     s_cmp_ge_u32       $((i + 1) * 32), s85
     s_cbranch_scc1     vq8_last_$(i)
@@ -1022,41 +996,28 @@ v_q8_tail:
     v_lshrrev_b32      v21, 3, v48
     v_lshlrev_b32      v21, 1, v21
     v_add_nc_u32       v21, s54, v21  ; k0 + 2*kr_pair
+    s_mov_b32          s98, 0
 .for i, 0, 8
-    .for z, 0, 8
-    v_dual_mov_b32 v$(28 + z * 2), 0 :: v_dual_mov_b32 v$(29 + z * 2), 0
-    .endr
-    FA4_VQ8_TAIL_LOAD  0, v28, v30, v15, v8, s[8:9], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  1, v29, v31, v20, v9, s[8:9], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  8, v32, v34, v15, v8, s[88:89], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  9, v33, v35, v20, v9, s[88:89], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  16, v36, v38, v15, v8, s[90:91], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  17, v37, v39, v20, v9, s[90:91], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  24, v40, v42, v15, v8, s[92:93], $(i * 34)
-    FA4_VQ8_TAIL_LOAD  25, v41, v43, v20, v9, s[92:93], $(i * 34)
-    s_wait_loadcnt     0
-    FA4_VQ8_DEQUANT_STORE v28, v29, v30, v31, 0
-    FA4_VQ8_DEQUANT_STORE v32, v33, v34, v35, 16
-    FA4_VQ8_DEQUANT_STORE v36, v37, v38, v39, 32
-    FA4_VQ8_DEQUANT_STORE v40, v41, v42, v43, 48
-    s_wait_dscnt       0
-    ds_load_b128       v[40:43], v11, offset:0
-    ds_load_b128       v[44:47], v11, offset:32
-    ds_load_b128       v[48:51], v11, offset:1280
-    ds_load_b128       v[52:55], v11, offset:1312
-    s_wait_dscnt       3
-    v_wmma_f32_16x16x16_f16 v[$(120 + i * 16):$(127 + i * 16)], v[40:43], v[16:19], v[$(120 + i * 16):$(127 + i * 16)]
-    s_wait_dscnt       2
-    v_wmma_f32_16x16x16_f16 v[$(120 + i * 16):$(127 + i * 16)], v[44:47], v[24:27], v[$(120 + i * 16):$(127 + i * 16)]
-    s_wait_dscnt       1
-    v_wmma_f32_16x16x16_f16 v[$(128 + i * 16):$(135 + i * 16)], v[48:51], v[16:19], v[$(128 + i * 16):$(135 + i * 16)]
-    s_wait_dscnt       0
-    v_wmma_f32_16x16x16_f16 v[$(128 + i * 16):$(135 + i * 16)], v[52:55], v[24:27], v[$(128 + i * 16):$(135 + i * 16)]
-    .if i < 7
-    s_cmp_ge_u32       $((i + 1) * 32), s85
-    s_cbranch_scc1     wmma2_done
+    .if i > 0
+    s_cmp_ge_u32       $(i * 32), s85
+    s_cbranch_scc1     vq8_tail_restore
+    s_add_co_u32       s8, s8, 34
+    s_add_co_ci_u32    s9, s9, 0
+    s_add_co_u32       s88, s88, 34
+    s_add_co_ci_u32    s89, s89, 0
+    s_add_co_u32       s90, s90, 34
+    s_add_co_ci_u32    s91, s91, 0
+    s_add_co_u32       s92, s92, 34
+    s_add_co_ci_u32    s93, s93, 0
+    s_add_co_u32       s98, s98, 34
     .endif
+    s_call_b64         s[96:97], sub_fa4_vq8_tail_load
+    s_call_b64         s[96:97], sub_fa4_vq8_deq_all
+    FA4_VQ8_LDS_WMMA2  $(i)
 .endr
+vq8_tail_restore:
+    s_sub_co_u32       s8, s8, s98
+    s_sub_co_ci_u32    s9, s9, 0
 wmma2_done:
 
 kv_tile_next:
@@ -1126,8 +1087,8 @@ mrg_sc_not$(w):
 .endr
     v_mov_b32          v4, v49
     v_mov_b32          v5, v50
-    v_mov_b32          v52, v51
-    FA4_RESCALE_O      v52, v51, mrg_oscale_done
+    v_mov_b32          v50, v51
+    FA4_RESCALE_O      v50, v51, mrg_oscale_done
 mrg_oscale_done:
     v_lshl_or_b32      v48, v2, 4, v1  ; lane
     v_lshlrev_b32      v48, 6, v48  ; lane * 64
@@ -1269,3 +1230,97 @@ epilogue_wait_exit:
     s_wait_storecnt    0
 epilogue_exit:
     s_endpgm
+
+; ---- Outlined subroutines (return address in s[96:97]) ----
+
+sub_fa4_rescale_o:
+    s_cmp_eq_u32       s85, 0
+    s_cbranch_scc1     sub_fa4_rescale_o_ret
+.for __i, 0, 16
+    .for __j, 0, 4
+    v_dual_mul_f32 v$(120 + __i * 8 + __j * 2), v50, v$(120 + __i * 8 + __j * 2) :: v_dual_mul_f32 v$(121 + __i * 8 + __j * 2), v51, v$(121 + __i * 8 + __j * 2)
+    .endr
+    .if __i < 15
+    s_cmp_ge_u32       $((__i + 1) * 16), s85
+    s_cbranch_scc1     sub_fa4_rescale_o_ret
+    .endif
+.endr
+sub_fa4_rescale_o_ret:
+    s_setpc_b64        s[96:97]
+
+    FA4_KQ8_DEQ_SUB    v42, v43, v40
+    FA4_KQ8_DEQ_SUB    v44, v45, v40
+    FA4_KQ8_DEQ_SUB    v46, v47, v41
+    FA4_KQ8_DEQ_SUB    v48, v49, v41
+
+sub_fa4_kq8_tail_load:
+    v_dual_mov_b32 v40, 0 :: v_dual_mov_b32 v41, 0
+    v_dual_mov_b32 v42, 0 :: v_dual_mov_b32 v43, 0
+    v_dual_mov_b32 v44, 0 :: v_dual_mov_b32 v45, 0
+    v_dual_mov_b32 v46, 0 :: v_dual_mov_b32 v47, 0
+    v_dual_mov_b32 v48, 0 :: v_dual_mov_b32 v49, 0
+    s_and_saveexec_b32 s64, s94
+    global_load_u16    v40, v6, s[6:7], offset:0 scope:SCOPE_CU
+    global_load_b64    v[42:43], v7, s[6:7], offset:0 scope:SCOPE_CU
+    global_load_b64    v[44:45], v7, s[6:7], offset:16 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s64
+    s_and_saveexec_b32 s64, s95
+    global_load_u16    v41, v6, s[88:89], offset:0 scope:SCOPE_CU
+    global_load_b64    v[46:47], v7, s[88:89], offset:0 scope:SCOPE_CU
+    global_load_b64    v[48:49], v7, s[88:89], offset:16 scope:SCOPE_CU
+    s_mov_b32          exec_lo, s64
+    s_wait_loadcnt     0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    s_setpc_b64        s[96:97]
+
+sub_fa4_vf16_tail_step:
+    v_add_nc_u32       v48, s99, v21
+    v_cmp_gt_u32       vcc_lo, s85, v48
+    s_mov_b32          s94, vcc_lo  ; dim_valid
+.for z, 0, 8
+    v_dual_mov_b32 v$(28 + z * 2), 0 :: v_dual_mov_b32 v$(29 + z * 2), 0
+.endr
+    FA4_VF16_TAIL_LOAD 0, 28, 29, v8, s[8:9], 0
+    FA4_VF16_TAIL_LOAD 1, 30, 31, v9, s[8:9], 0
+    FA4_VF16_TAIL_LOAD 8, 32, 33, v8, s[88:89], 0
+    FA4_VF16_TAIL_LOAD 9, 34, 35, v9, s[88:89], 0
+    FA4_VF16_TAIL_LOAD 16, 36, 37, v8, s[90:91], 0
+    FA4_VF16_TAIL_LOAD 17, 38, 39, v9, s[90:91], 0
+    FA4_VF16_TAIL_LOAD 24, 40, 41, v8, s[92:93], 0
+    FA4_VF16_TAIL_LOAD 25, 42, 43, v9, s[92:93], 0
+    s_wait_loadcnt     0
+    s_and_saveexec_b32 s64, s94
+    FA4_VF16_TRANSPOSE_STORE v28, v29, v30, v31, 0
+    FA4_VF16_TRANSPOSE_STORE v32, v33, v34, v35, 16
+    FA4_VF16_TRANSPOSE_STORE v36, v37, v38, v39, 32
+    FA4_VF16_TRANSPOSE_STORE v40, v41, v42, v43, 48
+    s_mov_b32          exec_lo, s64
+    s_wait_dscnt       0
+    s_setpc_b64        s[96:97]
+
+sub_fa4_vq8_tail_load:
+.for z, 0, 8
+    v_dual_mov_b32 v$(28 + z * 2), 0 :: v_dual_mov_b32 v$(29 + z * 2), 0
+.endr
+    FA4_VQ8_TAIL_LOAD  0, v28, v30, v15, v8, s[8:9], 0
+    FA4_VQ8_TAIL_LOAD  1, v29, v31, v20, v9, s[8:9], 0
+    FA4_VQ8_TAIL_LOAD  8, v32, v34, v15, v8, s[88:89], 0
+    FA4_VQ8_TAIL_LOAD  9, v33, v35, v20, v9, s[88:89], 0
+    FA4_VQ8_TAIL_LOAD  16, v36, v38, v15, v8, s[90:91], 0
+    FA4_VQ8_TAIL_LOAD  17, v37, v39, v20, v9, s[90:91], 0
+    FA4_VQ8_TAIL_LOAD  24, v40, v42, v15, v8, s[92:93], 0
+    FA4_VQ8_TAIL_LOAD  25, v41, v43, v20, v9, s[92:93], 0
+    s_wait_loadcnt     0
+    s_setpc_b64        s[96:97]
+
+sub_fa4_vq8_deq_all:
+    s_wait_loadcnt     12
+    FA4_VQ8_DEQUANT_STORE v28, v29, v30, v31, 0
+    s_wait_loadcnt     8
+    FA4_VQ8_DEQUANT_STORE v32, v33, v34, v35, 16
+    s_wait_loadcnt     4
+    FA4_VQ8_DEQUANT_STORE v36, v37, v38, v39, 32
+    s_wait_loadcnt     0
+    FA4_VQ8_DEQUANT_STORE v40, v41, v42, v43, 48
+    s_setpc_b64        s[96:97]
