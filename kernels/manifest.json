@@ -1100,22 +1100,22 @@
     "defines": "IS_Q5K=1"
   },
   {
-    "kernel": "amd/rdna/binary_f32.spasm",
+    "kernel": "common/binary_f32.spcl",
     "name": "binary_f32",
     "defines": "OP=add"
   },
   {
-    "kernel": "amd/rdna/binary_f32.spasm",
+    "kernel": "common/binary_f32.spcl",
     "name": "binary_f32",
     "defines": "OP=sub"
   },
   {
-    "kernel": "amd/rdna/binary_f32.spasm",
+    "kernel": "common/binary_f32.spcl",
     "name": "binary_f32",
     "defines": "OP=mul"
   },
   {
-    "kernel": "amd/rdna/binary_f32.spasm",
+    "kernel": "common/binary_f32.spcl",
     "name": "binary_f32",
     "defines": "OP=div"
   },

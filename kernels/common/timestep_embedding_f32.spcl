@@ -1,0 +1,39 @@
+// Portable GGML_OP_TIMESTEP_EMBEDDING F32.
+// Launch: grid = (align_up(half, 64), ne00_chunk, 1), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel timestep_embedding_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    half: u32,
+    is_odd: u32,
+    neg_log_s: f32,
+    nbd1: u32,
+) {
+    let timestep = load(ptr_src + gid.y);
+    let pd = row_ptr(ptr_dst, gid.y, nbd1);
+
+    if (is_odd != 0) && (gid.x == 0) && (wave_id() == 0) {
+        store(pd + (half + half), 0.0);
+    }
+
+    let base = gid.x * 64 + wave_id() * W;
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < half {
+            let j = splat(idx) + lane_id();
+            let m = j < splat(half);
+            let freq = exp2((j as f32) * splat(neg_log_s));
+            let arg = splat(timestep) * freq;
+            // Cody-Waite 2-part range reduction mod 2*pi for precision on large timesteps:
+            // inv_2pi = 0.159154943 (0x3e22f983), twopi_hi = 6.283185005 (0x40c90fda),
+            // twopi_lo = 3.01991605e-7 (0x34a22168).
+            let n_cyc = floor(arg * splat(0.159154943) + splat(0.5));
+            let rem = fma(splat(-3.01991605e-7), n_cyc, fma(splat(-6.283185005), n_cyc, arg));
+            vstore_masked(pd + idx, cos(rem), m);
+            vstore_masked(pd + (idx + half), sin(rem), m);
+        }
+    }
+}

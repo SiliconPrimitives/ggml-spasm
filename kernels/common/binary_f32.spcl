@@ -1,0 +1,65 @@
+// Portable 3D-Batched strided/broadcast F32 binary op (ADD / SUB / MUL / DIV).
+// Defines: OP = "add" | "sub" | "mul" | "div"
+// Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+const OP: str = "add";
+
+fn apply_binary(a: vec<f32>, b: vec<f32>) -> vec<f32> {
+    if const OP == "add" {
+        return a + b;
+    }
+    if const OP == "sub" {
+        return a - b;
+    }
+    if const OP == "mul" {
+        return a * b;
+    }
+    return a / b;
+}
+
+@waves(2)
+kernel binary_f32(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    n: u32,
+    nb_a: u32,
+    nb_b: u32,
+    nb_c: u32,
+    nb_a1: u32,
+    nb_b1: u32,
+    nb_c1: u32,
+    nb_a2: u32,
+    nb_b2: u32,
+    nb_c2: u32,
+) {
+    let pa = row_ptr2d(ptr_a, gid.y, nb_a1, gid.z, nb_a2);
+    let pb = row_ptr2d(ptr_b, gid.y, nb_b1, gid.z, nb_b2);
+    let pc = row_ptr2d(ptr_c, gid.y, nb_c1, gid.z, nb_c2);
+    let base = gid.x * 64 + wave_id() * W;
+
+    if (nb_a == 4) && (nb_b == 4) && (nb_c == 4) {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < n {
+                let m = (splat(idx) + lane_id()) < splat(n);
+                let a = vload_masked(pa + idx, m, 0.0);
+                let b = vload_masked(pb + idx, m, 0.0);
+                vstore_masked(pc + idx, apply_binary(a, b), m);
+            }
+        }
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < n {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(n);
+                let a = vgather_masked(pa, i0 * splat(nb_a), m, 0.0);
+                let b = vgather_masked(pb, i0 * splat(nb_b), m, 0.0);
+                vscatter_masked(pc, i0 * splat(nb_c), apply_binary(a, b), m);
+            }
+        }
+    }
+}

@@ -1,0 +1,56 @@
+// Portable 3D-Batched Non-Circular Zero-Padding F32 PAD.
+// Launch: grid = (align_up(d_ne0, 64), d_ne1, d_ne2), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel pad_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    d_ne0: u32,
+    s_ne0: u32,
+    lp0: u32,
+    s_ne1: u32,
+    lp1: u32,
+    s_ne2: u32,
+    lp2: u32,
+    src_nb1: u32,
+    src_nb2: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    zero_plane: u32,
+) {
+    let pd = row_ptr2d(ptr_dst, gid.y, dst_nb1, gid.z, dst_nb2);
+    let base = gid.x * 64 + wave_id() * W;
+    let in_plane = (zero_plane == 0)
+        && (gid.y >= lp1) && ((gid.y - lp1) < s_ne1)
+        && (gid.z >= lp2) && ((gid.z - lp2) < s_ne2);
+
+    if in_plane {
+        let ps = row_ptr2d(ptr_src, gid.y - lp1, src_nb1, gid.z - lp2, src_nb2);
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < d_ne0 {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(d_ne0);
+                if (idx >= lp0) && (((idx - lp0) + W) <= s_ne0) {
+                    let v = vload_masked(ps + (idx - lp0), m, 0.0);
+                    vstore_masked(pd + idx, v, m);
+                } else {
+                    let si0 = i0 - splat(lp0);
+                    let in_x = (i0 >= splat(lp0)) && (si0 < splat(s_ne0));
+                    let v = vgather_masked(ps, si0 * splat(4), m && in_x, 0.0);
+                    vstore_masked(pd + idx, v, m);
+                }
+            }
+        }
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < d_ne0 {
+                let m = (splat(idx) + lane_id()) < splat(d_ne0);
+                vstore_masked(pd + idx, splat(0.0), m);
+            }
+        }
+    }
+}

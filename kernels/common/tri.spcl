@@ -1,0 +1,83 @@
+// Portable 3D-Batched GGML_OP_TRI (F32 / F16 / BF16 via raw 32-bit / 16-bit bits).
+// ttype: 0=UPPER_DIAG (i0>=i1), 1=UPPER (i0>i1), 2=LOWER_DIAG (i0<=i1), 3=LOWER (i0<i1)
+// Discarded entries are written as plain 0 (never multiplies NaN/Inf by 0).
+// Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+fn tri_all_zero(idx: u32, i1: u32, ttype: u32) -> bool {
+    let mut z = idx >= i1;
+    if ttype == 0 {
+        z = (idx + W) <= i1;
+    } else if ttype == 1 {
+        z = (idx + W - 1) <= i1;
+    } else if ttype == 2 {
+        z = idx > i1;
+    }
+    return z;
+}
+
+fn tri_keep_mask(i0: vec<u32>, i1: u32, ttype: u32) -> mask {
+    let mut keep = i0 < splat(i1);
+    if ttype == 0 {
+        keep = i0 >= splat(i1);
+    } else if ttype == 1 {
+        keep = i0 > splat(i1);
+    } else if ttype == 2 {
+        keep = i0 <= splat(i1);
+    }
+    return keep;
+}
+
+@waves(2)
+kernel tri(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    ttype: u32,
+    is_b16: u32,
+    nb1: u32,
+    nb2: u32,
+    i1_base: u32,
+) {
+    let i1 = gid.y + i1_base;
+    let row_off = mul_wide(gid.y, nb1) + mul_wide(gid.z, nb2);
+    let ps = byte_offset(ptr_src, row_off);
+    let pd = byte_offset(ptr_dst, row_off);
+    let base = gid.x * 64 + wave_id() * W;
+
+    if is_b16 == 0 {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(ne0);
+                if tri_all_zero(idx, i1, ttype) {
+                    vstore_masked(pd + idx, splat(0.0), m);
+                } else {
+                    let keep = tri_keep_mask(i0, i1, ttype);
+                    let v = vload_masked(ps + idx, m && keep, 0.0);
+                    vstore_masked(pd + idx, v, m);
+                }
+            }
+        }
+    } else {
+        let ps16 = ps as ptr<u16>;
+        let pd16 = pd as ptr<u16>;
+        let zero16 = 0 as u16;
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let i0 = splat(idx) + lane_id();
+                let m = i0 < splat(ne0);
+                if tri_all_zero(idx, i1, ttype) {
+                    vstore_masked(pd16 + idx, splat(zero16), m);
+                } else {
+                    let keep = tri_keep_mask(i0, i1, ttype);
+                    let v = vload_masked(ps16 + idx, m && keep, zero16);
+                    vstore_masked(pd16 + idx, v, m);
+                }
+            }
+        }
+    }
+}

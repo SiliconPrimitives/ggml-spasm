@@ -1,0 +1,43 @@
+// Portable GGML_OP_PAD_REFLECT_1D F32.
+// Launch per i3: grid = (align_up(ne0, 64), ne1, ne2_chunk), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel pad_reflect_1d_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    ne00: u32,
+    p0: u32,
+    nb01: u32,
+    nb02: u32,
+    nbd1: u32,
+    nbd2: u32,
+) {
+    let ps = row_ptr2d(ptr_src, gid.y, nb01, gid.z, nb02);
+    let pd = row_ptr2d(ptr_dst, gid.y, nbd1, gid.z, nbd2);
+    let p0_end = p0 + ne00;
+    let right_base = (ne00 + ne00 + p0) - 2;
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < ne0 {
+            let i0 = splat(idx) + lane_id();
+            let m = i0 < splat(ne0);
+            if (idx >= p0) && ((idx + W) <= p0_end) {
+                let v = vload_masked(ps + (idx - p0), m, 0.0);
+                vstore_masked(pd + idx, v, m);
+            } else {
+                let mid = i0 - splat(p0);
+                let left = splat(p0) - i0;
+                let right = splat(right_base) - i0;
+                let s0 = select(i0 < splat(p0), left, mid);
+                let src_i = select(i0 >= splat(p0_end), right, s0);
+                let v = vgather_masked(ps, src_i * splat(4), m, 0.0);
+                vstore_masked(pd + idx, v, m);
+            }
+        }
+    }
+}
