@@ -1,0 +1,25 @@
+// Portable Fused GDN Gate F32: dst[i] = softplus(a[i] + b[i]) * c[i]
+// Launch: grid = (align_up(n, 64), 1, 1), wg = (64, 1, 1)
+
+include "inc/glu.spcl";
+
+@waves(2)
+kernel gdn_gate_f32(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n: u32,
+) {
+    let base = gid.x * 64 + wave_id() * W;
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < n {
+            let m = (splat(idx) + lane_id()) < splat(n);
+            let a = vload_masked(ptr_a + idx, m, 0.0);
+            let b = vload_masked(ptr_b + idx, m, 0.0);
+            let c = vload_masked(ptr_c + idx, m, 0.0);
+            vstore_masked(ptr_dst + idx, softplus(a + b) * c, m);
+        }
+    }
+}

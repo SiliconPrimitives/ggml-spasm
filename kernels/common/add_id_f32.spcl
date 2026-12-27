@@ -1,0 +1,49 @@
+// Portable 3D-Batched F32 ADD_ID:
+//   id = *(i32*)(ptr_ids + i1 * ids_nb0 + i2 * ids_nb1)
+//   dst[i0, i1, i2] = (id < 0) ? src0[i0, i1, i2] : src0[i0, i1, i2] + src1[i0, id]
+// Launch: grid = (align_up(ne0, 64), n_used, n_tok), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel add_id_f32(
+    ptr_src0: ptr<f32>,
+    ptr_src1: ptr<f32>,
+    ptr_ids: ptr<i32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    s0_nb1: u32,
+    s0_nb2: u32,
+    s1_nb1: u32,
+    ids_nb0: u32,
+    ids_nb1: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+) {
+    let ps0 = row_ptr2d(ptr_src0, gid.y, s0_nb1, gid.z, s0_nb2);
+    let pd = row_ptr2d(ptr_dst, gid.y, dst_nb1, gid.z, dst_nb2);
+    let id = load(byte_offset(ptr_ids, mul_wide(gid.y, ids_nb0) + mul_wide(gid.z, ids_nb1)));
+    let base = gid.x * 64 + wave_id() * W;
+
+    if id >= 0 {
+        let ps1 = row_ptr(ptr_src1, id as u32, s1_nb1);
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let m = (splat(idx) + lane_id()) < splat(ne0);
+                let a = vload_masked(ps0 + idx, m, 0.0);
+                let b = vload_masked(ps1 + idx, m, 0.0);
+                vstore_masked(pd + idx, a + b, m);
+            }
+        }
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < ne0 {
+                let m = (splat(idx) + lane_id()) < splat(ne0);
+                let a = vload_masked(ps0 + idx, m, 0.0);
+                vstore_masked(pd + idx, a, m);
+            }
+        }
+    }
+}

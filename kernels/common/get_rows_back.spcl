@@ -1,0 +1,43 @@
+// Portable GGML_OP_GET_ROWS_BACK (F32 / F16 grad -> F32 dst).
+// Deterministic gather: dst[j, r] = sum_{i: ids[i] == r} src0[j, i]
+// Launch: grid = (align_up(nc, 64), r_chunk, 1), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel get_rows_back(
+    ptr_src0: ptr<f32>,
+    ptr_ids: ptr<u32>,
+    ptr_dst: ptr<f32>,
+    nc: u32,
+    nr: u32,
+    r_base: u32,
+    src_f16: u32,
+    nbs1: u32,
+    nbd1: u32,
+) {
+    let r = gid.y + r_base;
+    let pd = row_ptr(ptr_dst, gid.y, nbd1);
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < nc {
+            let m = (splat(idx) + lane_id()) < splat(nc);
+            let mut sum = splat(0.0);
+            let mut cur_s = ptr_src0;
+            for i in 0..nr {
+                let id = load(ptr_ids + i);
+                if id == r {
+                    if src_f16 != 0 {
+                        sum = sum + vload_masked((cur_s as ptr<f16>) + idx, m, 0.0);
+                    } else {
+                        sum = sum + vload_masked(cur_s + idx, m, 0.0);
+                    }
+                }
+                cur_s = byte_offset(cur_s, nbs1);
+            }
+            vstore_masked(pd + idx, sum, m);
+        }
+    }
+}

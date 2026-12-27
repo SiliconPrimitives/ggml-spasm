@@ -1,0 +1,54 @@
+// Portable GGML_OP_REPEAT_BACK F32.
+// Gather: dst[k0, k1, k2, k3] = sum_{i3,i2,i1,i0} src0[i0*ne0+k0, i1*ne1+k1, i2*ne2+k2, i3*ne3+k3]
+// Launch per k3: grid = (align_up(ne0, 64), ne1_chunk, ne2_chunk), wg = (64, 1, 1)
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel repeat_back_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    nr0: u32,
+    nr1: u32,
+    nr2: u32,
+    nr3: u32,
+    step0: u32,
+    step1: u32,
+    step2: u32,
+    step3: u32,
+    nb01: u32,
+    nb02: u32,
+    nbd1: u32,
+    nbd2: u32,
+) {
+    let ps = row_ptr2d(ptr_src, gid.y, nb01, gid.z, nb02);
+    let pd = row_ptr2d(ptr_dst, gid.y, nbd1, gid.z, nbd2);
+    let base = gid.x * 64 + wave_id() * W;
+
+    @unroll for k in 0..64 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < ne0 {
+            let m = (splat(idx) + lane_id()) < splat(ne0);
+            let mut sum = splat(0.0);
+            let mut p3 = ps + idx;
+            for i3 in 0..nr3 {
+                let mut p2 = p3;
+                for i2 in 0..nr2 {
+                    let mut p1 = p2;
+                    for i1 in 0..nr1 {
+                        let mut p0 = p1;
+                        for i0 in 0..nr0 {
+                            sum = sum + vload_masked(p0, m, 0.0);
+                            p0 = byte_offset(p0, step0);
+                        }
+                        p1 = byte_offset(p1, step1);
+                    }
+                    p2 = byte_offset(p2, step2);
+                }
+                p3 = byte_offset(p3, step3);
+            }
+            vstore_masked(pd + idx, sum, m);
+        }
+    }
+}

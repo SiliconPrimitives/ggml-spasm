@@ -1,0 +1,31 @@
+// Portable Fused Logit Softcap [+ ReLU^2]:
+//   flags == 0: dst[i] = out_scale * tanh(in_scale * src[i])
+//   flags & 1 : y = max(0, out_scale * tanh(in_scale * src[i])); dst[i] = y * y
+// Launch: grid = (align_up((n + 3) / 4, 64), 1, 1), wg = (64, 1, 1) -> 256 elems/wg
+
+@waves(2)
+kernel logit_softcap_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n: u32,
+    in_scale: f32,
+    out_scale: f32,
+    flags: u32,
+) {
+    let base = gid.x * 256 + wave_id() * W;
+    let relu_sqr = (flags & 1) != 0;
+
+    @unroll for k in 0..256 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < n {
+            let m = (splat(idx) + lane_id()) < splat(n);
+            let x = vload_masked(ptr_src + idx, m, 0.0);
+            let mut y = splat(out_scale) * tanh(splat(in_scale) * x);
+            if relu_sqr {
+                y = max(y, splat(0.0));
+                y = y * y;
+            }
+            vstore_masked(ptr_dst + idx, y, m);
+        }
+    }
+}

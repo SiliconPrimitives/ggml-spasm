@@ -1,0 +1,41 @@
+// Portable Fused MoE Weighted Sum: dst[t, i] = sum_{e=0..n_used-1} x[t, e, i] * w[t, e]
+// Launch: grid = (align_up((ne0 + 3) / 4, 64), n_tok, 1), wg = (64, 1, 1) -> 256 elems/wg
+
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel weighted_sum_f32(
+    ptr_x: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    n_used: u32,
+    x_nb1: u32,
+    x_nb2: u32,
+    w_nb1: u32,
+    w_nb2: u32,
+    dst_nb1: u32,
+) {
+    let px_t = row_ptr(ptr_x, gid.y, x_nb2);
+    let pw_t = row_ptr(ptr_w, gid.y, w_nb2);
+    let pd_t = row_ptr(ptr_dst, gid.y, dst_nb1);
+    let base = gid.x * 256 + wave_id() * W;
+
+    @unroll for k in 0..256 step NUM_WAVES * W {
+        let idx = base + k;
+        if idx < ne0 {
+            let m = (splat(idx) + lane_id()) < splat(ne0);
+            let mut acc = splat(0.0);
+            let mut px = px_t + idx;
+            let mut pw = pw_t;
+            for e in 0..n_used {
+                let w = load(pw);
+                let x = vload_masked(px, m, 0.0);
+                acc = fma(x, splat(w), acc);
+                px = byte_offset(px, x_nb1);
+                pw = byte_offset(pw, w_nb1);
+            }
+            vstore_masked(pd_t + idx, acc, m);
+        }
+    }
+}
