@@ -1,9 +1,9 @@
 ; Shared prologue, 4-row pointer advance, masked K-tail, wave32 DPP reduction,
 ; and output store / zero_out epilogue macros for RDNA 4 (gfx1201) 4-row/wave
-; MUL_MAT_ID *_q8_1 decode kernels.
+; MUL_MAT (is_mmi=0) and MUL_MAT_ID (is_mmi=1) *_q8_1 decode kernels.
 .once
 
-.macro MMI_Q8_1_PROLOGUE has_lut=0, lds_bytes=0, is_4wave=0
+.macro MMI_Q8_1_PROLOGUE is_mmi=1, has_lut=0, lds_bytes=0, is_4wave=0
 .arch gfx1201
 .wg_dims 3
 .if \lds_bytes > 0
@@ -11,9 +11,15 @@
 .endif
 
     s_load_b512        s[16:31], s[0:1], 0x0  scope:SCOPE_CU
+.if \is_mmi
     s_load_b128        s[40:43], s[0:1], 0x40 scope:SCOPE_CU
 .if \has_lut
     s_load_b64         s[50:51], s[0:1], 0x60 scope:SCOPE_CU
+.endif
+.else
+.if \has_lut
+    s_load_b64         s[50:51], s[0:1], 0x40 scope:SCOPE_CU
+.endif
 .endif
     s_wait_kmcnt       0
 
@@ -32,9 +38,10 @@
     s_sub_co_u32       s5, s30, s4
     s_mov_b32          s49, s5
 
-    s_and_b32          s11, ttmp7, 0xffff  ; e (expert slot)
-    s_lshr_b32         s12, ttmp7, 16      ; t (token)
+    s_and_b32          s11, ttmp7, 0xffff  ; col (or e for MUL_MAT_ID)
+    s_lshr_b32         s12, ttmp7, 16      ; head (or t for MUL_MAT_ID)
 
+.if \is_mmi
     ; expert_id = *(i32*)(ptr_ids + e * ids_nb0 + t * ids_nb1)
     v_mov_b32          v3, s11
     v_mul_lo_u32       v4, v3, s29
@@ -56,6 +63,16 @@
     s_wait_kmcnt       0
     s_cmp_lt_i32       s13, 0
     s_cbranch_scc1     zero_out
+.else
+    ; GQA broadcast head_a = (s29 == 0) ? head : mul_hi(head, s29)
+    s_mov_b32          s13, s12
+    s_cmp_eq_u32       s29, 0
+    s_cbranch_scc1     head_a_done
+    v_mov_b32          v3, s12
+    v_mul_hi_u32       v4, v3, s29
+    v_readfirstlane_b32 s13, v4
+head_a_done:
+.endif
 
     ; ptr_a0 += row0 * nb01 + expert_id * nb02
     v_mov_b32          v3, s4
@@ -91,10 +108,14 @@
     v_mov_b32          v3, s12
     v_mul_lo_u32       v4, v3, s31
     v_readfirstlane_b32 s8, v4
+.if \is_mmi
     s_cmp_eq_u32       s43, 0
     s_cbranch_scc1     q8_col_done
     s_add_co_u32       s8, s8, s11
 q8_col_done:
+.else
+    s_add_co_u32       s8, s8, s11
+.endif
     v_mov_b32          v3, s8
     v_mul_lo_u32       v4, v3, s24
     v_mul_hi_u32       v5, v3, s24
@@ -240,8 +261,8 @@ tail_finished:
 .endm
 
 ; Wave32 4-row DPP + permlanex16 reduction, lane-0 store (with optional fused ADD_ID bias),
-; and negative-expert zero_out path.
-.macro MMI_Q8_1_EPILOGUE a0=6, a1=7, a2=8, a3=9, tmp0=40, use_dual=0, has_bias=0, emit_reduce_label=1
+; and negative-expert zero_out path (when is_mmi=1).
+.macro MMI_Q8_1_EPILOGUE is_mmi=1, a0=6, a1=7, a2=8, a3=9, tmp0=40, use_dual=0, has_bias=0, emit_reduce_label=1
 .if \emit_reduce_label
 reduce:
 .endif
@@ -333,7 +354,9 @@ store_wait:
 done:
     s_endpgm
 .else
+.if \is_mmi || !\use_dual
 store_out:
+.endif
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s14, vcc_lo
     s_cbranch_execz    done
@@ -368,6 +391,7 @@ done:
     s_endpgm
 .endif
 
+.if \is_mmi
 zero_out:
     v_mov_b32          v3, s11
     v_mul_lo_u32       v4, v3, s27
@@ -398,5 +422,6 @@ zero_out:
     s_branch           store_vals
 .else
     s_branch           store_out
+.endif
 .endif
 .endm
