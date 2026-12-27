@@ -1,0 +1,58 @@
+; Dual-arch RDNA (RDNA3.5 + RDNA4) 2D-Parallel GET_ROWS {F16,BF16} -> F32
+; Defines: IS_BF16=0 (F16) | 1 (BF16)
+; Launch: grid = (align_up(ne00, 64), n_rows_out, 1), wg = (64, 1, 1)
+
+.include "arch/ops.inc"
+.ifndef IS_BF16
+.equ IS_BF16, 0
+.endif
+.wg_dims 2
+
+    ARCH_S_LOAD_B128   s[4:7], s[0:1], 0x0
+    ARCH_S_LOAD_B128   s[8:11], s[0:1], 0x10
+    ARCH_S_LOAD_B64    s[12:13], s[0:1], 0x20
+    ARCH_WAIT_KM       0
+
+    ARCH_WGID_Y        s17                 ; row_out
+
+    s_mul_i32          s14, s17, s13
+    ARCH_S_ADD_U32     s6, s6, s14
+    ARCH_S_ADDC_U32    s7, s7, 0
+    ARCH_S_LOAD_B32    s14, s[6:7], 0x0
+    ARCH_WAIT_KM       0
+
+    v_mov_b32          v2, s14
+    v_mul_lo_u32       v3, v2, s11
+    v_mul_hi_u32       v4, v2, s11
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    ARCH_S_ADD_U32     s4, s4, s15
+    ARCH_S_ADDC_U32    s5, s5, s16
+
+    v_mov_b32          v5, s17
+    v_mul_lo_u32       v3, v5, s12
+    v_mul_hi_u32       v4, v5, s12
+    v_readfirstlane_b32 s15, v3
+    v_readfirstlane_b32 s16, v4
+    ARCH_S_ADD_U32     s8, s8, s15
+    ARCH_S_ADDC_U32    s9, s9, s16
+
+    v_lshl_add_u32     v6, $(ARCH_WGID_X), 6, v0
+    v_cmp_gt_u32       vcc_lo, s10, v6
+    s_and_saveexec_b32 s18, vcc_lo
+    s_cbranch_execz    done
+
+    v_lshlrev_b32      v7, 1, v6
+    ARCH_GLOBAL_LOAD_U16 v8, v7, s[4:5]
+    ARCH_WAIT_LOAD     0
+.if IS_BF16
+    v_lshlrev_b32      v8, 16, v8          ; bf16 -> f32
+.else
+    v_cvt_f32_f16      v8, v8
+.endif
+    v_lshlrev_b32      v9, 2, v6
+    ARCH_GLOBAL_STORE_B32 v9, v8, s[8:9]
+    ARCH_WAIT_STORE    0
+
+done:
+    s_endpgm

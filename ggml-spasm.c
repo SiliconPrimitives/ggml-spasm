@@ -27598,14 +27598,14 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_soft_max_f32_wg256 = load_embedded_kernel("soft_max_f32_wg256");
     bctx->k_get_rows_f32     = load_embedded_kernel("get_rows_f32");
     bctx->k_get_rows_f32_vec = load_embedded_kernel("get_rows_f32_vec");
-    bctx->k_get_rows_f16     = load_embedded_kernel("get_rows_f16");
+    bctx->k_get_rows_f16     = load_embedded_kernel_d("get_rows_b16", "IS_BF16=0");
     bctx->k_get_rows_q8_0    = load_embedded_kernel("get_rows_q8_0");
     bctx->k_get_rows_q4_0    = load_embedded_kernel("get_rows_q4_0");
     bctx->k_get_rows_q4_k    = load_embedded_kernel("get_rows_q4_k");
     bctx->k_get_rows_q6_k    = load_embedded_kernel("get_rows_q6_k");
-    bctx->k_set_rows_f32_f16  = load_embedded_kernel("set_rows_f32_f16");
-    bctx->k_set_rows_f32_bf16 = load_embedded_kernel("set_rows_f32_bf16");
-    bctx->k_set_rows_f32_f32  = load_embedded_kernel("set_rows_f32_f32");
+    bctx->k_set_rows_f32_f16  = load_embedded_kernel_d("set_rows_f32_scalar", "DST=f16");
+    bctx->k_set_rows_f32_bf16 = load_embedded_kernel_d("set_rows_f32_scalar", "DST=bf16");
+    bctx->k_set_rows_f32_f32  = load_embedded_kernel_d("set_rows_f32_scalar", "DST=f32");
     bctx->k_set_rows_f32_q8_0 = load_embedded_kernel("set_rows_f32_q8_0");
     bctx->k_set_rows_f32_q4_0 = load_embedded_kernel_d("set_rows_f32_q45", "QUANT=q4_0");
     bctx->k_set_rows_f32_q4_1 = load_embedded_kernel_d("set_rows_f32_q45", "QUANT=q4_1");
@@ -27962,7 +27962,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q4_k_q8_1 = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q4_k,IS_MMI=1");
     bctx->k_mul_mat_id_q6_k_vec  = load_embedded_kernel_d("mm_q6_k_vec_rdna4", "IS_ID=1");
     bctx->k_mul_mat_id_q6_k_q8_1 = load_embedded_kernel_d("mm_q8_1_k", "QUANT=q6_k,IS_MMI=1");
-    bctx->k_get_rows_bf16   = load_embedded_kernel("get_rows_bf16");
+    bctx->k_get_rows_bf16   = load_embedded_kernel_d("get_rows_b16", "IS_BF16=1");
     bctx->k_get_rows_q5_k   = load_embedded_kernel("get_rows_q5_k");
     bctx->k_get_rows_q3_k   = load_embedded_kernel("get_rows_q3_k");
     bctx->k_get_rows_q2_k   = load_embedded_kernel("get_rows_q2_k");

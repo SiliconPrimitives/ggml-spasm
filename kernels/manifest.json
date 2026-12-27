@@ -1223,5 +1223,30 @@
     "kernel": "amd/rdna/rdna35/mm_b16_w64.spasm",
     "name": "mm_b16_w64",
     "defines": "IS_BF16=1"
+  },
+  {
+    "kernel": "amd/rdna/get_rows_b16.spasm",
+    "name": "get_rows_b16",
+    "defines": "IS_BF16=0"
+  },
+  {
+    "kernel": "amd/rdna/get_rows_b16.spasm",
+    "name": "get_rows_b16",
+    "defines": "IS_BF16=1"
+  },
+  {
+    "kernel": "amd/rdna/set_rows_f32_scalar.spasm",
+    "name": "set_rows_f32_scalar",
+    "defines": "DST=f32"
+  },
+  {
+    "kernel": "amd/rdna/set_rows_f32_scalar.spasm",
+    "name": "set_rows_f32_scalar",
+    "defines": "DST=f16"
+  },
+  {
+    "kernel": "amd/rdna/set_rows_f32_scalar.spasm",
+    "name": "set_rows_f32_scalar",
+    "defines": "DST=bf16"
   }
 ]

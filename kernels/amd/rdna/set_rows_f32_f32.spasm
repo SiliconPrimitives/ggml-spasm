@@ -1,5 +1,0 @@
-; RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> F32
-.include "inc/set_rows_common.inc"
-    SET_ROWS_PROLOGUE  i2_v=10
-    SET_ROWS_SCALAR_LOOP_BEGIN has_dst16=0
-    SET_ROWS_SCALAR_LOOP_END global_store_b32, v7

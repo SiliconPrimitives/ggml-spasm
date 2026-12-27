@@ -6,6 +6,10 @@
 ; On GFX12 (RDNA 4), hardware delivers wgid_x in ttmp9 and (wgid_y | (wgid_z << 16)) in ttmp7.
 .setstr ARCH_WGID_X, "ttmp9"
 
+.macro ARCH_WGID_Y dst_y
+    s_and_b32          \dst_y, ttmp7, 0xffff
+.endm
+
 .macro ARCH_WGID_YZ dst_y, dst_z
     s_and_b32          \dst_y, ttmp7, 0xffff
     s_lshr_b32         \dst_z, ttmp7, 16
