@@ -1,0 +1,123 @@
+; Native dual-arch (RDNA 3.5 + RDNA 4) 3D-Batched strided F32 unary op
+; Defines: OP={scale,silu,sigmoid,sqrt,tanh,log,softplus,gelu}
+; Launch: grid = (align_up(n, 64), ne1, ne2), wg = (64, 1, 1)
+; Kernarg (s[0:1], 64 bytes, ka_cpy / ka_clamp layout):
+;   [0x00] ptr_src : u64, [0x08] ptr_dst : u64
+;   [0x10] n, [0x14] src_nb0, [0x18] dst_nb0
+;   [0x1c] src_nb1, [0x20] dst_nb1, [0x24] src_nb2, [0x28] dst_nb2
+;   [0x2c] scale : f32 (scale op), [0x30] bias : f32 (scale op)
+
+.include "arch/ops.inc"
+.wg_dims 3
+
+.macro UN_ADD_PTR plo, phi, idx_s, stride_s
+    v_mov_b32          v8, \idx_s
+    v_mul_lo_u32       v9, v8, \stride_s
+    v_mul_hi_u32       v10, v8, \stride_s
+    v_readfirstlane_b32 s6, v9
+    v_readfirstlane_b32 s7, v10
+    ARCH_S_ADD_U32     \plo, \plo, s6
+    ARCH_S_ADDC_U32    \phi, \phi, s7
+.endm
+
+    ARCH_S_LOAD_B512   s[16:31], s[0:1], 0x0
+    ARCH_WAIT_KM       0
+
+    ARCH_WGID_YZ       s4, s5              ; i1, i2
+
+    UN_ADD_PTR         s16, s17, s4, s23
+    UN_ADD_PTR         s16, s17, s5, s25
+    UN_ADD_PTR         s18, s19, s4, s24
+    UN_ADD_PTR         s18, s19, s5, s26
+
+    v_lshl_add_u32     v1, $(ARCH_WGID_X), 6, v0
+    v_cmp_gt_u32       vcc_lo, s20, v1
+    s_and_saveexec_b32 s8, vcc_lo
+    s_cbranch_execz    done
+
+    v_mul_lo_u32       v2, v1, s21
+    v_mul_lo_u32       v3, v1, s22
+    ARCH_GLOBAL_LOAD_B32 v4, v2, s[16:17]
+.ifeqs "$(OP)", "scale"
+    v_mov_b32          v5, s28
+    ARCH_WAIT_LOAD     0
+    v_fma_f32          v4, v4, s27, v5
+    ARCH_GLOBAL_STORE_B32 v3, v4, s[18:19]
+.elifeqs "$(OP)", "silu"
+    ARCH_WAIT_LOAD     0
+    v_mul_f32          v5, 0xbfb8aa3b, v4  ; -x * log2(e)
+    v_exp_f32          v5, v5              ; exp(-x)
+    v_add_f32          v5, 1.0, v5         ; 1 + exp(-x)
+    v_rcp_f32          v5, v5              ; sigmoid(x)
+    v_mul_f32          v4, v4, v5          ; x * sigmoid(x)
+    ARCH_GLOBAL_STORE_B32 v3, v4, s[18:19]
+.elifeqs "$(OP)", "sigmoid"
+    ARCH_WAIT_LOAD     0
+    v_mul_f32          v5, 0xbfb8aa3b, v4  ; -x * log2(e)
+    v_exp_f32          v5, v5              ; exp(-x)
+    v_add_f32          v5, 1.0, v5         ; 1 + exp(-x)
+    v_rcp_f32          v5, v5              ; 1 / (1 + exp(-x))
+    ARCH_GLOBAL_STORE_B32 v3, v5, s[18:19]
+.elifeqs "$(OP)", "sqrt"
+    ARCH_WAIT_LOAD     0
+    v_sqrt_f32         v4, v4
+    ARCH_GLOBAL_STORE_B32 v3, v4, s[18:19]
+.elifeqs "$(OP)", "tanh"
+    ARCH_WAIT_LOAD     0
+    v_and_b32          v6, 0x80000000, v4  ; sign bit
+    v_and_b32          v5, 0x7fffffff, v4  ; |x|
+    v_mul_f32          v5, 0xc038aa3b, v5  ; -2 * log2(e) * |x|
+    v_exp_f32          v5, v5              ; e = exp(-2|x|) in [0, 1]
+    v_sub_f32          v7, 1.0, v5         ; 1 - e
+    v_add_f32          v5, 1.0, v5         ; 1 + e
+    v_rcp_f32          v5, v5
+    v_mul_f32          v5, v7, v5          ; (1 - e) / (1 + e)
+    v_or_b32           v4, v5, v6          ; copysign(mag, x)
+    ARCH_GLOBAL_STORE_B32 v3, v4, s[18:19]
+.elifeqs "$(OP)", "log"
+    ARCH_WAIT_LOAD     0
+    v_log_f32          v4, v4
+    v_mul_f32          v4, 0x3f317218, v4  ; * ln(2)
+    ARCH_GLOBAL_STORE_B32 v3, v4, s[18:19]
+.elifeqs "$(OP)", "softplus"
+    ARCH_WAIT_LOAD     0
+    v_mul_f32          v6, 0x3fb8aa3b, v4  ; x * log2(e)
+    v_exp_f32          v6, v6              ; e = exp(x)
+    v_add_f32          v5, 1.0, v6         ; 1 + e
+    v_log_f32          v5, v5              ; log2(1 + e)
+    v_mul_f32          v5, 0x3f317218, v5  ; ln(1 + e)
+    v_fma_f32          v7, -0.5, v6, 1.0   ; 1 - 0.5*e
+    v_mul_f32          v7, v6, v7          ; e - 0.5*e^2 (exact log1p(e) for x < -10)
+    v_cmp_gt_f32       vcc_lo, 0xc1200000, v4  ; -10.0f > x
+    v_cndmask_b32      v5, v5, v7
+    v_cmp_lt_f32       vcc_lo, 0x41a00000, v4  ; 20.0f < x
+    v_cndmask_b32      v5, v5, v4
+    ARCH_GLOBAL_STORE_B32 v3, v5, s[18:19]
+.elifeqs "$(OP)", "gelu"
+    ARCH_WAIT_LOAD     0
+    ; u = 0.7978845608 * x * (1 + 0.044715 * x * x)
+    v_mul_f32          v5, v4, v4
+    v_fma_f32          v5, 0x3d372713, v5, 1.0
+    v_mul_f32          v5, v5, v4
+    v_mul_f32          v5, 0x3f4c422a, v5
+    ; tanh(u) overflow-safe
+    v_and_b32          v6, 0x80000000, v5
+    v_and_b32          v5, 0x7fffffff, v5
+    v_mul_f32          v5, 0xc038aa3b, v5
+    v_exp_f32          v5, v5
+    v_sub_f32          v7, 1.0, v5
+    v_add_f32          v5, 1.0, v5
+    v_rcp_f32          v5, v5
+    v_mul_f32          v5, v7, v5
+    v_or_b32           v5, v5, v6
+    v_add_f32          v5, 1.0, v5
+    v_mul_f32          v4, 0.5, v4
+    v_mul_f32          v4, v4, v5
+    ARCH_GLOBAL_STORE_B32 v3, v4, s[18:19]
+.else
+    .error "unknown unary_f32 OP=$(OP)"
+.endif
+    ARCH_WAIT_STORE    0
+
+done:
+    s_endpgm

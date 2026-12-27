@@ -1098,5 +1098,65 @@
     "kernel": "amd/rdna/rdna35/mmi_grp8_w64.spasm",
     "name": "mmi_grp8_w64",
     "defines": "IS_Q5K=1"
+  },
+  {
+    "kernel": "amd/rdna/binary_f32.spasm",
+    "name": "binary_f32",
+    "defines": "OP=add"
+  },
+  {
+    "kernel": "amd/rdna/binary_f32.spasm",
+    "name": "binary_f32",
+    "defines": "OP=sub"
+  },
+  {
+    "kernel": "amd/rdna/binary_f32.spasm",
+    "name": "binary_f32",
+    "defines": "OP=mul"
+  },
+  {
+    "kernel": "amd/rdna/binary_f32.spasm",
+    "name": "binary_f32",
+    "defines": "OP=div"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=scale"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=silu"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=sigmoid"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=sqrt"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=tanh"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=log"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=softplus"
+  },
+  {
+    "kernel": "amd/rdna/unary_f32.spasm",
+    "name": "unary_f32",
+    "defines": "OP=gelu"
   }
 ]

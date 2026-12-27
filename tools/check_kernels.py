@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Parallel kernel assembler verification for standalone .spasm files and manifest.json variants."""
+"""Parallel kernel assembler verification for standalone .spasm files and manifest.json variants.
+
+Kernels including `arch/ops.inc` are automatically verified against both `gfx1150` (RDNA 3.5)
+and `gfx1201` (RDNA 4) via target overlay resolution.
+"""
 
 import concurrent.futures
 import glob
@@ -27,23 +31,48 @@ def main() -> int:
         for p in glob.glob(os.path.join(kernels_dir, "**", "*.spasm"), recursive=True)
     )
 
+    dual_arch_cache = {}
+
+    def is_dual_arch(rel: str) -> bool:
+        if rel not in dual_arch_cache:
+            with open(os.path.join(kernels_dir, rel), "r", encoding="utf-8") as f:
+                txt = f.read()
+            dual_arch_cache[rel] = 'arch/ops.inc' in txt
+        return dual_arch_cache[rel]
+
     jobs = []
     for rel in all_spasm:
         if os.path.normpath(rel) not in manifest_kernels:
-            jobs.append((rel, None))
+            if is_dual_arch(rel):
+                jobs.append((rel, None, "gfx1150"))
+                jobs.append((rel, None, "gfx1201"))
+            else:
+                jobs.append((rel, None, None))
     for entry in manifest:
-        jobs.append((entry["kernel"], entry.get("defines") or None))
+        rel = entry["kernel"]
+        defs = entry.get("defines") or None
+        if is_dual_arch(rel):
+            jobs.append((rel, defs, "gfx1150"))
+            jobs.append((rel, defs, "gfx1201"))
+        else:
+            jobs.append((rel, defs, None))
 
     def run_one(job):
-        rel, defs = job
+        rel, defs, arch = job
         full = os.path.join(kernels_dir, rel)
         cmd = [spasm_cli, "check", full, "-I", kernels_dir]
+        if arch:
+            cmd += ["--arch", arch]
         if defs:
             cmd += ["-D", defs]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            label = f"{rel} [{defs}]" if defs else rel
-            return (label, res.stderr.strip() or res.stdout.strip())
+            parts = [rel]
+            if arch:
+                parts.append(f"--arch {arch}")
+            if defs:
+                parts.append(f"-D {defs}")
+            return (" ".join(parts), res.stderr.strip() or res.stdout.strip())
         return (None, None)
 
     failures = []
@@ -59,8 +88,8 @@ def main() -> int:
         print(f"{len(failures)}/{len(jobs)} kernel checks failed.", file=sys.stderr)
         return 1
 
-    n_standalone = len(jobs) - len(manifest)
-    print(f"All {len(jobs)} kernels assembled cleanly ({n_standalone} standalone + {len(manifest)} parameterized variants).")
+    n_dual = sum(1 for _, _, a in jobs if a is not None)
+    print(f"All {len(jobs)} kernel checks passed cleanly ({n_dual // 2} dual-arch x 2 targets + {len(jobs) - n_dual} single-target).")
     return 0
 
 

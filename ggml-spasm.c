@@ -3850,7 +3850,7 @@ static spasm_kernel * load_pack_kernel(
     }
     const char * src = spasm_text_cstr(src_text);
     size_t len = strlen(src);
-    if (strstr(src, ".arch gfx1150") != NULL) {
+    if (strstr(src, ".arch gfx1150") != NULL || strstr(src, "arch/ops.inc") != NULL) {
         spasm_text_destroy(src_text);
         st = spasm_kernel_load_pack(dctx->dev, dctx->pack, fname, defines, &kern);
         if (st != SPASM_OK) {
@@ -27519,7 +27519,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_q6_k_wmma_lg = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=0,MM4_T16=0");
     bctx->k_mul_mat_q6_k_wmma_128x64 = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=1,MM4_T16=0");
     bctx->k_mul_mat_q6_k_wmma_64x128 = load_wmma_mm_kernel_d("mm_q6_k_wmma_rdna4", "MM4_TILE=2,MM4_T16=0");
-    bctx->k_add_f32          = load_embedded_kernel("add_f32");
+    bctx->k_add_f32          = load_embedded_kernel_d("binary_f32", "OP=add");
     bctx->k_binop_vec_f32        = load_embedded_kernel("binop_vec_f32");
     bctx->k_binop_bcast0_vec_f32 = load_embedded_kernel("binop_bcast0_vec_f32");
     bctx->k_add_n_f32        = load_embedded_kernel("add_n_f32");
@@ -27534,11 +27534,11 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_cpy_f32_transpose2d_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("cpy_f32_transpose2d_rdna35_w64")
         : NULL;
-    bctx->k_mul_f32      = load_embedded_kernel("mul_f32");
-    bctx->k_scale_f32    = load_embedded_kernel("scale_f32");
-    bctx->k_silu_f32     = load_embedded_kernel("silu_f32");
-    bctx->k_sigmoid_f32  = load_embedded_kernel("sigmoid_f32");
-    bctx->k_softplus_f32 = load_embedded_kernel("softplus_f32");
+    bctx->k_mul_f32      = load_embedded_kernel_d("binary_f32", "OP=mul");
+    bctx->k_scale_f32    = load_embedded_kernel_d("unary_f32", "OP=scale");
+    bctx->k_silu_f32     = load_embedded_kernel_d("unary_f32", "OP=silu");
+    bctx->k_sigmoid_f32  = load_embedded_kernel_d("unary_f32", "OP=sigmoid");
+    bctx->k_softplus_f32 = load_embedded_kernel_d("unary_f32", "OP=softplus");
     bctx->k_cpy_f32_f32   = load_embedded_kernel("cpy_f32_f32");
     bctx->k_cpy_f32_vec   = load_embedded_kernel("cpy_f32_vec");
     bctx->k_transpose_f32 = load_embedded_kernel("transpose_f32");
@@ -27877,10 +27877,10 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_q5_0_rdna35_w64 = arch_is_rdna35(dctx->arch)
         ? load_embedded_kernel("mul_mat_q5_0_rdna35_w64")
         : NULL;
-    bctx->k_sub_f32      = load_embedded_kernel("sub_f32");
-    bctx->k_div_f32      = load_embedded_kernel("div_f32");
+    bctx->k_sub_f32      = load_embedded_kernel_d("binary_f32", "OP=sub");
+    bctx->k_div_f32      = load_embedded_kernel_d("binary_f32", "OP=div");
     bctx->k_binop_4d     = load_embedded_kernel("binop_4d");
-    bctx->k_sqrt_f32     = load_embedded_kernel("sqrt_f32");
+    bctx->k_sqrt_f32     = load_embedded_kernel_d("unary_f32", "OP=sqrt");
     bctx->k_clamp_f32    = load_embedded_kernel("clamp_f32");
     bctx->k_repeat_f32   = load_embedded_kernel("repeat_f32");
     bctx->k_repeat_b16   = load_embedded_kernel("repeat_b16");
@@ -27991,9 +27991,9 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->k_mul_mat_id_q6_k_q8_1_k512 = load_embedded_kernel("mul_mat_id_q6_k_q8_1_k512");
     bctx->k_mul_mat_id_iq4_xs_q8_1 = load_embedded_kernel("mul_mat_id_iq4_xs_q8_1");
     bctx->k_mul_mat_id_mxfp4_q8_1  = load_embedded_kernel("mul_mat_id_mxfp4_q8_1");
-    bctx->k_tanh_f32               = load_embedded_kernel("tanh_f32");
-    bctx->k_gelu_f32               = load_embedded_kernel("gelu_f32");
-    bctx->k_log_f32                = load_embedded_kernel("log_f32");
+    bctx->k_tanh_f32               = load_embedded_kernel_d("unary_f32", "OP=tanh");
+    bctx->k_gelu_f32               = load_embedded_kernel_d("unary_f32", "OP=gelu");
+    bctx->k_log_f32                = load_embedded_kernel_d("unary_f32", "OP=log");
     bctx->k_cpy_i32_f32            = load_embedded_kernel("cpy_i32_f32");
     bctx->k_geglu_f32              = load_embedded_kernel("geglu_f32");
     bctx->k_swiglu_oai_f32         = load_embedded_kernel("swiglu_oai_f32");
