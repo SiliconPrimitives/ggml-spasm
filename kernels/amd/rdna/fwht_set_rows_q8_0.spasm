@@ -13,7 +13,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 
-.include "inc/fwht_rdna4_common.inc"
+.include "inc/fwht_common.inc"
 
 .macro FWHT_QUANT_Q8_0_BLK src_v, off
     v_and_b32          v6, 0x7fffffff, \src_v

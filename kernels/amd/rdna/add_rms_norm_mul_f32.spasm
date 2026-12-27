@@ -8,7 +8,7 @@
 .wg_dims 2
 .lds 32
 
-.include "inc/rms_norm_rdna4_common.inc"
+.include "inc/rms_norm_common.inc"
 
 .macro ARNM_ADD_SCALE_STORE vb, bb, off_v, out_lo, out_hi
     .for _i, 0, 4

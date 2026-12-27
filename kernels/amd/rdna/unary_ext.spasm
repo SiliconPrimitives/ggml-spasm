@@ -3,7 +3,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 3
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 ; expm1(x_v) -> dst_v using abs_v, e_v, t_v, c_v
 .macro UNARY_EXPM1 dst_v, x_v, abs_v, e_v, t_v, c_v

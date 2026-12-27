@@ -1,6 +1,6 @@
 ; RDNA4 (gfx1201) 64x64x32 WMMA MUL_MAT NVFP4 x F32 -> F32
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma64_common.inc"
+.include "inc/mm_wmma64_common.inc"
 
     MM4_64_PROLOGUE_PTRS
     v_mul_lo_u32       v10, v6, s23

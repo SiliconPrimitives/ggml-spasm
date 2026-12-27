@@ -1,7 +1,7 @@
 ; RDNA4 (gfx1201) 4-Row/Wave Exact FP32 (1-Superblock/Iter) MUL_MAT / MUL_MAT_ID Q6_K x F32 -> F32
 ; Requires IS_ID (0 = MUL_MAT, 1 = MUL_MAT_ID) defined before including.
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .macro Q6K_VEC_ROW_HALF ptr, d_v, acc, ql0_off, ql1_off, qh_off, sc0_off, sc1_off, sc2_off, sc3_off
     global_load_u8     v20, v0, \ptr offset:\ql0_off $(ARCH_SCOPE_CU)

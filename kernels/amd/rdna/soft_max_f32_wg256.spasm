@@ -9,7 +9,7 @@
 .wg_dims 2
 .lds 32
 
-.include "inc/soft_max_rdna4_common.inc"
+.include "inc/soft_max_common.inc"
 
 .macro SM256_F16_MASK_APPLY vb, mv0, mv1
     .for _i, 0, 4

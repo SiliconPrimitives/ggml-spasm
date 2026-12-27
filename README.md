@@ -62,14 +62,15 @@ On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `ll
 
 ## Repository Layout
 
-- `ggml-spasm.c` - GGML backend plugin (`libggml-spasm.so`), graph executor, PM4 command-buffer graph replay cache (`SPASM_GRAPH_REPLAY`), op fusion pass, buffer/host-buffer/event management, and kernel dispatchers.
-- `kernels/` - 442 hand-written RDNA 4 and native RDNA 3.5 (`.spasm`) compute kernels (GEMV, WMMA GEMM, MoE `MUL_MAT_ID` & zero-LDS fused MoE `gate+up+SwiGLU`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/SET_ROWS, norms, activations, fused GDN conv-state+`SSM_CONV`+`SiLU`/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, fused softmax/sigmoid+bias `topk_moe`, fused `shared_expert_gate`, Inkling2 fused conv/ctrl/rel_bias/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops).
+- `src/` - Modular GGML backend plugin (`libggml-spasm.so`): core runtime/buffers/events/PM4 graph replay cache (`spasm_core.c`), `MUL_MAT` (`spasm_mm.c`), `MUL_MAT_ID` (`spasm_mmi.c`), FlashAttention (`spasm_fa.c`), elementwise/norm/conv/SSM/RoPE ops (`spasm_ops.c`), graph fusion pass (`spasm_fusion.c`), `supports_op` queries (`spasm_supports.c`), and shared internal declarations (`spasm_internal.h`).
+- `kernels/` - 342 hand-written `.spasm` compute kernels (276 native dual-arch RDNA 3.5 + RDNA 4 kernels under `amd/rdna/` using `arch/ops.inc` target overlays, plus 9 RDNA 4-specific and 57 RDNA 3.5-specific kernels; 944 target-checked variants across `manifest.json`) covering GEMV, WMMA GEMM, MoE `MUL_MAT_ID` & zero-LDS fused MoE `gate+up+SwiGLU`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/`SET_ROWS`, norms, activations, fused GDN conv-state+`SSM_CONV`+`SiLU`/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, fused softmax/sigmoid+bias `topk_moe`, fused `shared_expert_gate`, Inkling2 fused conv/ctrl/rel_bias/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops.
+- `kernels_pack.S` - Embeds the LZ4-compressed `build/kernels.sppk` (`SPPACK` archive produced by `spasm pack`) directly into `libggml-spasm.so`.
 - `RDNA4-OPTIMIZATION-IDEAS.md` - Concise roadmap of RDNA 4 (`gfx1201`) decode optimization opportunities identified from the roofline and RDNA 3.5 profiling.
-- `embed_kernels.py` - Embeds `kernels/*.spasm` into `build/kernels_embed.h` at build time.
+- `tools/check_kernels.py` - Parallel kernel assembler, C→manifest cross-reference, and dual-arch verifier (`make check-kernels`).
 - `tools/bench_deep_ctx.cpp` - Deep-context (`64K`/`128K`/`256K`+) benchmark harness using `libllama` KV-state expansion (`make bench-deep-ctx`).
 - `tools/calc_roofline.py` - Exact GGUF memory-bandwidth decode roofline calculator (`Theo tg` and `% Theo` in the benchmark docs).
 - `tools/check_kld.py` - Perplexity & KL divergence regression checker (`ROCm` / `Vulkan` / `SPASM` vs. cached CPU `f16`-KV baseline across prefill and single-token decode).
-- `Makefile` - Builds `build/libggml-spasm.so` and provides `check-kernels` and `bench-deep-ctx` targets.
+- `Makefile` - Parallel build for `build/libggml-spasm.so` (`-Wall -Wextra -Werror`) plus `check-kernels` and `bench-deep-ctx` targets.
 
 ## Requirements
 

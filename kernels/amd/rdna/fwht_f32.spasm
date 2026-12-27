@@ -10,7 +10,7 @@
 .include "arch/ops.inc"
 .wg_dims 1
 
-.include "inc/fwht_rdna4_common.inc"
+.include "inc/fwht_common.inc"
 
 .macro FWHT_F32_CASE n_el, n_regs
 do_n\n_el:

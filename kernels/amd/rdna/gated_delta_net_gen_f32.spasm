@@ -5,7 +5,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 2
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro CHUNK4_MASKED_LOAD v_base, ptr_lo, ptr_hi, lbl_done
     s_and_saveexec_b32 s11, s48

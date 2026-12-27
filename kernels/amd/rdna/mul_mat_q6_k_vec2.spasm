@@ -3,7 +3,7 @@
 ; Requires K >= 1024 and K % 1024 == 0.
 ; Launch: grid = (((M + 3) / 4) * 32, N, ne12), wg = (32, 1, 1)
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .macro Q6K_VEC2_LOAD_ROW b, ptr
     global_load_b64    v[$(\b):$(\b+1)], v1, \ptr offset:0  $(ARCH_SCOPE_CU)

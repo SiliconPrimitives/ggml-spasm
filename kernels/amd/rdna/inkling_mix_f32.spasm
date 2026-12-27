@@ -8,7 +8,7 @@
 .include "arch/ops.inc"
 .wg_dims 3
 .lds 1024
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro INKLING_W32_SUM v_acc
     v_add_f32_dpp      \v_acc, \v_acc, \v_acc quad_perm:[1,0,3,2]

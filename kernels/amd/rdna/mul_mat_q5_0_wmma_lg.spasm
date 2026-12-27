@@ -2,7 +2,7 @@
 .set MM4_TILE, 0
 .set MM4_T16, 0
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "inc/mm_wmma_common.inc"
 
     MM4_HEADER
     MM4_PROLOGUE_PTRS

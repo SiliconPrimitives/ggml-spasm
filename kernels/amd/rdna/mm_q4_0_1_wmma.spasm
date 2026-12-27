@@ -4,11 +4,11 @@
 ;   .set MM4_IS_Q4_1, 0 (Q4_0)       | 1 (Q4_1)
 
 .ifndef MM4_IS_Q4_1
-    .error "mm_q4_0_1_wmma_rdna4.inc: caller must define MM4_IS_Q4_1 (0 or 1)"
+    .error "mm_q4_0_1_wmma.inc: caller must define MM4_IS_Q4_1 (0 or 1)"
 .endif
 .set MM4_T16, 0
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "inc/mm_wmma_common.inc"
 
 .set Q4_BLK_BYTES, (MM4_IS_Q4_1 ? 20 : 18)
 .set Q4_QS_OFF,    (MM4_IS_Q4_1 ? 4  : 2)

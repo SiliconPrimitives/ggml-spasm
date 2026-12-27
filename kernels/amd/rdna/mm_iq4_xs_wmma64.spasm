@@ -2,10 +2,10 @@
 ; Caller defines: .set MM4_T16, 0 (plain) | 1 (T16 repacked)
 
 .ifndef MM4_T16
-    .error "mm_iq4_xs_wmma64_rdna4.inc: caller must define MM4_T16 (0 or 1)"
+    .error "mm_iq4_xs_wmma64.inc: caller must define MM4_T16 (0 or 1)"
 .endif
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma64_common.inc"
+.include "inc/mm_wmma64_common.inc"
 
 .set IQ464_MUL,  (MM4_T16 ? 16 : 1)
 .set IQ464_SB,   (136 * IQ464_MUL)

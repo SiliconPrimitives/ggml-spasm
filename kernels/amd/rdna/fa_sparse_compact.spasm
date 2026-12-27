@@ -5,7 +5,7 @@
 .include "arch/ops.inc"
 .wg_dims 3
 .lds 16416
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 ; Count finite F16s in 4 VGPRs (8 F16s) v[vb..vb+3] -> s30 += count, pack 8-bit mask -> v24
 .macro FA_COUNT_PACK8 vb

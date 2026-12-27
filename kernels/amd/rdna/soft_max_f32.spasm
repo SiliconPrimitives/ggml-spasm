@@ -5,7 +5,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 
-.include "inc/soft_max_rdna4_common.inc"
+.include "inc/soft_max_common.inc"
 
 .macro SM32_SLOW_LOAD_MASK pfx
     v_lshlrev_b32      v3, 2, v2

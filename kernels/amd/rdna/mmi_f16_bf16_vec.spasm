@@ -1,7 +1,7 @@
 ; AUTO-DERIVED MUL_MAT_ID F16 / BF16 x F32 -> F32 Vectorized Software-Pipelined Kernel
 ; Requires IS_BF16 (0 = F16, 1 = BF16) defined before including.
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .macro MMI_H16_ADD64 ptr_lo, ptr_hi, idx, stride, vt0, vt1, vt2
     v_mov_b32          \vt0, \idx

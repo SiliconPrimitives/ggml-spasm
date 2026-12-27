@@ -5,7 +5,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 .lds 32
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro GN_DIVMOD q_v, r_v, num_v, den_s, inv_s
     v_cvt_f32_u32      \q_v, \num_v

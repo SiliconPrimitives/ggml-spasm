@@ -1,7 +1,7 @@
 ; RDNA4 (gfx1201) 8-Row/Wave 2-Lane/Block b64 v_dot4 (16-Block/Iter) MUL_MAT / MUL_MAT_ID Q4_0 x F32 -> F32
 ; Requires IS_ID (0 = MUL_MAT, 1 = MUL_MAT_ID) defined before including.
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .macro Q4_0_VEC8_ROW wcnt, d_v, q0, q1, acc
     ARCH_WAIT_LOAD     \wcnt

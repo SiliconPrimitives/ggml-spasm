@@ -275,33 +275,33 @@
     "defines": "FA_RDNA4_512=1"
   },
   {
-    "kernel": "amd/rdna/mm_f16_bf16_vec4_rdna4.spasm",
-    "name": "mm_f16_bf16_vec4_rdna4",
+    "kernel": "amd/rdna/mm_f16_bf16_vec4.spasm",
+    "name": "mm_f16_bf16_vec4",
     "defines": "IS_BF16=1"
   },
   {
-    "kernel": "amd/rdna/mm_f16_bf16_vec4_rdna4.spasm",
-    "name": "mm_f16_bf16_vec4_rdna4",
+    "kernel": "amd/rdna/mm_f16_bf16_vec4.spasm",
+    "name": "mm_f16_bf16_vec4",
     "defines": "IS_BF16=0"
   },
   {
-    "kernel": "amd/rdna/mm_f16_bf16_wmma64_rdna4.spasm",
-    "name": "mm_f16_bf16_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_f16_bf16_wmma64.spasm",
+    "name": "mm_f16_bf16_wmma64",
     "defines": "MM4_IS_BF16=1"
   },
   {
-    "kernel": "amd/rdna/mm_f16_bf16_wmma64_rdna4.spasm",
-    "name": "mm_f16_bf16_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_f16_bf16_wmma64.spasm",
+    "name": "mm_f16_bf16_wmma64",
     "defines": "MM4_IS_BF16=0"
   },
   {
-    "kernel": "amd/rdna/mm_f16_bf16_wmma_rdna4.spasm",
-    "name": "mm_f16_bf16_wmma_rdna4",
+    "kernel": "amd/rdna/mm_f16_bf16_wmma.spasm",
+    "name": "mm_f16_bf16_wmma",
     "defines": "MM4_IS_BF16=1"
   },
   {
-    "kernel": "amd/rdna/mm_f16_bf16_wmma_rdna4.spasm",
-    "name": "mm_f16_bf16_wmma_rdna4",
+    "kernel": "amd/rdna/mm_f16_bf16_wmma.spasm",
+    "name": "mm_f16_bf16_wmma",
     "defines": "MM4_IS_BF16=0"
   },
   {
@@ -315,43 +315,43 @@
     "defines": "MM_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma64_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma64.spasm",
+    "name": "mm_iq4_xs_wmma64",
     "defines": "MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma64_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma64.spasm",
+    "name": "mm_iq4_xs_wmma64",
     "defines": "MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma.spasm",
+    "name": "mm_iq4_xs_wmma",
     "defines": "MM4_TILE=1,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma.spasm",
+    "name": "mm_iq4_xs_wmma",
     "defines": "MM4_TILE=2,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma.spasm",
+    "name": "mm_iq4_xs_wmma",
     "defines": "MM4_TILE=0,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma.spasm",
+    "name": "mm_iq4_xs_wmma",
     "defines": "MM4_TILE=1,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma.spasm",
+    "name": "mm_iq4_xs_wmma",
     "defines": "MM4_TILE=2,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_iq4_xs_wmma_rdna4.spasm",
-    "name": "mm_iq4_xs_wmma_rdna4",
+    "kernel": "amd/rdna/mm_iq4_xs_wmma.spasm",
+    "name": "mm_iq4_xs_wmma",
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
@@ -405,193 +405,193 @@
     "defines": "IS_MMI=0,IQ_TYPE=4"
   },
   {
-    "kernel": "amd/rdna/mm_lut4_wmma64_rdna4.spasm",
-    "name": "mm_lut4_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_lut4_wmma64.spasm",
+    "name": "mm_lut4_wmma64",
     "defines": "MM4_IS_MXFP4=0"
   },
   {
-    "kernel": "amd/rdna/mm_lut4_wmma64_rdna4.spasm",
-    "name": "mm_lut4_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_lut4_wmma64.spasm",
+    "name": "mm_lut4_wmma64",
     "defines": "MM4_IS_MXFP4=1"
   },
   {
-    "kernel": "amd/rdna/mm_lut4_wmma_rdna4.spasm",
-    "name": "mm_lut4_wmma_rdna4",
+    "kernel": "amd/rdna/mm_lut4_wmma.spasm",
+    "name": "mm_lut4_wmma",
     "defines": "MM4_IS_MXFP4=0"
   },
   {
-    "kernel": "amd/rdna/mm_lut4_wmma_rdna4.spasm",
-    "name": "mm_lut4_wmma_rdna4",
+    "kernel": "amd/rdna/mm_lut4_wmma.spasm",
+    "name": "mm_lut4_wmma",
     "defines": "MM4_IS_MXFP4=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma64_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma64.spasm",
+    "name": "mm_q4_0_1_wmma64",
     "defines": "MM4_IS_Q4_1=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma64_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma64.spasm",
+    "name": "mm_q4_0_1_wmma64",
     "defines": "MM4_IS_Q4_1=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma.spasm",
+    "name": "mm_q4_0_1_wmma",
     "defines": "MM4_TILE=1,MM4_IS_Q4_1=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma.spasm",
+    "name": "mm_q4_0_1_wmma",
     "defines": "MM4_TILE=2,MM4_IS_Q4_1=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma.spasm",
+    "name": "mm_q4_0_1_wmma",
     "defines": "MM4_TILE=0,MM4_IS_Q4_1=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma.spasm",
+    "name": "mm_q4_0_1_wmma",
     "defines": "MM4_TILE=1,MM4_IS_Q4_1=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma.spasm",
+    "name": "mm_q4_0_1_wmma",
     "defines": "MM4_TILE=2,MM4_IS_Q4_1=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_1_wmma_rdna4.spasm",
-    "name": "mm_q4_0_1_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_1_wmma.spasm",
+    "name": "mm_q4_0_1_wmma",
     "defines": "MM4_TILE=0,MM4_IS_Q4_1=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_vec8_rdna4.spasm",
-    "name": "mm_q4_0_vec8_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_vec8.spasm",
+    "name": "mm_q4_0_vec8",
     "defines": "IS_ID=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_0_vec8_rdna4.spasm",
-    "name": "mm_q4_0_vec8_rdna4",
+    "kernel": "amd/rdna/mm_q4_0_vec8.spasm",
+    "name": "mm_q4_0_vec8",
     "defines": "IS_ID=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_vec_rdna4.spasm",
-    "name": "mm_q4_k_vec_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_vec.spasm",
+    "name": "mm_q4_k_vec",
     "defines": "IS_ID=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_vec_rdna4.spasm",
-    "name": "mm_q4_k_vec_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_vec.spasm",
+    "name": "mm_q4_k_vec",
     "defines": "IS_ID=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma64_rdna4.spasm",
-    "name": "mm_q4_k_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma64.spasm",
+    "name": "mm_q4_k_wmma64",
     "defines": "MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma64_rdna4.spasm",
-    "name": "mm_q4_k_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma64.spasm",
+    "name": "mm_q4_k_wmma64",
     "defines": "MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma_rdna4.spasm",
-    "name": "mm_q4_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma.spasm",
+    "name": "mm_q4_k_wmma",
     "defines": "MM4_TILE=1,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma_rdna4.spasm",
-    "name": "mm_q4_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma.spasm",
+    "name": "mm_q4_k_wmma",
     "defines": "MM4_TILE=2,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma_rdna4.spasm",
-    "name": "mm_q4_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma.spasm",
+    "name": "mm_q4_k_wmma",
     "defines": "MM4_TILE=0,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma_rdna4.spasm",
-    "name": "mm_q4_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma.spasm",
+    "name": "mm_q4_k_wmma",
     "defines": "MM4_TILE=1,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma_rdna4.spasm",
-    "name": "mm_q4_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma.spasm",
+    "name": "mm_q4_k_wmma",
     "defines": "MM4_TILE=2,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q4_k_wmma_rdna4.spasm",
-    "name": "mm_q4_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q4_k_wmma.spasm",
+    "name": "mm_q4_k_wmma",
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q5_k_wmma64_rdna4.spasm",
-    "name": "mm_q5_k_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q5_k_wmma64.spasm",
+    "name": "mm_q5_k_wmma64",
     "defines": "MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q5_k_wmma64_rdna4.spasm",
-    "name": "mm_q5_k_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q5_k_wmma64.spasm",
+    "name": "mm_q5_k_wmma64",
     "defines": "MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q5_k_wmma_rdna4.spasm",
-    "name": "mm_q5_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q5_k_wmma.spasm",
+    "name": "mm_q5_k_wmma",
     "defines": "MM4_TILE=0,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q5_k_wmma_rdna4.spasm",
-    "name": "mm_q5_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q5_k_wmma.spasm",
+    "name": "mm_q5_k_wmma",
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_vec_rdna4.spasm",
-    "name": "mm_q6_k_vec_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_vec.spasm",
+    "name": "mm_q6_k_vec",
     "defines": "IS_ID=1"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_vec_rdna4.spasm",
-    "name": "mm_q6_k_vec_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_vec.spasm",
+    "name": "mm_q6_k_vec",
     "defines": "IS_ID=0"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma64_rdna4.spasm",
-    "name": "mm_q6_k_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma64.spasm",
+    "name": "mm_q6_k_wmma64",
     "defines": "MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma64_rdna4.spasm",
-    "name": "mm_q6_k_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma64.spasm",
+    "name": "mm_q6_k_wmma64",
     "defines": "MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma_rdna4.spasm",
-    "name": "mm_q6_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma.spasm",
+    "name": "mm_q6_k_wmma",
     "defines": "MM4_TILE=1,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma_rdna4.spasm",
-    "name": "mm_q6_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma.spasm",
+    "name": "mm_q6_k_wmma",
     "defines": "MM4_TILE=2,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma_rdna4.spasm",
-    "name": "mm_q6_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma.spasm",
+    "name": "mm_q6_k_wmma",
     "defines": "MM4_TILE=0,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma_rdna4.spasm",
-    "name": "mm_q6_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma.spasm",
+    "name": "mm_q6_k_wmma",
     "defines": "MM4_TILE=1,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma_rdna4.spasm",
-    "name": "mm_q6_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma.spasm",
+    "name": "mm_q6_k_wmma",
     "defines": "MM4_TILE=2,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q6_k_wmma_rdna4.spasm",
-    "name": "mm_q6_k_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q6_k_wmma.spasm",
+    "name": "mm_q6_k_wmma",
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
@@ -605,63 +605,63 @@
     "defines": "IS_MMI=0"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_vec4_rdna4.spasm",
-    "name": "mm_q8_0_vec4_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_vec4.spasm",
+    "name": "mm_q8_0_vec4",
     "defines": "IS_ID=1"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_vec4_rdna4.spasm",
-    "name": "mm_q8_0_vec4_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_vec4.spasm",
+    "name": "mm_q8_0_vec4",
     "defines": "IS_ID=0"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma64_rdna4.spasm",
-    "name": "mm_q8_0_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma64.spasm",
+    "name": "mm_q8_0_wmma64",
     "defines": "MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma64_rdna4.spasm",
-    "name": "mm_q8_0_wmma64_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma64.spasm",
+    "name": "mm_q8_0_wmma64",
     "defines": "MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma_rdna4.spasm",
-    "name": "mm_q8_0_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma.spasm",
+    "name": "mm_q8_0_wmma",
     "defines": "MM4_TILE=1,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma_rdna4.spasm",
-    "name": "mm_q8_0_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma.spasm",
+    "name": "mm_q8_0_wmma",
     "defines": "MM4_TILE=2,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma_rdna4.spasm",
-    "name": "mm_q8_0_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma.spasm",
+    "name": "mm_q8_0_wmma",
     "defines": "MM4_TILE=0,MM4_T16=1"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma_rdna4.spasm",
-    "name": "mm_q8_0_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma.spasm",
+    "name": "mm_q8_0_wmma",
     "defines": "MM4_TILE=1,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma_rdna4.spasm",
-    "name": "mm_q8_0_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma.spasm",
+    "name": "mm_q8_0_wmma",
     "defines": "MM4_TILE=2,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mm_q8_0_wmma_rdna4.spasm",
-    "name": "mm_q8_0_wmma_rdna4",
+    "kernel": "amd/rdna/mm_q8_0_wmma.spasm",
+    "name": "mm_q8_0_wmma",
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/mmi_f16_bf16_vec_rdna4.spasm",
-    "name": "mmi_f16_bf16_vec_rdna4",
+    "kernel": "amd/rdna/mmi_f16_bf16_vec.spasm",
+    "name": "mmi_f16_bf16_vec",
     "defines": "IS_BF16=1"
   },
   {
-    "kernel": "amd/rdna/mmi_f16_bf16_vec_rdna4.spasm",
-    "name": "mmi_f16_bf16_vec_rdna4",
+    "kernel": "amd/rdna/mmi_f16_bf16_vec.spasm",
+    "name": "mmi_f16_bf16_vec",
     "defines": "IS_BF16=0"
   },
   {
@@ -730,33 +730,33 @@
     "defines": "IS_ADD=0"
   },
   {
-    "kernel": "amd/rdna/rope_fused_rdna4.spasm",
-    "name": "rope_fused_rdna4",
+    "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
     "defines": "IS_MROPE=1,DST_FMT=1"
   },
   {
-    "kernel": "amd/rdna/rope_fused_rdna4.spasm",
-    "name": "rope_fused_rdna4",
+    "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
     "defines": "IS_MROPE=1,DST_FMT=2"
   },
   {
-    "kernel": "amd/rdna/rope_fused_rdna4.spasm",
-    "name": "rope_fused_rdna4",
+    "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
     "defines": "IS_MROPE=1,DST_FMT=0"
   },
   {
-    "kernel": "amd/rdna/rope_fused_rdna4.spasm",
-    "name": "rope_fused_rdna4",
+    "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
     "defines": "IS_MROPE=0,DST_FMT=0"
   },
   {
-    "kernel": "amd/rdna/rope_fused_rdna4.spasm",
-    "name": "rope_fused_rdna4",
+    "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
     "defines": "IS_MROPE=0,DST_FMT=1"
   },
   {
-    "kernel": "amd/rdna/rope_fused_rdna4.spasm",
-    "name": "rope_fused_rdna4",
+    "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
     "defines": "IS_MROPE=0,DST_FMT=2"
   },
   {

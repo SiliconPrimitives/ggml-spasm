@@ -5,7 +5,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 .lds 9344
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 .include "inc/gdn_128_common.inc"
 
 .macro PREFILL_TOK_PTRS tok_s, tmp_s

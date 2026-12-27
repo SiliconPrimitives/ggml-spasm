@@ -4,7 +4,7 @@
 ; Requires K >= 128 and K % 128 == 0.
 ; Launch: grid = (((M + 7) / 8) * 128, N, ne12), wg = (128, 1, 1)
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .macro Q8_0_VEC_DOT d_v, q_v, x0, x1, x2, x3, acc
     v_cvt_f32_f16      \d_v, \d_v

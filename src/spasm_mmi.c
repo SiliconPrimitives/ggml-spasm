@@ -839,7 +839,7 @@ enum ggml_status op_mul_mat_id_ex(
             break;
         case GGML_TYPE_F16:
             if (K >= 128 && (K % 128) == 0) {
-                kern  = SPASM_KD(bctx, "mmi_f16_bf16_vec_rdna4", "IS_BF16=0");
+                kern  = SPASM_KD(bctx, "mmi_f16_bf16_vec", "IS_BF16=0");
                 k_arg = (uint32_t)(K / 128);
             } else {
                 kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=1,IS_ID=1");
@@ -847,7 +847,7 @@ enum ggml_status op_mul_mat_id_ex(
             break;
         case GGML_TYPE_BF16:
             if (K >= 128 && (K % 128) == 0) {
-                kern  = SPASM_KD(bctx, "mmi_f16_bf16_vec_rdna4", "IS_BF16=1");
+                kern  = SPASM_KD(bctx, "mmi_f16_bf16_vec", "IS_BF16=1");
                 k_arg = (uint32_t)(K / 128);
             } else {
                 kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=2,IS_ID=1");
@@ -855,7 +855,7 @@ enum ggml_status op_mul_mat_id_ex(
             break;
         case GGML_TYPE_Q8_0:
             if (K >= 512 && (K % 512) == 0) {
-                kern          = SPASM_KD(bctx, "mm_q8_0_vec4_rdna4", "IS_ID=1");
+                kern          = SPASM_KD(bctx, "mm_q8_0_vec4", "IS_ID=1");
                 k_arg         = (uint32_t)(K / 512);
                 rows_per_wave = 8u;
             } else {
@@ -864,18 +864,18 @@ enum ggml_status op_mul_mat_id_ex(
             break;
         case GGML_TYPE_Q4_0:
             if (K >= 512 && (K % 512) == 0) {
-                kern          = SPASM_KD(bctx, "mm_q4_0_vec8_rdna4", "IS_ID=1");
+                kern          = SPASM_KD(bctx, "mm_q4_0_vec8", "IS_ID=1");
                 rows_per_wave = 8u;
             } else {
                 kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=3,IS_ID=1");
             }
             break;
         case GGML_TYPE_Q4_K:
-            kern          = SPASM_KD(bctx, "mm_q4_k_vec_rdna4", "IS_ID=1");
+            kern          = SPASM_KD(bctx, "mm_q4_k_vec", "IS_ID=1");
             rows_per_wave = 8u;
             break;
         case GGML_TYPE_Q6_K:
-            kern          = SPASM_KD(bctx, "mm_q6_k_vec_rdna4", "IS_ID=1");
+            kern          = SPASM_KD(bctx, "mm_q6_k_vec", "IS_ID=1");
             rows_per_wave = 4u;
             break;
         default:

@@ -4,7 +4,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 .lds 2304
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro W32_DPP_MAX_PERMLANE v_acc, v_tmp
     ARCH_V_MAX_F32_DPP  \v_acc, \v_acc, \v_acc, quad_perm:[1,0,3,2]

@@ -6,7 +6,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 2
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro GDN_EXT_DECAY_SCALAR g_lo, g_hi
     global_load_b32    v4, v2, s[\g_lo:\g_hi] $(ARCH_SCOPE_CU)

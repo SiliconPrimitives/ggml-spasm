@@ -3,7 +3,7 @@
 ; Requires K >= 128 and K % 128 == 0.
 ; Launch: grid = (((M + 7) / 8) * 64, N, ne12), wg = (64, 1, 1)
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .macro F32_VEC4_SWIZZLE off
 .for i, 0, 4

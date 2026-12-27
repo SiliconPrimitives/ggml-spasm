@@ -3,7 +3,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 3
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro PTR64_ADV_3D ptr_lo, ptr_hi, nb1_s, nb2_s, nb3_s
     PTR64_ADD_MUL_V    \ptr_lo, \ptr_hi, v20, \nb1_s, v8, v9, s30, s31

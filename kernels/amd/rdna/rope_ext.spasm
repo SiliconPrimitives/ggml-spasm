@@ -4,7 +4,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 2
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro ROPE_BF16_STORE v_in, v_off
     v_lshrrev_b32      v18, 16, \v_in

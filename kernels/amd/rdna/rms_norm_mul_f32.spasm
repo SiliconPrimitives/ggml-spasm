@@ -7,7 +7,7 @@
 .wg_dims 2
 .lds 32
 
-.include "inc/rms_norm_rdna4_common.inc"
+.include "inc/rms_norm_common.inc"
 
 .macro RNM_MASKED_LOAD_STORE_PAIR c0, c1, off0, off1, vb, wb, w_lo, w_hi, d_lo, d_hi, v_tmp
     .if \c0 == 0

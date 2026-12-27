@@ -4,7 +4,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 
-.include "inc/fwht_rdna4_common.inc"
+.include "inc/fwht_common.inc"
 
 .macro FWHT_Q4_ARGMAX_CMP keep_idx=1
     v_cmp_lt_f32       vcc_lo, v28, v6

@@ -5,7 +5,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 3
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 ; NR-refined scalar reciprocal: dst_s = 1.0f / src_s
 .macro UPSCALE_NR_RCP dst_s, src_s

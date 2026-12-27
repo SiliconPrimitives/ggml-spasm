@@ -5,7 +5,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 3
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
     ARCH_WGID_YZ       s29, s30
     s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU) ; r, w

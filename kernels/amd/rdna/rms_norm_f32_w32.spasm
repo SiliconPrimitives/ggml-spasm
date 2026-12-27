@@ -6,7 +6,7 @@
 .include "arch/ops.inc"
 .wg_dims 2
 
-.include "inc/rms_norm_rdna4_common.inc"
+.include "inc/rms_norm_common.inc"
 
 .macro RNW32_RSQRT_SCALE copy_v=v2
     RMS_W32_SUM_DPP    v2, s30, s31, 0

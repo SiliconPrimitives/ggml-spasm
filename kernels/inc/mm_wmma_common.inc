@@ -6,13 +6,13 @@
 .once
 
 .ifndef MM4_TILE
-    .error "mm_rdna4_wmma_common.inc: caller must define MM4_TILE (0=128x128, 1=128x64, 2=64x128)"
+    .error "mm_wmma_common.inc: caller must define MM4_TILE (0=128x128, 1=128x64, 2=64x128)"
 .endif
 .if MM4_TILE < 0 || MM4_TILE > 2
-    .error "mm_rdna4_wmma_common.inc: unsupported MM4_TILE=$(MM4_TILE) (expected 0, 1, or 2)"
+    .error "mm_wmma_common.inc: unsupported MM4_TILE=$(MM4_TILE) (expected 0, 1, or 2)"
 .endif
 .ifndef MM4_T16
-    .error "mm_rdna4_wmma_common.inc: caller must define MM4_T16 (0 or 1)"
+    .error "mm_wmma_common.inc: caller must define MM4_T16 (0 or 1)"
 .endif
 
 .set MM4_BUF_STRIDE, (MM4_TILE == 0 ? 16384 : 12288)

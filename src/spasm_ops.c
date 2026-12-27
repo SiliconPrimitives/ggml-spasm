@@ -4075,15 +4075,15 @@ enum ggml_status op_rope_fused(
     uint32_t dst_nb2 = 0u;
     uint32_t lds_bytes = 0u;
     if (!is_set_rows) {
-        kern = is_mrope ? SPASM_KD(bctx, "rope_fused_rdna4", "IS_MROPE=1,DST_FMT=0") : SPASM_KD(bctx, "rope_fused_rdna4", "IS_MROPE=0,DST_FMT=0");
+        kern = is_mrope ? SPASM_KD(bctx, "rope_fused", "IS_MROPE=1,DST_FMT=0") : SPASM_KD(bctx, "rope_fused", "IS_MROPE=0,DST_FMT=0");
         dst_nb1 = (uint32_t)dst->nb[1];
         dst_nb2 = (uint32_t)dst->nb[2];
     } else if (dst->type == GGML_TYPE_F16) {
-        kern = is_mrope ? SPASM_KD(bctx, "rope_fused_rdna4", "IS_MROPE=1,DST_FMT=1") : SPASM_KD(bctx, "rope_fused_rdna4", "IS_MROPE=0,DST_FMT=1");
+        kern = is_mrope ? SPASM_KD(bctx, "rope_fused", "IS_MROPE=1,DST_FMT=1") : SPASM_KD(bctx, "rope_fused", "IS_MROPE=0,DST_FMT=1");
         dst_nb1 = (uint32_t)dst->nb[1];
         dst_nb2 = ne0 * 2u;
     } else {
-        kern = is_mrope ? SPASM_KD(bctx, "rope_fused_rdna4", "IS_MROPE=1,DST_FMT=2") : SPASM_KD(bctx, "rope_fused_rdna4", "IS_MROPE=0,DST_FMT=2");
+        kern = is_mrope ? SPASM_KD(bctx, "rope_fused", "IS_MROPE=1,DST_FMT=2") : SPASM_KD(bctx, "rope_fused", "IS_MROPE=0,DST_FMT=2");
         dst_nb1 = (uint32_t)dst->nb[1];
         dst_nb2 = (ne0 >> 5) * 34u;
         lds_bytes = 4096u;

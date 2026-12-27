@@ -7,7 +7,7 @@
 .wg_dims 2
 .lds 32
 
-.include "inc/rms_norm_rdna4_common.inc"
+.include "inc/rms_norm_common.inc"
 
     s_load_b128        s[4:7],   s[0:1], 0x0  $(ARCH_SCOPE_CU)
     s_load_b128        s[8:11],  s[0:1], 0x10 $(ARCH_SCOPE_CU)

@@ -1,7 +1,7 @@
 ; RDNA4 (gfx1201) 4-Row/Wave Vectorized MUL_MAT F16 / BF16 x F32 -> F32 (ANY K % 8 == 0)
 ; Requires IS_BF16 (0 = F16 + optional bias, 1 = BF16) defined before including.
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 .include "arch/ops.inc"
 .wg_dims 3

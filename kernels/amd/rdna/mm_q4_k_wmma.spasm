@@ -4,7 +4,7 @@
 ;   .set MM4_T16,  0 (plain)      | 1 (T16 repacked)
 
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "inc/mm_wmma_common.inc"
 
 .set Q4K_OFF_MUL, (MM4_T16 ? 16 : 1)
 .set Q4K_SB_BYTES, (144 * Q4K_OFF_MUL)

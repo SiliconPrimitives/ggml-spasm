@@ -3,10 +3,10 @@
 ; Launch: grid = (ceil(M / 64) * 128, ceil(N / 64), ne12), wg = (128, 1, 1)
 
 .ifndef MM4_T16
-    .error "mm_q6_k_wmma64_rdna4.inc: caller must define MM4_T16 (0 or 1)"
+    .error "mm_q6_k_wmma64.inc: caller must define MM4_T16 (0 or 1)"
 .endif
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma64_common.inc"
+.include "inc/mm_wmma64_common.inc"
 
     MM4_64_PROLOGUE_HEADONLY magic_sub=0xe420e420
 

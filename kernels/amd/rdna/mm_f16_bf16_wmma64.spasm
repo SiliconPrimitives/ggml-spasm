@@ -3,9 +3,9 @@
 ;   .set MM4_IS_BF16, 0 (F16) | 1 (BF16)
 
 .ifndef MM4_IS_BF16
-    .error "mm_f16_bf16_wmma64_rdna4.inc: caller must define MM4_IS_BF16 (0 or 1)"
+    .error "mm_f16_bf16_wmma64.inc: caller must define MM4_IS_BF16 (0 or 1)"
 .endif
-.include "inc/mm_rdna4_wmma64_common.inc"
+.include "inc/mm_wmma64_common.inc"
 
 .include "arch/ops.inc"
 .wg_dims 3

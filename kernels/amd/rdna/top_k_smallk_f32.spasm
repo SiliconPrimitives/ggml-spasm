@@ -4,7 +4,7 @@
 .include "arch/ops.inc"
 .wg_dims 3
 .lds 2048
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 ; Try inserting (s52=key, s53=idx) into wave-resident sorted top-k (v20=key, v21=idx)
 .macro TOPK_SMALLK_INSERT lbl_ins, lbl_skip

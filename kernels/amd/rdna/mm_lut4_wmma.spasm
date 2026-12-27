@@ -4,12 +4,12 @@
 ;   .set MM4_IS_MXFP4, 0 (IQ4_NL) | 1 (MXFP4)
 
 .ifndef MM4_IS_MXFP4
-    .error "mm_lut4_wmma_rdna4.inc: caller must define MM4_IS_MXFP4 (0 or 1)"
+    .error "mm_lut4_wmma.inc: caller must define MM4_IS_MXFP4 (0 or 1)"
 .endif
 .set MM4_TILE, 0
 .set MM4_T16, 0
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "inc/mm_wmma_common.inc"
 
 .set LUT4_BLK_BYTES, (MM4_IS_MXFP4 ? 17 : 18)
 .set LUT4_QS_OFF,    (MM4_IS_MXFP4 ? 1  : 2)

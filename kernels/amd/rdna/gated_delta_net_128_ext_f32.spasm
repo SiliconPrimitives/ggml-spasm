@@ -6,7 +6,7 @@
 
 .include "arch/ops.inc"
 .wg_dims 2
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 .include "inc/gdn_128_common.inc"
 
     s_load_b512        s[16:31], s[0:1], 0x0  $(ARCH_SCOPE_CU)

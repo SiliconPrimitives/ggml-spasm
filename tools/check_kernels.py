@@ -22,7 +22,7 @@ def verify_c_references(kernels_dir: str, all_spasm: list[str], jobs: list) -> l
         stem = os.path.splitext(os.path.basename(rel))[0]
         by_stem.setdefault(stem, []).append(rel)
 
-    c_files = sorted(glob.glob("ggml-spasm.c") + glob.glob("src/*.c"))
+    c_files = sorted(glob.glob("src/*.c"))
     if not c_files:
         return []
 

@@ -5,7 +5,7 @@
 .include "arch/ops.inc"
 .wg_dims 3
 .lds 64
-.include "inc/recurrent_rdna4_common.inc"
+.include "inc/recurrent_common.inc"
 
 .macro TOPK_PAIR_MAX k_in, i_in
     v_cmp_gt_u32       vcc_lo, \k_in, v2

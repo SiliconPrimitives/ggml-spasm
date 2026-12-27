@@ -4,12 +4,12 @@
 ;   .set MM4_IS_BF16, 0 (F16) | 1 (BF16)
 
 .ifndef MM4_IS_BF16
-    .error "mm_f16_bf16_wmma_rdna4.inc: caller must define MM4_IS_BF16 (0 or 1)"
+    .error "mm_f16_bf16_wmma.inc: caller must define MM4_IS_BF16 (0 or 1)"
 .endif
 .set MM4_TILE, 0
 .set MM4_T16, 0
 .include "arch/ops.inc"
-.include "inc/mm_rdna4_wmma_common.inc"
+.include "inc/mm_wmma_common.inc"
 
     MM4_HEADER
     MM4_PROLOGUE_PTRS is_bf16=MM4_IS_BF16

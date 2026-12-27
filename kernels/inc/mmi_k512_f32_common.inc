@@ -1,6 +1,6 @@
 ; Shared RDNA4 (gfx1201) 4-Wave/WG K512 / Direct-F32 & Q8_1 MUL_MAT_ID helpers.
 
-.include "inc/mm_vec_rdna4_common.inc"
+.include "inc/mm_vec_common.inc"
 
 ; Prologue for Direct-F32 4-Wave/WG MUL_MAT_ID kernels (q5_k_f32_k512, q6_k_f32_k512, q5_0_f32, q8_0_f32).
 .macro MMI_F32_PROLOGUE
