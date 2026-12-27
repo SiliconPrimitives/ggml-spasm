@@ -281,3 +281,57 @@ head_a_done:
     global_load_b32    v43,      v6, s[50:51] offset:0
   .endif
 .endm
+
+; Shared 2x software-pipelined K-loop + epilogue + masked tail
+; Caller defines macros: PIPE_LOAD_W_A, PIPE_LOAD_W_B, PIPE_LOAD_X_STEP, PIPE_LOAD_X_TAIL, PIPE_COMPUTE_A, PIPE_COMPUTE_B
+.macro MM_W64_2X_PIPE_LOOP wait_n, tail_s, tail_v, save_lo, save_hi
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     do_tail
+
+    PIPE_LOAD_W_A
+    PIPE_LOAD_X_STEP
+    s_sub_u32          s33, s33, 1
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     k_epilogue
+
+k_loop:
+    PIPE_LOAD_W_B
+    s_waitcnt          vmcnt(\wait_n)
+    PIPE_COMPUTE_A
+    PIPE_LOAD_X_STEP
+    s_sub_u32          s33, s33, 1
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     k_epilogue_b
+
+    PIPE_LOAD_W_A
+    s_waitcnt          vmcnt(\wait_n)
+    PIPE_COMPUTE_B
+    PIPE_LOAD_X_STEP
+    s_sub_u32          s33, s33, 1
+    s_cmp_lg_u32       s33, 0
+    s_cbranch_scc1     k_loop
+
+k_epilogue:
+    s_waitcnt          vmcnt(0)
+    PIPE_COMPUTE_A
+    s_branch           do_tail
+
+k_epilogue_b:
+    s_waitcnt          vmcnt(0)
+    PIPE_COMPUTE_B
+
+do_tail:
+    s_cmp_eq_u32       \tail_s, 0
+    s_cbranch_scc1     reduce
+    v_cmp_gt_u32       vcc, \tail_s, \tail_v
+    s_and_saveexec_b64 s[\save_lo:\save_hi], vcc
+    s_cbranch_execz    tail_restore
+
+    PIPE_LOAD_W_A
+    PIPE_LOAD_X_TAIL
+    s_waitcnt          vmcnt(0)
+    PIPE_COMPUTE_A
+
+tail_restore:
+    s_mov_b64          exec, s[\save_lo:\save_hi]
+.endm

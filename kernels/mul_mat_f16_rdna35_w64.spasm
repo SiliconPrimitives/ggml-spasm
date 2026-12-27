@@ -20,14 +20,29 @@
     .endfor
 .endm
 
-.macro F16_LOAD_X_STEP
+.macro PIPE_LOAD_W_A
+    global_load_b128   v[8:11],  v1, s[16:17] offset:0
+.endm
+.macro PIPE_LOAD_W_B
+    global_load_b128   v[12:15], v1, s[16:17] offset:0
+.endm
+.macro PIPE_LOAD_X_TAIL
     s_clause           0x1
     global_load_b128   v[16:19], v2, s[18:19] offset:0
     global_load_b128   v[20:23], v2, s[18:19] offset:16
+.endm
+.macro PIPE_LOAD_X_STEP
+    PIPE_LOAD_X_TAIL
     s_add_u32          s16, s16, 1024
     s_addc_u32         s17, s17, 0
     s_add_u32          s18, s18, 2048
     s_addc_u32         s19, s19, 0
+.endm
+.macro PIPE_COMPUTE_A
+    F16_COMPUTE_BANK   8
+.endm
+.macro PIPE_COMPUTE_B
+    F16_COMPUTE_BANK   12
 .endm
 
     MM_W64_F32_BIAS_PROLOGUE
@@ -41,57 +56,7 @@
     s_and_b32          s34, s32, 63
     v_mov_b32          v0, 0
 
-    s_cmp_eq_u32       s33, 0
-    s_cbranch_scc1     do_tail
-
-    global_load_b128   v[8:11],  v1, s[16:17] offset:0
-    F16_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
-    s_cmp_eq_u32       s33, 0
-    s_cbranch_scc1     k_epilogue
-
-k_loop:
-    global_load_b128   v[12:15], v1, s[16:17] offset:0
-    s_waitcnt          vmcnt(1)
-    F16_COMPUTE_BANK   8
-    F16_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
-    s_cmp_eq_u32       s33, 0
-    s_cbranch_scc1     k_epilogue_b
-
-    global_load_b128   v[8:11],  v1, s[16:17] offset:0
-    s_waitcnt          vmcnt(1)
-    F16_COMPUTE_BANK   12
-    F16_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
-    s_cmp_lg_u32       s33, 0
-    s_cbranch_scc1     k_loop
-
-k_epilogue:
-    s_waitcnt          vmcnt(0)
-    F16_COMPUTE_BANK   8
-    s_branch           do_tail
-
-k_epilogue_b:
-    s_waitcnt          vmcnt(0)
-    F16_COMPUTE_BANK   12
-
-do_tail:
-    s_cmp_eq_u32       s34, 0
-    s_cbranch_scc1     reduce
-    v_cmp_gt_u32       vcc, s34, v3
-    s_and_saveexec_b64 s[42:43], vcc
-    s_cbranch_execz    tail_restore
-
-    global_load_b128   v[8:11],  v1, s[16:17] offset:0
-    s_clause           0x1
-    global_load_b128   v[16:19], v2, s[18:19] offset:0
-    global_load_b128   v[20:23], v2, s[18:19] offset:16
-    s_waitcnt          vmcnt(0)
-    F16_COMPUTE_BANK   8
-
-tail_restore:
-    s_mov_b64          exec, s[42:43]
+    MM_W64_2X_PIPE_LOOP 1, s34, v3, 42, 43
 
 reduce:
     MM_W64_REDUCE_DPP_4LANE_BODY v0, 20, 21, 1

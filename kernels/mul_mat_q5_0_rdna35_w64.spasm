@@ -40,17 +40,38 @@
     v_fma_f32          v0,  v36, v32, v0
 .endm
 
-.macro Q5_0_LOAD_X_STEP
+.macro PIPE_LOAD_W_A
+    s_clause           0x2
+    global_load_u16    v10,      v1, s[16:17] offset:0
+    global_load_b32    v11,      v1, s[16:17] offset:2
+    global_load_b128   v[12:15], v2, s[16:17] offset:0
+.endm
+.macro PIPE_LOAD_W_B
+    s_clause           0x2
+    global_load_u16    v16,      v1, s[16:17] offset:0
+    global_load_b32    v17,      v1, s[16:17] offset:2
+    global_load_b128   v[18:21], v2, s[16:17] offset:0
+.endm
+.macro PIPE_LOAD_X_TAIL
     s_clause           0x2
     global_load_b128   v[22:25], v3, s[18:19] offset:0
     global_load_b128   v[26:29], v3, s[18:19] offset:16
     global_load_b64    v[30:31], v4, s[20:21] offset:0
+.endm
+.macro PIPE_LOAD_X_STEP
+    PIPE_LOAD_X_TAIL
     s_add_u32          s16, s16, 1408
     s_addc_u32         s17, s17, 0
     s_add_u32          s18, s18, 2048
     s_addc_u32         s19, s19, 0
     s_add_u32          s20, s20, 512
     s_addc_u32         s21, s21, 0
+.endm
+.macro PIPE_COMPUTE_A
+    Q5_0_COMPUTE_BANK  v10, v11, 12
+.endm
+.macro PIPE_COMPUTE_B
+    Q5_0_COMPUTE_BANK  v16, v17, 18
 .endm
 
     MM_W64_Q8_1_PROLOGUE_VALU
@@ -70,70 +91,7 @@
     s_and_b32          s51, s50, 63
     v_mov_b32          v0, 0
 
-    s_cmp_eq_u32       s33, 0
-    s_cbranch_scc1     do_tail
-
-    s_clause           0x2
-    global_load_u16    v10,      v1, s[16:17] offset:0
-    global_load_b32    v11,      v1, s[16:17] offset:2
-    global_load_b128   v[12:15], v2, s[16:17] offset:0
-    Q5_0_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
-    s_cmp_eq_u32       s33, 0
-    s_cbranch_scc1     k_epilogue
-
-k_loop:
-    s_clause           0x2
-    global_load_u16    v16,      v1, s[16:17] offset:0
-    global_load_b32    v17,      v1, s[16:17] offset:2
-    global_load_b128   v[18:21], v2, s[16:17] offset:0
-    s_waitcnt          vmcnt(3)
-    Q5_0_COMPUTE_BANK  v10, v11, 12
-    Q5_0_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
-    s_cmp_eq_u32       s33, 0
-    s_cbranch_scc1     k_epilogue_b
-
-    s_clause           0x2
-    global_load_u16    v10,      v1, s[16:17] offset:0
-    global_load_b32    v11,      v1, s[16:17] offset:2
-    global_load_b128   v[12:15], v2, s[16:17] offset:0
-    s_waitcnt          vmcnt(3)
-    Q5_0_COMPUTE_BANK  v16, v17, 18
-    Q5_0_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
-    s_cmp_lg_u32       s33, 0
-    s_cbranch_scc1     k_loop
-
-k_epilogue:
-    s_waitcnt          vmcnt(0)
-    Q5_0_COMPUTE_BANK  v10, v11, 12
-    s_branch           do_tail
-
-k_epilogue_b:
-    s_waitcnt          vmcnt(0)
-    Q5_0_COMPUTE_BANK  v16, v17, 18
-
-do_tail:
-    s_cmp_eq_u32       s51, 0
-    s_cbranch_scc1     reduce
-    v_cmp_gt_u32       vcc, s51, v5
-    s_and_saveexec_b64 s[42:43], vcc
-    s_cbranch_execz    tail_restore
-
-    s_clause           0x2
-    global_load_u16    v10,      v1, s[16:17] offset:0
-    global_load_b32    v11,      v1, s[16:17] offset:2
-    global_load_b128   v[12:15], v2, s[16:17] offset:0
-    s_clause           0x2
-    global_load_b128   v[22:25], v3, s[18:19] offset:0
-    global_load_b128   v[26:29], v3, s[18:19] offset:16
-    global_load_b64    v[30:31], v4, s[20:21] offset:0
-    s_waitcnt          vmcnt(0)
-    Q5_0_COMPUTE_BANK  v10, v11, 12
-
-tail_restore:
-    s_mov_b64          exec, s[42:43]
+    MM_W64_2X_PIPE_LOOP 3, s51, v5, 42, 43
 
 reduce:
     MM_W64_REDUCE_DPP_4LANE_BODY v0, 22, 23, 0
