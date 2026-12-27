@@ -1,14 +1,16 @@
-// Portable 1D F32 ARANGE: dst[i] = start + step * (f32)i (64 elements per workgroup)
+// Portable 1D F32 ARANGE: dst[i] = start + step * (f32)i
+// 64 elements per workgroup: 2 Wave32s on RDNA (wg_x = 64), 1 wave on CPU.
+@waves(2)
 kernel arange_f32(
     ptr_dst: ptr<f32>,
     n: u32,
     start: f32,
     step: f32,
 ) {
-    let base = gid.x * 64;
+    let base = gid.x * 64 + wave_id() * W;
     let vstart = splat(start);
     let vstep = splat(step);
-    @unroll for k in 0..64 step W {
+    @unroll for k in 0..64 step NUM_WAVES * W {
         let idx = base + k;
         let lanes = idx + lane_id();
         let m = lanes < n;

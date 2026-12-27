@@ -6927,9 +6927,9 @@ enum ggml_status op_arange_f32(
         .step    = step,
         .pad     = {0u, 0u, 0u},
     };
-    return dispatch_spcl_tile(
+    return dispatch_spcl_tile_w(
         bctx, SPASM_K(bctx, "arange_f32"),
-        (uint32_t)n, 64u, 1u, 1u,
+        (uint32_t)n, 64u, 2u, 1u, 1u,
         &ka, sizeof(ka)
     );
 }
