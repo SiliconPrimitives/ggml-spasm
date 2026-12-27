@@ -10,15 +10,15 @@ CFLAGS  := -O2 -std=c11 -fPIC -Wall -Wextra -Werror \
            -DGGML_BACKEND_DL -DGGML_BACKEND_SHARED -DGGML_BACKEND_BUILD \
            -I$(SPASM_ROOT)/include \
            -I$(LLAMA_DIR)/ggml/include \
-           -I$(LLAMA_DIR)/ggml/src \
-           -Ibuild
+           -I$(LLAMA_DIR)/ggml/src
 
 LDFLAGS := -shared \
            -L$(SPASM_LIB_DIR) -Wl,-rpath,$(SPASM_LIB_DIR) -lspasm \
            -L$(abspath $(LLAMA_BUILD_DIR)/bin) -Wl,-rpath,$(abspath $(LLAMA_BUILD_DIR)/bin) -lggml-base -lm
 
-KERNELS  := $(wildcard kernels/*.spasm)
-INCLUDES := $(wildcard kernels/inc/*.inc kernels/inc/*/*.inc)
+KERNELS  := $(shell find kernels -name '*.spasm' | sort)
+INCLUDES := $(shell find kernels -name '*.inc' | sort)
+PACK     := build/kernels.sppk
 TARGET   := build/libggml-spasm.so
 BENCH_DEEP_CTX := build/bench_deep_ctx
 
@@ -26,13 +26,17 @@ BENCH_DEEP_CTX := build/bench_deep_ctx
 
 all: $(TARGET)
 
-build/kernels_embed.h: $(KERNELS) $(INCLUDES) embed_kernels.py
+$(PACK): $(KERNELS) $(INCLUDES) $(SPASM_CLI)
 	@mkdir -p build
-	python3 embed_kernels.py kernels $@
+	$(SPASM_CLI) pack kernels -o $@
 
-$(TARGET): ggml-spasm.c build/kernels_embed.h
+build/kernels_pack.o: kernels_pack.S $(PACK)
 	@mkdir -p build
-	$(CC) $(CFLAGS) ggml-spasm.c $(LDFLAGS) -o $@
+	$(CC) -c -fPIC kernels_pack.S -o $@
+
+$(TARGET): ggml-spasm.c build/kernels_pack.o
+	@mkdir -p build
+	$(CC) $(CFLAGS) ggml-spasm.c build/kernels_pack.o $(LDFLAGS) -o $@
 
 bench-deep-ctx: $(BENCH_DEEP_CTX)
 
