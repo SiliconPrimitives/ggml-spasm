@@ -955,7 +955,9 @@ o_rescale_done:
     fa_wmma_v_f16_fast 0
 .else
     fa_wmma_v_f16_fast 1
-    fa_wmma_v_f16_tail 1
+  .if !FA_SPARSE
+    fa_wmma_v_f16_tail
+  .endif
     fa_wmma_v_q8_path FA_SPARSE, FA_HAS_Q4
   .if FA_HAS_Q4
     fa_wmma_v_q4_path
@@ -1092,6 +1094,7 @@ split_skip_ml:
     fa_wmma_split_store_blocks
 
     fa_wmma_final_epilogue FA_IS_512
+    fa_wmma_o_rescale_sub
 
 .if FA_F16_ONLY
 ; === Out-of-line tail handlers ===
@@ -1099,6 +1102,5 @@ split_skip_ml:
     s_branch           mask_check_active
     fa_wmma_k_f16_tail 0, 1
     s_branch           wmma1_done
-    fa_wmma_v_f16_tail 1
-    s_branch           wmma2_done
+    fa_wmma_v_f16_tail
 .endif
