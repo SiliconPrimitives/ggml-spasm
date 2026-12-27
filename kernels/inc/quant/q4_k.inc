@@ -143,3 +143,121 @@
     MC32_SCALE_ACCUM_HALF 0, 56, (72+_ds), (76+_ds), \g, q_sc, v_t2, v_t0, v_t1, 1, q_mn
     MC32_SCALE_ACCUM_HALF 8, 64, (80+_ds), (84+_ds), \g, q_sc, v_t2, v_t0, v_t1, 1, q_mn
 .endm
+
+; ---- T16 Wave64 (GEMV 1..4 cols & fused gate+up+GLU) hooks ----
+
+.macro _Q4K_T16_INIT_LANE_AND_CONSTS
+    v_and_b32          v10, 15, v0
+    v_lshrrev_b32      v11, 4,  v0
+    v_lshrrev_b32      v12, 1,  v11
+    v_and_b32          v13, 1,  v11
+    v_lshlrev_b32      v4,  4,  v10
+    v_lshlrev_b32      v5,  4,  v0
+    v_lshlrev_b32      v6,  6,  v12
+    v_lshlrev_b32      v14, 4,  v13
+    v_add_nc_u32       v6,  v6, v14
+    v_lshlrev_b32      v7,  4,  v12
+    v_mov_b32          v8,  v7
+    v_mov_b32          v9,  v14
+    v_mov_b32          v40, v0
+    s_mov_b32          s40, 0x0f0f0f0f
+.endm
+
+.macro _Q4K_T16_LOAD_A s_base
+    global_load_b128   v[16:19], v4, s[\s_base:$(\s_base+1)], offset:0
+    global_load_b128   v[20:23], v5, s[\s_base:$(\s_base+1)], offset:256
+    global_load_b128   v[24:27], v5, s[\s_base:$(\s_base+1)], offset:1280
+.endm
+
+.macro T16_Q_INIT
+    _Q4K_T16_INIT_LANE_AND_CONSTS
+.endm
+
+.macro T16_Q_LOAD_AND_UNPACK
+    _Q4K_T16_LOAD_A    16
+    global_load_b128   v[28:31], v6, s[18:19], offset:0
+    global_load_b128   v[32:35], v6, s[18:19], offset:32
+    global_load_b128   v[36:39], v7, s[20:21], offset:0
+    s_waitcnt          vmcnt(0)
+    T16_Q45K_UNPACK_SCALES
+    .for _d, 0, 4
+    v_and_b32          v$(52 + _d), s40, v$(20 + _d)
+    v_lshrrev_b32      v$(56 + _d), 4, v$(20 + _d)
+    v_and_b32          v$(56 + _d), s40, v$(56 + _d)
+    .endfor
+    .for _d, 0, 4
+    v_and_b32          v$(20 + _d), s40, v$(24 + _d)
+    v_lshrrev_b32      v$(24 + _d), 4, v$(24 + _d)
+    v_and_b32          v$(24 + _d), s40, v$(24 + _d)
+    .endfor
+.endm
+
+.macro T16_Q_DOT_COL c, qs_s, ds_s
+    T16_Q45K_DOT_COL   \c, \qs_s, \ds_s
+.endm
+
+.macro GLU_T16_Q_INIT
+    _Q4K_T16_INIT_LANE_AND_CONSTS
+.endm
+
+.macro GLU_T16_Q_LOAD_X_AND_A0
+    global_load_b128   v[28:31], v6, s[20:21], offset:0
+    global_load_b128   v[32:35], v6, s[20:21], offset:32
+    global_load_b128   v[36:39], v7, s[22:23], offset:0
+    global_load_b128   v[48:51], v6, s[20:21], offset:128
+    global_load_b128   v[52:55], v6, s[20:21], offset:160
+    global_load_b128   v[56:59], v7, s[22:23], offset:32
+    _Q4K_T16_LOAD_A    16
+    s_waitcnt          vmcnt(0)
+    v_bfe_i32          v37, v37, v9, 16
+    v_bfe_i32          v39, v39, v9, 16
+    v_bfe_i32          v57, v57, v9, 16
+    v_bfe_i32          v59, v59, v9, 16
+    v_cvt_f32_i32      v37, v37
+    v_cvt_f32_i32      v39, v39
+    v_cvt_f32_i32      v57, v57
+    v_cvt_f32_i32      v59, v59
+.endm
+
+.macro GLU_T16_Q_TILE acc, next_s=0
+    v_cvt_f32_f16      v41, v16
+    v_lshrrev_b32      v15, 16, v16
+    v_cvt_f32_f16      v42, v15
+    v_xor_b32          v42, 0x80000000, v42
+    v_lshrrev_b32      v17, v8, v17
+    v_lshrrev_b32      v18, v8, v18
+    v_lshrrev_b32      v19, v8, v19
+    .for _d, 0, 4
+    v_and_b32          v43, s40, v$(20 + _d)
+    v_lshrrev_b32      v44, 4,   v$(20 + _d)
+    v_and_b32          v44, s40, v44
+      .if _d == 0
+    v_dot4_i32_i8      v10, v43, v$(28 + _d), 0
+    v_dot4_i32_i8      v11, v44, v$(32 + _d), 0
+      .else
+    v_dot4_i32_i8      v10, v43, v$(28 + _d), v10
+    v_dot4_i32_i8      v11, v44, v$(32 + _d), v11
+      .endif
+    .endfor
+    GLU_T16_Q45K_SCALE_H0 \acc
+    .for _d, 0, 4
+    v_and_b32          v43, s40, v$(24 + _d)
+    v_lshrrev_b32      v44, 4,   v$(24 + _d)
+    v_and_b32          v44, s40, v44
+      .if _d == 0
+    v_dot4_i32_i8      v10, v43, v$(48 + _d), 0
+    v_dot4_i32_i8      v11, v44, v$(52 + _d), 0
+      .else
+    v_dot4_i32_i8      v10, v43, v$(48 + _d), v10
+    v_dot4_i32_i8      v11, v44, v$(52 + _d), v11
+      .endif
+    .endfor
+    GLU_T16_Q45K_UNPACK_SC1
+  .if \next_s > 0
+    _Q4K_T16_LOAD_A    \next_s
+  .endif
+    GLU_T16_Q45K_APPLY_H1 \acc
+  .if \next_s > 0
+    s_waitcnt          vmcnt(0)
+  .endif
+.endm

@@ -187,3 +187,161 @@
     MC32_SCALE_ACCUM_HALF 0, 56, (72+_ds), (76+_ds), \g, q_sc, v_t2, v_t0, v_t1, 0
     MC32_SCALE_ACCUM_HALF 8, 64, (80+_ds), (84+_ds), \g, q_sc, v_t2, v_t0, v_t1, 0
 .endm
+
+; ---- T16 Wave64 (GEMV 1..4 cols & fused gate+up+GLU) hooks ----
+
+.macro _IQ4XS_T16_INIT_LANE_AND_LUT
+    v_and_b32          v10, 15, v0
+    v_lshrrev_b32      v11, 4,  v0
+    v_lshlrev_b32      v4,  3,  v10
+    v_lshlrev_b32      v5,  4,  v0
+    v_lshlrev_b32      v6,  5,  v11
+    v_lshlrev_b32      v7,  3,  v11
+    v_lshlrev_b32      v8,  2,  v11
+    v_lshlrev_b32      v9,  1,  v11
+    v_add_nc_u32       v9,  16, v9
+    v_add_nc_u32       v48, 16, v8
+    v_add_nc_u32       v49, 8,  v9
+    v_mov_b32          v40, v0
+    v_mov_b32          v41, 0xbfad9881
+    v_mov_b32          v42, 0xf6eaddcf
+    v_mov_b32          v43, 0x26190d01
+    v_mov_b32          v44, 0x71594535
+    v_mov_b32          v45, 0x00008000
+    s_mov_b32          s42, 0x07070707
+    s_mov_b32          s43, 0x08080808
+.endm
+
+.macro _IQ4XS_T16_LOAD_A s_base
+    global_load_b64    v[16:17], v4, s[\s_base:$(\s_base+1)], offset:0
+    global_load_b128   v[20:23], v5, s[\s_base:$(\s_base+1)], offset:128
+    global_load_b128   v[24:27], v5, s[\s_base:$(\s_base+1)], offset:1152
+.endm
+
+.macro _IQ4XS_T16_UNPACK_SCALES
+    v_cvt_f32_f16      v18, v16
+    v_bfe_u32          v10, v17, v8,  4
+    v_bfe_u32          v11, v16, v9,  2
+    v_lshl_or_b32      v10, v11, 4,   v10
+    v_add_nc_u32       v10, -32, v10
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v46, v18, v10
+    v_bfe_u32          v10, v17, v48, 4
+    v_bfe_u32          v11, v16, v49, 2
+    v_lshl_or_b32      v10, v11, 4,   v10
+    v_add_nc_u32       v10, -32, v10
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v47, v18, v10
+.endm
+
+.macro _IQ4XS_REG_LUT_NIB src, dst
+    v_and_b32          v12, s42, \src
+    v_perm_b32         v13, v42, v41, v12
+    v_perm_b32         v14, v44, v43, v12
+    v_and_b32          v12, s43, \src
+    v_perm_b32         v12, 0,   v45, v12
+    v_bfi_b32          \dst, v12, v14, v13
+.endm
+
+.macro T16_Q_INIT
+    _IQ4XS_T16_INIT_LANE_AND_LUT
+.endm
+
+.macro T16_Q_LOAD_AND_UNPACK
+    _IQ4XS_T16_LOAD_A  16
+    global_load_b128   v[28:31], v6, s[18:19], offset:0
+    global_load_b128   v[32:35], v6, s[18:19], offset:16
+    global_load_b32    v36,      v7, s[20:21], offset:0
+    s_waitcnt          vmcnt(0)
+    _IQ4XS_T16_UNPACK_SCALES
+    .for _d, 0, 4
+    _IQ4XS_REG_LUT_NIB v$(20 + _d), v$(50 + _d)
+    v_lshrrev_b32      v15, 4, v$(20 + _d)
+    _IQ4XS_REG_LUT_NIB v15, v$(54 + _d)
+    .endfor
+    .for _d, 0, 4
+    _IQ4XS_REG_LUT_NIB v$(24 + _d), v$(20 + _d)
+    v_lshrrev_b32      v15, 4, v$(24 + _d)
+    _IQ4XS_REG_LUT_NIB v15, v$(24 + _d)
+    .endfor
+.endm
+
+.macro T16_Q_DOT_COL c, qs_s, ds_s
+  .if \c > 0
+    global_load_b128   v[28:31], v6, s[\qs_s:$(\qs_s + 1)], offset:0
+    global_load_b128   v[32:35], v6, s[\qs_s:$(\qs_s + 1)], offset:16
+    global_load_b32    v36,      v7, s[\ds_s:$(\ds_s + 1)], offset:0
+    s_waitcnt          vmcnt(0)
+  .endif
+    T16_DOT4_4         v10, 50, 28, 1
+    T16_DOT4_4         v10, 54, 32, 0
+    global_load_b128   v[28:31], v6, s[\qs_s:$(\qs_s + 1)], offset:128
+    global_load_b128   v[32:35], v6, s[\qs_s:$(\qs_s + 1)], offset:144
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v11, v46, v36
+    v_fmac_f32         v\c, v11, v10
+    global_load_b32    v36,      v7, s[\ds_s:$(\ds_s + 1)], offset:32
+    s_waitcnt          vmcnt(0)
+    T16_DOT4_4         v10, 20, 28, 1
+    T16_DOT4_4         v10, 24, 32, 0
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v11, v47, v36
+    v_fmac_f32         v\c, v11, v10
+.endm
+
+.macro GLU_T16_Q_INIT
+    _IQ4XS_T16_INIT_LANE_AND_LUT
+.endm
+
+.macro GLU_T16_Q_LOAD_X_AND_A0
+    global_load_b128   v[28:31], v6, s[20:21], offset:0
+    global_load_b128   v[32:35], v6, s[20:21], offset:16
+    global_load_b32    v36,      v7, s[22:23], offset:0
+    global_load_b128   v[50:53], v6, s[20:21], offset:128
+    global_load_b128   v[54:57], v6, s[20:21], offset:144
+    global_load_b32    v58,      v7, s[22:23], offset:32
+    _IQ4XS_T16_LOAD_A  16
+    s_waitcnt          vmcnt(0)
+.endm
+
+.macro _IQ4XS_GLU_LUT_DOT src, x_lo, x_hi, init_zero=0
+    _IQ4XS_REG_LUT_NIB \src, v19
+  .if \init_zero
+    v_dot4_i32_i8      v10, v19, \x_lo, 0
+  .else
+    v_dot4_i32_i8      v10, v19, \x_lo, v10
+  .endif
+    v_lshrrev_b32      v15, 4,   \src
+    _IQ4XS_REG_LUT_NIB v15, v19
+    v_dot4_i32_i8      v10, v19, \x_hi, v10
+.endm
+
+.macro GLU_T16_Q_TILE acc, next_s=0
+    _IQ4XS_T16_UNPACK_SCALES
+    .for _d, 0, 4
+      .if _d == 0
+    _IQ4XS_GLU_LUT_DOT v$(20 + _d), v$(28 + _d), v$(32 + _d), 1
+      .else
+    _IQ4XS_GLU_LUT_DOT v$(20 + _d), v$(28 + _d), v$(32 + _d), 0
+      .endif
+    .endfor
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v11, v46, v36
+    v_fmac_f32         \acc, v11, v10
+    .for _d, 0, 4
+      .if _d == 0
+    _IQ4XS_GLU_LUT_DOT v$(24 + _d), v$(50 + _d), v$(54 + _d), 1
+      .else
+    _IQ4XS_GLU_LUT_DOT v$(24 + _d), v$(50 + _d), v$(54 + _d), 0
+      .endif
+    .endfor
+  .if \next_s > 0
+    _IQ4XS_T16_LOAD_A  \next_s
+  .endif
+    v_cvt_f32_i32      v10, v10
+    v_mul_f32          v11, v47, v58
+    v_fmac_f32         \acc, v11, v10
+  .if \next_s > 0
+    s_waitcnt          vmcnt(0)
+  .endif
+.endm
