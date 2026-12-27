@@ -92,6 +92,7 @@
 .equ MAP_G,     $(MAP_D + 1)
 .equ Q_OFF,     $(MAP_D + 2)
 .equ Q_TMP,     $(MAP_D + 4)
+.equ CALL_S,    92
 
 ; Helper: fast u32 quotient (num / den -> dst)
 .macro udiv_s dst, num, den, lbl
@@ -195,8 +196,8 @@
     s_addc_u32         s9, s9, 0
 .endm
 
-; Helper: compute block for one buffered KV slot
-.macro fa_compute_slot dim, tag, buf, is_tail=0
+; Helper: full slot body (emitted once per buffer A/B as outlined subroutines)
+.macro fa_compute_slot_body tag, buf, is_tail=0
 .if IS_Q8
     unpack_i8x8_to_f16 v$(\buf+1), v$(\buf+2)
 .for h, 0, $(GQA)
@@ -229,7 +230,8 @@
 .for h, 0, $(GQA)
     v_add_f32_dpp      v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) row_mirror
 .endfor
-.if \dim == 256
+    s_cmp_eq_u32       s16, 256
+    s_cbranch_scc0     \tag()_nod256
 .if GQA == 4
 .for h, 0, 4
     v_permlanex16_b32  v$(T0+h), v$(S_BASE+h), 0, 0
@@ -251,7 +253,7 @@
 .endfor
 .endfor
 .endif
-.endif
+\tag()_nod256:
     s_and_b32          s76, s27, 2
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     \tag()_nosc
@@ -321,6 +323,17 @@
 .endif
 \tag()_skip_h$(h):
 .endfor
+.endm
+
+; Helper: compute block for one buffered KV slot (calls outlined subroutine)
+.macro fa_compute_slot dim, tag, buf, is_tail=0
+.if (WGX_MODE == 2) && (\is_tail == 1)
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_slot_b_tail
+.elif \buf == BUF_A
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_slot_a
+.else
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_slot_b
+.endif
 .endm
 
 ; Helper: merge peer (v[BUF_A+1], v[BUF_A+2], v[BUF_A+4..BUF_A+11]) into head h
@@ -858,3 +871,20 @@ out_ns_nosink:
 .endif
 .endfor
     s_endpgm
+
+; =============================================================================
+; Outlined Subroutines (keep inner loops compact inside 32 KB L0 I-cache)
+; =============================================================================
+sub_slot_a:
+    fa_compute_slot_body sub_a, $(BUF_A), 0
+    s_setpc_b64        s[$(CALL_S):$(CALL_S+1)]
+
+sub_slot_b:
+    fa_compute_slot_body sub_b, $(BUF_B), 0
+    s_setpc_b64        s[$(CALL_S):$(CALL_S+1)]
+
+.if WGX_MODE == 2
+sub_slot_b_tail:
+    fa_compute_slot_body sub_bt, $(BUF_B), 1
+    s_setpc_b64        s[$(CALL_S):$(CALL_S+1)]
+.endif

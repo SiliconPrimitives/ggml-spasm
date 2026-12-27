@@ -58,6 +58,11 @@
 .equ T6,        $(S_BASE + GQA + 6)
 .equ O_BASE,    $(S_BASE + GQA + 7)
 .equ Q_LOAD,    $(BUF_A)
+.if HAS_BIAS
+.equ CALL_S,    104
+.else
+.equ CALL_S,    92
+.endif
 
 ; Helper: fast u32 quotient (num / den -> dst)
 .macro udiv_s dst, num, den, lbl
@@ -134,74 +139,11 @@
 .endif
 \tag()_nobi_ld:
 .endif
-.if IS_K4V4
-    v_perm_b32         v$(T3), v$(\buf+1), v$(\buf), v$(V_PERM)
-    v_and_b32          v$(T0), 0x0f0f0f0f, v$(T3)
-    v_lshrrev_b32      v$(T1), 4, v$(T3)
-    v_and_b32          v$(T1), 0x0f0f0f0f, v$(T1)
-    v_add_nc_u32       v$(T0), s74, v$(T0)
-    v_xor_b32          v$(T0), s75, v$(T0)
-    v_add_nc_u32       v$(T1), s74, v$(T1)
-    v_xor_b32          v$(T1), s75, v$(T1)
-    v_mov_b32_dpp      v$(T2), v$(\buf) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
-    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
-    v_cvt_f32_f16      v$(T2), v$(T2)
+.if \buf == BUF_A
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_k_dot_a
 .else
-    v_perm_b32         v$(T0), v$(\buf+1), v$(\buf), v$(K_PERM)
-    v_perm_b32         v$(T1), v$(\buf+2), v$(\buf+1), v$(K_PERM)
-    v_mov_b32_dpp      v$(T2), v$(\buf) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
-    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
-    v_cvt_f32_f16      v$(T2), v$(T2)
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_k_dot_b
 .endif
-.for h, 0, $(GQA)
-    v_dot4_i32_i8      v$(S_BASE+h), v$(3*h), v$(T0), 0
-    v_dot4_i32_i8      v$(S_BASE+h), v$(3*h+1), v$(T1), v$(S_BASE+h)
-.endfor
-.for h, 0, $(GQA)
-    v_add_nc_u32_dpp   v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-.endfor
-.for h, 0, $(GQA)
-    v_add_nc_u32_dpp   v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-.endfor
-.for h, 0, $(GQA)
-    v_cvt_f32_i32      v$(S_BASE+h), v$(S_BASE+h)
-    v_mul_f32          v$(T3), v$(3*h+2), v$(T2)
-    v_mul_f32          v$(S_BASE+h), v$(S_BASE+h), v$(T3)
-.endfor
-.for h, 0, $(GQA)
-    v_add_f32_dpp      v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) row_half_mirror
-.endfor
-.for h, 0, $(GQA)
-    v_add_f32_dpp      v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) row_mirror
-.endfor
-.if \dim >= 256
-.for h, 0, $(GQA)
-    v_permlanex16_b32  v$(T3), v$(S_BASE+h), 0, 0
-    v_add_f32          v$(S_BASE+h), v$(S_BASE+h), v$(T3)
-.endfor
-.endif
-.if \dim == 512
-.for h, 0, $(GQA)
-    v_readlane_b32     s76, v$(S_BASE+h), 0
-    v_readlane_b32     s77, v$(S_BASE+h), 32
-    v_mov_b32          v$(S_BASE+h), s76
-    v_add_f32          v$(S_BASE+h), s77, v$(S_BASE+h)
-.endfor
-.endif
-    s_and_b32          s76, s27, 2
-    s_cmp_eq_u32       s76, 0
-    s_cbranch_scc1     \tag()_nosc
-.for h, 0, $(GQA)
-    v_max_f32          v$(S_BASE+h), s86, v$(S_BASE+h)
-    v_min_f32          v$(S_BASE+h), s87, v$(S_BASE+h)
-    v_mul_f32          v$(S_BASE+h), s71, v$(S_BASE+h)
-    v_exp_f32          v$(S_BASE+h), v$(S_BASE+h)
-    v_add_f32          v$(S_BASE+h), 1.0, v$(S_BASE+h)
-    v_rcp_f32          v$(S_BASE+h), v$(S_BASE+h)
-    v_fma_f32          v$(S_BASE+h), -2.0, v$(S_BASE+h), 1.0
-    v_mul_f32          v$(S_BASE+h), s29, v$(S_BASE+h)
-.endfor
-\tag()_nosc:
     s_cmp_eq_u32       s72, 0
     s_cbranch_scc1     \tag()_nomask
 .if \is_tail
@@ -333,102 +275,11 @@
 .endif
 \tag()_nobias:
 .endif
-.if IS_K4V4 && (\dim == 512)
-    s_cmp_eq_u32       s59, 1
-    s_cbranch_scc1     \tag()_vd_rdy
-    v_mov_b32_dpp      v$(T2), v$(\buf+K_REGS) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
-    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
-    v_cvt_f32_f16      v$(T2), v$(T2)
-\tag()_vd_rdy:
+.if \buf == BUF_A
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_sm_v_a
 .else
-    v_mov_b32_dpp      v$(T2), v$(\buf+K_REGS) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
-    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
-    v_cvt_f32_f16      v$(T2), v$(T2)
+    s_call_b64         s[$(CALL_S):$(CALL_S+1)], sub_sm_v_b
 .endif
-.for h, 0, $(GQA)
-    v_max_f32          v$(T3), v$(ML_BASE+2*h), v$(S_BASE+h)
-    v_cmp_ne_u32       vcc, 0xff800000, v$(T3)
-    s_cbranch_vccz     \tag()_z_h$(h)
-    v_cmp_ne_u32       vcc, v$(ML_BASE+2*h), v$(T3)
-    s_cbranch_vccz     \tag()_nr_h$(h)
-    v_cmp_ne_u32       vcc, 0xff800000, v$(T3)
-    v_sub_f32          v$(T4), v$(ML_BASE+2*h), v$(T3)
-    v_mul_f32          v$(T4), s70, v$(T4)
-    v_exp_f32          v$(T4), v$(T4)
-    v_sub_f32          v$(T5), v$(S_BASE+h), v$(T3)
-    v_mul_f32          v$(T5), s70, v$(T5)
-    v_exp_f32          v$(T5), v$(T5)
-    v_cndmask_b32      v$(T4), 0, v$(T4), vcc
-    v_cndmask_b32      v$(T5), 0, v$(T5), vcc
-    v_mov_b32          v$(ML_BASE+2*h), v$(T3)
-    v_fma_f32          v$(ML_BASE+2*h+1), v$(ML_BASE+2*h+1), v$(T4), v$(T5)
-    v_mul_f32          v$(S_BASE+h), v$(T5), v$(T2)
-.for j, 0, 8
-    v_mul_f32          v$(O_BASE+8*h+j), v$(O_BASE+8*h+j), v$(T4)
-.endfor
-    s_branch           \tag()_ph_h$(h)
-\tag()_nr_h$(h):
-    v_sub_f32          v$(T5), v$(S_BASE+h), v$(ML_BASE+2*h)
-    v_mul_f32          v$(T5), s70, v$(T5)
-    v_exp_f32          v$(T5), v$(T5)
-    v_cmp_ne_u32       vcc, 0xff800000, v$(S_BASE+h)
-    v_cndmask_b32      v$(T5), 0, v$(T5), vcc
-    v_add_f32          v$(ML_BASE+2*h+1), v$(ML_BASE+2*h+1), v$(T5)
-    v_mul_f32          v$(S_BASE+h), v$(T5), v$(T2)
-    s_branch           \tag()_ph_h$(h)
-\tag()_z_h$(h):
-    v_mov_b32          v$(S_BASE+h), 0
-\tag()_ph_h$(h):
-.endfor
-    v_or_b32           v$(T3), v$(S_BASE+0), v$(S_BASE+1)
-.for h, 2, $(GQA)
-    v_or_b32           v$(T3), v$(T3), v$(S_BASE+h)
-.endfor
-    v_and_b32          v$(T3), 0x7fffffff, v$(T3)
-    v_cmp_ne_u32       vcc, 0, v$(T3)
-    s_cbranch_vccz     \tag()_done
-.if IS_K4V4 && (\dim == 512)
-    s_cmp_eq_u32       s59, 1
-    s_cbranch_scc1     \tag()_v_from_k
-    v_perm_b32         v$(T3), v$(\buf+K_REGS+1), v$(\buf+K_REGS), v$(V_PERM)
-    s_branch           \tag()_v_unp
-\tag()_v_from_k:
-    v_perm_b32         v$(T3), v$(\buf+1), v$(\buf), v$(V_PERM)
-\tag()_v_unp:
-.else
-    v_perm_b32         v$(T3), v$(\buf+K_REGS+1), v$(\buf+K_REGS), v$(V_PERM)
-.endif
-    v_and_b32          v$(T0), 0x0f0f0f0f, v$(T3)
-    v_lshrrev_b32      v$(T1), 4, v$(T3)
-    v_and_b32          v$(T1), 0x0f0f0f0f, v$(T1)
-    v_cvt_f32_ubyte0   v$(T3), v$(T0)
-    v_cvt_f32_ubyte1   v$(T4), v$(T0)
-    v_cvt_f32_ubyte2   v$(T5), v$(T0)
-    v_cvt_f32_ubyte3   v$(T6), v$(T0)
-    v_add_f32          v$(T3), s73, v$(T3)
-    v_add_f32          v$(T4), s73, v$(T4)
-    v_add_f32          v$(T5), s73, v$(T5)
-    v_add_f32          v$(T6), s73, v$(T6)
-.for h, 0, $(GQA)
-    v_fmac_f32         v$(O_BASE+8*h+0), v$(S_BASE+h), v$(T3)
-    v_fmac_f32         v$(O_BASE+8*h+1), v$(S_BASE+h), v$(T4)
-    v_fmac_f32         v$(O_BASE+8*h+2), v$(S_BASE+h), v$(T5)
-    v_fmac_f32         v$(O_BASE+8*h+3), v$(S_BASE+h), v$(T6)
-.endfor
-    v_cvt_f32_ubyte0   v$(T3), v$(T1)
-    v_cvt_f32_ubyte1   v$(T4), v$(T1)
-    v_cvt_f32_ubyte2   v$(T5), v$(T1)
-    v_cvt_f32_ubyte3   v$(T6), v$(T1)
-    v_add_f32          v$(T3), s73, v$(T3)
-    v_add_f32          v$(T4), s73, v$(T4)
-    v_add_f32          v$(T5), s73, v$(T5)
-    v_add_f32          v$(T6), s73, v$(T6)
-.for h, 0, $(GQA)
-    v_fmac_f32         v$(O_BASE+8*h+4), v$(S_BASE+h), v$(T3)
-    v_fmac_f32         v$(O_BASE+8*h+5), v$(S_BASE+h), v$(T4)
-    v_fmac_f32         v$(O_BASE+8*h+6), v$(S_BASE+h), v$(T5)
-    v_fmac_f32         v$(O_BASE+8*h+7), v$(S_BASE+h), v$(T6)
-.endfor
 .if \is_tail == 0
 .if HAS_BIAS
     s_branch           \tag()_done
@@ -878,6 +729,9 @@ mask_mode_done:
 .if HAS_D512
     s_cmp_eq_u32       s16, 512
     s_cbranch_scc1     map_d512
+.if IS_K4V4
+    s_mov_b32          s59, 0
+.endif
 .endif
     s_cmp_eq_u32       s16, 256
     s_cbranch_scc1     map_d256
@@ -1193,3 +1047,210 @@ out_h2_skip:
 .endif
 .endfor
     s_endpgm
+
+; =============================================================================
+; Outlined Subroutines (keep inner loops compact inside 32 KB L0 I-cache)
+; =============================================================================
+sub_k_dot_a:
+.if IS_K4V4
+    v_perm_b32         v$(T3), v$(BUF_A+1), v$(BUF_A), v$(V_PERM)
+    v_and_b32          v$(T0), 0x0f0f0f0f, v$(T3)
+    v_lshrrev_b32      v$(T1), 4, v$(T3)
+    v_and_b32          v$(T1), 0x0f0f0f0f, v$(T1)
+    v_add_nc_u32       v$(T0), s74, v$(T0)
+    v_xor_b32          v$(T0), s75, v$(T0)
+    v_add_nc_u32       v$(T1), s74, v$(T1)
+    v_xor_b32          v$(T1), s75, v$(T1)
+    v_mov_b32_dpp      v$(T2), v$(BUF_A) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
+    v_cvt_f32_f16      v$(T2), v$(T2)
+.else
+    v_perm_b32         v$(T0), v$(BUF_A+1), v$(BUF_A), v$(K_PERM)
+    v_perm_b32         v$(T1), v$(BUF_A+2), v$(BUF_A+1), v$(K_PERM)
+    v_mov_b32_dpp      v$(T2), v$(BUF_A) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
+    v_cvt_f32_f16      v$(T2), v$(T2)
+.endif
+    s_branch           sub_k_dot_body
+
+sub_k_dot_b:
+.if IS_K4V4
+    v_perm_b32         v$(T3), v$(BUF_B+1), v$(BUF_B), v$(V_PERM)
+    v_and_b32          v$(T0), 0x0f0f0f0f, v$(T3)
+    v_lshrrev_b32      v$(T1), 4, v$(T3)
+    v_and_b32          v$(T1), 0x0f0f0f0f, v$(T1)
+    v_add_nc_u32       v$(T0), s74, v$(T0)
+    v_xor_b32          v$(T0), s75, v$(T0)
+    v_add_nc_u32       v$(T1), s74, v$(T1)
+    v_xor_b32          v$(T1), s75, v$(T1)
+    v_mov_b32_dpp      v$(T2), v$(BUF_B) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
+    v_cvt_f32_f16      v$(T2), v$(T2)
+.else
+    v_perm_b32         v$(T0), v$(BUF_B+1), v$(BUF_B), v$(K_PERM)
+    v_perm_b32         v$(T1), v$(BUF_B+2), v$(BUF_B+1), v$(K_PERM)
+    v_mov_b32_dpp      v$(T2), v$(BUF_B) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
+    v_cvt_f32_f16      v$(T2), v$(T2)
+.endif
+sub_k_dot_body:
+.for h, 0, $(GQA)
+    v_dot4_i32_i8      v$(S_BASE+h), v$(3*h), v$(T0), 0
+    v_dot4_i32_i8      v$(S_BASE+h), v$(3*h+1), v$(T1), v$(S_BASE+h)
+.endfor
+.for h, 0, $(GQA)
+    v_add_nc_u32_dpp   v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+.endfor
+.for h, 0, $(GQA)
+    v_add_nc_u32_dpp   v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+.endfor
+.for h, 0, $(GQA)
+    v_cvt_f32_i32      v$(S_BASE+h), v$(S_BASE+h)
+    v_mul_f32          v$(T3), v$(3*h+2), v$(T2)
+    v_mul_f32          v$(S_BASE+h), v$(S_BASE+h), v$(T3)
+.endfor
+.for h, 0, $(GQA)
+    v_add_f32_dpp      v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) row_half_mirror
+.endfor
+.for h, 0, $(GQA)
+    v_add_f32_dpp      v$(S_BASE+h), v$(S_BASE+h), v$(S_BASE+h) row_mirror
+.endfor
+    s_cmp_ge_u32       s16, 256
+    s_cbranch_scc0     sub_k_dot_sc
+.for h, 0, $(GQA)
+    v_permlanex16_b32  v$(T3), v$(S_BASE+h), 0, 0
+    v_add_f32          v$(S_BASE+h), v$(S_BASE+h), v$(T3)
+.endfor
+.if HAS_D512
+    s_cmp_eq_u32       s16, 512
+    s_cbranch_scc0     sub_k_dot_sc
+.for h, 0, $(GQA)
+    v_readlane_b32     s76, v$(S_BASE+h), 0
+    v_readlane_b32     s77, v$(S_BASE+h), 32
+    v_mov_b32          v$(S_BASE+h), s76
+    v_add_f32          v$(S_BASE+h), s77, v$(S_BASE+h)
+.endfor
+.endif
+sub_k_dot_sc:
+    s_and_b32          s76, s27, 2
+    s_cmp_eq_u32       s76, 0
+    s_cbranch_scc1     sub_k_dot_ret
+.for h, 0, $(GQA)
+    v_max_f32          v$(S_BASE+h), s86, v$(S_BASE+h)
+    v_min_f32          v$(S_BASE+h), s87, v$(S_BASE+h)
+    v_mul_f32          v$(S_BASE+h), s71, v$(S_BASE+h)
+    v_exp_f32          v$(S_BASE+h), v$(S_BASE+h)
+    v_add_f32          v$(S_BASE+h), 1.0, v$(S_BASE+h)
+    v_rcp_f32          v$(S_BASE+h), v$(S_BASE+h)
+    v_fma_f32          v$(S_BASE+h), -2.0, v$(S_BASE+h), 1.0
+    v_mul_f32          v$(S_BASE+h), s29, v$(S_BASE+h)
+.endfor
+sub_k_dot_ret:
+    s_setpc_b64        s[$(CALL_S):$(CALL_S+1)]
+
+sub_sm_v_a:
+.if IS_K4V4 && HAS_D512
+    s_cmp_eq_u32       s59, 1
+    s_cbranch_scc1     sub_sm_v_a_keqv
+.endif
+    v_mov_b32_dpp      v$(T2), v$(BUF_A+K_REGS) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
+    v_cvt_f32_f16      v$(T2), v$(T2)
+    v_perm_b32         v$(T0), v$(BUF_A+K_REGS+1), v$(BUF_A+K_REGS), v$(V_PERM)
+    s_branch           sub_sm_v_body
+.if IS_K4V4 && HAS_D512
+sub_sm_v_a_keqv:
+    v_perm_b32         v$(T0), v$(BUF_A+1), v$(BUF_A), v$(V_PERM)
+    s_branch           sub_sm_v_body
+.endif
+
+sub_sm_v_b:
+.if IS_K4V4 && HAS_D512
+    s_cmp_eq_u32       s59, 1
+    s_cbranch_scc1     sub_sm_v_b_keqv
+.endif
+    v_mov_b32_dpp      v$(T2), v$(BUF_B+K_REGS) quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_lshrrev_b32      v$(T2), v$(D_SHIFT), v$(T2)
+    v_cvt_f32_f16      v$(T2), v$(T2)
+    v_perm_b32         v$(T0), v$(BUF_B+K_REGS+1), v$(BUF_B+K_REGS), v$(V_PERM)
+.if IS_K4V4 && HAS_D512
+    s_branch           sub_sm_v_body
+sub_sm_v_b_keqv:
+    v_perm_b32         v$(T0), v$(BUF_B+1), v$(BUF_B), v$(V_PERM)
+.endif
+sub_sm_v_body:
+.for h, 0, $(GQA)
+    v_max_f32          v$(T3), v$(ML_BASE+2*h), v$(S_BASE+h)
+    v_cmp_ne_u32       vcc, 0xff800000, v$(T3)
+    s_cbranch_vccz     sub_sm_z_h$(h)
+    v_cmp_ne_u32       vcc, v$(ML_BASE+2*h), v$(T3)
+    s_cbranch_vccz     sub_sm_nr_h$(h)
+    v_cmp_ne_u32       vcc, 0xff800000, v$(T3)
+    v_sub_f32          v$(T4), v$(ML_BASE+2*h), v$(T3)
+    v_mul_f32          v$(T4), s70, v$(T4)
+    v_exp_f32          v$(T4), v$(T4)
+    v_sub_f32          v$(T5), v$(S_BASE+h), v$(T3)
+    v_mul_f32          v$(T5), s70, v$(T5)
+    v_exp_f32          v$(T5), v$(T5)
+    v_cndmask_b32      v$(T4), 0, v$(T4), vcc
+    v_cndmask_b32      v$(T5), 0, v$(T5), vcc
+    v_mov_b32          v$(ML_BASE+2*h), v$(T3)
+    v_fma_f32          v$(ML_BASE+2*h+1), v$(ML_BASE+2*h+1), v$(T4), v$(T5)
+    v_mul_f32          v$(S_BASE+h), v$(T5), v$(T2)
+.for j, 0, 8
+    v_mul_f32          v$(O_BASE+8*h+j), v$(O_BASE+8*h+j), v$(T4)
+.endfor
+    s_branch           sub_sm_ph_h$(h)
+sub_sm_nr_h$(h):
+    v_sub_f32          v$(T5), v$(S_BASE+h), v$(ML_BASE+2*h)
+    v_mul_f32          v$(T5), s70, v$(T5)
+    v_exp_f32          v$(T5), v$(T5)
+    v_cmp_ne_u32       vcc, 0xff800000, v$(S_BASE+h)
+    v_cndmask_b32      v$(T5), 0, v$(T5), vcc
+    v_add_f32          v$(ML_BASE+2*h+1), v$(ML_BASE+2*h+1), v$(T5)
+    v_mul_f32          v$(S_BASE+h), v$(T5), v$(T2)
+    s_branch           sub_sm_ph_h$(h)
+sub_sm_z_h$(h):
+    v_mov_b32          v$(S_BASE+h), 0
+sub_sm_ph_h$(h):
+.endfor
+    v_or_b32           v$(T3), v$(S_BASE+0), v$(S_BASE+1)
+.for h, 2, $(GQA)
+    v_or_b32           v$(T3), v$(T3), v$(S_BASE+h)
+.endfor
+    v_and_b32          v$(T3), 0x7fffffff, v$(T3)
+    v_cmp_ne_u32       vcc, 0, v$(T3)
+    s_cbranch_vccz     sub_sm_v_ret
+    v_lshrrev_b32      v$(T1), 4, v$(T0)
+    v_and_b32          v$(T0), 0x0f0f0f0f, v$(T0)
+    v_and_b32          v$(T1), 0x0f0f0f0f, v$(T1)
+    v_cvt_f32_ubyte0   v$(T3), v$(T0)
+    v_cvt_f32_ubyte1   v$(T4), v$(T0)
+    v_cvt_f32_ubyte2   v$(T5), v$(T0)
+    v_cvt_f32_ubyte3   v$(T6), v$(T0)
+    v_add_f32          v$(T3), s73, v$(T3)
+    v_add_f32          v$(T4), s73, v$(T4)
+    v_add_f32          v$(T5), s73, v$(T5)
+    v_add_f32          v$(T6), s73, v$(T6)
+.for h, 0, $(GQA)
+    v_fmac_f32         v$(O_BASE+8*h+0), v$(S_BASE+h), v$(T3)
+    v_fmac_f32         v$(O_BASE+8*h+1), v$(S_BASE+h), v$(T4)
+    v_fmac_f32         v$(O_BASE+8*h+2), v$(S_BASE+h), v$(T5)
+    v_fmac_f32         v$(O_BASE+8*h+3), v$(S_BASE+h), v$(T6)
+.endfor
+    v_cvt_f32_ubyte0   v$(T3), v$(T1)
+    v_cvt_f32_ubyte1   v$(T4), v$(T1)
+    v_cvt_f32_ubyte2   v$(T5), v$(T1)
+    v_cvt_f32_ubyte3   v$(T6), v$(T1)
+    v_add_f32          v$(T3), s73, v$(T3)
+    v_add_f32          v$(T4), s73, v$(T4)
+    v_add_f32          v$(T5), s73, v$(T5)
+    v_add_f32          v$(T6), s73, v$(T6)
+.for h, 0, $(GQA)
+    v_fmac_f32         v$(O_BASE+8*h+4), v$(S_BASE+h), v$(T3)
+    v_fmac_f32         v$(O_BASE+8*h+5), v$(S_BASE+h), v$(T4)
+    v_fmac_f32         v$(O_BASE+8*h+6), v$(S_BASE+h), v$(T5)
+    v_fmac_f32         v$(O_BASE+8*h+7), v$(S_BASE+h), v$(T6)
+.endfor
+sub_sm_v_ret:
+    s_setpc_b64        s[$(CALL_S):$(CALL_S+1)]
