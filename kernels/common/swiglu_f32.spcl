@@ -1,0 +1,18 @@
+// Portable SWIGLU F32: dst[i] = silu(a[i]) * b[i] (64 elements per workgroup)
+kernel swiglu_f32(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    n: u32,
+) {
+    let base = gid.x * 64;
+    let ones = splat(1.0);
+    @unroll for k in 0..64 step W {
+        let idx = base + k;
+        let m = (idx + lane_id()) < n;
+        let a = vload_masked(ptr_a + idx, m, 0.0);
+        let b = vload_masked(ptr_b + idx, m, 0.0);
+        let sig = rcp(ones + exp(-a));
+        vstore_masked(ptr_c + idx, a * sig * b, m);
+    }
+}

@@ -2821,11 +2821,10 @@ enum ggml_status op_swiglu(
             .n     = (uint32_t)n_elem,
             .pad   = 0u,
         };
-        return dispatch_async(
+        return dispatch_spcl_tile(
             bctx, SPASM_K(bctx, "swiglu_f32"),
-            align_up_u32((uint32_t)n_elem, 64u), 1u, 1u,
-            64u, 1u, 1u,
-            0u, &ka, sizeof(ka)
+            (uint32_t)n_elem, 64u, 1u, 1u,
+            &ka, sizeof(ka)
         );
     }
 
@@ -2840,7 +2839,6 @@ enum ggml_status op_swiglu(
     const size_t   nb_c1  = dst->nb[1];
     const uint64_t off_a  = (!src1 && swapped)  ? (uint64_t)nc * sizeof(float) : 0u;
     const uint64_t off_b  = (!src1 && !swapped) ? (uint64_t)nc * sizeof(float) : 0u;
-    const uint32_t grid_x = align_up_u32((uint32_t)nc, 64u);
 
     for (int64_t r = 0; r < nr; r++) {
         struct ka_swiglu ka = {
@@ -2850,11 +2848,10 @@ enum ggml_status op_swiglu(
             .n     = (uint32_t)nc,
             .pad   = 0u,
         };
-        enum ggml_status st = dispatch_async(
+        enum ggml_status st = dispatch_spcl_tile(
             bctx, SPASM_K(bctx, "swiglu_f32"),
-            grid_x, 1u, 1u,
-            64u, 1u, 1u,
-            0u, &ka, sizeof(ka)
+            (uint32_t)nc, 64u, 1u, 1u,
+            &ka, sizeof(ka)
         );
         if (st != GGML_STATUS_SUCCESS) {
             return st;
@@ -3181,8 +3178,7 @@ enum ggml_status op_fill(
     float val = 0.0f;
     memcpy(&val, dst->op_params, sizeof(float));
 
-    const bool is_f16 = (dst->type == GGML_TYPE_F16);
-    struct spasm_kslot * kern = is_f16 ? SPASM_K(bctx, "fill_f16") : SPASM_K(bctx, "fill_f32");
+    struct spasm_kslot * kern = (dst->type == GGML_TYPE_F16) ? SPASM_K(bctx, "fill_f16") : SPASM_K(bctx, "fill_f32");
 
     if (ggml_is_contiguous(dst)) {
         struct ka_fill ka = {
@@ -3191,20 +3187,11 @@ enum ggml_status op_fill(
             .val     = val,
             .pad     = {0, 0, 0, 0},
         };
-        if (is_f16) {
-            return dispatch_async(
-                bctx, kern,
-                align_up_u32((uint32_t)n_elem, 64u), 1u, 1u,
-                64u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-        }
         return dispatch_spcl_tile(bctx, kern, (uint32_t)n_elem, 64u, 1u, 1u, &ka, sizeof(ka));
     }
 
     const uint64_t base_d = tensor_va(dst);
     const uint32_t ne0    = (uint32_t)dst->ne[0];
-    const uint32_t grid_x = align_up_u32(ne0, 64u);
     for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
         for (int64_t i2 = 0; i2 < dst->ne[2]; i2++) {
             for (int64_t i1 = 0; i1 < dst->ne[1]; i1++) {
@@ -3214,9 +3201,7 @@ enum ggml_status op_fill(
                     .val     = val,
                     .pad     = {0, 0, 0, 0},
                 };
-                enum ggml_status st = is_f16
-                    ? dispatch_async(bctx, kern, grid_x, 1u, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka))
-                    : dispatch_spcl_tile(bctx, kern, ne0, 64u, 1u, 1u, &ka, sizeof(ka));
+                enum ggml_status st = dispatch_spcl_tile(bctx, kern, ne0, 64u, 1u, 1u, &ka, sizeof(ka));
                 if (st != GGML_STATUS_SUCCESS) {
                     return st;
                 }
@@ -6421,7 +6406,6 @@ enum ggml_status op_silu_back(
     const uint64_t base_g = tensor_va(grad);
     const uint64_t base_x = tensor_va(src1);
     const uint64_t base_d = tensor_va(dst);
-    const uint32_t gx = (uint32_t)(((nc + 63) / 64) * 64);
     const uint32_t is_f16 = (grad->type == GGML_TYPE_F16) ? 1u : 0u;
     for (int64_t r0 = 0; r0 < nr; r0 += 65535) {
         int64_t chunk = nr - r0;
@@ -6436,7 +6420,7 @@ enum ggml_status op_silu_back(
             .nb_x1    = (uint32_t)src1->nb[1],
             .nb_dst1  = (uint32_t)dst->nb[1],
         };
-        enum ggml_status st = dispatch_async(bctx, SPASM_K(bctx, "silu_back"), gx, (uint32_t)chunk, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+        enum ggml_status st = dispatch_spcl_tile(bctx, SPASM_K(bctx, "silu_back"), (uint32_t)nc, 64u, (uint32_t)chunk, 1u, &ka, sizeof(ka));
         if (st != GGML_STATUS_SUCCESS) return st;
     }
     return GGML_STATUS_SUCCESS;

@@ -1,0 +1,48 @@
+// Portable 2D-Batched SILU_BACK (F32 & F16):
+//   dx = dy * s * (1 + x * (1 - s)),  s = 1 / (1 + exp(-x))
+// Launch: groups = (ceil(nc / 64), nr_chunk, 1)
+kernel silu_back(
+    ptr_grad: ptr<u8>,
+    ptr_x: ptr<u8>,
+    ptr_dst: ptr<u8>,
+    nc: u32,
+    is_f16: u32,
+    nb_grad1: u32,
+    nb_x1: u32,
+    nb_dst1: u32,
+) {
+    let row = gid.y;
+    let g = byte_offset(ptr_grad, mul_wide(row, nb_grad1));
+    let px = byte_offset(ptr_x, mul_wide(row, nb_x1));
+    let d = byte_offset(ptr_dst, mul_wide(row, nb_dst1));
+    let base = gid.x * 64;
+    let ones = splat(1.0);
+
+    if is_f16 != 0 {
+        let g16 = g as ptr<f16>;
+        let x16 = px as ptr<f16>;
+        let d16 = d as ptr<f16>;
+        @unroll for k in 0..64 step W {
+            let idx = base + k;
+            let m = (idx + lane_id()) < nc;
+            let dy = vload_masked(g16 + idx, m, 0.0);
+            let x = vload_masked(x16 + idx, m, 0.0);
+            let s = rcp(ones + exp(-x));
+            let dx = dy * s * fma(x, ones - s, ones);
+            vstore_masked(d16 + idx, dx, m);
+        }
+    } else {
+        let g32 = g as ptr<f32>;
+        let x32 = px as ptr<f32>;
+        let d32 = d as ptr<f32>;
+        @unroll for k in 0..64 step W {
+            let idx = base + k;
+            let m = (idx + lane_id()) < nc;
+            let dy = vload_masked(g32 + idx, m, 0.0);
+            let x = vload_masked(x32 + idx, m, 0.0);
+            let s = rcp(ones + exp(-x));
+            let dx = dy * s * fma(x, ones - s, ones);
+            vstore_masked(d32 + idx, dx, m);
+        }
+    }
+}

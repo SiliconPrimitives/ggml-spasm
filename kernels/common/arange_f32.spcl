@@ -3,11 +3,11 @@ kernel arange_f32(
     ptr_dst: ptr<f32>,
     n: u32,
     start: f32,
-    step_val: f32,
+    step: f32,
 ) {
     let base = gid.x * 64;
     let vstart = splat(start);
-    let vstep = splat(step_val);
+    let vstep = splat(step);
     @unroll for k in 0..64 step W {
         let idx = base + k;
         let lanes = idx + lane_id();
