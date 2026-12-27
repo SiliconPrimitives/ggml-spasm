@@ -1,21 +1,21 @@
 ; RDNA4 (gfx1201) GET_ROWS Q5_K -> F32 (1 Wave32 per output row, K multiple of 256)
-.arch gfx1201
+.include "arch/ops.inc"
 .include "inc/get_rows_common.inc"
 
     GET_ROWS_PROLOGUE blk_shift=8
     v_lshlrev_b32      v12, 2, v0
 
 blk_loop:
-    s_load_b128        s[20:23], s[4:5], 0x0 scope:SCOPE_CU
-    global_load_u8     v11, v0, s[4:5] offset:16 scope:SCOPE_CU
+    s_load_b128        s[20:23], s[4:5], 0x0 $(ARCH_SCOPE_CU)
+    global_load_u8     v11, v0, s[4:5] offset:16 $(ARCH_SCOPE_CU)
     .for _g, 0, 4
-    global_load_u8     v$(6 + _g), v0, s[4:5] offset:$(48 + _g * 32) scope:SCOPE_CU
+    global_load_u8     v$(6 + _g), v0, s[4:5] offset:$(48 + _g * 32) $(ARCH_SCOPE_CU)
     .endr
-    s_wait_kmcnt       0
+    ARCH_WAIT_KM       0
     v_mov_b32          v14, s20
     v_lshrrev_b32      v15, 16, v14
     v_cvt_f32_f16      v14, v14
     v_cvt_f32_f16      v15, v15
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     GET_ROWS_K45_SUBBLOCKS is_q5=1
     GET_ROWS_EPILOGUE_PTR 176, 1024

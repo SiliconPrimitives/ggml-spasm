@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; RDNA4 (gfx1201) 3D-Batched Q8_0 -> F32 Copy/Dequantize
 .include "inc/cpy_common.inc"
     CPY_3D_PROLOGUE
@@ -8,9 +9,9 @@
     v_lshlrev_b32      v4, 3, v2
     v_add_nc_u32       v4, 2, v4
     v_add_nc_u32       v4, v3, v4
-    global_load_u16    v6, v3, s[16:17] scope:SCOPE_CU
-    global_load_b64    v[16:17], v4, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v6, v3, s[16:17] $(ARCH_SCOPE_CU)
+    global_load_b64    v[16:17], v4, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     v_cvt_f32_f16      v6, v6              ; d (bank 2)
     v_mov_b32          v7, v6              ; d (bank 3)
@@ -32,9 +33,9 @@
     v_lshlrev_b32      v3, 7, v1
     v_lshlrev_b32      v4, 5, v2
     v_add_nc_u32       v3, v3, v4
-    global_store_b128  v3, v[8:11],  s[18:19] offset:0  scope:SCOPE_CU
-    global_store_b128  v3, v[12:15], s[18:19] offset:16 scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v3, v[8:11],  s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_store_b128  v3, v[12:15], s[18:19] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
 
 done:
     s_endpgm

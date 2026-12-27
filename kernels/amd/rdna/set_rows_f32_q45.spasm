@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; Parameterized RDNA4 2D-Batched SET_ROWS F32 -> Q4_0/Q4_1/Q5_0/Q5_1
 ; Defines: QUANT={q4_0,q4_1,q5_0,q5_1}
 .include "inc/set_rows_common.inc"

@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; Parameterized RDNA4 (gfx1201) 2D-Batched SET_ROWS F32 -> {F32, F16, BF16}
 ; Defines: DST={f32, f16, bf16}
 .include "inc/set_rows_common.inc"

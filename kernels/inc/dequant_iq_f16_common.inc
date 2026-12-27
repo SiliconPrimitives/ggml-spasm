@@ -3,32 +3,32 @@
 .once
 
 .macro DEQUANT_IQ_PROLOGUE sb_bytes, has_sign_consts=1, scale_const=0
-.arch gfx1201
+.include "arch/ops.inc"
 .wg_dims 2
 
-    s_load_b256        s[4:11], s[0:1], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b256        s[4:11], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
 
     v_mov_b32          v1, ttmp7
     v_mul_lo_u32       v2, v1, s10
     v_mul_hi_u32       v3, v1, s10
     v_readfirstlane_b32 s12, v2
     v_readfirstlane_b32 s13, v3
-    s_add_co_u32       s4, s4, s12
-    s_add_co_ci_u32    s5, s5, s13
-    s_mul_i32          s14, ttmp9, $(\sb_bytes)
-    s_add_co_u32       s4, s4, s14
-    s_add_co_ci_u32    s5, s5, 0
+    ARCH_S_ADD_U32       s4, s4, s12
+    ARCH_S_ADDC_U32    s5, s5, s13
+    s_mul_i32          s14, $(ARCH_WGID_X), $(\sb_bytes)
+    ARCH_S_ADD_U32       s4, s4, s14
+    ARCH_S_ADDC_U32    s5, s5, 0
 
     v_mul_lo_u32       v2, v1, s11
     v_mul_hi_u32       v3, v1, s11
     v_readfirstlane_b32 s12, v2
     v_readfirstlane_b32 s13, v3
-    s_add_co_u32       s6, s6, s12
-    s_add_co_ci_u32    s7, s7, s13
-    s_lshl_b32         s14, ttmp9, 9
-    s_add_co_u32       s6, s6, s14
-    s_add_co_ci_u32    s7, s7, 0
+    ARCH_S_ADD_U32       s6, s6, s12
+    ARCH_S_ADDC_U32    s7, s7, s13
+    s_lshl_b32         s14, $(ARCH_WGID_X), 9
+    ARCH_S_ADD_U32       s6, s6, s14
+    ARCH_S_ADDC_U32    s7, s7, 0
 
 .if $(\has_sign_consts)
     s_mov_b32          s21, 0x00204081
@@ -85,7 +85,7 @@
     v_cvt_pk_rtz_f16_f32 v$(20 + _p), v$(_t0), v$(_t1)
 .endr
 
-    global_store_b128  v3, v[20:23], s[6:7] offset:0 scope:SCOPE_CU
-    s_wait_storecnt    0
+    global_store_b128  v3, v[20:23], s[6:7] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_STORE    0
     s_endpgm
 .endm

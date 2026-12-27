@@ -1,18 +1,49 @@
 ; RDNA 4 (gfx1200 / gfx1201) architecture primitive macros (`arch/ops.inc`)
 ; Included via `.include "arch/ops.inc"` — resolved automatically by SPPACK's target overlay chain.
+.once
 
 .arch gfx1201
 
 ; On GFX12 (RDNA 4), hardware delivers wgid_x in ttmp9 and (wgid_y | (wgid_z << 16)) in ttmp7.
 .setstr ARCH_WGID_X, "ttmp9"
+.setstr ARCH_SCOPE_CU, "scope:SCOPE_CU"
+.setstr ARCH_TH_LOAD_HT, "th:TH_LOAD_HT"
 
 .macro ARCH_WGID_Y dst_y
     s_and_b32          \dst_y, ttmp7, 0xffff
 .endm
 
+.macro ARCH_WGID_Z dst_z
+    s_lshr_b32         \dst_z, ttmp7, 16
+.endm
+
 .macro ARCH_WGID_YZ dst_y, dst_z
     s_and_b32          \dst_y, ttmp7, 0xffff
     s_lshr_b32         \dst_z, ttmp7, 16
+.endm
+
+.macro ARCH_V_MAX_F32 dst, src0, src1
+    v_max_num_f32      \dst, \src0, \src1
+.endm
+
+.macro ARCH_V_MIN_F32 dst, src0, src1
+    v_min_num_f32      \dst, \src0, \src1
+.endm
+
+.macro ARCH_V_MAX3_F32 dst, src0, src1, src2
+    v_max3_num_f32     \dst, \src0, \src1, \src2
+.endm
+
+.macro ARCH_V_MED3_F32 dst, src0, src1, src2
+    v_med3_num_f32     \dst, \src0, \src1, \src2
+.endm
+
+.macro ARCH_V_MAX_F32_DPP dst, src0, src1, ctrl
+    v_max_num_f32_dpp  \dst, \src0, \src1 \ctrl
+.endm
+
+.macro ARCH_V_MIN_F32_DPP dst, src0, src1, ctrl
+    v_min_num_f32_dpp  \dst, \src0, \src1 \ctrl
 .endm
 
 .macro ARCH_WAIT_KM n=0

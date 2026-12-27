@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; RDNA4 / RDNA3.5 Dequantize IQ2_XS -> F16 (1 Wave32 / 256-elem superblock)
 .include "inc/dequant_iq_f16_common.inc"
     DEQUANT_IQ_PROLOGUE 74, has_sign_consts=1, scale_const=0x3e000000
@@ -9,13 +10,13 @@
     v_lshlrev_b32      v6, 2, v6           ; (l>>1)*4
 
     v_mov_b32          v9, 0
-    global_load_u16    v12, v9, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u16    v13, v4, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v14, v5, s[4:5] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v12, v9, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v13, v4, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v14, v5, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_and_b32          v15, 511, v13
     v_lshlrev_b32      v15, 3, v15
-    global_load_b64    v[16:17], v15, s[8:9] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[16:17], v15, s[8:9] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     v_cvt_f32_f16      v12, v12
     v_bfe_u32          v14, v14, v6, 4
     v_lshl_or_b32      v14, v14, 1, 1
@@ -24,6 +25,6 @@
     v_mul_f32          v12, v12, v14
     v_lshrrev_b32      v13, 9, v13
     DEQUANT_IQ_PARITY_SIGNS v13
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     DEQUANT_IQ_APPLY_SIGNS
     DEQUANT_IQ_PACK_STORE

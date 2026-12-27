@@ -1,5 +1,5 @@
 ; RDNA4 (gfx1201) GET_ROWS IQ4_XS -> F32 (1 Wave32 per output row, K multiple of 256)
-.arch gfx1201
+.include "arch/ops.inc"
 .lds 16
 .include "inc/get_rows_common.inc"
 
@@ -10,8 +10,8 @@
     v_lshlrev_b32      v12, 2, v0
 
 blk_loop:
-    s_load_b64         s[20:21], s[4:5], 0x0 scope:SCOPE_CU
-    s_wait_kmcnt       0
+    s_load_b64         s[20:21], s[4:5], 0x0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_KM       0
     v_mov_b32          v14, s20
     v_cvt_f32_f16      v14, v14
     s_lshr_b32         s22, s20, 16
@@ -25,25 +25,25 @@ sub_loop:
     s_and_b32          s26, s22, 3
     s_lshl_b32         s26, s26, 4
     s_or_b32           s25, s25, s26
-    s_sub_co_u32       s25, s25, 32
+    ARCH_S_SUB_U32       s25, s25, 32
     v_cvt_f32_i32      v15, s25
     v_mul_f32          v15, v14, v15
     v_add_nc_u32       v6, s19, v11
-    global_load_u8     v7, v6, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u8     v7, v6, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_lshrrev_b32      v7, v13, v7
     v_and_b32          v7, 15, v7
     ds_load_i8         v7, v7
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
     v_cvt_f32_i32      v7, v7
     v_mul_f32          v7, v7, v15
     v_add_nc_u32       v8, s24, v12
-    global_store_b32   v8, v7, s[8:9] scope:SCOPE_CU
+    global_store_b32   v8, v7, s[8:9] $(ARCH_SCOPE_CU)
     s_lshr_b32         s23, s23, 4
     s_lshr_b32         s22, s22, 2
-    s_add_co_u32       s19, s19, 16
-    s_add_co_u32       s24, s24, 128
-    s_add_co_u32       s18, s18, 1
+    ARCH_S_ADD_U32       s19, s19, 16
+    ARCH_S_ADD_U32       s24, s24, 128
+    ARCH_S_ADD_U32       s18, s18, 1
     s_cmp_lt_u32       s18, 8
     s_cbranch_scc1     sub_loop
 

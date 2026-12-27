@@ -1,5 +1,5 @@
 ; RDNA4 (gfx1201) GET_ROWS Q8_0 -> F32 (1 Wave32 per output row, K multiple of 32)
-.arch gfx1201
+.include "arch/ops.inc"
 .include "inc/get_rows_common.inc"
 
     GET_ROWS_PROLOGUE blk_shift=5, use_off=1
@@ -10,11 +10,11 @@ blk_loop:
     v_mov_b32          v6, s18
     v_add_nc_u32       v7, s18, v11
     v_add_nc_u32       v8, s19, v12
-    global_load_u16    v9, v6, s[4:5] scope:SCOPE_CU
-    global_load_i8     v10, v7, s[4:5] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v9, v6, s[4:5] $(ARCH_SCOPE_CU)
+    global_load_i8     v10, v7, s[4:5] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v9, v9
     v_cvt_f32_i32      v10, v10
     v_mul_f32          v10, v10, v9
-    global_store_b32   v8, v10, s[8:9] scope:SCOPE_CU
+    global_store_b32   v8, v10, s[8:9] $(ARCH_SCOPE_CU)
     GET_ROWS_EPILOGUE_OFF 34, 128

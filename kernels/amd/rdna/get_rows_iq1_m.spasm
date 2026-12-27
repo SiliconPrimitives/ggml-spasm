@@ -1,5 +1,5 @@
 ; RDNA4 (gfx1201) GET_ROWS IQ1_M -> F32 (1 Wave32/row, K multiple of 256)
-.arch gfx1201
+.include "arch/ops.inc"
 .include "inc/get_rows_common.inc"
 
     GET_ROWS_PROLOGUE blk_shift=8, has_lut=1
@@ -22,16 +22,16 @@ blk_loop:
     v_add_nc_u32       v10, s19, v0
     v_add_nc_u32       v11, s19, v4
     v_add_nc_u32       v27, s19, v6
-    global_load_b64    v[28:29], v9, s[4:5] offset:48 scope:SCOPE_CU
-    global_load_u8     v13, v10, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v14, v11, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u16    v15, v27, s[4:5] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b64    v[28:29], v9, s[4:5] offset:48 $(ARCH_SCOPE_CU)
+    global_load_u8     v13, v10, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v14, v11, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v15, v27, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_u32          v14, v14, v5, 4
     v_and_b32          v18, 7, v14
     v_lshl_or_b32      v13, v18, 8, v13
     v_lshlrev_b32      v13, 3, v13
-    global_load_b64    v[16:17], v13, s[14:15] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[16:17], v13, s[14:15] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     v_bfe_u32          v12, v28, 12, 4
     v_lshrrev_b32      v18, 24, v28
     v_and_b32          v18, 0x00f0, v18
@@ -50,6 +50,6 @@ blk_loop:
     v_and_b32          v18, 8, v14
     v_cmp_ne_u32       vcc_lo, 0, v18
     v_cndmask_b32      v18, v25, v26, vcc_lo
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     GET_ROWS_IQ_STORE_I8X8 has_signs=0, has_delta=1
     GET_ROWS_EPILOGUE_OFF 56, 1024, has_lut=1

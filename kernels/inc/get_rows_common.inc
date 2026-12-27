@@ -2,13 +2,13 @@
 .once
 
 .macro GET_ROWS_PROLOGUE blk_shift, has_lut=0, use_off=0, lds_lut=0, lds_exec_s=20
-    s_load_b128        s[4:7], s[0:1], 0x0 scope:SCOPE_CU
-    s_load_b128        s[8:11], s[0:1], 0x10 scope:SCOPE_CU
-    s_load_b64         s[12:13], s[0:1], 0x20 scope:SCOPE_CU
+    s_load_b128        s[4:7], s[0:1], 0x0 $(ARCH_SCOPE_CU)
+    s_load_b128        s[8:11], s[0:1], 0x10 $(ARCH_SCOPE_CU)
+    s_load_b64         s[12:13], s[0:1], 0x20 $(ARCH_SCOPE_CU)
   .if \has_lut
-    s_load_b64         s[14:15], s[0:1], 0x38 scope:SCOPE_CU
+    s_load_b64         s[14:15], s[0:1], 0x38 $(ARCH_SCOPE_CU)
   .endif
-    s_wait_kmcnt       0
+    ARCH_WAIT_KM       0
   .if \lds_lut > 0
     v_cmp_eq_u32       vcc_lo, 0, v0
     s_and_saveexec_b32 s$(\lds_exec_s), vcc_lo
@@ -26,26 +26,26 @@
     .endif
     ds_store_b128      v16, v[20:23]
     s_mov_b32          exec_lo, s$(\lds_exec_s)
-    s_wait_dscnt       0
+    ARCH_WAIT_DS       0
   .endif
   .if \has_lut
-    s_mul_i32          s16, ttmp9, s13
+    s_mul_i32          s16, $(ARCH_WGID_X), s13
     v_mov_b32          v1, s16
-    global_load_b32    v2, v1, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v2, v1, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_lo_u32       v3, v2, s11
     v_mul_hi_u32       v4, v2, s11
     v_readfirstlane_b32 s16, v3
     v_readfirstlane_b32 s17, v4
-    s_add_co_u32       s4, s4, s16
-    s_add_co_ci_u32    s5, s5, s17
-    v_mov_b32          v5, ttmp9
+    ARCH_S_ADD_U32       s4, s4, s16
+    ARCH_S_ADDC_U32    s5, s5, s17
+    v_mov_b32          v5, $(ARCH_WGID_X)
     v_mul_lo_u32       v3, v5, s12
     v_mul_hi_u32       v4, v5, s12
     v_readfirstlane_b32 s16, v3
     v_readfirstlane_b32 s17, v4
-    s_add_co_u32       s8, s8, s16
-    s_add_co_ci_u32    s9, s9, s17
+    ARCH_S_ADD_U32       s8, s8, s16
+    ARCH_S_ADDC_U32    s9, s9, s17
     s_lshr_b32         s10, s10, \blk_shift
     s_mov_b32          s18, 0
     s_mov_b32          s19, 0
@@ -57,23 +57,23 @@
     v_and_b32          v2, 3, v0
     v_lshlrev_b32      v3, 5, v0
   .else
-    s_mul_i32          s14, ttmp9, s13
+    s_mul_i32          s14, $(ARCH_WGID_X), s13
     v_mov_b32          v1, s14
-    global_load_b32    v2, v1, s[6:7] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b32    v2, v1, s[6:7] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_mul_lo_u32       v3, v2, s11
     v_mul_hi_u32       v4, v2, s11
     v_readfirstlane_b32 s15, v3
     v_readfirstlane_b32 s16, v4
-    s_add_co_u32       s4, s4, s15
-    s_add_co_ci_u32    s5, s5, s16
-    v_mov_b32          v5, ttmp9
+    ARCH_S_ADD_U32       s4, s4, s15
+    ARCH_S_ADDC_U32    s5, s5, s16
+    v_mov_b32          v5, $(ARCH_WGID_X)
     v_mul_lo_u32       v3, v5, s12
     v_mul_hi_u32       v4, v5, s12
     v_readfirstlane_b32 s15, v3
     v_readfirstlane_b32 s16, v4
-    s_add_co_u32       s8, s8, s15
-    s_add_co_ci_u32    s9, s9, s16
+    ARCH_S_ADD_U32       s8, s8, s15
+    ARCH_S_ADDC_U32    s9, s9, s16
     s_lshr_b32         s10, s10, \blk_shift
     s_mov_b32          s17, 0
     .if \use_off
@@ -84,31 +84,31 @@
 .endm
 
 .macro GET_ROWS_EPILOGUE_PTR src_step, dst_step
-    s_add_co_u32       s4, s4, \src_step
-    s_add_co_ci_u32    s5, s5, 0
-    s_add_co_u32       s8, s8, \dst_step
-    s_add_co_ci_u32    s9, s9, 0
-    s_add_co_u32       s17, s17, 1
+    ARCH_S_ADD_U32       s4, s4, \src_step
+    ARCH_S_ADDC_U32    s5, s5, 0
+    ARCH_S_ADD_U32       s8, s8, \dst_step
+    ARCH_S_ADDC_U32    s9, s9, 0
+    ARCH_S_ADD_U32       s17, s17, 1
     s_cmp_lt_u32       s17, s10
     s_cbranch_scc1     blk_loop
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 .endm
 
 .macro GET_ROWS_EPILOGUE_OFF src_step, dst_step, has_lut=0
   .if \has_lut
-    s_add_co_u32       s19, s19, \src_step
-    s_add_co_u32       s20, s20, \dst_step
-    s_add_co_u32       s18, s18, 1
+    ARCH_S_ADD_U32       s19, s19, \src_step
+    ARCH_S_ADD_U32       s20, s20, \dst_step
+    ARCH_S_ADD_U32       s18, s18, 1
     s_cmp_lt_u32       s18, s10
   .else
-    s_add_co_u32       s18, s18, \src_step
-    s_add_co_u32       s19, s19, \dst_step
-    s_add_co_u32       s17, s17, 1
+    ARCH_S_ADD_U32       s18, s18, \src_step
+    ARCH_S_ADD_U32       s19, s19, \dst_step
+    ARCH_S_ADD_U32       s17, s17, 1
     s_cmp_lt_u32       s17, s10
   .endif
     s_cbranch_scc1     blk_loop
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
     s_endpgm
 .endm
 
@@ -133,7 +133,7 @@
         .endif
     v_mul_f32          v$(20 + _b), v$(20 + _b), v12
       .endr
-    global_store_b128  v8, v[20:23], s[8:9] offset:$(_w * 16) scope:SCOPE_CU
+    global_store_b128  v8, v[20:23], s[8:9] offset:$(_w * 16) $(ARCH_SCOPE_CU)
     .endr
 .endm
 
@@ -190,6 +190,6 @@
     v_cvt_f32_u32      v10, v10
     v_mul_f32          v10, v10, v16
     v_sub_f32          v10, v10, v17
-    global_store_b32   v12, v10, s[8:9] offset:$(_j * 128) scope:SCOPE_CU
+    global_store_b32   v12, v10, s[8:9] offset:$(_j * 128) $(ARCH_SCOPE_CU)
     .endr
 .endm

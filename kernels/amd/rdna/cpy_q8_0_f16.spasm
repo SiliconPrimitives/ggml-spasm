@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; RDNA4 (gfx1201) 3D-Batched Q8_0 -> F16 Dequantize (full 32-bit i1 in wg_x for nkv >= 65536)
 .include "inc/cpy_common.inc"
     CPY_3D_PROLOGUE    swap_i1_wgx=1
@@ -8,8 +9,8 @@
     v_lshlrev_b32      v4, 3, v2
     v_add_nc_u32       v4, 2, v4
     v_add_nc_u32       v4, v3, v4
-    global_load_u16    v6, v3, s[16:17] scope:SCOPE_CU
-    global_load_b64    v[16:17], v4, s[16:17] scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v6, v3, s[16:17] $(ARCH_SCOPE_CU)
+    global_load_b64    v[16:17], v4, s[16:17] $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
     CPY_Q48_F16_PACK_STORE 0xe480e480, xor_sign=1

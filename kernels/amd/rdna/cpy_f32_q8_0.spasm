@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; RDNA4 (gfx1201) 3D-Batched F32 -> Q8_0 Copy/Quantize
 ; 4 lanes per 32-element Q8_0 block (8 floats/lane -> 2 x global_load_b128, 1 x global_store_b64 + sub0 b16 scale).
 .include "inc/cpy_common.inc"
@@ -8,16 +9,16 @@
     v_lshlrev_b32      v3, 7, v1
     v_lshlrev_b32      v4, 5, v2
     v_add_nc_u32       v3, v3, v4
-    global_load_b128   v[8:11],  v3, s[16:17] offset:0  scope:SCOPE_CU
-    global_load_b128   v[12:15], v3, s[16:17] offset:16 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b128   v[8:11],  v3, s[16:17] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[12:15], v3, s[16:17] offset:16 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
 
-    v_max3_num_f32     v4, |v8|,  |v9|,  |v10|
-    v_max3_num_f32     v5, |v11|, |v12|, |v13|
-    v_max3_num_f32     v4, v4,    |v14|, |v15|
-    v_max_num_f32      v4, v4,    v5
-    v_max_num_f32_dpp  v4, v4, v4 quad_perm:[1,0,3,2]
-    v_max_num_f32_dpp  v4, v4, v4 quad_perm:[2,3,0,1]
+    ARCH_V_MAX3_F32     v4, |v8|,  |v9|,  |v10|
+    ARCH_V_MAX3_F32     v5, |v11|, |v12|, |v13|
+    ARCH_V_MAX3_F32     v4, v4,    |v14|, |v15|
+    ARCH_V_MAX_F32      v4, v4,    v5
+    ARCH_V_MAX_F32_DPP v4, v4, v4, quad_perm:[1,0,3,2]
+    ARCH_V_MAX_F32_DPP v4, v4, v4, quad_perm:[2,3,0,1]
 
     s_mov_b32          s30, 0x3c010204     ; 1/127.0f
     s_mov_b32          s31, 0x42fe0000     ; 127.0f
@@ -40,7 +41,7 @@
     v_dual_mul_f32     v$(_r), v$(_r), v6 :: v_dual_mul_f32 v$(_r+1), v$(_r+1), v7
 .endr
 .for _r, 8, 16
-    v_med3_num_f32     v$(_r), v$(_r), -s31, s31
+    ARCH_V_MED3_F32     v$(_r), v$(_r), -s31, s31
 .endr
 .for _r, 8, 16
     v_rndne_f32        v$(_r), v$(_r)
@@ -61,13 +62,13 @@
     v_lshlrev_b32      v5, 3, v2
     v_add_nc_u32       v5, 2, v5
     v_add_nc_u32       v5, v4, v5
-    global_store_b64   v5, v[16:17], s[18:19] scope:SCOPE_CU
+    global_store_b64   v5, v[16:17], s[18:19] $(ARCH_SCOPE_CU)
 
     v_cmp_eq_u32       vcc_lo, 0, v2
     s_and_saveexec_b32 s10, vcc_lo
-    global_store_b16   v4, v20, s[18:19] scope:SCOPE_CU
+    global_store_b16   v4, v20, s[18:19] $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s10
 
-    s_wait_storecnt    0
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm

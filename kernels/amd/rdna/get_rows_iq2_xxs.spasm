@@ -1,5 +1,5 @@
 ; RDNA4 (gfx1201) GET_ROWS IQ2_XXS -> F32 (1 Wave32/row, K multiple of 256)
-.arch gfx1201
+.include "arch/ops.inc"
 .include "inc/get_rows_common.inc"
 
     GET_ROWS_PROLOGUE blk_shift=8, has_lut=1
@@ -14,12 +14,12 @@ blk_loop:
     v_mov_b32          v9, s19
     v_add_nc_u32       v10, s19, v5
     v_add_nc_u32       v11, s19, v6
-    global_load_u16    v12, v9,  s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v13, v10, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_b32    v14, v11, s[4:5] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v12, v9,  s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v13, v10, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_b32    v14, v11, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_lshlrev_b32      v13, 3, v13
-    global_load_b64    v[16:17], v13, s[14:15] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[16:17], v13, s[14:15] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     v_cvt_f32_f16      v12, v12
     v_lshrrev_b32      v15, 28, v14
     v_lshl_or_b32      v15, v15, 1, 1
@@ -32,6 +32,6 @@ blk_loop:
     v_lshl_or_b32      v14, v30, 7, v14
     v_and_b32          v18, 15, v14
     v_lshrrev_b32      v19, 4, v14
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     GET_ROWS_IQ_STORE_I8X8 has_signs=1, has_delta=0
     GET_ROWS_EPILOGUE_OFF 66, 1024, has_lut=1

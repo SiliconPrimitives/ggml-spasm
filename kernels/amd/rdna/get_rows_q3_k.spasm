@@ -1,5 +1,5 @@
 ; RDNA4 (gfx1201) GET_ROWS Q3_K -> F32 (1 Wave32 per output row, K multiple of 256)
-.arch gfx1201
+.include "arch/ops.inc"
 .include "inc/get_rows_common.inc"
 
     GET_ROWS_PROLOGUE blk_shift=8
@@ -8,14 +8,14 @@
     v_mov_b32          v19, 0
 
 blk_loop:
-    global_load_u16    v14, v19, s[4:5] offset:108 scope:SCOPE_CU
-    global_load_u8     v8,  v0,  s[4:5] offset:0   scope:SCOPE_CU
-    global_load_u8     v6,  v0,  s[4:5] offset:32  scope:SCOPE_CU
-    global_load_u8     v7,  v0,  s[4:5] offset:64  scope:SCOPE_CU
+    global_load_u16    v14, v19, s[4:5] offset:108 $(ARCH_SCOPE_CU)
+    global_load_u8     v8,  v0,  s[4:5] offset:0   $(ARCH_SCOPE_CU)
+    global_load_u8     v6,  v0,  s[4:5] offset:32  $(ARCH_SCOPE_CU)
+    global_load_u8     v7,  v0,  s[4:5] offset:64  $(ARCH_SCOPE_CU)
     .for _k, 0, 6
-    global_load_u8     v$(20 + _k), v13, s[4:5] offset:$(96 + _k * 2) scope:SCOPE_CU
+    global_load_u8     v$(20 + _k), v13, s[4:5] offset:$(96 + _k * 2) $(ARCH_SCOPE_CU)
     .endr
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v14, v14
 
     .for _k, 0, 8
@@ -35,7 +35,7 @@ blk_loop:
     v_add_nc_u32       v10, -4, v10
     v_cvt_f32_i32      v10, v10
     v_mul_f32          v10, v10, v16
-    global_store_b32   v12, v10, s[8:9] offset:$(_k * 128) scope:SCOPE_CU
+    global_store_b32   v12, v10, s[8:9] offset:$(_k * 128) $(ARCH_SCOPE_CU)
     .endr
 
     GET_ROWS_EPILOGUE_PTR 110, 1024

@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; RDNA4 / RDNA3.5 Dequantize IQ1_M -> F16 (1 Wave32 / 256-elem superblock)
 .include "inc/dequant_iq_f16_common.inc"
     DEQUANT_IQ_PROLOGUE 56, has_sign_consts=0
@@ -17,16 +18,16 @@
     v_mov_b32          v26, 0xbe000000     ; -0.125f
 
     v_mov_b32          v9, 0
-    global_load_b64    v[28:29], v9, s[4:5] offset:48 scope:SCOPE_CU ; sc_lo, sc_hi
-    global_load_u8     v13, v0, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v14, v4, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u16    v15, v6, s[4:5] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_b64    v[28:29], v9, s[4:5] offset:48 $(ARCH_SCOPE_CU) ; sc_lo, sc_hi
+    global_load_u8     v13, v0, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v14, v4, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u16    v15, v6, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_u32          v14, v14, v5, 4
     v_and_b32          v18, 7, v14
     v_lshl_or_b32      v13, v18, 8, v13
     v_lshlrev_b32      v13, 3, v13
-    global_load_b64    v[16:17], v13, s[8:9] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b64    v[16:17], v13, s[8:9] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     ; reconstruct fp16 d from sc_lo (v28) and sc_hi (v29)
     v_bfe_u32          v12, v28, 12, 4
     v_lshrrev_b32      v18, 24, v28
@@ -46,6 +47,6 @@
     v_and_b32          v18, 8, v14
     v_cmp_ne_u32       vcc_lo, 0, v18
     v_cndmask_b32      v18, v25, v26, vcc_lo ; delta
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
 
     DEQUANT_IQ_PACK_STORE has_delta=1

@@ -1,3 +1,4 @@
+.include "arch/ops.inc"
 ; RDNA4 / RDNA3.5 Dequantize IQ3_S -> F16 (1 Wave32 / 256-elem superblock)
 .include "inc/dequant_iq_f16_common.inc"
     DEQUANT_IQ_PROLOGUE 110, has_sign_consts=1
@@ -14,21 +15,21 @@
     v_lshlrev_b32      v27, 2, v27         ; (ib & 1) * 4
 
     v_mov_b32          v9, 0
-    global_load_u16    v12, v9, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v13, v4, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v14, v4, s[4:5] offset:1 scope:SCOPE_CU
-    global_load_u8     v15, v5, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v24, v6, s[4:5] offset:0 scope:SCOPE_CU
-    global_load_u8     v30, v7, s[4:5] offset:0 scope:SCOPE_CU
-    s_wait_loadcnt     0
+    global_load_u16    v12, v9, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v13, v4, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v14, v4, s[4:5] offset:1 $(ARCH_SCOPE_CU)
+    global_load_u8     v15, v5, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v24, v6, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    global_load_u8     v30, v7, s[4:5] offset:0 $(ARCH_SCOPE_CU)
+    ARCH_WAIT_LOAD     0
     v_bfe_u32          v18, v15, v25, 1
     v_lshl_or_b32      v13, v18, 8, v13
     v_bfe_u32          v19, v15, v26, 1
     v_lshl_or_b32      v14, v19, 8, v14
     v_lshlrev_b32      v13, 2, v13
     v_lshlrev_b32      v14, 2, v14
-    global_load_b32    v16, v13, s[8:9] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
-    global_load_b32    v17, v14, s[8:9] offset:0 th:TH_LOAD_HT scope:SCOPE_CU
+    global_load_b32    v16, v13, s[8:9] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    global_load_b32    v17, v14, s[8:9] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
     v_cvt_f32_f16      v12, v12
     v_bfe_u32          v30, v30, v27, 4
     v_lshl_or_b32      v30, v30, 1, 1
@@ -36,6 +37,6 @@
     v_mul_f32          v12, v12, v30
     v_and_b32          v18, 15, v24
     v_lshrrev_b32      v19, 4, v24
-    s_wait_loadcnt     0
+    ARCH_WAIT_LOAD     0
     DEQUANT_IQ_APPLY_SIGNS
     DEQUANT_IQ_PACK_STORE
