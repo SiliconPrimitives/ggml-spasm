@@ -1,0 +1,132 @@
+// Portable GGML_OP_TOP_K_MASK (F32 / F16)
+// Launch: groups = (ne1, ne2, ne3), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel top_k_mask(
+    ptr_mask: ptr<f32>,
+    ptr_topk: ptr<i32>,
+    ptr_score: ptr<f32>,
+    ptr_blocks: ptr<i32>,
+    ptr_extra: ptr<i32>,
+    ptr_dst: ptr<f32>,
+    n_kv: u32,
+    n_top: u32,
+    n_blk: u32,
+    n_pick: u32,
+    n_extra: u32,
+    is_f16: u32,
+    mask_nb1: u32,
+    mask_nb2: u32,
+    mask_nb3: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    dst_nb3: u32,
+    topk_nb0: u32,
+    topk_nb1: u32,
+    topk_nb2: u32,
+    topk_nb3: u32,
+    score_nb0: u32,
+    score_nb1: u32,
+    score_nb2: u32,
+    score_nb3: u32,
+    blk_nb0: u32,
+    blk_nb1: u32,
+    extra_nb0: u32,
+    extra_nb1: u32,
+    extra_nb2: u32,
+    extra_nb3: u32,
+) {
+    let i1 = gid.x;
+    let i2 = gid.y;
+    let i3 = gid.z;
+
+    let has_score = !is_null(ptr_score);
+    let has_blocks = !is_null(ptr_blocks);
+    let has_extra = !is_null(ptr_extra);
+    let f16_mode = is_f16 != 0;
+
+    let p_mask = byte_offset(byte_offset(byte_offset(ptr_mask, mul_wide(i1, mask_nb1)), mul_wide(i2, mask_nb2)), mul_wide(i3, mask_nb3));
+    let p_dst = byte_offset(byte_offset(byte_offset(ptr_dst, mul_wide(i1, dst_nb1)), mul_wide(i2, dst_nb2)), mul_wide(i3, dst_nb3));
+    let p_topk = byte_offset(byte_offset(byte_offset(ptr_topk, mul_wide(i1, topk_nb1)), mul_wide(i2, topk_nb2)), mul_wide(i3, topk_nb3));
+    let p_score = byte_offset(byte_offset(byte_offset(ptr_score, mul_wide(i1, score_nb1)), mul_wide(i2, score_nb2)), mul_wide(i3, score_nb3));
+    let p_extra = byte_offset(byte_offset(byte_offset(ptr_extra, mul_wide(i1, extra_nb1)), mul_wide(i2, extra_nb2)), mul_wide(i3, extra_nb3));
+
+    let neg_inf = -rcp(0.0);
+    let vneg_inf = splat(neg_inf);
+    let wg_stride = NUM_WAVES * W;
+    let wave_off = wave_id() * W;
+
+    // Step 1: Fill dst_row[0..n_kv-1] with -INF
+    for base in 0..n_kv step wg_stride {
+        let idx = base + wave_off;
+        let m = (splat(idx) + lane_id()) < splat(n_kv);
+        if f16_mode {
+            vstore_masked((p_dst as ptr<f16>) + idx, vneg_inf, m);
+        } else {
+            vstore_masked(p_dst + idx, vneg_inf, m);
+        }
+    }
+    barrier();
+
+    // Step 2: Process top_k[0..n_top-1]
+    if n_top > 0 {
+        for base in 0..n_top step wg_stride {
+            let idx = splat(base + wave_off) + lane_id();
+            let m_t = idx < splat(n_top);
+            let pick_i = vgather_masked(p_topk, idx * splat(topk_nb0), m_t, -1);
+            let pick = pick_i as vec<u32>;
+            let mut m_ok = m_t && (pick < splat(n_pick));
+            if has_score {
+                let sc = vgather_masked(p_score, pick * splat(score_nb0), m_ok, neg_inf);
+                m_ok = m_ok && (sc > vneg_inf);
+            }
+            if !has_blocks {
+                let m_k = m_ok && (pick < splat(n_kv));
+                if f16_mode {
+                    let off = pick * splat(2);
+                    let v = vgather_masked(p_mask as ptr<f16>, off, m_k, neg_inf);
+                    vscatter_masked(p_dst as ptr<f16>, off, v, m_k);
+                } else {
+                    let off = pick * splat(4);
+                    let v = vgather_masked(p_mask, off, m_k, neg_inf);
+                    vscatter_masked(p_dst, off, v, m_k);
+                }
+            } else {
+                let blk_row = pick * splat(blk_nb1);
+                for b in 0..n_blk {
+                    let kv_i = vgather_masked(ptr_blocks, blk_row + splat(b * blk_nb0), m_ok, -1);
+                    let kv = kv_i as vec<u32>;
+                    let m_k = m_ok && (kv < splat(n_kv));
+                    if f16_mode {
+                        let off = kv * splat(2);
+                        let v = vgather_masked(p_mask as ptr<f16>, off, m_k, neg_inf);
+                        vscatter_masked(p_dst as ptr<f16>, off, v, m_k);
+                    } else {
+                        let off = kv * splat(4);
+                        let v = vgather_masked(p_mask, off, m_k, neg_inf);
+                        vscatter_masked(p_dst, off, v, m_k);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Process extra[0..n_extra-1]
+    if n_extra > 0 && has_extra {
+        for base in 0..n_extra step wg_stride {
+            let idx = splat(base + wave_off) + lane_id();
+            let m_e = idx < splat(n_extra);
+            let kv_i = vgather_masked(p_extra, idx * splat(extra_nb0), m_e, -1);
+            let kv = kv_i as vec<u32>;
+            let m_k = m_e && (kv < splat(n_kv));
+            if f16_mode {
+                let off = kv * splat(2);
+                let v = vgather_masked(p_mask as ptr<f16>, off, m_k, neg_inf);
+                vscatter_masked(p_dst as ptr<f16>, off, v, m_k);
+            } else {
+                let off = kv * splat(4);
+                let v = vgather_masked(p_mask, off, m_k, neg_inf);
+                vscatter_masked(p_dst, off, v, m_k);
+            }
+        }
+    }
+}

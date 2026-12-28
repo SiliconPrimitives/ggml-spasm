@@ -1,0 +1,227 @@
+// Portable Register-Resident GATED_DELTA_NET F32 (general S_v <= 128)
+// 1 Wave32 per row j of the S_v x S_v state matrix on W==32 (0 LDS); shared fallback on W < 32.
+// Launch (per sequence): groups = (S_v, H, 1), wg = (32, 1, 1) on RDNA
+@waves(1)
+kernel gated_delta_net_gen_f32(
+    ptr_q: ptr<f32>,
+    ptr_k: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_g: ptr<f32>,
+    ptr_beta: ptr<f32>,
+    ptr_state_in: ptr<f32>,
+    ptr_attn_out: ptr<f32>,
+    ptr_state_out: ptr<f32>,
+    n_tokens: u32,
+    H: u32,
+    H_q: u32,
+    H_k: u32,
+    nbq1: u32,
+    nbq2: u32,
+    nbk1: u32,
+    nbk2: u32,
+    nbv1: u32,
+    nbv2: u32,
+    nbg1: u32,
+    nbg2: u32,
+    nbb1: u32,
+    nbb2: u32,
+    flags_sv: u32,
+    scale: f32,
+) {
+    let j = gid.x;
+    let h = gid.y;
+    let S_v = flags_sv >> 16;
+    let is_kda = (flags_sv & 1) != 0;
+
+    let mut iq = h;
+    while iq >= H_q {
+        iq = iq - H_q;
+    }
+    let mut ik = h;
+    while ik >= H_k {
+        ik = ik - H_k;
+    }
+
+    let mut pq = byte_offset(ptr_q, mul_wide(iq, nbq1));
+    let mut pk = byte_offset(ptr_k, mul_wide(ik, nbk1));
+    let mut pv = byte_offset(ptr_v, mul_wide(h, nbv1)) + j;
+    let mut pg = byte_offset(ptr_g, mul_wide(h, nbg1));
+    let mut pb = byte_offset(ptr_beta, mul_wide(h, nbb1));
+
+    let row_bytes = S_v * 4;
+    let st_row = h * S_v + j;
+    let st_in = byte_offset(ptr_state_in, mul_wide(st_row, row_bytes));
+    let st_out = byte_offset(ptr_state_out, mul_wide(st_row, row_bytes));
+    let mut pout = ptr_attn_out + st_row;
+    let attn_tok_stride = H * row_bytes;
+
+    if const W == 32 {
+        let mut s0 = vload_masked(st_in, lane_id() < splat(S_v), 0.0);
+        let mut s1 = splat(0.0);
+        let mut s2 = splat(0.0);
+        let mut s3 = splat(0.0);
+        if S_v > 32 {
+            s1 = vload_masked(st_in + 32, (splat(32) + lane_id()) < splat(S_v), 0.0);
+            if S_v > 64 {
+                s2 = vload_masked(st_in + 64, (splat(64) + lane_id()) < splat(S_v), 0.0);
+                if S_v > 96 {
+                    s3 = vload_masked(st_in + 96, (splat(96) + lane_id()) < splat(S_v), 0.0);
+                }
+            }
+        }
+
+        for t in 0..n_tokens {
+            let v_val = load(pv);
+            let beta_val = load(pb);
+
+            let m0 = lane_id() < splat(S_v);
+            let k0 = vload_masked(pk, m0, 0.0);
+            let q0 = vload_masked(pq, m0, 0.0);
+            let mut k1 = splat(0.0);
+            let mut q1 = splat(0.0);
+            let mut k2 = splat(0.0);
+            let mut q2 = splat(0.0);
+            let mut k3 = splat(0.0);
+            let mut q3 = splat(0.0);
+
+            if S_v > 32 {
+                let m1 = (splat(32) + lane_id()) < splat(S_v);
+                k1 = vload_masked(pk + 32, m1, 0.0);
+                q1 = vload_masked(pq + 32, m1, 0.0);
+                if S_v > 64 {
+                    let m2 = (splat(64) + lane_id()) < splat(S_v);
+                    k2 = vload_masked(pk + 64, m2, 0.0);
+                    q2 = vload_masked(pq + 64, m2, 0.0);
+                    if S_v > 96 {
+                        let m3 = (splat(96) + lane_id()) < splat(S_v);
+                        k3 = vload_masked(pk + 96, m3, 0.0);
+                        q3 = vload_masked(pq + 96, m3, 0.0);
+                    }
+                }
+            }
+
+            if !is_kda {
+                let d_s = exp(load(pg));
+                s0 = s0 * splat(d_s);
+                if S_v > 32 {
+                    s1 = s1 * splat(d_s);
+                    if S_v > 64 {
+                        s2 = s2 * splat(d_s);
+                        if S_v > 96 {
+                            s3 = s3 * splat(d_s);
+                        }
+                    }
+                }
+            } else {
+                s0 = s0 * exp(vload_masked(pg, m0, 0.0));
+                if S_v > 32 {
+                    s1 = s1 * exp(vload_masked(pg + 32, (splat(32) + lane_id()) < splat(S_v), 0.0));
+                    if S_v > 64 {
+                        s2 = s2 * exp(vload_masked(pg + 64, (splat(64) + lane_id()) < splat(S_v), 0.0));
+                        if S_v > 96 {
+                            s3 = s3 * exp(vload_masked(pg + 96, (splat(96) + lane_id()) < splat(S_v), 0.0));
+                        }
+                    }
+                }
+            }
+
+            let mut kv_acc = s0 * k0;
+            if S_v > 32 {
+                kv_acc = fma(s1, k1, kv_acc);
+                if S_v > 64 {
+                    kv_acc = fma(s2, k2, kv_acc);
+                    if S_v > 96 {
+                        kv_acc = fma(s3, k3, kv_acc);
+                    }
+                }
+            }
+            let delta = (v_val - reduce_sum(kv_acc)) * beta_val;
+
+            s0 = fma(splat(delta), k0, s0);
+            let mut out_acc = s0 * q0;
+            if S_v > 32 {
+                s1 = fma(splat(delta), k1, s1);
+                out_acc = fma(s1, q1, out_acc);
+                if S_v > 64 {
+                    s2 = fma(splat(delta), k2, s2);
+                    out_acc = fma(s2, q2, out_acc);
+                    if S_v > 96 {
+                        s3 = fma(splat(delta), k3, s3);
+                        out_acc = fma(s3, q3, out_acc);
+                    }
+                }
+            }
+            store(pout, reduce_sum(out_acc) * scale);
+
+            pq = byte_offset(pq, nbq2);
+            pk = byte_offset(pk, nbk2);
+            pv = byte_offset(pv, nbv2);
+            pg = byte_offset(pg, nbg2);
+            pb = byte_offset(pb, nbb2);
+            pout = byte_offset(pout, attn_tok_stride);
+        }
+
+        vstore_masked(st_out, s0, lane_id() < splat(S_v));
+        if S_v > 32 {
+            vstore_masked(st_out + 32, s1, (splat(32) + lane_id()) < splat(S_v));
+            if S_v > 64 {
+                vstore_masked(st_out + 64, s2, (splat(64) + lane_id()) < splat(S_v));
+                if S_v > 96 {
+                    vstore_masked(st_out + 96, s3, (splat(96) + lane_id()) < splat(S_v));
+                }
+            }
+        }
+    } else {
+        shared st: [f32; 128];
+        for c in 0..S_v step W {
+            let m = (splat(c) + lane_id()) < splat(S_v);
+            svstore(st, c, vload_masked(st_in + c, m, 0.0));
+        }
+
+        for t in 0..n_tokens {
+            let v_val = load(pv);
+            let beta_val = load(pb);
+            let mut d_s = 1.0;
+            if !is_kda {
+                d_s = exp(load(pg));
+            }
+
+            let mut kv_acc = splat(0.0);
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                let mut dec = splat(d_s);
+                if is_kda {
+                    dec = exp(vload_masked(pg + c, m, 0.0));
+                }
+                let sc = svload(st, c) * dec;
+                svstore(st, c, sc);
+                let kv = vload_masked(pk + c, m, 0.0);
+                kv_acc = fma(sc, kv, kv_acc);
+            }
+            let delta = (v_val - reduce_sum(kv_acc)) * beta_val;
+
+            let mut out_acc = splat(0.0);
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                let kv = vload_masked(pk + c, m, 0.0);
+                let qv = vload_masked(pq + c, m, 0.0);
+                let sc = fma(splat(delta), kv, svload(st, c));
+                svstore(st, c, sc);
+                out_acc = fma(sc, qv, out_acc);
+            }
+            store(pout, reduce_sum(out_acc) * scale);
+
+            pq = byte_offset(pq, nbq2);
+            pk = byte_offset(pk, nbk2);
+            pv = byte_offset(pv, nbv2);
+            pg = byte_offset(pg, nbg2);
+            pb = byte_offset(pb, nbb2);
+            pout = byte_offset(pout, attn_tok_stride);
+        }
+
+        for c in 0..S_v step W {
+            let m = (splat(c) + lane_id()) < splat(S_v);
+            vstore_masked(st_out + c, svload(st, c), m);
+        }
+    }
+}

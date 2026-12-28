@@ -1,0 +1,93 @@
+// Portable unified GGML_OP_CONV_2D & GGML_OP_CONV_3D
+// Supports F32/F16 kernel weights, F32 src/dst, arbitrary strides (WHCN & CWHN).
+// Launch per (batch, dz): groups = (ceil(dst_w / 64), dst_h, oc_chunk), wg = (64, 1, 1) on RDNA
+@waves(2)
+kernel conv_nd(
+    ptr_knl: ptr<f32>,
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    dst_w: u32,
+    oc_base: u32,
+    IC: u32,
+    KW: u32,
+    KH: u32,
+    KD: u32,
+    IW: u32,
+    IH: u32,
+    ID: u32,
+    knl_f16: u32,
+    s0: i32,
+    s1: i32,
+    p0: i32,
+    p1: i32,
+    d0: i32,
+    d1: i32,
+    d2: i32,
+    dz_s2_m_p2: i32,
+    nbs_w: u32,
+    nbs_h: u32,
+    nbs_d: u32,
+    nbs_ic: u32,
+    nbk_w: u32,
+    nbk_h: u32,
+    nbk_d: u32,
+    nbk_ic: u32,
+    nbk_oc: u32,
+    nbd_w: u32,
+    nbd_h: u32,
+    nbd_oc: u32,
+) {
+    let dx_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if dx_base < dst_w {
+        let dy = gid.y;
+        let ioc = oc_base + gid.z;
+
+        let knl_oc = byte_offset(ptr_knl, mul_wide(ioc, nbk_oc));
+        let dst_row = byte_offset(byte_offset(ptr_dst, mul_wide(dy, nbd_h)), mul_wide(ioc, nbd_oc));
+
+        let dx = splat(dx_base) + lane_id();
+        let m_dx = dx < splat(dst_w);
+        let sx_base = (dx as vec<i32>) * splat(s0) - splat(p0);
+        let sy_base = (dy as i32) * s1 - p1;
+        let is_f16 = knl_f16 != 0;
+
+        let mut sum = splat(0.0);
+
+        for ic in 0..IC {
+            let src_ic = byte_offset(ptr_src, mul_wide(ic, nbs_ic));
+            let knl_ic = byte_offset(knl_oc, mul_wide(ic, nbk_ic));
+
+            for kz in 0..KD {
+                let sz = dz_s2_m_p2 + (kz as i32) * d2;
+                if (sz as u32) < ID {
+                    let src_z = byte_offset(src_ic, mul_wide(sz as u32, nbs_d));
+                    let knl_z = byte_offset(knl_ic, mul_wide(kz, nbk_d));
+
+                    for ky in 0..KH {
+                        let sy = sy_base + (ky as i32) * d1;
+                        if (sy as u32) < IH {
+                            let src_y = byte_offset(src_z, mul_wide(sy as u32, nbs_h));
+                            let knl_y = byte_offset(knl_z, mul_wide(ky, nbk_h));
+
+                            for kx in 0..KW {
+                                let pk = byte_offset(knl_y, kx * nbk_w);
+                                let mut w_val = 0.0;
+                                if is_f16 {
+                                    w_val = load(pk as ptr<f16>);
+                                } else {
+                                    w_val = load(pk);
+                                }
+                                let sx = (sx_base + splat((kx as i32) * d0)) as vec<u32>;
+                                let m = m_dx && (sx < splat(IW));
+                                let sv = vgather_masked(src_y, sx * splat(nbs_w), m, 0.0);
+                                sum = fma(splat(w_val), sv, sum);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        vscatter_masked(dst_row, dx * splat(nbd_w), sum, m_dx);
+    }
+}

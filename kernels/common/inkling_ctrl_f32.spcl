@@ -1,0 +1,38 @@
+// Portable 2D Fused Inkling2 Loop Control Gate Tail F32:
+//   dst[n, d] = (cur[n, d] - tanh(f[n, d]) * cur[n, d]) + tanh(g[n, d]) * msg[n, d]
+// Launch: groups = (ceil(d / 64), n_rows, 1), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel inkling_ctrl_f32(
+    ptr_cur: ptr<f32>,
+    ptr_msg: ptr<f32>,
+    ptr_f: ptr<f32>,
+    ptr_g: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    d: u32,
+    cur_nb1: u32,
+    msg_nb1: u32,
+    dst_nb1: u32,
+) {
+    let col_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if col_base < d {
+        let row = gid.y;
+        let p_cur = row_ptr(ptr_cur, row, cur_nb1);
+        let p_msg = row_ptr(ptr_msg, row, msg_nb1);
+        let p_f = row_ptr(ptr_f, row, dst_nb1);
+        let p_g = row_ptr(ptr_g, row, dst_nb1);
+        let p_dst = row_ptr(ptr_dst, row, dst_nb1);
+
+        let m = (splat(col_base) + lane_id()) < splat(d);
+        let cur = vload_masked(p_cur + col_base, m, 0.0);
+        let msg = vload_masked(p_msg + col_base, m, 0.0);
+        let f_raw = vload_masked(p_f + col_base, m, 0.0);
+        let g_raw = vload_masked(p_g + col_base, m, 0.0);
+
+        let forget = tanh(f_raw);
+        let gain = tanh(g_raw);
+        let out = fma(gain, msg, cur - forget * cur);
+        vstore_masked(p_dst + col_base, out, m);
+    }
+}
