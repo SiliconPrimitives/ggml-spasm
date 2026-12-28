@@ -83,10 +83,12 @@ kernel argsort_f32(
                     let sw = s1 || s2;
                     let do_swap = m_p && sw;
 
-                    svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
-                    svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
-                    svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
-                    svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                    if mask_any(do_swap) {
+                        svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
+                        svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
+                        svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
+                        svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                    }
                 }
             }
             barrier();

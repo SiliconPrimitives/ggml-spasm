@@ -47,23 +47,45 @@ kernel conv_2d_dw(
             let sx_base = (dx as i32) * splat(s0) - splat(p0);
             let mut sum = splat(0.0);
 
+            let is_f16 = knl_f16 != 0;
+            let src_contig = nbs0 == 4;
+
             for ky in 0..kh {
                 let sy = sy_base + (ky as i32) * d1;
                 if (sy as u32) < ih {
                     let ps_y = row_ptr(ps, sy as u32, nbs1);
-                    let pk_y = row_ptr(pk, ky, nbk1);
-                    for kx in 0..kw {
-                        let pk_xy = byte_offset(pk_y, mul_wide(kx, nbk0));
-                        let mut wv = 0.0;
-                        if knl_f16 != 0 {
-                            wv = load(pk_xy as ptr<f16>);
-                        } else {
-                            wv = load(pk_xy);
+                    let mut pk_xy = row_ptr(pk, ky, nbk1);
+                    if is_f16 {
+                        for kx in 0..kw {
+                            let wv = load(pk_xy as ptr<f16>);
+                            let sx = (sx_base + splat((kx as i32) * d0)) as u32;
+                            let valid = m && (sx < splat(iw));
+                            let mut off = sx << splat(2);
+                            if !src_contig {
+                                off = sx * splat(nbs0);
+                            }
+                            let sv = vgather_masked(ps_y, off, valid, 0.0);
+                            sum = fma(splat(wv), sv, sum);
+                            pk_xy = byte_offset(pk_xy, nbk0);
                         }
-                        let sx = (sx_base + splat((kx as i32) * d0)) as u32;
-                        let valid = m && (sx < splat(iw));
-                        let sv = vgather_masked(ps_y, sx * splat(nbs0), valid, 0.0);
-                        sum = fma(splat(wv), sv, sum);
+                    } else if src_contig {
+                        for kx in 0..kw {
+                            let wv = load(pk_xy);
+                            let sx = (sx_base + splat((kx as i32) * d0)) as u32;
+                            let valid = m && (sx < splat(iw));
+                            let sv = vgather_masked(ps_y, sx << splat(2), valid, 0.0);
+                            sum = fma(splat(wv), sv, sum);
+                            pk_xy = byte_offset(pk_xy, nbk0);
+                        }
+                    } else {
+                        for kx in 0..kw {
+                            let wv = load(pk_xy);
+                            let sx = (sx_base + splat((kx as i32) * d0)) as u32;
+                            let valid = m && (sx < splat(iw));
+                            let sv = vgather_masked(ps_y, sx * splat(nbs0), valid, 0.0);
+                            sum = fma(splat(wv), sv, sum);
+                            pk_xy = byte_offset(pk_xy, nbk0);
+                        }
                     }
                 }
             }

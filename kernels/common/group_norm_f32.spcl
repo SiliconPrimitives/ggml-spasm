@@ -36,16 +36,42 @@ kernel group_norm_f32(
     let nf = n_total as f32;
     let inv_n = nr_rcp_f32(nf);
     let wid = wave_id();
+    let ne0_b = ne0 << 2;
+    let ne01_b = (ne0 * ne1) << 2;
+    let src_contig = (nbs1 == ne0_b) && (nbs2 == ne01_b);
+    let dst_contig = (nbd1 == ne0_b) && (nbd2 == ne01_b);
+    let wg_stride = NUM_WAVES * W;
+    let w_off = wid * W;
 
     // === PASS 1: MEAN ===
     let mut acc1 = splat(0.0);
-    if ne0 >= (NUM_WAVES * W) {
+    if src_contig {
+        let vec4_step = wg_stride * 4;
+        let w4_off = w_off * 4;
+        let mut base0: u32 = 0;
+        while base0 + vec4_step <= n_total {
+            let (x0, x1, x2, x3) = vload4(ps + (base0 + w4_off));
+            acc1 = acc1 + x0;
+            acc1 = acc1 + x1;
+            acc1 = acc1 + x2;
+            acc1 = acc1 + x3;
+            base0 = base0 + vec4_step;
+        }
+        while base0 < n_total {
+            let idx = base0 + w_off;
+            if idx < n_total {
+                let m = (splat(idx) + lane_id()) < splat(n_total);
+                acc1 = acc1 + vload_masked(ps + idx, m, 0.0);
+            }
+            base0 = base0 + wg_stride;
+        }
+    } else if ne0 >= wg_stride {
         let mut pc = ps;
         for c in 0..c_count {
             let mut pr = pc;
             for y in 0..ne1 {
-                for base0 in 0..ne0 step NUM_WAVES * W {
-                    let idx = base0 + wid * W;
+                for base0 in 0..ne0 step wg_stride {
+                    let idx = base0 + w_off;
                     if idx < ne0 {
                         let m = (splat(idx) + lane_id()) < splat(ne0);
                         acc1 = acc1 + vload_masked(pr + idx, m, 0.0);
@@ -79,13 +105,39 @@ kernel group_norm_f32(
 
     // === PASS 2: VARIANCE ===
     let mut acc2 = splat(0.0);
-    if ne0 >= (NUM_WAVES * W) {
+    if src_contig {
+        let vec4_step = wg_stride * 4;
+        let w4_off = w_off * 4;
+        let mut base0: u32 = 0;
+        while base0 + vec4_step <= n_total {
+            let (x0, x1, x2, x3) = vload4(ps + (base0 + w4_off));
+            let d0 = x0 - vmean;
+            let d1 = x1 - vmean;
+            let d2 = x2 - vmean;
+            let d3 = x3 - vmean;
+            acc2 = fma(d0, d0, acc2);
+            acc2 = fma(d1, d1, acc2);
+            acc2 = fma(d2, d2, acc2);
+            acc2 = fma(d3, d3, acc2);
+            base0 = base0 + vec4_step;
+        }
+        while base0 < n_total {
+            let idx = base0 + w_off;
+            if idx < n_total {
+                let m = (splat(idx) + lane_id()) < splat(n_total);
+                let x = vload_masked(ps + idx, m, mean);
+                let d = x - vmean;
+                acc2 = fma(d, d, acc2);
+            }
+            base0 = base0 + wg_stride;
+        }
+    } else if ne0 >= wg_stride {
         let mut pc = ps;
         for c in 0..c_count {
             let mut pr = pc;
             for y in 0..ne1 {
-                for base0 in 0..ne0 step NUM_WAVES * W {
-                    let idx = base0 + wid * W;
+                for base0 in 0..ne0 step wg_stride {
+                    let idx = base0 + w_off;
                     if idx < ne0 {
                         let m = (splat(idx) + lane_id()) < splat(ne0);
                         let x = vload_masked(pr + idx, m, mean);
@@ -123,15 +175,38 @@ kernel group_norm_f32(
     let vinv = splat(inv_std);
 
     // === PASS 3: NORMALIZE & STORE ===
-    if ne0 >= (NUM_WAVES * W) {
+    if src_contig && dst_contig {
+        let vec4_step = wg_stride * 4;
+        let w4_off = w_off * 4;
+        let mut base0: u32 = 0;
+        while base0 + vec4_step <= n_total {
+            let off = base0 + w4_off;
+            let (x0, x1, x2, x3) = vload4(ps + off);
+            let y0 = (x0 - vmean) * vinv;
+            let y1 = (x1 - vmean) * vinv;
+            let y2 = (x2 - vmean) * vinv;
+            let y3 = (x3 - vmean) * vinv;
+            vstore4(pd + off, y0, y1, y2, y3);
+            base0 = base0 + vec4_step;
+        }
+        while base0 < n_total {
+            let idx = base0 + w_off;
+            if idx < n_total {
+                let m = (splat(idx) + lane_id()) < splat(n_total);
+                let x = vload_masked(ps + idx, m, 0.0);
+                vstore_masked(pd + idx, (x - vmean) * vinv, m);
+            }
+            base0 = base0 + wg_stride;
+        }
+    } else if ne0 >= wg_stride {
         let mut pc_s = ps;
         let mut pc_d = pd;
         for c in 0..c_count {
             let mut pr_s = pc_s;
             let mut pr_d = pc_d;
             for y in 0..ne1 {
-                for base0 in 0..ne0 step NUM_WAVES * W {
-                    let idx = base0 + wid * W;
+                for base0 in 0..ne0 step wg_stride {
+                    let idx = base0 + w_off;
                     if idx < ne0 {
                         let m = (splat(idx) + lane_id()) < splat(ne0);
                         let x = vload_masked(pr_s + idx, m, 0.0);

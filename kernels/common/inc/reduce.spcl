@@ -50,8 +50,14 @@ fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
     sstore(buf, wave_id(), wsum);
     barrier();
     let mut total = 0.0;
-    @unroll for w in 0..NUM_WAVES {
-        total = total + sload(buf, w);
+    if const NUM_WAVES <= W {
+        let m = lane_id() < splat(NUM_WAVES);
+        let v = select(m, svload_at(buf, select(m, lane_id(), splat(0))), splat(0.0));
+        total = reduce_sum(v);
+    } else {
+        @unroll for w in 0..NUM_WAVES {
+            total = total + sload(buf, w);
+        }
     }
     barrier();
     return total;
@@ -64,9 +70,16 @@ fn wg_reduce_max(acc: vec<f32>, buf: shared<f32>) -> f32 {
     }
     sstore(buf, wave_id(), wmax);
     barrier();
-    let mut best = sload(buf, 0);
-    @unroll for w in 1..NUM_WAVES {
-        best = max(best, sload(buf, w));
+    let mut best = 0.0;
+    if const NUM_WAVES <= W {
+        let m = lane_id() < splat(NUM_WAVES);
+        let v = svload_at(buf, select(m, lane_id(), splat(0)));
+        best = reduce_max(v);
+    } else {
+        best = sload(buf, 0);
+        @unroll for w in 1..NUM_WAVES {
+            best = max(best, sload(buf, w));
+        }
     }
     barrier();
     return best;

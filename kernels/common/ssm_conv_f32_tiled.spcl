@@ -28,23 +28,34 @@ kernel ssm_conv_f32_tiled(
     let p_dst = row_ptr(ptr_dst, s_idx, dst_nb2) + c0;
 
     let silu = do_silu != 0;
+    let wid = wave_id();
+    let s_step = mul_wide(NUM_WAVES, src_nb1);
+    let w_step = mul_wide(NUM_WAVES, w_nb1);
+    let d_step = mul_wide(NUM_WAVES, dst_nb1);
+    let s_base = byte_offset(p_src, mul_wide(c0 + wid, src_nb1));
+    let w_base = byte_offset(ptr_w, mul_wide(c0 + wid, w_nb1));
+    let d_base = byte_offset(p_dst, mul_wide(t0 + wid, dst_nb1));
 
     // Phase 1: coalesced reads along t -> tile[dt * 33 + dc]
     for c_off in 0..32 step W {
         let dt = splat(c_off) + lane_id();
         let mt = (splat(t0) + dt) < splat(n_t);
         let lds_col = dt * splat(33);
-        let mut dc = wave_id();
+        let mut dc = wid;
+        let mut s_row = s_base + c_off;
+        let mut w_row = w_base;
         while dc < 32 {
             let c = c0 + dc;
             if c < d_inner {
-                let s_row = byte_offset(p_src, mul_wide(c, src_nb1));
-                let w_row = byte_offset(ptr_w, mul_wide(c, w_nb1));
                 let mut sum = splat(0.0);
+                let mut wk = w_row;
+                let mut sk = s_row;
                 for k in 0..d_conv {
-                    let wv = load(w_row + k);
-                    let xv = vload_masked(s_row + (c_off + k), mt, 0.0);
+                    let wv = load(wk);
+                    let xv = vload_masked(sk, mt, 0.0);
                     sum = fma(xv, splat(wv), sum);
+                    wk = byte_offset(wk, 4);
+                    sk = byte_offset(sk, 4);
                 }
                 if silu {
                     sum = sum * rcp(splat(1.0) + exp(-sum));
@@ -52,6 +63,8 @@ kernel ssm_conv_f32_tiled(
                 svstore_at(tile, lds_col + splat(dc), sum);
             }
             dc = dc + NUM_WAVES;
+            s_row = byte_offset(s_row, s_step);
+            w_row = byte_offset(w_row, w_step);
         }
     }
     barrier();
@@ -60,15 +73,16 @@ kernel ssm_conv_f32_tiled(
     for c_off in 0..32 step W {
         let dc = splat(c_off) + lane_id();
         let mc = (splat(c0) + dc) < splat(d_inner);
-        let mut dt = wave_id();
+        let mut dt = wid;
+        let mut d_row = d_base + c_off;
         while dt < 32 {
             let t = t0 + dt;
             if t < n_t {
-                let d_row = byte_offset(p_dst, mul_wide(t, dst_nb1));
                 let v = svload_at(tile, splat(dt * 33) + dc);
-                vstore_masked(d_row + c_off, v, mc);
+                vstore_masked(d_row, v, mc);
             }
             dt = dt + NUM_WAVES;
+            d_row = byte_offset(d_row, d_step);
         }
     }
 }

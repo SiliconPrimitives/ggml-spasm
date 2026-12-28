@@ -28,29 +28,36 @@ kernel solve_tri_f32(
         let b1 = gid.y;
         let b2 = gid.z;
         let base_A = row_ptr2d(ptr_A, b1, A_nb2, b2, A_nb3);
-        let base_B = row_ptr2d(ptr_B, b1, B_nb2, b2, B_nb3);
-        let base_X = row_ptr2d(ptr_X, b1, X_nb2, b2, X_nb3);
+        let base_B = row_ptr2d(ptr_B, b1, B_nb2, b2, B_nb3) + col_base;
+        let base_X = row_ptr2d(ptr_X, b1, X_nb2, b2, X_nb3) + col_base;
 
         let m = (splat(col_base) + lane_id()) < splat(k);
 
-        for row in 0..n {
-            let A_row = byte_offset(base_A, mul_wide(row, A_nb1));
-            let B_row = byte_offset(base_B, mul_wide(row, B_nb1));
-            let X_row = byte_offset(base_X, mul_wide(row, X_nb1));
+        let mut A_row = base_A;
+        let mut B_row = base_B;
+        let mut X_row = base_X;
 
+        for row in 0..n {
             let mut sum = splat(0.0);
+            let mut A_t = A_row;
+            let mut X_t = base_X;
             for t in 0..row {
-                let a_rt = load(A_row + t);
-                let X_t = byte_offset(base_X, mul_wide(t, X_nb1));
-                let x_tc = vload_masked(X_t + col_base, m, 0.0);
+                let a_rt = load(A_t);
+                let x_tc = vload_masked(X_t, m, 0.0);
                 sum = fma(splat(a_rt), x_tc, sum);
+                A_t = byte_offset(A_t, 4);
+                X_t = byte_offset(X_t, X_nb1);
             }
 
-            let diag = load(A_row + row);
-            let b_val = vload_masked(B_row + col_base, m, 0.0);
+            let diag = load(A_t);
+            let b_val = vload_masked(B_row, m, 0.0);
             let inv_diag = nr_rcp_f32(diag);
             let x_val = (b_val - sum) * splat(inv_diag);
-            vstore_masked(X_row + col_base, x_val, m);
+            vstore_masked(X_row, x_val, m);
+
+            A_row = byte_offset(A_row, A_nb1);
+            B_row = byte_offset(B_row, B_nb1);
+            X_row = byte_offset(X_row, X_nb1);
         }
     }
 }

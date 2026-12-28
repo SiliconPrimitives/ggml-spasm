@@ -58,28 +58,68 @@ kernel soft_max_f32(
         }
         let inv_sum = rcp(sum);
         vstore_masked(d, c0 * splat(inv_sum), m0);
-    } else if ne00 <= 4 * W {
-        let mut c0 = vload_masked(s, lane_id() < splat(ne00), 0.0);
-        let mut c1 = vload_masked(s + W, (splat(W) + lane_id()) < splat(ne00), 0.0);
-        let mut c2 = vload_masked(s + 2 * W, (splat(2 * W) + lane_id()) < splat(ne00), 0.0);
-        let mut c3 = vload_masked(s + 3 * W, (splat(3 * W) + lane_id()) < splat(ne00), 0.0);
+    } else if ne00 <= 2 * W {
+        let m1 = (splat(W) + lane_id()) < splat(ne00);
+        let mut c0 = vload(s);
+        let mut c1 = vload_masked(s + W, m1, 0.0);
 
         if has_mask {
             if mask_is_f16 {
                 let mf = mp as ptr<f16>;
-                let k0 = vload_masked(mf, lane_id() < splat(ne00), 0.0);
-                let k1 = vload_masked(mf + W, (splat(W) + lane_id()) < splat(ne00), 0.0);
-                let k2 = vload_masked(mf + 2 * W, (splat(2 * W) + lane_id()) < splat(ne00), 0.0);
-                let k3 = vload_masked(mf + 3 * W, (splat(3 * W) + lane_id()) < splat(ne00), 0.0);
+                let k0 = vload(mf);
+                let k1 = vload_masked(mf + W, m1, 0.0);
+                c0 = fma(k0, splat(slope), c0 * splat(scale));
+                c1 = fma(k1, splat(slope), c1 * splat(scale));
+            } else {
+                let k0 = vload(mp);
+                let k1 = vload_masked(mp + W, m1, 0.0);
+                c0 = fma(k0, splat(slope), c0 * splat(scale));
+                c1 = fma(k1, splat(slope), c1 * splat(scale));
+            }
+        } else {
+            c0 = c0 * splat(scale);
+            c1 = c1 * splat(scale);
+        }
+
+        c1 = select(m1, c1, splat(neg_inf));
+
+        let row_max = max(sink_val, reduce_max(max(c0, c1)));
+        let vmax = splat(row_max);
+
+        c0 = exp(c0 - vmax);
+        c1 = select(m1, exp(c1 - vmax), splat(0.0));
+
+        let mut sum = reduce_sum(c0 + c1);
+        if has_sink {
+            sum = sum + exp(sink_val - row_max);
+        }
+        let vinv = splat(rcp(sum));
+        vstore(d, c0 * vinv);
+        vstore_masked(d + W, c1 * vinv, m1);
+    } else if ne00 <= 4 * W {
+        let m2 = (splat(2 * W) + lane_id()) < splat(ne00);
+        let m3 = (splat(3 * W) + lane_id()) < splat(ne00);
+        let mut c0 = vload(s);
+        let mut c1 = vload(s + W);
+        let mut c2 = vload_masked(s + 2 * W, m2, 0.0);
+        let mut c3 = vload_masked(s + 3 * W, m3, 0.0);
+
+        if has_mask {
+            if mask_is_f16 {
+                let mf = mp as ptr<f16>;
+                let k0 = vload(mf);
+                let k1 = vload(mf + W);
+                let k2 = vload_masked(mf + 2 * W, m2, 0.0);
+                let k3 = vload_masked(mf + 3 * W, m3, 0.0);
                 c0 = fma(k0, splat(slope), c0 * splat(scale));
                 c1 = fma(k1, splat(slope), c1 * splat(scale));
                 c2 = fma(k2, splat(slope), c2 * splat(scale));
                 c3 = fma(k3, splat(slope), c3 * splat(scale));
             } else {
-                let k0 = vload_masked(mp, lane_id() < splat(ne00), 0.0);
-                let k1 = vload_masked(mp + W, (splat(W) + lane_id()) < splat(ne00), 0.0);
-                let k2 = vload_masked(mp + 2 * W, (splat(2 * W) + lane_id()) < splat(ne00), 0.0);
-                let k3 = vload_masked(mp + 3 * W, (splat(3 * W) + lane_id()) < splat(ne00), 0.0);
+                let k0 = vload(mp);
+                let k1 = vload(mp + W);
+                let k2 = vload_masked(mp + 2 * W, m2, 0.0);
+                let k3 = vload_masked(mp + 3 * W, m3, 0.0);
                 c0 = fma(k0, splat(slope), c0 * splat(scale));
                 c1 = fma(k1, splat(slope), c1 * splat(scale));
                 c2 = fma(k2, splat(slope), c2 * splat(scale));
@@ -92,27 +132,26 @@ kernel soft_max_f32(
             c3 = c3 * splat(scale);
         }
 
-        c0 = select(lane_id() < splat(ne00), c0, splat(neg_inf));
-        c1 = select((splat(W) + lane_id()) < splat(ne00), c1, splat(neg_inf));
-        c2 = select((splat(2 * W) + lane_id()) < splat(ne00), c2, splat(neg_inf));
-        c3 = select((splat(3 * W) + lane_id()) < splat(ne00), c3, splat(neg_inf));
+        c2 = select(m2, c2, splat(neg_inf));
+        c3 = select(m3, c3, splat(neg_inf));
 
         let row_max = max(sink_val, reduce_max(max(max(c0, c1), max(c2, c3))));
+        let vmax = splat(row_max);
 
-        c0 = select(lane_id() < splat(ne00), exp(c0 - splat(row_max)), splat(0.0));
-        c1 = select((splat(W) + lane_id()) < splat(ne00), exp(c1 - splat(row_max)), splat(0.0));
-        c2 = select((splat(2 * W) + lane_id()) < splat(ne00), exp(c2 - splat(row_max)), splat(0.0));
-        c3 = select((splat(3 * W) + lane_id()) < splat(ne00), exp(c3 - splat(row_max)), splat(0.0));
+        c0 = exp(c0 - vmax);
+        c1 = exp(c1 - vmax);
+        c2 = select(m2, exp(c2 - vmax), splat(0.0));
+        c3 = select(m3, exp(c3 - vmax), splat(0.0));
 
         let mut sum = reduce_sum((c0 + c1) + (c2 + c3));
         if has_sink {
             sum = sum + exp(sink_val - row_max);
         }
-        let inv_sum = rcp(sum);
-        vstore_masked(d, c0 * splat(inv_sum), lane_id() < splat(ne00));
-        vstore_masked(d + W, c1 * splat(inv_sum), (splat(W) + lane_id()) < splat(ne00));
-        vstore_masked(d + 2 * W, c2 * splat(inv_sum), (splat(2 * W) + lane_id()) < splat(ne00));
-        vstore_masked(d + 3 * W, c3 * splat(inv_sum), (splat(3 * W) + lane_id()) < splat(ne00));
+        let vinv = splat(rcp(sum));
+        vstore(d, c0 * vinv);
+        vstore(d + W, c1 * vinv);
+        vstore_masked(d + 2 * W, c2 * vinv, m2);
+        vstore_masked(d + 3 * W, c3 * vinv, m3);
     } else {
         let mut vmax = splat(sink_val);
         for i in 0..ne00 step W {

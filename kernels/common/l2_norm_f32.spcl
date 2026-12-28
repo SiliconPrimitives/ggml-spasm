@@ -1,4 +1,6 @@
 // Portable 2D-Batched L2_NORM F32: out = x / max(sqrt(sum(x^2)), eps)
+// Register-cached single-pass b128 path for ne00 == 4*W (128 on Wave32) and
+// b128 streaming + pointer-inducted path for arbitrary ne00.
 // Launch: groups = (ne01, ne02, 1), wg = (32, 1, 1) on RDNA
 kernel l2_norm_f32(
     ptr_src: ptr<f32>,
@@ -20,19 +22,55 @@ kernel l2_norm_f32(
         mul_wide(gid.y, dst_nb2),
     );
 
-    let mut acc = splat(0.0);
-    for i in 0..ne00 step W {
-        let m = (i + lane_id()) < ne00;
-        let v = vload_masked(s + i, m, 0.0);
-        acc = fma(v, v, acc);
-    }
+    if ne00 == 4 * W {
+        let (x0, x1, x2, x3) = vload4(s);
+        let mut acc = x0 * x0;
+        acc = fma(x1, x1, acc);
+        acc = fma(x2, x2, acc);
+        acc = fma(x3, x3, acc);
+        let vscale = splat(rcp(max(sqrt(reduce_sum(acc)), eps)));
+        vstore4(d, x0 * vscale, x1 * vscale, x2 * vscale, x3 * vscale);
+    } else {
+        let step4 = 4 * W;
+        let mut acc = splat(0.0);
+        let mut i: u32 = 0;
+        let mut ps = s;
+        while i + step4 <= ne00 {
+            let (x0, x1, x2, x3) = vload4(ps);
+            acc = fma(x0, x0, acc);
+            acc = fma(x1, x1, acc);
+            acc = fma(x2, x2, acc);
+            acc = fma(x3, x3, acc);
+            ps = ps + step4;
+            i = i + step4;
+        }
+        while i < ne00 {
+            let m = (splat(i) + lane_id()) < splat(ne00);
+            let v = vload_masked(ps, m, 0.0);
+            acc = fma(v, v, acc);
+            ps = ps + W;
+            i = i + W;
+        }
 
-    let inv_norm = rcp(max(sqrt(reduce_sum(acc)), eps));
-    let vscale = splat(inv_norm);
+        let vscale = splat(rcp(max(sqrt(reduce_sum(acc)), eps)));
 
-    for i in 0..ne00 step W {
-        let m = (i + lane_id()) < ne00;
-        let v = vload_masked(s + i, m, 0.0);
-        vstore_masked(d + i, v * vscale, m);
+        i = 0;
+        ps = s;
+        let mut pd = d;
+        while i + step4 <= ne00 {
+            let (x0, x1, x2, x3) = vload4(ps);
+            vstore4(pd, x0 * vscale, x1 * vscale, x2 * vscale, x3 * vscale);
+            ps = ps + step4;
+            pd = pd + step4;
+            i = i + step4;
+        }
+        while i < ne00 {
+            let m = (splat(i) + lane_id()) < splat(ne00);
+            let v = vload_masked(ps, m, 0.0);
+            vstore_masked(pd, v * vscale, m);
+            ps = ps + W;
+            pd = pd + W;
+            i = i + W;
+        }
     }
 }

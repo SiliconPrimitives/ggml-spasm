@@ -76,10 +76,12 @@ kernel argsort_bitonic_local4096(
                     let s2 = !gt && dir_desc;
                     let do_swap = s1 || s2;
 
-                    svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
-                    svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
-                    svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
-                    svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                    if mask_any(do_swap) {
+                        svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
+                        svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
+                        svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
+                        svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                    }
                 }
                 barrier();
                 j = j >> 1;
@@ -112,10 +114,12 @@ kernel argsort_bitonic_local4096(
                     do_swap = !gt;
                 }
 
-                svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
-                svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
-                svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
-                svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                if mask_any(do_swap) {
+                    svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
+                    svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
+                    svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
+                    svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                }
             }
             barrier();
             j = j >> 1;

@@ -1,5 +1,7 @@
 // Portable Fast Streaming Small-K TOP_K Kernel (1 <= k <= 32, arbitrary ne0)
 // Uses 4-wide b128 vector loads + fast threshold culling (skipping >99.9% of inputs).
+// On Wave32 (W == 32), maintains each wave's sorted top-k list in 2 VGPRs (my_k, my_i)
+// with O(1) wave-parallel insertion and early-exit wave merge!
 // Launch: groups = (n_chunks, ne1, ne2), wg = (256, 1, 1) on RDNA
 include "inc/reduce.spcl";
 
@@ -46,57 +48,275 @@ kernel top_k_smallk_f32(
     let km1 = k - 1;
     let neg_inf = -rcp(0.0);
 
-    // Initialize this wave's 32-slot sorted top-k buffer in shared memory
-    for j in 0..k {
-        sstore(w_keys, w_base + j, 0);
-        sstore(w_idxs, w_base + j, 0xffffffff);
-    }
-
     let mut thresh_key: u32 = 0;
     let mut thresh_idx: u32 = 0xffffffff;
     let mut thresh_f32: f32 = neg_inf;
 
     let wg_vec4_step = (NUM_WAVES * W) * 4;
     let wave_vec4_off = (wid * W) * 4;
-    let mut base = start;
+    let wg_stride = NUM_WAVES * W;
+    let w_off = wid * W;
 
-    // Fast b128 streaming loop (4 floats per lane)
-    while base + wg_vec4_step <= end {
-        let lane_base = base + wave_vec4_off;
-        let (v0, v1, v2, v3) = vload4(s + lane_base);
-        let vmax = max(max(v0, v1), max(v2, v3));
+    if const W == 32 {
+        // Wave32 register-resident sorted top-k list in (my_k, my_i)
+        let mut my_k = splat(0);
+        let mut my_i = splat(0xffffffff);
+        let prev_slot = select(lane_id() > splat(0), splat(w_base) + (lane_id() - splat(1)), splat(w_base));
+        let mut base = start;
 
-        let mut hit_any = false;
-        if base > thresh_idx {
-            hit_any = mask_any(vmax > splat(thresh_f32));
-        } else {
-            hit_any = mask_any(vmax >= splat(thresh_f32));
+        // Fast b128 streaming loop (4 floats per lane)
+        while base + wg_vec4_step <= end {
+            let lane_base = base + wave_vec4_off;
+            let (v0, v1, v2, v3) = vload4(s + lane_base);
+            let vmax = max(max(v0, v1), max(v2, v3));
+
+            let mut hit_any = false;
+            if base > thresh_idx {
+                hit_any = mask_any(vmax > splat(thresh_f32));
+            } else {
+                hit_any = mask_any(vmax >= splat(thresh_f32));
+            }
+
+            if hit_any {
+                let idx0 = splat(lane_base) + (lane_id() << splat(2));
+                let k0 = f32_to_asc_key(v0);
+                let k1 = f32_to_asc_key(v1);
+                let k2 = f32_to_asc_key(v2);
+                let k3 = f32_to_asc_key(v3);
+
+                @unroll
+                for c in 0..4 {
+                    let mut kc = k0;
+                    let mut ic = idx0;
+                    if const c == 1 { kc = k1; ic = idx0 + splat(1); }
+                    if const c == 2 { kc = k2; ic = idx0 + splat(2); }
+                    if const c == 3 { kc = k3; ic = idx0 + splat(3); }
+
+                    let mut active = (kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx)));
+                    while mask_any(active) {
+                        let bk = reduce_max(select(active, kc, splat(0)));
+                        let bi = reduce_min(select(active && (kc == splat(bk)), ic, splat(0xffffffff)));
+                        active = active && (ic != splat(bi));
+
+                        if (bk > thresh_key) || ((bk == thresh_key) && (bi < thresh_idx)) {
+                            if km1 == 0 {
+                                my_k = select(lane_id() == splat(0), splat(bk), my_k);
+                                my_i = select(lane_id() == splat(0), splat(bi), my_i);
+                                thresh_key = bk;
+                                thresh_idx = bi;
+                                thresh_f32 = asc_key_to_f32(bk);
+                            } else {
+                                let better = (splat(bk) > my_k) || ((splat(bk) == my_k) && (splat(bi) < my_i));
+                                let pos = reduce_min(select(better, lane_id(), splat(32)));
+                                svstore(w_keys, w_base, my_k);
+                                svstore(w_idxs, w_base, my_i);
+                                let pk = svload_at(w_keys, prev_slot);
+                                let pi = svload_at(w_idxs, prev_slot);
+                                let is_pos = lane_id() == splat(pos);
+                                let after = lane_id() > splat(pos);
+                                my_k = select(is_pos, splat(bk), select(after, pk, my_k));
+                                my_i = select(is_pos, splat(bi), select(after, pi, my_i));
+                                if pos == km1 {
+                                    thresh_key = bk;
+                                    thresh_idx = bi;
+                                } else {
+                                    thresh_key = sload(w_keys, w_base + (km1 - 1));
+                                    thresh_idx = sload(w_idxs, w_base + (km1 - 1));
+                                }
+                                if thresh_idx == 0xffffffff {
+                                    thresh_f32 = neg_inf;
+                                } else {
+                                    thresh_f32 = asc_key_to_f32(thresh_key);
+                                }
+                            }
+                            active = active && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
+                        }
+                    }
+                }
+            }
+            base = base + wg_vec4_step;
         }
 
-        if hit_any {
-            let idx0 = splat(lane_base) + (lane_id() << splat(2));
-            let mut k0 = f32_to_asc_key(v0);
-            let mut k1 = f32_to_asc_key(v1);
-            let mut k2 = f32_to_asc_key(v2);
-            let mut k3 = f32_to_asc_key(v3);
-
-            @unroll
-            for c in 0..4 {
-                let mut kc = k0;
-                let mut ic = idx0;
-                if const c == 1 { kc = k1; ic = idx0 + splat(1); }
-                if const c == 2 { kc = k2; ic = idx0 + splat(2); }
-                if const c == 3 { kc = k3; ic = idx0 + splat(3); }
-
-                let mut active = (kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx)));
+        // Scalar-strided tail loop
+        while base < end {
+            let lb = base + w_off;
+            if lb < end {
+                let ic = splat(lb) + lane_id();
+                let m = ic < splat(end);
+                let vf = vload_masked(s + lb, m, neg_inf);
+                let kc = select(m, f32_to_asc_key(vf), splat(0));
+                let mut active = m && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
                 while mask_any(active) {
                     let bk = reduce_max(select(active, kc, splat(0)));
                     let bi = reduce_min(select(active && (kc == splat(bk)), ic, splat(0xffffffff)));
                     active = active && (ic != splat(bi));
-
                     if (bk > thresh_key) || ((bk == thresh_key) && (bi < thresh_idx)) {
-                        // Insert (bk, bi) into sorted w_keys[w_base..w_base+k]
-                        let mut pos = km1;
+                        if km1 == 0 {
+                            my_k = select(lane_id() == splat(0), splat(bk), my_k);
+                            my_i = select(lane_id() == splat(0), splat(bi), my_i);
+                            thresh_key = bk;
+                            thresh_idx = bi;
+                        } else {
+                            let better = (splat(bk) > my_k) || ((splat(bk) == my_k) && (splat(bi) < my_i));
+                            let pos = reduce_min(select(better, lane_id(), splat(32)));
+                            svstore(w_keys, w_base, my_k);
+                            svstore(w_idxs, w_base, my_i);
+                            let pk = svload_at(w_keys, prev_slot);
+                            let pi = svload_at(w_idxs, prev_slot);
+                            let is_pos = lane_id() == splat(pos);
+                            let after = lane_id() > splat(pos);
+                            my_k = select(is_pos, splat(bk), select(after, pk, my_k));
+                            my_i = select(is_pos, splat(bi), select(after, pi, my_i));
+                            if pos == km1 {
+                                thresh_key = bk;
+                                thresh_idx = bi;
+                            } else {
+                                thresh_key = sload(w_keys, w_base + (km1 - 1));
+                                thresh_idx = sload(w_idxs, w_base + (km1 - 1));
+                            }
+                        }
+                        active = active && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
+                    }
+                }
+            }
+            base = base + wg_stride;
+        }
+
+        // Publish each wave's sorted top-k to LDS for Wave 0 merge
+        svstore(w_keys, w_base, my_k);
+        svstore(w_idxs, w_base, my_i);
+        barrier();
+
+        // Wave 0 merges waves 1..NUM_WAVES into (my_k, my_i) with early threshold cutoff!
+        if wid == 0 {
+            for w in 1..NUM_WAVES {
+                let ob = w * 32;
+                let mut j: u32 = 0;
+                let mut keep_going = true;
+                while (j < k) && keep_going {
+                    let ck = sload(w_keys, ob + j);
+                    let ci = sload(w_idxs, ob + j);
+                    if (ci == 0xffffffff) || ((ck < thresh_key) || ((ck == thresh_key) && (ci > thresh_idx))) {
+                        keep_going = false;
+                    } else {
+                        if km1 == 0 {
+                            my_k = select(lane_id() == splat(0), splat(ck), my_k);
+                            my_i = select(lane_id() == splat(0), splat(ci), my_i);
+                            thresh_key = ck;
+                            thresh_idx = ci;
+                        } else {
+                            let better = (splat(ck) > my_k) || ((splat(ck) == my_k) && (splat(ci) < my_i));
+                            let pos = reduce_min(select(better, lane_id(), splat(32)));
+                            svstore(w_keys, 0, my_k);
+                            svstore(w_idxs, 0, my_i);
+                            let pk = svload_at(w_keys, prev_slot);
+                            let pi = svload_at(w_idxs, prev_slot);
+                            let is_pos = lane_id() == splat(pos);
+                            let after = lane_id() > splat(pos);
+                            my_k = select(is_pos, splat(ck), select(after, pk, my_k));
+                            my_i = select(is_pos, splat(ci), select(after, pi, my_i));
+                            if pos == km1 {
+                                thresh_key = ck;
+                                thresh_idx = ci;
+                            } else {
+                                thresh_key = sload(w_keys, km1 - 1);
+                                thresh_idx = sload(w_idxs, km1 - 1);
+                            }
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+
+            // Write final output (coalesced vector store for n_chunks == 1!)
+            if n_chunks == 1 {
+                let m_out = lane_id() < splat(k);
+                let out_i = select(my_i == splat(0xffffffff), lane_id(), my_i);
+                vstore_masked(d, out_i, m_out);
+            } else {
+                svstore(w_keys, 0, my_k);
+                svstore(w_idxs, 0, my_i);
+                for j in 0..k {
+                    store(d + (j << 1), sload(w_keys, j));
+                    store(d + ((j << 1) + 1), sload(w_idxs, j));
+                }
+            }
+        }
+    } else {
+        // Fallback for W != 32 (CPU AVX-512 / AVX2)
+        for j in 0..k {
+            sstore(w_keys, w_base + j, 0);
+            sstore(w_idxs, w_base + j, 0xffffffff);
+        }
+        let mut base = start;
+        while base + wg_vec4_step <= end {
+            let lane_base = base + wave_vec4_off;
+            let (v0, v1, v2, v3) = vload4(s + lane_base);
+            let vmax = max(max(v0, v1), max(v2, v3));
+            let mut hit_any = false;
+            if base > thresh_idx {
+                hit_any = mask_any(vmax > splat(thresh_f32));
+            } else {
+                hit_any = mask_any(vmax >= splat(thresh_f32));
+            }
+            if hit_any {
+                let idx0 = splat(lane_base) + (lane_id() << splat(2));
+                let k0 = f32_to_asc_key(v0);
+                let k1 = f32_to_asc_key(v1);
+                let k2 = f32_to_asc_key(v2);
+                let k3 = f32_to_asc_key(v3);
+                @unroll
+                for c in 0..4 {
+                    let mut kc = k0;
+                    let mut ic = idx0;
+                    if const c == 1 { kc = k1; ic = idx0 + splat(1); }
+                    if const c == 2 { kc = k2; ic = idx0 + splat(2); }
+                    if const c == 3 { kc = k3; ic = idx0 + splat(3); }
+                    let mut active = (kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx)));
+                    while mask_any(active) {
+                        let bk = reduce_max(select(active, kc, splat(0)));
+                        let bi = reduce_min(select(active && (kc == splat(bk)), ic, splat(0xffffffff)));
+                        active = active && (ic != splat(bi));
+                        if (bk > thresh_key) || ((bk == thresh_key) && (bi < thresh_idx)) {
+                            let mut cur_k = bk;
+                            let mut cur_i = bi;
+                            for j in 0..k {
+                                let ek = sload(w_keys, w_base + j);
+                                let ei = sload(w_idxs, w_base + j);
+                                if (cur_k > ek) || ((cur_k == ek) && (cur_i < ei)) {
+                                    sstore(w_keys, w_base + j, cur_k);
+                                    sstore(w_idxs, w_base + j, cur_i);
+                                    cur_k = ek;
+                                    cur_i = ei;
+                                }
+                            }
+                            thresh_key = sload(w_keys, w_base + km1);
+                            thresh_idx = sload(w_idxs, w_base + km1);
+                            if thresh_idx == 0xffffffff {
+                                thresh_f32 = neg_inf;
+                            } else {
+                                thresh_f32 = asc_key_to_f32(thresh_key);
+                            }
+                            active = active && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
+                        }
+                    }
+                }
+            }
+            base = base + wg_vec4_step;
+        }
+        while base < end {
+            let lb = base + w_off;
+            if lb < end {
+                let ic = splat(lb) + lane_id();
+                let m = ic < splat(end);
+                let vf = vload_masked(s + lb, m, neg_inf);
+                let kc = select(m, f32_to_asc_key(vf), splat(0));
+                let mut active = m && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
+                while mask_any(active) {
+                    let bk = reduce_max(select(active, kc, splat(0)));
+                    let bi = reduce_min(select(active && (kc == splat(bk)), ic, splat(0xffffffff)));
+                    active = active && (ic != splat(bi));
+                    if (bk > thresh_key) || ((bk == thresh_key) && (bi < thresh_idx)) {
                         let mut cur_k = bk;
                         let mut cur_i = bi;
                         for j in 0..k {
@@ -109,96 +329,49 @@ kernel top_k_smallk_f32(
                                 cur_i = ei;
                             }
                         }
-                        thresh_key = sload(w_keys, w_base + pos);
-                        thresh_idx = sload(w_idxs, w_base + pos);
-                        if thresh_idx == 0xffffffff {
-                            thresh_f32 = neg_inf;
-                        } else {
-                            thresh_f32 = asc_key_to_f32(thresh_key);
-                        }
+                        thresh_key = sload(w_keys, w_base + km1);
+                        thresh_idx = sload(w_idxs, w_base + km1);
                         active = active && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
                     }
                 }
             }
+            base = base + wg_stride;
         }
-        base = base + wg_vec4_step;
-    }
-
-    // Scalar-strided tail loop
-    let wg_stride = NUM_WAVES * W;
-    let w_off = wid * W;
-    while base < end {
-        let lb = base + w_off;
-        if lb < end {
-            let ic = splat(lb) + lane_id();
-            let m = ic < splat(end);
-            let vf = vload_masked(s + lb, m, neg_inf);
-            let kc = select(m, f32_to_asc_key(vf), splat(0));
-            let mut active = m && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
-            while mask_any(active) {
-                let bk = reduce_max(select(active, kc, splat(0)));
-                let bi = reduce_min(select(active && (kc == splat(bk)), ic, splat(0xffffffff)));
-                active = active && (ic != splat(bi));
-                if (bk > thresh_key) || ((bk == thresh_key) && (bi < thresh_idx)) {
-                    let mut cur_k = bk;
-                    let mut cur_i = bi;
-                    for j in 0..k {
-                        let ek = sload(w_keys, w_base + j);
-                        let ei = sload(w_idxs, w_base + j);
-                        if (cur_k > ek) || ((cur_k == ek) && (cur_i < ei)) {
-                            sstore(w_keys, w_base + j, cur_k);
-                            sstore(w_idxs, w_base + j, cur_i);
-                            cur_k = ek;
-                            cur_i = ei;
+        barrier();
+        if wid == 0 {
+            for w in 1..NUM_WAVES {
+                let ob = w * 32;
+                for j in 0..k {
+                    let ck = sload(w_keys, ob + j);
+                    let ci = sload(w_idxs, ob + j);
+                    if ci != 0xffffffff {
+                        let mut cur_k = ck;
+                        let mut cur_i = ci;
+                        for p in 0..k {
+                            let ek = sload(w_keys, p);
+                            let ei = sload(w_idxs, p);
+                            if (cur_k > ek) || ((cur_k == ek) && (cur_i < ei)) {
+                                sstore(w_keys, p, cur_k);
+                                sstore(w_idxs, p, cur_i);
+                                cur_k = ek;
+                                cur_i = ei;
+                            }
                         }
                     }
-                    thresh_key = sload(w_keys, w_base + km1);
-                    thresh_idx = sload(w_idxs, w_base + km1);
-                    active = active && ((kc > splat(thresh_key)) || ((kc == splat(thresh_key)) && (ic < splat(thresh_idx))));
                 }
             }
-        }
-        base = base + wg_stride;
-    }
-
-    barrier();
-
-    // Wave 0 merges all NUM_WAVES wave-local sorted lists into w_keys[0..k]
-    if wid == 0 {
-        for w in 1..NUM_WAVES {
-            let ob = w * 32;
             for j in 0..k {
-                let ck = sload(w_keys, ob + j);
-                let ci = sload(w_idxs, ob + j);
-                if ci != 0xffffffff {
-                    let mut cur_k = ck;
-                    let mut cur_i = ci;
-                    for p in 0..k {
-                        let ek = sload(w_keys, p);
-                        let ei = sload(w_idxs, p);
-                        if (cur_k > ek) || ((cur_k == ek) && (cur_i < ei)) {
-                            sstore(w_keys, p, cur_k);
-                            sstore(w_idxs, p, cur_i);
-                            cur_k = ek;
-                            cur_i = ei;
-                        }
+                let ek = sload(w_keys, j);
+                let mut ei = sload(w_idxs, j);
+                if n_chunks > 1 {
+                    store(d + (j << 1), ek);
+                    store(d + ((j << 1) + 1), ei);
+                } else {
+                    if ei == 0xffffffff {
+                        ei = j;
                     }
+                    store(d + j, ei);
                 }
-            }
-        }
-
-        // Write final output (indices if n_chunks == 1, else (key, idx) pairs)
-        for j in 0..k {
-            let ek = sload(w_keys, j);
-            let mut ei = sload(w_idxs, j);
-            if n_chunks > 1 {
-                store(d + (j << 1), ek);
-                store(d + ((j << 1) + 1), ei);
-            } else {
-                if ei == 0xffffffff {
-                    ei = j;
-                }
-                store(d + j, ei);
             }
         }
     }

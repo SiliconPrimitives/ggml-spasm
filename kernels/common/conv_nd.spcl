@@ -50,42 +50,66 @@ kernel conv_nd(
         let sx_base = (dx as vec<i32>) * splat(s0) - splat(p0);
         let sy_base = (dy as i32) * s1 - p1;
         let is_f16 = knl_f16 != 0;
+        let src_contig = nbs_w == 4;
 
         let mut sum = splat(0.0);
+        let mut src_ic = ptr_src;
+        let mut knl_ic = knl_oc;
 
         for ic in 0..IC {
-            let src_ic = byte_offset(ptr_src, mul_wide(ic, nbs_ic));
-            let knl_ic = byte_offset(knl_oc, mul_wide(ic, nbk_ic));
-
+            let mut knl_z = knl_ic;
             for kz in 0..KD {
                 let sz = dz_s2_m_p2 + (kz as i32) * d2;
                 if (sz as u32) < ID {
                     let src_z = byte_offset(src_ic, mul_wide(sz as u32, nbs_d));
-                    let knl_z = byte_offset(knl_ic, mul_wide(kz, nbk_d));
+                    let mut knl_y = knl_z;
 
                     for ky in 0..KH {
                         let sy = sy_base + (ky as i32) * d1;
                         if (sy as u32) < IH {
                             let src_y = byte_offset(src_z, mul_wide(sy as u32, nbs_h));
-                            let knl_y = byte_offset(knl_z, mul_wide(ky, nbk_h));
+                            let mut pk = knl_y;
 
-                            for kx in 0..KW {
-                                let pk = byte_offset(knl_y, kx * nbk_w);
-                                let mut w_val = 0.0;
-                                if is_f16 {
-                                    w_val = load(pk as ptr<f16>);
-                                } else {
-                                    w_val = load(pk);
+                            if is_f16 {
+                                for kx in 0..KW {
+                                    let w_val = load(pk as ptr<f16>);
+                                    let sx = (sx_base + splat((kx as i32) * d0)) as vec<u32>;
+                                    let m = m_dx && (sx < splat(IW));
+                                    let mut off = sx << splat(2);
+                                    if !src_contig {
+                                        off = sx * splat(nbs_w);
+                                    }
+                                    let sv = vgather_masked(src_y, off, m, 0.0);
+                                    sum = fma(splat(w_val), sv, sum);
+                                    pk = byte_offset(pk, nbk_w);
                                 }
-                                let sx = (sx_base + splat((kx as i32) * d0)) as vec<u32>;
-                                let m = m_dx && (sx < splat(IW));
-                                let sv = vgather_masked(src_y, sx * splat(nbs_w), m, 0.0);
-                                sum = fma(splat(w_val), sv, sum);
+                            } else if src_contig {
+                                for kx in 0..KW {
+                                    let w_val = load(pk);
+                                    let sx = (sx_base + splat((kx as i32) * d0)) as vec<u32>;
+                                    let m = m_dx && (sx < splat(IW));
+                                    let sv = vgather_masked(src_y, sx << splat(2), m, 0.0);
+                                    sum = fma(splat(w_val), sv, sum);
+                                    pk = byte_offset(pk, nbk_w);
+                                }
+                            } else {
+                                for kx in 0..KW {
+                                    let w_val = load(pk);
+                                    let sx = (sx_base + splat((kx as i32) * d0)) as vec<u32>;
+                                    let m = m_dx && (sx < splat(IW));
+                                    let sv = vgather_masked(src_y, sx * splat(nbs_w), m, 0.0);
+                                    sum = fma(splat(w_val), sv, sum);
+                                    pk = byte_offset(pk, nbk_w);
+                                }
                             }
                         }
+                        knl_y = byte_offset(knl_y, nbk_h);
                     }
                 }
+                knl_z = byte_offset(knl_z, nbk_d);
             }
+            src_ic = byte_offset(src_ic, nbs_ic);
+            knl_ic = byte_offset(knl_ic, nbk_ic);
         }
 
         vscatter_masked(dst_row, dx * splat(nbd_w), sum, m_dx);

@@ -20,47 +20,79 @@ kernel sum_all(
 ) {
     shared sbuf: [f32; 8];
     let wid = wave_id();
+    let wg_stride = NUM_WAVES * W;
+    let w_off = wid * W;
     let mut acc = splat(0.0);
 
-    let mut p3 = ptr_src;
-    for i3 in 0..ne3 {
-        let mut p2 = p3;
-        for i2 in 0..ne2 {
-            let mut p1 = p2;
-            for i1 in 0..ne1 {
-                for base0 in 0..ne0 step NUM_WAVES * W {
-                    let idx = base0 + wid * W;
-                    if idx < ne0 {
-                        let i0 = splat(idx) + lane_id();
-                        let m = i0 < splat(ne0);
-                        let mut v = splat(0.0);
-                        if dtype == 0 {
-                            if nb0 == 4 {
-                                v = vload_masked(p1 + idx, m, 0.0);
-                            } else {
-                                v = vgather_masked(p1, i0 * splat(nb0), m, 0.0);
-                            }
-                        } else if dtype == 1 {
-                            if nb0 == 2 {
-                                v = vload_masked((p1 as ptr<f16>) + idx, m, 0.0);
-                            } else {
-                                v = vgather_masked(p1 as ptr<f16>, i0 * splat(nb0), m, 0.0);
-                            }
-                        } else {
-                            if nb0 == 2 {
-                                v = vload_masked((p1 as ptr<bf16>) + idx, m, 0.0);
-                            } else {
-                                v = vgather_masked(p1 as ptr<bf16>, i0 * splat(nb0), m, 0.0);
-                            }
-                        }
-                        acc = acc + v;
+    if (dtype == 0) && (nb0 == 4) {
+        let vec4_step = wg_stride * 4;
+        let w4_off = w_off * 4;
+        let mut p3 = ptr_src;
+        for i3 in 0..ne3 {
+            let mut p2 = p3;
+            for i2 in 0..ne2 {
+                let mut p1 = p2;
+                for i1 in 0..ne1 {
+                    let mut base0: u32 = 0;
+                    while base0 + vec4_step <= ne0 {
+                        let (x0, x1, x2, x3) = vload4(p1 + (base0 + w4_off));
+                        acc = acc + x0;
+                        acc = acc + x1;
+                        acc = acc + x2;
+                        acc = acc + x3;
+                        base0 = base0 + vec4_step;
                     }
+                    while base0 < ne0 {
+                        let idx = base0 + w_off;
+                        if idx < ne0 {
+                            let m = (splat(idx) + lane_id()) < splat(ne0);
+                            acc = acc + vload_masked(p1 + idx, m, 0.0);
+                        }
+                        base0 = base0 + wg_stride;
+                    }
+                    p1 = byte_offset(p1, nb1);
                 }
-                p1 = byte_offset(p1, nb1);
+                p2 = byte_offset(p2, nb2);
             }
-            p2 = byte_offset(p2, nb2);
+            p3 = byte_offset(p3, nb3);
         }
-        p3 = byte_offset(p3, nb3);
+    } else {
+        let mut p3 = ptr_src;
+        for i3 in 0..ne3 {
+            let mut p2 = p3;
+            for i2 in 0..ne2 {
+                let mut p1 = p2;
+                for i1 in 0..ne1 {
+                    for base0 in 0..ne0 step wg_stride {
+                        let idx = base0 + w_off;
+                        if idx < ne0 {
+                            let i0 = splat(idx) + lane_id();
+                            let m = i0 < splat(ne0);
+                            let mut v = splat(0.0);
+                            if dtype == 0 {
+                                v = vgather_masked(p1, i0 * splat(nb0), m, 0.0);
+                            } else if dtype == 1 {
+                                if nb0 == 2 {
+                                    v = vload_masked((p1 as ptr<f16>) + idx, m, 0.0);
+                                } else {
+                                    v = vgather_masked(p1 as ptr<f16>, i0 * splat(nb0), m, 0.0);
+                                }
+                            } else {
+                                if nb0 == 2 {
+                                    v = vload_masked((p1 as ptr<bf16>) + idx, m, 0.0);
+                                } else {
+                                    v = vgather_masked(p1 as ptr<bf16>, i0 * splat(nb0), m, 0.0);
+                                }
+                            }
+                            acc = acc + v;
+                        }
+                    }
+                    p1 = byte_offset(p1, nb1);
+                }
+                p2 = byte_offset(p2, nb2);
+            }
+            p3 = byte_offset(p3, nb3);
+        }
     }
 
     let total = wg_reduce_sum(acc, sbuf);
