@@ -1,0 +1,148 @@
+// Portable Fast Walsh-Hadamard Transform (F32, N in {32, 64, 128, 256, 512})
+// Launch: groups = (n_rows, 1, 1), wg = (32, 1, 1) on RDNA
+fn fwht_intra32(v_in: vec<f32>) -> vec<f32> {
+    let l = lane_id();
+    let mut v = v_in;
+    let p1 = wave_shuffle_xor(v, 1);
+    v = select((l & splat(1)) != splat(0), p1 - v, v + p1);
+    let p2 = wave_shuffle_xor(v, 2);
+    v = select((l & splat(2)) != splat(0), p2 - v, v + p2);
+    let p4 = wave_shuffle_xor(v, 4);
+    v = select((l & splat(4)) != splat(0), p4 - v, v + p4);
+    let p8 = wave_shuffle_xor(v, 8);
+    v = select((l & splat(8)) != splat(0), p8 - v, v + p8);
+    let p16 = wave_shuffle_xor(v, 16);
+    v = select((l & splat(16)) != splat(0), p16 - v, v + p16);
+    return v;
+}
+
+@waves(1)
+kernel fwht_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_el: u32,
+    scale: f32,
+    n_rows: u32,
+) {
+    let row = gid.x;
+    let row_bytes = n_el << 2;
+    let s = byte_offset(ptr_src, mul_wide(row, row_bytes));
+    let d = byte_offset(ptr_dst, mul_wide(row, row_bytes));
+    let sc = splat(scale);
+
+    if const W == 32 {
+        if n_el == 32 {
+            let v0 = fwht_intra32(vload(s) * sc);
+            vstore(d, v0);
+        } else if n_el == 64 {
+            let v0 = fwht_intra32(vload(s) * sc);
+            let v1 = fwht_intra32(vload(s + 32) * sc);
+            vstore(d, v0 + v1);
+            vstore(d + 32, v0 - v1);
+        } else if n_el == 128 {
+            let a0 = fwht_intra32(vload(s) * sc);
+            let a1 = fwht_intra32(vload(s + 32) * sc);
+            let a2 = fwht_intra32(vload(s + 64) * sc);
+            let a3 = fwht_intra32(vload(s + 96) * sc);
+            let b0 = a0 + a1; let b1 = a0 - a1;
+            let b2 = a2 + a3; let b3 = a2 - a3;
+            vstore(d,      b0 + b2);
+            vstore(d + 32, b1 + b3);
+            vstore(d + 64, b0 - b2);
+            vstore(d + 96, b1 - b3);
+        } else if n_el == 256 {
+            let a0 = fwht_intra32(vload(s) * sc);
+            let a1 = fwht_intra32(vload(s + 32) * sc);
+            let a2 = fwht_intra32(vload(s + 64) * sc);
+            let a3 = fwht_intra32(vload(s + 96) * sc);
+            let a4 = fwht_intra32(vload(s + 128) * sc);
+            let a5 = fwht_intra32(vload(s + 160) * sc);
+            let a6 = fwht_intra32(vload(s + 192) * sc);
+            let a7 = fwht_intra32(vload(s + 224) * sc);
+            let b0 = a0 + a1; let b1 = a0 - a1;
+            let b2 = a2 + a3; let b3 = a2 - a3;
+            let b4 = a4 + a5; let b5 = a4 - a5;
+            let b6 = a6 + a7; let b7 = a6 - a7;
+            let c0 = b0 + b2; let c1 = b1 + b3; let c2 = b0 - b2; let c3 = b1 - b3;
+            let c4 = b4 + b6; let c5 = b5 + b7; let c6 = b4 - b6; let c7 = b5 - b7;
+            vstore(d,       c0 + c4); vstore(d + 32,  c1 + c5);
+            vstore(d + 64,  c2 + c6); vstore(d + 96,  c3 + c7);
+            vstore(d + 128, c0 - c4); vstore(d + 160, c1 - c5);
+            vstore(d + 192, c2 - c6); vstore(d + 224, c3 - c7);
+        } else {
+            let mut r0  = fwht_intra32(vload(s)       * sc);
+            let mut r1  = fwht_intra32(vload(s + 32)  * sc);
+            let mut r2  = fwht_intra32(vload(s + 64)  * sc);
+            let mut r3  = fwht_intra32(vload(s + 96)  * sc);
+            let mut r4  = fwht_intra32(vload(s + 128) * sc);
+            let mut r5  = fwht_intra32(vload(s + 160) * sc);
+            let mut r6  = fwht_intra32(vload(s + 192) * sc);
+            let mut r7  = fwht_intra32(vload(s + 224) * sc);
+            let mut r8  = fwht_intra32(vload(s + 256) * sc);
+            let mut r9  = fwht_intra32(vload(s + 288) * sc);
+            let mut r10 = fwht_intra32(vload(s + 320) * sc);
+            let mut r11 = fwht_intra32(vload(s + 352) * sc);
+            let mut r12 = fwht_intra32(vload(s + 384) * sc);
+            let mut r13 = fwht_intra32(vload(s + 416) * sc);
+            let mut r14 = fwht_intra32(vload(s + 448) * sc);
+            let mut r15 = fwht_intra32(vload(s + 480) * sc);
+            let mut t = r0 + r1;   r1  = r0  - r1;  r0  = t;
+            t = r2 + r3;           r3  = r2  - r3;  r2  = t;
+            t = r4 + r5;           r5  = r4  - r5;  r4  = t;
+            t = r6 + r7;           r7  = r6  - r7;  r6  = t;
+            t = r8 + r9;           r9  = r8  - r9;  r8  = t;
+            t = r10 + r11;         r11 = r10 - r11; r10 = t;
+            t = r12 + r13;         r13 = r12 - r13; r12 = t;
+            t = r14 + r15;         r15 = r14 - r15; r14 = t;
+
+            t = r0 + r2;           r2  = r0  - r2;  r0  = t;
+            t = r1 + r3;           r3  = r1  - r3;  r1  = t;
+            t = r4 + r6;           r6  = r4  - r6;  r4  = t;
+            t = r5 + r7;           r7  = r5  - r7;  r5  = t;
+            t = r8 + r10;          r10 = r8  - r10; r8  = t;
+            t = r9 + r11;          r11 = r9  - r11; r9  = t;
+            t = r12 + r14;         r14 = r12 - r14; r12 = t;
+            t = r13 + r15;         r15 = r13 - r15; r13 = t;
+
+            t = r0 + r4;           r4  = r0  - r4;  r0  = t;
+            t = r1 + r5;           r5  = r1  - r5;  r1  = t;
+            t = r2 + r6;           r6  = r2  - r6;  r2  = t;
+            t = r3 + r7;           r7  = r3  - r7;  r3  = t;
+            t = r8 + r12;          r12 = r8  - r12; r8  = t;
+            t = r9 + r13;          r13 = r9  - r13; r9  = t;
+            t = r10 + r14;         r14 = r10 - r14; r10 = t;
+            t = r11 + r15;         r15 = r11 - r15; r11 = t;
+
+            vstore(d,       r0 + r8);  vstore(d + 32,  r1 + r9);
+            vstore(d + 64,  r2 + r10); vstore(d + 96,  r3 + r11);
+            vstore(d + 128, r4 + r12); vstore(d + 160, r5 + r13);
+            vstore(d + 192, r6 + r14); vstore(d + 224, r7 + r15);
+            vstore(d + 256, r0 - r8);  vstore(d + 288, r1 - r9);
+            vstore(d + 320, r2 - r10); vstore(d + 352, r3 - r11);
+            vstore(d + 384, r4 - r12); vstore(d + 416, r5 - r13);
+            vstore(d + 448, r6 - r14); vstore(d + 480, r7 - r15);
+        }
+    } else {
+        shared buf: [f32; 512];
+        for i in 0..n_el step W {
+            svstore(buf, i, vload(s + i) * sc);
+        }
+        let mut stride: u32 = 1;
+        while stride < n_el {
+            let mut g: u32 = 0;
+            while g < n_el {
+                for j in 0..stride {
+                    let a = sload(buf, g + j);
+                    let b = sload(buf, g + j + stride);
+                    sstore(buf, g + j, a + b);
+                    sstore(buf, g + j + stride, a - b);
+                }
+                g = g + (stride << 1);
+            }
+            stride = stride << 1;
+        }
+        for i in 0..n_el step W {
+            vstore(d + i, svload(buf, i));
+        }
+    }
+}

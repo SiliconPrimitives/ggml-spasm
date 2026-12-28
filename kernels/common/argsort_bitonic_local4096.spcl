@@ -1,0 +1,144 @@
+// Portable Local 4096-element Bitonic Sort / Merge for ARGSORT > 4096
+// Launch: groups = (n_pad / 4096, 1, 1), wg = (256, 1, 1) on RDNA
+fn f32_to_sort_key(v: vec<f32>, order_xor: u32) -> vec<u32> {
+    let bits = bitcast_u32(v + splat(0.0));
+    let sgn = ((bits as vec<i32>) >> splat(31 as i32)) as vec<u32>;
+    return (bits ^ (sgn | splat(0x80000000))) ^ splat(order_xor);
+}
+
+@waves(8)
+kernel argsort_bitonic_local4096(
+    ptr_src: ptr<f32>,
+    ptr_keys: ptr<u32>,
+    ptr_idxs: ptr<u32>,
+    ptr_dst: ptr<u32>,
+    ne0: u32,
+    order_xor: u32,
+    k_global: u32,
+    flags: u32,
+) {
+    shared keys: [u32; 4096];
+    shared idxs: [u32; 4096];
+
+    let blk_base = gid.x << 12;
+    let wg_stride = NUM_WAVES * W;
+    let w_off = wave_id() * W;
+    let is_merge = (flags & 1) != 0;
+    let is_final = (flags & 2) != 0;
+
+    // Phase 1: load 4096 (key, idx) into shared memory
+    if !is_merge {
+        for base in 0..4096 step wg_stride {
+            let lb = base + w_off;
+            let gb = blk_base + lb;
+            let g_idx = splat(gb) + lane_id();
+            let m_in = g_idx < splat(ne0);
+            let vf = vload_masked(ptr_src + gb, m_in, 0.0);
+            let key = select(m_in, f32_to_sort_key(vf, order_xor), splat(0xffffffff));
+            svstore(keys, lb, key);
+            svstore(idxs, lb, g_idx);
+        }
+    } else {
+        for base in 0..4096 step wg_stride {
+            let lb = base + w_off;
+            let gb = blk_base + lb;
+            svstore(keys, lb, vload(ptr_keys + gb));
+            svstore(idxs, lb, vload(ptr_idxs + gb));
+        }
+    }
+    barrier();
+
+    // Phase 2: Bitonic sort (mode 0) or merge (mode 1)
+    if !is_merge {
+        let mut k: u32 = 2;
+        while k <= 4096 {
+            let mut j = k >> 1;
+            while j > 0 {
+                let j_mask = j - 1;
+                let inv_j_mask = j_mask ^ 0xffffffff;
+                for p_base in 0..2048 step wg_stride {
+                    let p = splat(p_base + w_off) + lane_id();
+                    let lo = ((p & splat(inv_j_mask)) << splat(1)) | (p & splat(j_mask));
+                    let hi = lo | splat(j);
+
+                    let k_lo = svload_at(keys, lo);
+                    let k_hi = svload_at(keys, hi);
+                    let i_lo = svload_at(idxs, lo);
+                    let i_hi = svload_at(idxs, hi);
+
+                    let k_gt = k_lo > k_hi;
+                    let k_eq = k_lo == k_hi;
+                    let i_gt = i_lo > i_hi;
+                    let tie = k_eq && i_gt;
+                    let gt = k_gt || tie;
+                    let dir_desc = ((splat(blk_base) | lo) & splat(k)) != splat(0);
+                    let s1 = gt && !dir_desc;
+                    let s2 = !gt && dir_desc;
+                    let do_swap = s1 || s2;
+
+                    svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
+                    svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
+                    svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
+                    svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                }
+                barrier();
+                j = j >> 1;
+            }
+            k = k << 1;
+        }
+    } else {
+        let dir_desc_s = (blk_base & k_global) != 0;
+        let mut j: u32 = 2048;
+        while j > 0 {
+            let j_mask = j - 1;
+            let inv_j_mask = j_mask ^ 0xffffffff;
+            for p_base in 0..2048 step wg_stride {
+                let p = splat(p_base + w_off) + lane_id();
+                let lo = ((p & splat(inv_j_mask)) << splat(1)) | (p & splat(j_mask));
+                let hi = lo | splat(j);
+
+                let k_lo = svload_at(keys, lo);
+                let k_hi = svload_at(keys, hi);
+                let i_lo = svload_at(idxs, lo);
+                let i_hi = svload_at(idxs, hi);
+
+                let k_gt = k_lo > k_hi;
+                let k_eq = k_lo == k_hi;
+                let i_gt = i_lo > i_hi;
+                let tie = k_eq && i_gt;
+                let gt = k_gt || tie;
+                let mut do_swap = gt;
+                if dir_desc_s {
+                    do_swap = !gt;
+                }
+
+                svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
+                svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
+                svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
+                svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+            }
+            barrier();
+            j = j >> 1;
+        }
+    }
+
+    // Phase 3: store back to scratch or final ptr_dst
+    if !is_final {
+        for base in 0..4096 step wg_stride {
+            let lb = base + w_off;
+            let gb = blk_base + lb;
+            vstore(ptr_keys + gb, svload(keys, lb));
+            vstore(ptr_idxs + gb, svload(idxs, lb));
+        }
+    } else {
+        for base in 0..4096 step wg_stride {
+            let lb = base + w_off;
+            let gb = blk_base + lb;
+            if gb < ne0 {
+                let g_idx = splat(gb) + lane_id();
+                let m = g_idx < splat(ne0);
+                vstore_masked(ptr_dst + gb, svload(idxs, lb), m);
+            }
+        }
+    }
+}

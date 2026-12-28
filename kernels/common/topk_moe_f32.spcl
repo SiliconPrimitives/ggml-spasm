@@ -1,0 +1,177 @@
+// Portable Fused Top-K MoE Routing F32 (1 Wave per token, n_exp <= 512, n_used <= 32)
+// Launch: groups = (1, n_tok, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel topk_moe_f32(
+    ptr_logits: ptr<f32>,
+    ptr_bias: ptr<f32>,
+    ptr_ids: ptr<u32>,
+    ptr_weights: ptr<f32>,
+    n_exp: u32,
+    n_used: u32,
+    logits_nb1: u32,
+    ids_nb1: u32,
+    weights_nb1: u32,
+    flags: u32,
+    clamp_min: f32,
+    clamp_max: f32,
+) {
+    // +32 dummy scratch slots at [512..543] for race-free inactive lanes
+    shared scores: [f32; 544];
+    shared out_ids: [u32; 32];
+    shared out_vals: [f32; 64];
+
+    let tok = gid.y;
+    let p_log = row_ptr(ptr_logits, tok, logits_nb1);
+    let p_ids = row_ptr(ptr_ids as ptr<f32>, tok, ids_nb1) as ptr<u32>;
+    let p_w = row_ptr(ptr_weights, tok, weights_nb1);
+
+    let has_bias = (flags & 1) != 0;
+    let pre_sm = (flags & 2) != 0;
+    let post_sm = (flags & 4) != 0;
+    let pre_sig = (flags & 16) != 0;
+    let unbiased_w = (flags & 32) != 0;
+    let has_wscale = (flags & 64) != 0;
+    let has_renorm = (flags & 136) != 0;
+    let renorm_eps = (flags & 128) != 0;
+
+    let neg_inf = -rcp(0.0);
+    let dummy_slot = splat(512) + lane_id();
+
+    // 1. Load logits (+ optional pre-sigmoid + optional bias) into shared memory
+    let mut vmax = splat(neg_inf);
+    for base in 0..n_exp step W {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(n_exp);
+        let mut v = vload_masked(p_log + base, m, neg_inf);
+        if pre_sig {
+            v = rcp(splat(1.0) + exp(-v));
+        }
+        if has_bias {
+            let b = vload_masked(ptr_bias + base, m, 0.0);
+            v = v + b;
+        }
+        v = select(m, v, splat(neg_inf));
+        svstore_at(scores, select(m, idx, dummy_slot), v);
+        vmax = max(vmax, v);
+    }
+
+    // 2. Optional pre-softmax over all n_exp scores
+    if pre_sm {
+        let gmax = splat(reduce_max(vmax));
+        let mut esum = splat(0.0);
+        for base in 0..n_exp step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_exp);
+            let v = svload_at(scores, select(m, idx, dummy_slot));
+            let e = select(m, exp(v - gmax), splat(0.0));
+            esum = esum + e;
+            svstore_at(scores, select(m, idx, dummy_slot), e);
+        }
+        let inv_sum = splat(rcp(reduce_sum(esum)));
+        for base in 0..n_exp step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_exp);
+            let v = svload_at(scores, select(m, idx, dummy_slot));
+            svstore_at(scores, select(m, idx, dummy_slot), v * inv_sum);
+        }
+    }
+
+    // 3. Extract top-K descending with exact lowest-index tie-breaking
+    for t in 0..n_used {
+        let mut best_v = splat(neg_inf);
+        let mut best_i = splat(0x7fffffff);
+        for base in 0..n_exp step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_exp);
+            let v = select(m, svload_at(scores, select(m, idx, dummy_slot)), splat(neg_inf));
+            let better = v > best_v;
+            best_v = select(better, v, best_v);
+            best_i = select(better, idx, best_i);
+        }
+        let win_v = reduce_max(best_v);
+        let mut win_i = reduce_min(select(best_v == splat(win_v), best_i, splat(0x7fffffff)));
+        if win_i >= n_exp {
+            win_i = 0;
+        }
+        sstore(scores, win_i, neg_inf);
+        sstore(out_ids, t, win_i);
+        sstore(out_vals, t, win_v);
+    }
+
+    // 4. Write ptr_ids and compute final weights (works for any W <= 32)
+    for base in 0..n_used step W {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(n_used);
+        let safe_i = select(m, idx, splat(0));
+        let id_v = svload_at(out_ids, safe_i);
+        vstore_masked(p_ids + base, id_v, m);
+        if unbiased_w {
+            let mut u = vgather_masked(p_log, id_v << splat(2), m, 0.0);
+            if pre_sig {
+                u = rcp(splat(1.0) + exp(-u));
+            }
+            svstore_at(out_vals, select(m, idx, splat(32) + lane_id()), u);
+        }
+    }
+
+    // 5/6. Optional post-softmax or renorm + wscale
+    if post_sm {
+        let mut sm_max_v = splat(neg_inf);
+        for base in 0..n_used step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_used);
+            let v = select(m, svload_at(out_vals, select(m, idx, splat(0))), splat(neg_inf));
+            sm_max_v = max(sm_max_v, v);
+        }
+        let sm_max = splat(reduce_max(sm_max_v));
+        let mut sm_sum_v = splat(0.0);
+        for base in 0..n_used step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_used);
+            let v = svload_at(out_vals, select(m, idx, splat(0)));
+            let e = select(m, exp(v - sm_max), splat(0.0));
+            sm_sum_v = sm_sum_v + e;
+            svstore_at(out_vals, select(m, idx, splat(32) + lane_id()), e);
+        }
+        let inv_s = splat(rcp(reduce_sum(sm_sum_v)));
+        for base in 0..n_used step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_used);
+            let v = svload_at(out_vals, select(m, idx, splat(0))) * inv_s;
+            vstore_masked(p_w + base, v, m);
+        }
+    } else {
+        let mut mul_factor = 1.0;
+        if has_renorm {
+            let mut sum_v = splat(0.0);
+            for base in 0..n_used step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(n_used);
+                let v = select(m, svload_at(out_vals, select(m, idx, splat(0))), splat(0.0));
+                sum_v = sum_v + v;
+            }
+            let mut denom = reduce_sum(sum_v);
+            if renorm_eps {
+                denom = denom + clamp_min;
+            } else {
+                denom = max(denom, clamp_min);
+                if !has_wscale {
+                    denom = min(denom, clamp_max);
+                }
+            }
+            mul_factor = rcp(denom);
+        }
+        if has_wscale {
+            mul_factor = mul_factor * clamp_max;
+        }
+        let mf = splat(mul_factor);
+        for base in 0..n_used step W {
+            let idx = splat(base) + lane_id();
+            let m = idx < splat(n_used);
+            let v = svload_at(out_vals, select(m, idx, splat(0))) * mf;
+            vstore_masked(p_w + base, v, m);
+        }
+    }
+}

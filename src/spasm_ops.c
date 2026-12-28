@@ -6850,7 +6850,7 @@ enum ggml_status op_argsort_f32(
         return GGML_STATUS_SUCCESS;
     }
 
-    const uint32_t lds_bytes = n_pad * 8u;
+    const uint32_t lds_bytes = 0u; /* static shared memory declared in argsort_f32.spcl */
     const uint32_t gx     = (uint32_t)dst->ne[1] * 256u;
     const bool can_2d =
         dst->ne[2] <= 65535 &&
@@ -6986,7 +6986,7 @@ enum ggml_status op_top_k_f32(
                     bctx, SPASM_K(bctx, "top_k_smallk_f32"),
                     256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
                     256u, 1u, 1u,
-                    2048u, &ka, sizeof(ka)
+                    0u, &ka, sizeof(ka)
                 );
                 if (st != GGML_STATUS_SUCCESS) {
                     return st;
@@ -7023,7 +7023,7 @@ enum ggml_status op_top_k_f32(
                         bctx, SPASM_K(bctx, "top_k_smallk_f32"),
                         sk_chunks * 256u, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
                         256u, 1u, 1u,
-                        2048u, &ka1, sizeof(ka1)
+                        0u, &ka1, sizeof(ka1)
                     );
                     if (st != GGML_STATUS_SUCCESS) {
                         return st;

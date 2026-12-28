@@ -760,12 +760,12 @@
     "defines": "IS_MROPE=0,DST_FMT=2"
   },
   {
-    "kernel": "amd/rdna/top_k_stage.spasm",
+    "kernel": "common/top_k_stage.spcl",
     "name": "top_k_stage",
     "defines": "IS_STAGE2=0"
   },
   {
-    "kernel": "amd/rdna/top_k_stage.spasm",
+    "kernel": "common/top_k_stage.spcl",
     "name": "top_k_stage",
     "defines": "IS_STAGE2=1"
   },

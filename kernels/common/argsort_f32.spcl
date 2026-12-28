@@ -1,0 +1,108 @@
+// Portable 2D-Batched LDS Bitonic ARGSORT F32 -> I32 (ne0 <= 4096)
+// Launch: groups = (ne1, ne2, 1), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+fn f32_to_sort_key(v: vec<f32>, order_xor: u32) -> vec<u32> {
+    let bits = bitcast_u32(v + splat(0.0));
+    let sgn = ((bits as vec<i32>) >> splat(31 as i32)) as vec<u32>;
+    return (bits ^ (sgn | splat(0x80000000))) ^ splat(order_xor);
+}
+
+@waves(8)
+kernel argsort_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ne0: u32,
+    n_pad: u32,
+    order_xor: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+) {
+    // +32 dummy scratch slots at [4096..4127] for race-free inactive lanes when n_pad < W
+    shared keys: [u32; 4128];
+    shared idxs: [u32; 4128];
+
+    let s = row_ptr2d(ptr_src, gid.x, src_nb1, gid.y, src_nb2);
+    let d = row_ptr2d(ptr_dst as ptr<f32>, gid.x, dst_nb1, gid.y, dst_nb2) as ptr<u32>;
+
+    let wg_stride = NUM_WAVES * W;
+    let w_off = wave_id() * W;
+    let dummy_slot = splat(4096) + lane_id();
+
+    // Phase 1: load ne0 floats -> sortable u32 keys, pad [ne0..n_pad-1] with 0xffffffff
+    for base in 0..n_pad step wg_stride {
+        let i_base = base + w_off;
+        if i_base < n_pad {
+            let idx = splat(i_base) + lane_id();
+            let m_pad = idx < splat(n_pad);
+            let m_in = idx < splat(ne0);
+            let vf = vload_masked(s + i_base, m_in, 0.0);
+            let key = select(m_in, f32_to_sort_key(vf, order_xor), splat(0xffffffff));
+            let dst_slot = select(m_pad, idx, dummy_slot);
+            svstore_at(keys, dst_slot, key);
+            svstore_at(idxs, dst_slot, idx);
+        }
+    }
+    barrier();
+
+    // Phase 2: Bitonic sort in shared memory
+    let half_n = n_pad >> 1;
+    let mut k: u32 = 2;
+    while k <= n_pad {
+        let mut j = k >> 1;
+        while j > 0 {
+            let j_mask = j - 1;
+            let inv_j_mask = j_mask ^ 0xffffffff;
+
+            for p_base in 0..half_n step wg_stride {
+                let pb = p_base + w_off;
+                if pb < half_n {
+                    let p = splat(pb) + lane_id();
+                    let m_p = p < splat(half_n);
+
+                    let lo_raw = ((p & splat(inv_j_mask)) << splat(1)) | (p & splat(j_mask));
+                    let hi_raw = lo_raw | splat(j);
+                    let lo = select(m_p, lo_raw, dummy_slot);
+                    let hi = select(m_p, hi_raw, dummy_slot);
+
+                    let k_lo = svload_at(keys, lo);
+                    let k_hi = svload_at(keys, hi);
+                    let i_lo = svload_at(idxs, lo);
+                    let i_hi = svload_at(idxs, hi);
+
+                    let k_gt = k_lo > k_hi;
+                    let k_eq = k_lo == k_hi;
+                    let i_gt = i_lo > i_hi;
+                    let tie = k_eq && i_gt;
+                    let gt = k_gt || tie;
+                    let dir_desc = (lo_raw & splat(k)) != splat(0);
+                    let s1 = gt && !dir_desc;
+                    let s2 = !gt && dir_desc;
+                    let sw = s1 || s2;
+                    let do_swap = m_p && sw;
+
+                    svstore_at(keys, lo, select(do_swap, k_hi, k_lo));
+                    svstore_at(keys, hi, select(do_swap, k_lo, k_hi));
+                    svstore_at(idxs, lo, select(do_swap, i_hi, i_lo));
+                    svstore_at(idxs, hi, select(do_swap, i_lo, i_hi));
+                }
+            }
+            barrier();
+            j = j >> 1;
+        }
+        k = k << 1;
+    }
+
+    // Phase 3: write sorted indices [0..ne0-1] to ptr_dst
+    for base in 0..ne0 step wg_stride {
+        let i_base = base + w_off;
+        if i_base < ne0 {
+            let idx = splat(i_base) + lane_id();
+            let m = idx < splat(ne0);
+            let out_i = svload_at(idxs, select(m, idx, dummy_slot));
+            vstore_masked(d + i_base, out_i, m);
+        }
+    }
+}

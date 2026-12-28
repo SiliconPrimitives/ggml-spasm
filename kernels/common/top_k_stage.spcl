@@ -1,0 +1,203 @@
+// Portable 3D-Batched Fast TOP_K Stage 1 / Stage 2 (2048 elems/WG, k <= 32)
+// Compile-time define: IS_STAGE2 (0 = Stage 1 f32->u32, 1 = Stage 2 (key,idx) pairs)
+// Launch: groups = (n_chunks, ne1, ne2), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+const IS_STAGE2: u32 = 0;
+
+fn f32_to_asc_key(v: vec<f32>) -> vec<u32> {
+    let bits = bitcast_u32(v + splat(0.0));
+    let sgn = ((bits as vec<i32>) >> splat(31 as i32)) as vec<u32>;
+    return bits ^ (sgn | splat(0x80000000));
+}
+
+fn pair_better(k1: vec<u32>, i1: vec<u32>, k2: vec<u32>, i2: vec<u32>) -> mask {
+    return (k1 > k2) || ((k1 == k2) && (i1 < i2));
+}
+
+@waves(8)
+kernel top_k_stage(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ne0: u32,
+    k: u32,
+    n_chunks: u32,
+    src_nb1: u32,
+    src_nb2: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+) {
+    shared w_keys: [u32; 8];
+    shared w_idxs: [u32; 8];
+
+    let s = row_ptr2d(ptr_src, gid.y, src_nb1, gid.z, src_nb2);
+    let mut d = row_ptr2d(ptr_dst as ptr<f32>, gid.y, dst_nb1, gid.z, dst_nb2) as ptr<u32>;
+
+    let mut chunk_base: u32 = 0;
+    if const IS_STAGE2 == 0 {
+        if n_chunks > 1 {
+            d = byte_offset(d, mul_wide(gid.x, k << 3));
+        }
+        chunk_base = gid.x << 11;
+    }
+
+    let wid = wave_id();
+
+    if const W == 32 {
+        let w_off = wid * 32;
+        let mut k0 = splat(0); let mut i0 = splat(0xffffffff);
+        let mut k1 = splat(0); let mut i1 = splat(0xffffffff);
+        let mut k2 = splat(0); let mut i2 = splat(0xffffffff);
+        let mut k3 = splat(0); let mut i3 = splat(0xffffffff);
+        let mut k4 = splat(0); let mut i4 = splat(0xffffffff);
+        let mut k5 = splat(0); let mut i5 = splat(0xffffffff);
+        let mut k6 = splat(0); let mut i6 = splat(0xffffffff);
+        let mut k7 = splat(0); let mut i7 = splat(0xffffffff);
+
+        // Load 8 chunks of 256 elements (2048 total)
+        @unroll
+        for c in 0..8 {
+            let b = chunk_base + c * 256 + w_off;
+            let idx = splat(b) + lane_id();
+            let m = idx < splat(ne0);
+            let mut kc = splat(0);
+            let mut ic = splat(0xffffffff);
+            if const IS_STAGE2 == 0 {
+                let vf = vload_masked(s + b, m, 0.0);
+                kc = select(m, f32_to_asc_key(vf), splat(0));
+                ic = select(m, idx, splat(0xffffffff));
+            } else {
+                let off_k = idx << splat(3);
+                let off_i = off_k + splat(4);
+                kc = vgather_masked(s as ptr<u32>, off_k, m, 0);
+                ic = vgather_masked(s as ptr<u32>, off_i, m, 0xffffffff);
+            }
+            if const c == 0 { k0 = kc; i0 = ic; }
+            if const c == 1 { k1 = kc; i1 = ic; }
+            if const c == 2 { k2 = kc; i2 = ic; }
+            if const c == 3 { k3 = kc; i3 = ic; }
+            if const c == 4 { k4 = kc; i4 = ic; }
+            if const c == 5 { k5 = kc; i5 = ic; }
+            if const c == 6 { k6 = kc; i6 = ic; }
+            if const c == 7 { k7 = kc; i7 = ic; }
+        }
+
+        for t in 0..k {
+            let mut bk = k0; let mut bi = i0;
+            let m1 = pair_better(k1, i1, bk, bi); bk = select(m1, k1, bk); bi = select(m1, i1, bi);
+            let m2 = pair_better(k2, i2, bk, bi); bk = select(m2, k2, bk); bi = select(m2, i2, bi);
+            let m3 = pair_better(k3, i3, bk, bi); bk = select(m3, k3, bk); bi = select(m3, i3, bi);
+            let m4 = pair_better(k4, i4, bk, bi); bk = select(m4, k4, bk); bi = select(m4, i4, bi);
+            let m5 = pair_better(k5, i5, bk, bi); bk = select(m5, k5, bk); bi = select(m5, i5, bi);
+            let m6 = pair_better(k6, i6, bk, bi); bk = select(m6, k6, bk); bi = select(m6, i6, bi);
+            let m7 = pair_better(k7, i7, bk, bi); bk = select(m7, k7, bk); bi = select(m7, i7, bi);
+
+            // Wave32 butterfly pair-max reduction
+            let pk1 = wave_shuffle_xor(bk, 1);  let pi1 = wave_shuffle_xor(bi, 1);
+            let bm1 = pair_better(pk1, pi1, bk, bi); bk = select(bm1, pk1, bk); bi = select(bm1, pi1, bi);
+            let pk2 = wave_shuffle_xor(bk, 2);  let pi2 = wave_shuffle_xor(bi, 2);
+            let bm2 = pair_better(pk2, pi2, bk, bi); bk = select(bm2, pk2, bk); bi = select(bm2, pi2, bi);
+            let pk4 = wave_shuffle_xor(bk, 4);  let pi4 = wave_shuffle_xor(bi, 4);
+            let bm4 = pair_better(pk4, pi4, bk, bi); bk = select(bm4, pk4, bk); bi = select(bm4, pi4, bi);
+            let pk8 = wave_shuffle_xor(bk, 8);  let pi8 = wave_shuffle_xor(bi, 8);
+            let bm8 = pair_better(pk8, pi8, bk, bi); bk = select(bm8, pk8, bk); bi = select(bm8, pi8, bi);
+            let pk16 = wave_shuffle_xor(bk, 16); let pi16 = wave_shuffle_xor(bi, 16);
+            let bm16 = pair_better(pk16, pi16, bk, bi); bk = select(bm16, pk16, bk); bi = select(bm16, pi16, bi);
+
+            sstore(w_keys, wid, reduce_max(bk));
+            sstore(w_idxs, wid, reduce_min(bi));
+            barrier();
+
+            let mut win_k = sload(w_keys, 0);
+            let mut win_i = sload(w_idxs, 0);
+            for w in 1..8 {
+                let wk = sload(w_keys, w);
+                let wi = sload(w_idxs, w);
+                if (wk > win_k) || ((wk == win_k) && (wi < win_i)) {
+                    win_k = wk;
+                    win_i = wi;
+                }
+            }
+            barrier();
+
+            if wid == 0 {
+                if const IS_STAGE2 == 0 {
+                    if n_chunks > 1 {
+                        store(d + (t << 1), win_k);
+                        store(d + ((t << 1) + 1), win_i);
+                    } else {
+                        store(d + t, win_i);
+                    }
+                } else {
+                    let mut out_i = win_i;
+                    if out_i == 0xffffffff {
+                        out_i = t;
+                    }
+                    store(d + t, out_i);
+                }
+            }
+
+            let wi_v = splat(win_i);
+            let e0 = i0 == wi_v; k0 = select(e0, splat(0), k0); i0 = select(e0, splat(0xffffffff), i0);
+            let e1 = i1 == wi_v; k1 = select(e1, splat(0), k1); i1 = select(e1, splat(0xffffffff), i1);
+            let e2 = i2 == wi_v; k2 = select(e2, splat(0), k2); i2 = select(e2, splat(0xffffffff), i2);
+            let e3 = i3 == wi_v; k3 = select(e3, splat(0), k3); i3 = select(e3, splat(0xffffffff), i3);
+            let e4 = i4 == wi_v; k4 = select(e4, splat(0), k4); i4 = select(e4, splat(0xffffffff), i4);
+            let e5 = i5 == wi_v; k5 = select(e5, splat(0), k5); i5 = select(e5, splat(0xffffffff), i5);
+            let e6 = i6 == wi_v; k6 = select(e6, splat(0), k6); i6 = select(e6, splat(0xffffffff), i6);
+            let e7 = i7 == wi_v; k7 = select(e7, splat(0), k7); i7 = select(e7, splat(0xffffffff), i7);
+        }
+    } else {
+        shared c_keys: [u32; 2048];
+        shared c_idxs: [u32; 2048];
+        for off in 0..2048 step W {
+            let b = chunk_base + off;
+            let idx = splat(b) + lane_id();
+            let m = idx < splat(ne0);
+            if const IS_STAGE2 == 0 {
+                let vf = vload_masked(s + b, m, 0.0);
+                svstore(c_keys, off, select(m, f32_to_asc_key(vf), splat(0)));
+                svstore(c_idxs, off, select(m, idx, splat(0xffffffff)));
+            } else {
+                let off_k = idx << splat(3);
+                svstore(c_keys, off, vgather_masked(s as ptr<u32>, off_k, m, 0));
+                svstore(c_idxs, off, vgather_masked(s as ptr<u32>, off_k + splat(4), m, 0xffffffff));
+            }
+        }
+        for t in 0..k {
+            let mut bk = splat(0);
+            let mut bi = splat(0xffffffff);
+            for off in 0..2048 step W {
+                let kc = svload(c_keys, off);
+                let ic = svload(c_idxs, off);
+                let better = pair_better(kc, ic, bk, bi);
+                bk = select(better, kc, bk);
+                bi = select(better, ic, bi);
+            }
+            let win_k = reduce_max(bk);
+            let win_i = reduce_min(select(bk == splat(win_k), bi, splat(0xffffffff)));
+            if const IS_STAGE2 == 0 {
+                if n_chunks > 1 {
+                    store(d + (t << 1), win_k);
+                    store(d + ((t << 1) + 1), win_i);
+                } else {
+                    store(d + t, win_i);
+                }
+            } else {
+                let mut out_i = win_i;
+                if out_i == 0xffffffff {
+                    out_i = t;
+                }
+                store(d + t, out_i);
+            }
+            for off in 0..2048 step W {
+                let ic = svload(c_idxs, off);
+                let eq = ic == splat(win_i);
+                if mask_any(eq) {
+                    svstore(c_keys, off, select(eq, splat(0), svload(c_keys, off)));
+                    svstore(c_idxs, off, select(eq, splat(0xffffffff), ic));
+                }
+            }
+        }
+    }
+}

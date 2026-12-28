@@ -1,0 +1,47 @@
+// Portable Global Bitonic Compare-Exchange Step (j >= 4096)
+// Launch: groups = (ceil(half_n / 256), 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel argsort_bitonic_step(
+    ptr_keys: ptr<u32>,
+    ptr_idxs: ptr<u32>,
+    half_n: u32,
+    k_global: u32,
+    j_step: u32,
+) {
+    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if base < half_n {
+        let p = splat(base) + lane_id();
+        let m = p < splat(half_n);
+
+        let j_mask = j_step - 1;
+        let inv_j_mask = j_mask ^ 0xffffffff;
+        let lo = ((p & splat(inv_j_mask)) << splat(1)) | (p & splat(j_mask));
+        let hi = lo | splat(j_step);
+
+        let off_lo = lo << splat(2);
+        let off_hi = hi << splat(2);
+
+        let k_lo = vgather_masked(ptr_keys, off_lo, m, 0);
+        let k_hi = vgather_masked(ptr_keys, off_hi, m, 0);
+        let i_lo = vgather_masked(ptr_idxs, off_lo, m, 0);
+        let i_hi = vgather_masked(ptr_idxs, off_hi, m, 0);
+
+        let k_gt = k_lo > k_hi;
+        let k_eq = k_lo == k_hi;
+        let i_gt = i_lo > i_hi;
+        let tie = k_eq && i_gt;
+        let gt = k_gt || tie;
+        let dir_desc = (lo & splat(k_global)) != splat(0);
+        let s1 = gt && !dir_desc;
+        let s2 = !gt && dir_desc;
+        let do_swap = s1 || s2;
+        let m_swap = m && do_swap;
+
+        if mask_any(m_swap) {
+            vscatter_masked(ptr_keys, off_lo, k_hi, m_swap);
+            vscatter_masked(ptr_keys, off_hi, k_lo, m_swap);
+            vscatter_masked(ptr_idxs, off_lo, i_hi, m_swap);
+            vscatter_masked(ptr_idxs, off_hi, i_lo, m_swap);
+        }
+    }
+}
