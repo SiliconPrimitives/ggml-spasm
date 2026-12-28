@@ -24,8 +24,6 @@ kernel mm_basic_w32(
     n_or_ids_nb1: u32,
     ptr_bias_or_ids: ptr<i32>,
 ) {
-    shared w_buf: [f32; 32];
-
     let row = gid.x;
     let col = gid.y;
     let head = gid.z;
@@ -86,20 +84,42 @@ kernel mm_basic_w32(
         } else if const MM_FMT == 3 {
             let n_blks = k >> 5;
             for blk in 0..n_blks {
-                dequant_q4_0_blk_to_shared(pa + blk * 18, w_buf, 0);
+                let p_blk = pa + blk * 18;
+                let d = load(p_blk as ptr<f16>);
+                let p_qs = p_blk + 2;
                 let p_b = pb + blk * 32;
-                for c in 0..32 step W {
-                    acc_v = fma(svload(w_buf, c), vload(p_b + c), acc_v);
+                let mut blk_acc = splat(0.0);
+                if const W <= 16 {
+                    @unroll for c in 0..16 step W {
+                        let b = vload(p_qs + c) as vec<u32>;
+                        let q_lo = ((b & splat(15)) as vec<f32>) - splat(8.0);
+                        let q_hi = ((b >> splat(4)) as vec<f32>) - splat(8.0);
+                        blk_acc = fma(q_lo, vload(p_b + c), blk_acc);
+                        blk_acc = fma(q_hi, vload(p_b + (c + 16)), blk_acc);
+                    }
+                } else {
+                    let lid = lane_id();
+                    let m_all = lid < splat(W);
+                    let b = vgather_masked(p_qs, lid & splat(15), m_all, 0) as vec<u32>;
+                    let nib = (b >> ((lid >> splat(4)) << splat(2))) & splat(15);
+                    let q = (nib as vec<f32>) - splat(8.0);
+                    blk_acc = q * vload(p_b);
                 }
+                acc_v = fma(splat(d), blk_acc, acc_v);
             }
         } else {
             let n_blks = k >> 5;
             for blk in 0..n_blks {
-                dequant_q8_0_blk_to_shared(pa + blk * 34, w_buf, 0);
+                let p_blk = pa + blk * 34;
+                let d = load(p_blk as ptr<f16>);
+                let p_qs = (p_blk + 2) as ptr<i8>;
                 let p_b = pb + blk * 32;
-                for c in 0..32 step W {
-                    acc_v = fma(svload(w_buf, c), vload(p_b + c), acc_v);
+                let mut blk_acc = splat(0.0);
+                @unroll for c in 0..32 step W {
+                    let q = (vload(p_qs + c) as vec<i32>) as vec<f32>;
+                    blk_acc = fma(q, vload(p_b + c), blk_acc);
                 }
+                acc_v = fma(splat(d), blk_acc, acc_v);
             }
         }
         store(pc + row, reduce_sum(acc_v));

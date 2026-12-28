@@ -1405,6 +1405,56 @@
     "defines": "MM_FMT=4,IS_ID=1"
   },
   {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=0,TILE_MODE=0"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=0,TILE_MODE=1"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=1,TILE_MODE=0"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=1,TILE_MODE=1"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=2,TILE_MODE=0"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=2,TILE_MODE=1"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=3,TILE_MODE=0"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=3,TILE_MODE=1"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=4,TILE_MODE=0"
+  },
+  {
+    "kernel": "common/mm_basic_tiled.spcl",
+    "name": "mm_basic_tiled",
+    "defines": "MM_FMT=4,TILE_MODE=1"
+  },
+  {
     "kernel": "common/mm_q8_1_legacy.spcl",
     "name": "mm_q8_1_legacy",
     "defines": "QUANT=q1_0,IS_MMI=0"

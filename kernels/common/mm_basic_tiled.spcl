@@ -1,0 +1,510 @@
+// Portable 3D-Batched Tiled MUL_MAT x F32 -> F32 (M-tiled decode BM=4 & N-tiled prefill BN=8)
+// Defines:
+//   MM_FMT    = 0 (F32) | 1 (F16) | 2 (BF16) | 3 (Q4_0) | 4 (Q8_0)
+//   TILE_MODE = 0 (BM=4, BN=1 decode) | 1 (BM=1, BN=8 prefill)
+// Launch:
+//   TILE_MODE=0: grid = (ceil(M / 4) * 32, N, ne12), wg = (32, 1, 1)
+//   TILE_MODE=1: grid = (M * 32, ceil(N / 8), ne12), wg = (32, 1, 1)
+include "inc/mm_q8_1_dot.spcl";
+
+const MM_FMT: u32 = 4;
+const TILE_MODE: u32 = 0;
+
+fn dot_1x1(pa: ptr<u8>, pb: ptr<f32>, k: u32) -> f32 {
+    let mut acc_v = splat(0.0);
+    if const MM_FMT == 0 {
+        let paf = pa as ptr<f32>;
+        let mut j: u32 = 0;
+        while j + W <= k {
+            acc_v = fma(vload(paf + j), vload(pb + j), acc_v);
+            j = j + W;
+        }
+        if j < k {
+            let m = (splat(j) + lane_id()) < splat(k);
+            acc_v = fma(vload_masked(paf + j, m, 0.0), vload_masked(pb + j, m, 0.0), acc_v);
+        }
+    } else if const MM_FMT == 1 {
+        let pah = pa as ptr<f16>;
+        let mut j: u32 = 0;
+        while j + W <= k {
+            acc_v = fma(vload(pah + j), vload(pb + j), acc_v);
+            j = j + W;
+        }
+        if j < k {
+            let m = (splat(j) + lane_id()) < splat(k);
+            acc_v = fma(vload_masked(pah + j, m, 0.0), vload_masked(pb + j, m, 0.0), acc_v);
+        }
+    } else if const MM_FMT == 2 {
+        let pab = pa as ptr<bf16>;
+        let mut j: u32 = 0;
+        while j + W <= k {
+            acc_v = fma(vload(pab + j), vload(pb + j), acc_v);
+            j = j + W;
+        }
+        if j < k {
+            let m = (splat(j) + lane_id()) < splat(k);
+            acc_v = fma(vload_masked(pab + j, m, 0.0), vload_masked(pb + j, m, 0.0), acc_v);
+        }
+    } else if const MM_FMT == 3 {
+        let n_blks = k >> 5;
+        for blk in 0..n_blks {
+            let p_blk = pa + blk * 18;
+            let d = load(p_blk as ptr<f16>);
+            let p_qs = p_blk + 2;
+            let p_b = pb + blk * 32;
+            let mut blk_acc = splat(0.0);
+            if const W <= 16 {
+                @unroll for c in 0..16 step W {
+                    let b = vload(p_qs + c) as vec<u32>;
+                    let q_lo = ((b & splat(15)) as vec<f32>) - splat(8.0);
+                    let q_hi = ((b >> splat(4)) as vec<f32>) - splat(8.0);
+                    blk_acc = fma(q_lo, vload(p_b + c), blk_acc);
+                    blk_acc = fma(q_hi, vload(p_b + (c + 16)), blk_acc);
+                }
+            } else {
+                let lid = lane_id();
+                let m_all = lid < splat(W);
+                let b = vgather_masked(p_qs, lid & splat(15), m_all, 0) as vec<u32>;
+                let nib = (b >> ((lid >> splat(4)) << splat(2))) & splat(15);
+                let q = (nib as vec<f32>) - splat(8.0);
+                blk_acc = q * vload(p_b);
+            }
+            acc_v = fma(splat(d), blk_acc, acc_v);
+        }
+    } else {
+        let n_blks = k >> 5;
+        for blk in 0..n_blks {
+            let p_blk = pa + blk * 34;
+            let d = load(p_blk as ptr<f16>);
+            let p_qs = (p_blk + 2) as ptr<i8>;
+            let p_b = pb + blk * 32;
+            let mut blk_acc = splat(0.0);
+            @unroll for c in 0..32 step W {
+                let q = (vload(p_qs + c) as vec<i32>) as vec<f32>;
+                blk_acc = fma(q, vload(p_b + c), blk_acc);
+            }
+            acc_v = fma(splat(d), blk_acc, acc_v);
+        }
+    }
+    return reduce_sum(acc_v);
+}
+
+@waves(1)
+kernel mm_basic_tiled(
+    ptr_a: ptr<u8>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb11: u32,
+    nb12: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_recip: u32,
+    m: u32,
+    n: u32,
+    ptr_bias: ptr<i32>,
+) {
+    let head = gid.z;
+    let head_a = gqa_head_a(head, r2_recip);
+    let base_a = byte_offset(ptr_a, mul_wide(head_a, nb02));
+    let base_b = byte_offset(ptr_b, mul_wide(head, nb12));
+    let base_c = byte_offset(ptr_c, mul_wide(head, nb2));
+
+    if const TILE_MODE == 0 {
+        // BM=4, BN=1: reuse B vector across 4 rows of A
+        let row0 = gid.x * 4;
+        let col = gid.y;
+        let pb = byte_offset(base_b, mul_wide(col, nb11));
+        let pc = byte_offset(base_c, mul_wide(col, nb1));
+
+        if row0 + 4 <= m {
+            let pa0 = byte_offset(base_a, mul_wide(row0, nb01));
+            let pa1 = byte_offset(pa0, nb01);
+            let pa2 = byte_offset(pa1, nb01);
+            let pa3 = byte_offset(pa2, nb01);
+
+            let mut acc0 = splat(0.0);
+            let mut acc1 = splat(0.0);
+            let mut acc2 = splat(0.0);
+            let mut acc3 = splat(0.0);
+
+            if const MM_FMT == 0 {
+                let p0 = pa0 as ptr<f32>;
+                let p1 = pa1 as ptr<f32>;
+                let p2 = pa2 as ptr<f32>;
+                let p3 = pa3 as ptr<f32>;
+                let mut j: u32 = 0;
+                while j + W <= k {
+                    let vb = vload(pb + j);
+                    acc0 = fma(vload(p0 + j), vb, acc0);
+                    acc1 = fma(vload(p1 + j), vb, acc1);
+                    acc2 = fma(vload(p2 + j), vb, acc2);
+                    acc3 = fma(vload(p3 + j), vb, acc3);
+                    j = j + W;
+                }
+                if j < k {
+                    let mk = (splat(j) + lane_id()) < splat(k);
+                    let vb = vload_masked(pb + j, mk, 0.0);
+                    acc0 = fma(vload_masked(p0 + j, mk, 0.0), vb, acc0);
+                    acc1 = fma(vload_masked(p1 + j, mk, 0.0), vb, acc1);
+                    acc2 = fma(vload_masked(p2 + j, mk, 0.0), vb, acc2);
+                    acc3 = fma(vload_masked(p3 + j, mk, 0.0), vb, acc3);
+                }
+            } else if const MM_FMT == 1 {
+                let p0 = pa0 as ptr<f16>;
+                let p1 = pa1 as ptr<f16>;
+                let p2 = pa2 as ptr<f16>;
+                let p3 = pa3 as ptr<f16>;
+                let mut j: u32 = 0;
+                while j + W <= k {
+                    let vb = vload(pb + j);
+                    acc0 = fma(vload(p0 + j), vb, acc0);
+                    acc1 = fma(vload(p1 + j), vb, acc1);
+                    acc2 = fma(vload(p2 + j), vb, acc2);
+                    acc3 = fma(vload(p3 + j), vb, acc3);
+                    j = j + W;
+                }
+                if j < k {
+                    let mk = (splat(j) + lane_id()) < splat(k);
+                    let vb = vload_masked(pb + j, mk, 0.0);
+                    acc0 = fma(vload_masked(p0 + j, mk, 0.0), vb, acc0);
+                    acc1 = fma(vload_masked(p1 + j, mk, 0.0), vb, acc1);
+                    acc2 = fma(vload_masked(p2 + j, mk, 0.0), vb, acc2);
+                    acc3 = fma(vload_masked(p3 + j, mk, 0.0), vb, acc3);
+                }
+            } else if const MM_FMT == 2 {
+                let p0 = pa0 as ptr<bf16>;
+                let p1 = pa1 as ptr<bf16>;
+                let p2 = pa2 as ptr<bf16>;
+                let p3 = pa3 as ptr<bf16>;
+                let mut j: u32 = 0;
+                while j + W <= k {
+                    let vb = vload(pb + j);
+                    acc0 = fma(vload(p0 + j), vb, acc0);
+                    acc1 = fma(vload(p1 + j), vb, acc1);
+                    acc2 = fma(vload(p2 + j), vb, acc2);
+                    acc3 = fma(vload(p3 + j), vb, acc3);
+                    j = j + W;
+                }
+                if j < k {
+                    let mk = (splat(j) + lane_id()) < splat(k);
+                    let vb = vload_masked(pb + j, mk, 0.0);
+                    acc0 = fma(vload_masked(p0 + j, mk, 0.0), vb, acc0);
+                    acc1 = fma(vload_masked(p1 + j, mk, 0.0), vb, acc1);
+                    acc2 = fma(vload_masked(p2 + j, mk, 0.0), vb, acc2);
+                    acc3 = fma(vload_masked(p3 + j, mk, 0.0), vb, acc3);
+                }
+            } else if const MM_FMT == 3 {
+                let n_blks = k >> 5;
+                for blk in 0..n_blks {
+                    let off = blk * 18;
+                    let p0 = pa0 + off;
+                    let p1 = pa1 + off;
+                    let p2 = pa2 + off;
+                    let p3 = pa3 + off;
+                    let d0 = load(p0 as ptr<f16>);
+                    let d1 = load(p1 as ptr<f16>);
+                    let d2 = load(p2 as ptr<f16>);
+                    let d3 = load(p3 as ptr<f16>);
+                    let p_b = pb + blk * 32;
+                    let mut b0 = splat(0.0);
+                    let mut b1 = splat(0.0);
+                    let mut b2 = splat(0.0);
+                    let mut b3 = splat(0.0);
+                    if const W <= 16 {
+                        @unroll for c in 0..16 step W {
+                            let vb_lo = vload(p_b + c);
+                            let q0_raw = vload(p0 + (2 + c)) as vec<u32>;
+                            b0 = fma(((q0_raw & splat(15)) as vec<f32>) - splat(8.0), vb_lo, b0);
+                            let q1_raw = vload(p1 + (2 + c)) as vec<u32>;
+                            b1 = fma(((q1_raw & splat(15)) as vec<f32>) - splat(8.0), vb_lo, b1);
+                            let q2_raw = vload(p2 + (2 + c)) as vec<u32>;
+                            b2 = fma(((q2_raw & splat(15)) as vec<f32>) - splat(8.0), vb_lo, b2);
+                            let q3_raw = vload(p3 + (2 + c)) as vec<u32>;
+                            b3 = fma(((q3_raw & splat(15)) as vec<f32>) - splat(8.0), vb_lo, b3);
+                        }
+                        @unroll for c in 0..16 step W {
+                            let vb_hi = vload(p_b + (c + 16));
+                            let q0_raw = vload(p0 + (2 + c)) as vec<u32>;
+                            b0 = fma(((q0_raw >> splat(4)) as vec<f32>) - splat(8.0), vb_hi, b0);
+                            let q1_raw = vload(p1 + (2 + c)) as vec<u32>;
+                            b1 = fma(((q1_raw >> splat(4)) as vec<f32>) - splat(8.0), vb_hi, b1);
+                            let q2_raw = vload(p2 + (2 + c)) as vec<u32>;
+                            b2 = fma(((q2_raw >> splat(4)) as vec<f32>) - splat(8.0), vb_hi, b2);
+                            let q3_raw = vload(p3 + (2 + c)) as vec<u32>;
+                            b3 = fma(((q3_raw >> splat(4)) as vec<f32>) - splat(8.0), vb_hi, b3);
+                        }
+                    } else {
+                        let lid = lane_id();
+                        let m_all = lid < splat(W);
+                        let bi = lid & splat(15);
+                        let sh = (lid >> splat(4)) << splat(2);
+                        let vb = vload(p_b);
+                        let n0 = ((vgather_masked(p0 + 2, bi, m_all, 0) as vec<u32>) >> sh) & splat(15);
+                        b0 = ((n0 as vec<f32>) - splat(8.0)) * vb;
+                        let n1 = ((vgather_masked(p1 + 2, bi, m_all, 0) as vec<u32>) >> sh) & splat(15);
+                        b1 = ((n1 as vec<f32>) - splat(8.0)) * vb;
+                        let n2 = ((vgather_masked(p2 + 2, bi, m_all, 0) as vec<u32>) >> sh) & splat(15);
+                        b2 = ((n2 as vec<f32>) - splat(8.0)) * vb;
+                        let n3 = ((vgather_masked(p3 + 2, bi, m_all, 0) as vec<u32>) >> sh) & splat(15);
+                        b3 = ((n3 as vec<f32>) - splat(8.0)) * vb;
+                    }
+                    acc0 = fma(splat(d0), b0, acc0);
+                    acc1 = fma(splat(d1), b1, acc1);
+                    acc2 = fma(splat(d2), b2, acc2);
+                    acc3 = fma(splat(d3), b3, acc3);
+                }
+            } else {
+                let n_blks = k >> 5;
+                for blk in 0..n_blks {
+                    let off = blk * 34;
+                    let p0 = pa0 + off;
+                    let p1 = pa1 + off;
+                    let p2 = pa2 + off;
+                    let p3 = pa3 + off;
+                    let d0 = load(p0 as ptr<f16>);
+                    let d1 = load(p1 as ptr<f16>);
+                    let d2 = load(p2 as ptr<f16>);
+                    let d3 = load(p3 as ptr<f16>);
+                    let q0_p = (p0 + 2) as ptr<i8>;
+                    let q1_p = (p1 + 2) as ptr<i8>;
+                    let q2_p = (p2 + 2) as ptr<i8>;
+                    let q3_p = (p3 + 2) as ptr<i8>;
+                    let p_b = pb + blk * 32;
+                    let mut b0 = splat(0.0);
+                    let mut b1 = splat(0.0);
+                    let mut b2 = splat(0.0);
+                    let mut b3 = splat(0.0);
+                    @unroll for c in 0..32 step W {
+                        let vb = vload(p_b + c);
+                        b0 = fma((vload(q0_p + c) as vec<i32>) as vec<f32>, vb, b0);
+                        b1 = fma((vload(q1_p + c) as vec<i32>) as vec<f32>, vb, b1);
+                        b2 = fma((vload(q2_p + c) as vec<i32>) as vec<f32>, vb, b2);
+                        b3 = fma((vload(q3_p + c) as vec<i32>) as vec<f32>, vb, b3);
+                    }
+                    acc0 = fma(splat(d0), b0, acc0);
+                    acc1 = fma(splat(d1), b1, acc1);
+                    acc2 = fma(splat(d2), b2, acc2);
+                    acc3 = fma(splat(d3), b3, acc3);
+                }
+            }
+
+            store(pc + row0, reduce_sum(acc0));
+            store(pc + (row0 + 1), reduce_sum(acc1));
+            store(pc + (row0 + 2), reduce_sum(acc2));
+            store(pc + (row0 + 3), reduce_sum(acc3));
+        } else {
+            let mut r = row0;
+            while r < m {
+                let pa = byte_offset(base_a, mul_wide(r, nb01));
+                store(pc + r, dot_1x1(pa, pb, k));
+                r = r + 1;
+            }
+        }
+    } else {
+        // BM=1, BN=8: load & dequantize A row once, FMA across 8 columns of B
+        let row = gid.x;
+        let col0 = gid.y * 8;
+        let pa = byte_offset(base_a, mul_wide(row, nb01));
+
+        if col0 + 8 <= n {
+            let pb0 = byte_offset(base_b, mul_wide(col0, nb11));
+            let pb1 = byte_offset(pb0, nb11);
+            let pb2 = byte_offset(pb1, nb11);
+            let pb3 = byte_offset(pb2, nb11);
+            let pb4 = byte_offset(pb3, nb11);
+            let pb5 = byte_offset(pb4, nb11);
+            let pb6 = byte_offset(pb5, nb11);
+            let pb7 = byte_offset(pb6, nb11);
+
+            let mut acc0 = splat(0.0);
+            let mut acc1 = splat(0.0);
+            let mut acc2 = splat(0.0);
+            let mut acc3 = splat(0.0);
+            let mut acc4 = splat(0.0);
+            let mut acc5 = splat(0.0);
+            let mut acc6 = splat(0.0);
+            let mut acc7 = splat(0.0);
+
+            if const MM_FMT == 0 {
+                let paf = pa as ptr<f32>;
+                let mut j: u32 = 0;
+                while j + W <= k {
+                    let vw = vload(paf + j);
+                    acc0 = fma(vw, vload(pb0 + j), acc0);
+                    acc1 = fma(vw, vload(pb1 + j), acc1);
+                    acc2 = fma(vw, vload(pb2 + j), acc2);
+                    acc3 = fma(vw, vload(pb3 + j), acc3);
+                    acc4 = fma(vw, vload(pb4 + j), acc4);
+                    acc5 = fma(vw, vload(pb5 + j), acc5);
+                    acc6 = fma(vw, vload(pb6 + j), acc6);
+                    acc7 = fma(vw, vload(pb7 + j), acc7);
+                    j = j + W;
+                }
+                if j < k {
+                    let mk = (splat(j) + lane_id()) < splat(k);
+                    let vw = vload_masked(paf + j, mk, 0.0);
+                    acc0 = fma(vw, vload_masked(pb0 + j, mk, 0.0), acc0);
+                    acc1 = fma(vw, vload_masked(pb1 + j, mk, 0.0), acc1);
+                    acc2 = fma(vw, vload_masked(pb2 + j, mk, 0.0), acc2);
+                    acc3 = fma(vw, vload_masked(pb3 + j, mk, 0.0), acc3);
+                    acc4 = fma(vw, vload_masked(pb4 + j, mk, 0.0), acc4);
+                    acc5 = fma(vw, vload_masked(pb5 + j, mk, 0.0), acc5);
+                    acc6 = fma(vw, vload_masked(pb6 + j, mk, 0.0), acc6);
+                    acc7 = fma(vw, vload_masked(pb7 + j, mk, 0.0), acc7);
+                }
+            } else if const MM_FMT == 1 {
+                let pah = pa as ptr<f16>;
+                let mut j: u32 = 0;
+                while j + W <= k {
+                    let vw = vload(pah + j);
+                    acc0 = fma(vw, vload(pb0 + j), acc0);
+                    acc1 = fma(vw, vload(pb1 + j), acc1);
+                    acc2 = fma(vw, vload(pb2 + j), acc2);
+                    acc3 = fma(vw, vload(pb3 + j), acc3);
+                    acc4 = fma(vw, vload(pb4 + j), acc4);
+                    acc5 = fma(vw, vload(pb5 + j), acc5);
+                    acc6 = fma(vw, vload(pb6 + j), acc6);
+                    acc7 = fma(vw, vload(pb7 + j), acc7);
+                    j = j + W;
+                }
+                if j < k {
+                    let mk = (splat(j) + lane_id()) < splat(k);
+                    let vw = vload_masked(pah + j, mk, 0.0);
+                    acc0 = fma(vw, vload_masked(pb0 + j, mk, 0.0), acc0);
+                    acc1 = fma(vw, vload_masked(pb1 + j, mk, 0.0), acc1);
+                    acc2 = fma(vw, vload_masked(pb2 + j, mk, 0.0), acc2);
+                    acc3 = fma(vw, vload_masked(pb3 + j, mk, 0.0), acc3);
+                    acc4 = fma(vw, vload_masked(pb4 + j, mk, 0.0), acc4);
+                    acc5 = fma(vw, vload_masked(pb5 + j, mk, 0.0), acc5);
+                    acc6 = fma(vw, vload_masked(pb6 + j, mk, 0.0), acc6);
+                    acc7 = fma(vw, vload_masked(pb7 + j, mk, 0.0), acc7);
+                }
+            } else if const MM_FMT == 2 {
+                let pab = pa as ptr<bf16>;
+                let mut j: u32 = 0;
+                while j + W <= k {
+                    let vw = vload(pab + j);
+                    acc0 = fma(vw, vload(pb0 + j), acc0);
+                    acc1 = fma(vw, vload(pb1 + j), acc1);
+                    acc2 = fma(vw, vload(pb2 + j), acc2);
+                    acc3 = fma(vw, vload(pb3 + j), acc3);
+                    acc4 = fma(vw, vload(pb4 + j), acc4);
+                    acc5 = fma(vw, vload(pb5 + j), acc5);
+                    acc6 = fma(vw, vload(pb6 + j), acc6);
+                    acc7 = fma(vw, vload(pb7 + j), acc7);
+                    j = j + W;
+                }
+                if j < k {
+                    let mk = (splat(j) + lane_id()) < splat(k);
+                    let vw = vload_masked(pab + j, mk, 0.0);
+                    acc0 = fma(vw, vload_masked(pb0 + j, mk, 0.0), acc0);
+                    acc1 = fma(vw, vload_masked(pb1 + j, mk, 0.0), acc1);
+                    acc2 = fma(vw, vload_masked(pb2 + j, mk, 0.0), acc2);
+                    acc3 = fma(vw, vload_masked(pb3 + j, mk, 0.0), acc3);
+                    acc4 = fma(vw, vload_masked(pb4 + j, mk, 0.0), acc4);
+                    acc5 = fma(vw, vload_masked(pb5 + j, mk, 0.0), acc5);
+                    acc6 = fma(vw, vload_masked(pb6 + j, mk, 0.0), acc6);
+                    acc7 = fma(vw, vload_masked(pb7 + j, mk, 0.0), acc7);
+                }
+            } else if const MM_FMT == 3 {
+                let n_blks = k >> 5;
+                for blk in 0..n_blks {
+                    let p_blk = pa + blk * 18;
+                    let d = load(p_blk as ptr<f16>);
+                    let p_qs = p_blk + 2;
+                    let j0 = blk * 32;
+                    if const W <= 16 {
+                        @unroll for c in 0..16 step W {
+                            let b = vload(p_qs + c) as vec<u32>;
+                            let vw = (((b & splat(15)) as vec<f32>) - splat(8.0)) * splat(d);
+                            let jc = j0 + c;
+                            acc0 = fma(vw, vload(pb0 + jc), acc0);
+                            acc1 = fma(vw, vload(pb1 + jc), acc1);
+                            acc2 = fma(vw, vload(pb2 + jc), acc2);
+                            acc3 = fma(vw, vload(pb3 + jc), acc3);
+                            acc4 = fma(vw, vload(pb4 + jc), acc4);
+                            acc5 = fma(vw, vload(pb5 + jc), acc5);
+                            acc6 = fma(vw, vload(pb6 + jc), acc6);
+                            acc7 = fma(vw, vload(pb7 + jc), acc7);
+                        }
+                        @unroll for c in 0..16 step W {
+                            let b = vload(p_qs + c) as vec<u32>;
+                            let vw = (((b >> splat(4)) as vec<f32>) - splat(8.0)) * splat(d);
+                            let jc = j0 + c + 16;
+                            acc0 = fma(vw, vload(pb0 + jc), acc0);
+                            acc1 = fma(vw, vload(pb1 + jc), acc1);
+                            acc2 = fma(vw, vload(pb2 + jc), acc2);
+                            acc3 = fma(vw, vload(pb3 + jc), acc3);
+                            acc4 = fma(vw, vload(pb4 + jc), acc4);
+                            acc5 = fma(vw, vload(pb5 + jc), acc5);
+                            acc6 = fma(vw, vload(pb6 + jc), acc6);
+                            acc7 = fma(vw, vload(pb7 + jc), acc7);
+                        }
+                    } else {
+                        let lid = lane_id();
+                        let m_all = lid < splat(W);
+                        let b = vgather_masked(p_qs, lid & splat(15), m_all, 0) as vec<u32>;
+                        let nib = (b >> ((lid >> splat(4)) << splat(2))) & splat(15);
+                        let vw = ((nib as vec<f32>) - splat(8.0)) * splat(d);
+                        acc0 = fma(vw, vload(pb0 + j0), acc0);
+                        acc1 = fma(vw, vload(pb1 + j0), acc1);
+                        acc2 = fma(vw, vload(pb2 + j0), acc2);
+                        acc3 = fma(vw, vload(pb3 + j0), acc3);
+                        acc4 = fma(vw, vload(pb4 + j0), acc4);
+                        acc5 = fma(vw, vload(pb5 + j0), acc5);
+                        acc6 = fma(vw, vload(pb6 + j0), acc6);
+                        acc7 = fma(vw, vload(pb7 + j0), acc7);
+                    }
+                }
+            } else {
+                let n_blks = k >> 5;
+                for blk in 0..n_blks {
+                    let p_blk = pa + blk * 34;
+                    let d = load(p_blk as ptr<f16>);
+                    let p_qs = (p_blk + 2) as ptr<i8>;
+                    let j0 = blk * 32;
+                    @unroll for c in 0..32 step W {
+                        let vw = ((vload(p_qs + c) as vec<i32>) as vec<f32>) * splat(d);
+                        let jc = j0 + c;
+                        acc0 = fma(vw, vload(pb0 + jc), acc0);
+                        acc1 = fma(vw, vload(pb1 + jc), acc1);
+                        acc2 = fma(vw, vload(pb2 + jc), acc2);
+                        acc3 = fma(vw, vload(pb3 + jc), acc3);
+                        acc4 = fma(vw, vload(pb4 + jc), acc4);
+                        acc5 = fma(vw, vload(pb5 + jc), acc5);
+                        acc6 = fma(vw, vload(pb6 + jc), acc6);
+                        acc7 = fma(vw, vload(pb7 + jc), acc7);
+                    }
+                }
+            }
+
+            let pc0 = byte_offset(base_c, mul_wide(col0, nb1));
+            store(pc0 + row, reduce_sum(acc0));
+            let pc1 = byte_offset(pc0, nb1);
+            store(pc1 + row, reduce_sum(acc1));
+            let pc2 = byte_offset(pc1, nb1);
+            store(pc2 + row, reduce_sum(acc2));
+            let pc3 = byte_offset(pc2, nb1);
+            store(pc3 + row, reduce_sum(acc3));
+            let pc4 = byte_offset(pc3, nb1);
+            store(pc4 + row, reduce_sum(acc4));
+            let pc5 = byte_offset(pc4, nb1);
+            store(pc5 + row, reduce_sum(acc5));
+            let pc6 = byte_offset(pc5, nb1);
+            store(pc6 + row, reduce_sum(acc6));
+            let pc7 = byte_offset(pc6, nb1);
+            store(pc7 + row, reduce_sum(acc7));
+        } else {
+            let mut c_i = col0;
+            while c_i < n {
+                let pb = byte_offset(base_b, mul_wide(c_i, nb11));
+                let pc = byte_offset(base_c, mul_wide(c_i, nb1));
+                store(pc + row, dot_1x1(pa, pb, k));
+                c_i = c_i + 1;
+            }
+        }
+    }
+}

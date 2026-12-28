@@ -138,17 +138,18 @@ static enum ggml_status op_mul_mat_portable(
         dst->nb[2]  <= (size_t)UINT32_MAX;
     const uint32_t r2_recip = (r2 <= 1) ? 0u : (uint32_t)((0x100000000ULL + (uint64_t)r2 - 1ULL) / (uint64_t)r2);
 
+    const bool use_ntile = can_3d_base && N >= 8;
     struct spasm_kslot * basic_kern = NULL;
     switch (src0->type) {
-        case GGML_TYPE_F32:  basic_kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=0,IS_ID=0"); break;
-        case GGML_TYPE_F16:  basic_kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=1,IS_ID=0"); break;
-        case GGML_TYPE_BF16: basic_kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=2,IS_ID=0"); break;
-        case GGML_TYPE_Q4_0: basic_kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=3,IS_ID=0"); break;
-        case GGML_TYPE_Q8_0: basic_kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=4,IS_ID=0"); break;
+        case GGML_TYPE_F32:  basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=0,TILE_MODE=1" : "MM_FMT=0,TILE_MODE=0"); break;
+        case GGML_TYPE_F16:  basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=1,TILE_MODE=1" : "MM_FMT=1,TILE_MODE=0"); break;
+        case GGML_TYPE_BF16: basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=2,TILE_MODE=1" : "MM_FMT=2,TILE_MODE=0"); break;
+        case GGML_TYPE_Q4_0: basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=3,TILE_MODE=1" : "MM_FMT=3,TILE_MODE=0"); break;
+        case GGML_TYPE_Q8_0: basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=4,TILE_MODE=1" : "MM_FMT=4,TILE_MODE=0"); break;
         default: break;
     }
     if (basic_kern != NULL) {
-        const uint32_t gx = (uint32_t)M * 32u;
+        const uint32_t gx = use_ntile ? ((uint32_t)M * 32u) : ((((uint32_t)M + 3u) / 4u) * 32u);
         if (can_3d_base) {
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
@@ -169,9 +170,10 @@ static enum ggml_status op_mul_mat_portable(
                         .m        = (uint32_t)M,
                         .n        = (uint32_t)chunk_n,
                     };
+                    const uint32_t gy = use_ntile ? (((uint32_t)chunk_n + 7u) / 8u) : (uint32_t)chunk_n;
                     enum ggml_status st = dispatch_async(
                         bctx, basic_kern,
-                        gx, (uint32_t)chunk_n, (uint32_t)src1->ne[2],
+                        gx, gy, (uint32_t)src1->ne[2],
                         32u, 1u, 1u,
                         0u, &ka, sizeof(ka)
                     );
