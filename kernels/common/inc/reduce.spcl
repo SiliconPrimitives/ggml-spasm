@@ -25,6 +25,23 @@ fn vmod_u32_recip(x: vec<u32>, d: u32, recip: u32) -> vec<u32> {
     return select(r >= vd, r - vd, r);
 }
 
+fn nr_rcp_f32(x: f32) -> f32 {
+    let r = rcp(x);
+    return fma(fma(-x, r, 1.0), r, r);
+}
+
+fn nr_div_f32(num: f32, den: f32, inv_den: f32) -> f32 {
+    let q = num * inv_den;
+    return fma(fma(-den, q, num), inv_den, q);
+}
+
+fn vnr_div_f32(num: vec<f32>, den: vec<f32>) -> vec<f32> {
+    let r0 = rcp(den);
+    let r = fma(fma(-den, r0, splat(1.0)), r0, r0);
+    let q = num * r;
+    return fma(fma(-den, q, num), r, q);
+}
+
 fn wg_reduce_sum(acc: vec<f32>, buf: shared<f32>) -> f32 {
     let wsum = reduce_sum(acc);
     if const NUM_WAVES == 1 {
