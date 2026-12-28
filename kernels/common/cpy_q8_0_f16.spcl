@@ -1,0 +1,38 @@
+// Portable 3D-Batched Q8_0 -> F16 Dequantize (cpy_q8_0_f16.spasm fallback; swap_i1_wgx=1)
+// Launch: grid = (ne1 * 64, ceil(n_blks / 16), ne2), wg = (64, 1, 1) on RDNA
+include "inc/dequant.spcl";
+
+@waves(2)
+kernel cpy_q8_0_f16(
+    ptr_src: ptr<u8>,
+    ptr_dst: ptr<f16>,
+    n: u32,
+    src_nb0: u32,
+    dst_nb0: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+) {
+    shared tmp: [f32; 64];
+
+    // Note: i1 = gid.x (32-bit), blk_tile = gid.y, i2 = gid.z
+    let ps = byte_offset(ptr_src, mul_wide(gid.x, src_nb1) + mul_wide(gid.z, src_nb2));
+    let pd = byte_offset(ptr_dst, mul_wide(gid.x, dst_nb1) + mul_wide(gid.z, dst_nb2));
+    let wid = wave_id();
+    let s_off = wid * 32;
+    let blk_base = gid.y * 16;
+
+    let mut lb = wid;
+    while lb < 16 {
+        let blk = blk_base + lb;
+        if blk < n {
+            dequant_q8_0_blk_to_shared(ps + blk * 34, tmp, s_off);
+            let p_out = pd + blk * 32;
+            for c in 0..32 step W {
+                vstore(p_out + c, svload(tmp, s_off + c));
+            }
+        }
+        lb = lb + NUM_WAVES;
+    }
+}

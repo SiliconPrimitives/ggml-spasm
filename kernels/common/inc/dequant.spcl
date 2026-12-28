@@ -1,7 +1,94 @@
 // Shared portable `.spcl` block quantization & dequantization helpers (W-agnostic: 32, 16, 8).
-// Used by lightning_indexer, fwht_set_rows, rope_fused, attn_qkv_prep, get_rows, cpy, mul_mat, flash_attn.
+// Covers all 22 ggml quant formats + SoA Q8_1 quantizer + Q4/Q5/Q8 quantizers.
+// Used by lightning_indexer, fwht_set_rows, rope_fused, attn_qkv_prep, get_rows, cpy,
+// set_rows, dequant_iq*_f16, quantize_q8_1, scale_silu_q8_1, mul_mat, flash_attn.
 
-// Decode a single 32-element Q8_0 block (34 bytes: f16 d + i8[32] qs) into shared f32[dst_off..dst_off+32].
+// ---------------------------------------------------------------------------
+// Small portable helpers
+// ---------------------------------------------------------------------------
+
+// Decode raw IEEE-754 binary16 bits (in low 16 bits of u32) to f32.
+fn f16_bits_to_f32(h: u32) -> f32 {
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 31;
+    let mant = h & 1023;
+    let mut out: f32 = 0.0;
+    if exp == 0 {
+        if mant == 0 {
+            out = bitcast_f32(sign);
+        } else {
+            // Subnormal: mant * 2^-24 (0x33800000)
+            let v = (mant as f32) * bitcast_f32(0x33800000);
+            if sign != 0 {
+                out = -v;
+            } else {
+                out = v;
+            }
+        }
+    } else if exp == 31 {
+        out = bitcast_f32(sign | 0x7f800000 | (mant << 13));
+    } else {
+        out = bitcast_f32(sign | ((exp + 112) << 23) | (mant << 13));
+    }
+    return out;
+}
+
+// 7-bit popcount parity (0 or 1), used for IQ2_XXS / IQ2_XS / IQ3_XXS implicit sign bit 7.
+fn parity7(x: u32) -> u32 {
+    let p1 = x ^ (x >> 4);
+    let p2 = p1 ^ (p1 >> 2);
+    return (p2 ^ (p2 >> 1)) & 1;
+}
+
+// 2-byte-aligned u32 load from ptr<u8> (safe for blocks with odd u16 offsets).
+fn load_u32_2x16(p: ptr<u8>) -> u32 {
+    let lo = load(p as ptr<u16>) as u32;
+    let hi = load((p + 2) as ptr<u16>) as u32;
+    return lo | (hi << 16);
+}
+
+// Decode UE4M3 scale byte used in NVFP4 blocks.
+fn decode_ue4m3(ue: u32) -> f32 {
+    let mut d: f32 = 0.0;
+    if ue == 0x7f {
+        d = 0.0;
+    } else if (ue & 0x78) == 0 {
+        d = ((ue & 7) as f32) * bitcast_f32(0x3a800000);
+    } else {
+        d = bitcast_f32(0x3b800000 + ((ue & 0x7f) << 20));
+    }
+    return d;
+}
+
+// Decode IQ4_NL / IQ4_XS nibble (0..15) LUT into shared i32[16].
+fn init_iq4nl_lut(lut: shared<i32>) {
+    sstore(lut, 0, -127 as i32);  sstore(lut, 1, -104 as i32);
+    sstore(lut, 2, -83 as i32);   sstore(lut, 3, -65 as i32);
+    sstore(lut, 4, -49 as i32);   sstore(lut, 5, -35 as i32);
+    sstore(lut, 6, -22 as i32);   sstore(lut, 7, -10 as i32);
+    sstore(lut, 8, 1 as i32);     sstore(lut, 9, 13 as i32);
+    sstore(lut, 10, 25 as i32);   sstore(lut, 11, 38 as i32);
+    sstore(lut, 12, 53 as i32);   sstore(lut, 13, 69 as i32);
+    sstore(lut, 14, 89 as i32);   sstore(lut, 15, 113 as i32);
+}
+
+// Decode FP4 E2M1 (2x integer values) LUT for MXFP4 / NVFP4 into shared i32[16].
+fn init_fp4_lut(lut: shared<i32>) {
+    sstore(lut, 0, 0 as i32);     sstore(lut, 1, 1 as i32);
+    sstore(lut, 2, 2 as i32);     sstore(lut, 3, 3 as i32);
+    sstore(lut, 4, 4 as i32);     sstore(lut, 5, 6 as i32);
+    sstore(lut, 6, 8 as i32);     sstore(lut, 7, 12 as i32);
+    sstore(lut, 8, 0 as i32);     sstore(lut, 9, -1 as i32);
+    sstore(lut, 10, -2 as i32);   sstore(lut, 11, -3 as i32);
+    sstore(lut, 12, -4 as i32);   sstore(lut, 13, -6 as i32);
+    sstore(lut, 14, -8 as i32);   sstore(lut, 15, -12 as i32);
+}
+
+// ---------------------------------------------------------------------------
+// 32-element block decoders -> shared<f32>[dst_off..dst_off+32]
+// ---------------------------------------------------------------------------
+
+// Q8_0 (34B / 32 elems: f16 d + i8[32] qs)
 fn dequant_q8_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let p_qs = (p_blk + 2) as ptr<i8>;
@@ -11,7 +98,7 @@ fn dequant_q8_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     }
 }
 
-// Decode a single 32-element Q4_0 block (18 bytes: f16 d + u8[16] qs) into shared f32[dst_off..dst_off+32].
+// Q4_0 (18B / 32 elems: f16 d + u8[16] qs)
 fn dequant_q4_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let p_qs = p_blk + 2;
@@ -27,7 +114,7 @@ fn dequant_q4_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     }
 }
 
-// Decode a single 32-element Q4_1 block (20 bytes: f16 d + f16 m + u8[16] qs) into shared f32.
+// Q4_1 (20B / 32 elems: f16 d + f16 m + u8[16] qs)
 fn dequant_q4_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let dm = splat(load((p_blk + 2) as ptr<f16>));
@@ -43,12 +130,10 @@ fn dequant_q4_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     }
 }
 
-// Decode a single 32-element Q5_0 block (22 bytes: f16 d + u16 qh_lo + u16 qh_hi + u8[16] qs) into shared f32.
+// Q5_0 (22B / 32 elems: f16 d + u32 qh + u8[16] qs)
 fn dequant_q5_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
-    let qh_lo = load((p_blk + 2) as ptr<u16>) as u32;
-    let qh_hi = load((p_blk + 4) as ptr<u16>) as u32;
-    let qh = splat(qh_lo | (qh_hi << 16));
+    let qh = splat(load_u32_2x16(p_blk + 2));
     let p_qs = p_blk + 6;
     let m_all = lane_id() < splat(W);
     for c in 0..32 step W {
@@ -63,13 +148,11 @@ fn dequant_q5_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     }
 }
 
-// Decode a single 32-element Q5_1 block (24 bytes: f16 d + f16 m + u32 qh + u8[16] qs) into shared f32.
+// Q5_1 (24B / 32 elems: f16 d + f16 m + u32 qh + u8[16] qs)
 fn dequant_q5_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let dm = splat(load((p_blk + 2) as ptr<f16>));
-    let qh_lo = load((p_blk + 4) as ptr<u16>) as u32;
-    let qh_hi = load((p_blk + 6) as ptr<u16>) as u32;
-    let qh = splat(qh_lo | (qh_hi << 16));
+    let qh = splat(load_u32_2x16(p_blk + 4));
     let p_qs = p_blk + 8;
     let m_all = lane_id() < splat(W);
     for c in 0..32 step W {
@@ -84,18 +167,7 @@ fn dequant_q5_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     }
 }
 
-// Decode IQ4_NL nibble (0..15) to signed i32 via constant table in shared i32[16].
-fn init_iq4nl_lut(lut: shared<i32>) {
-    sstore(lut, 0, -127 as i32);  sstore(lut, 1, -104 as i32);
-    sstore(lut, 2, -83 as i32);   sstore(lut, 3, -65 as i32);
-    sstore(lut, 4, -49 as i32);   sstore(lut, 5, -35 as i32);
-    sstore(lut, 6, -22 as i32);   sstore(lut, 7, -10 as i32);
-    sstore(lut, 8, 1 as i32);     sstore(lut, 9, 13 as i32);
-    sstore(lut, 10, 25 as i32);   sstore(lut, 11, 38 as i32);
-    sstore(lut, 12, 53 as i32);   sstore(lut, 13, 69 as i32);
-    sstore(lut, 14, 89 as i32);   sstore(lut, 15, 113 as i32);
-}
-
+// IQ4_NL (18B / 32 elems: f16 d + u8[16] qs; lut = init_iq4nl_lut)
 fn dequant_iq4_nl_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let p_qs = p_blk + 2;
@@ -111,7 +183,515 @@ fn dequant_iq4_nl_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f3
     }
 }
 
-// Quantize 32 f32 values from shared[src_off..src_off+32] to one Q8_0 block (34 bytes: f16 d + i8[32] qs).
+// MXFP4 (17B / 32 elems: u8 e8m0 + u8[16] qs; lut = init_fp4_lut)
+fn dequant_mxfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
+    let e = load(p_blk) as u32;
+    let mut d_s: f32 = 0.0;
+    if e < 2 {
+        d_s = bitcast_f32(0x00200000 << e);
+    } else {
+        d_s = bitcast_f32((e - 1) << 23);
+    }
+    let d = splat(d_s);
+    let p_qs = p_blk + 1;
+    let m_all = lane_id() < splat(W);
+    for c in 0..32 step W {
+        let idx = splat(c) + lane_id();
+        let byte_i = idx & splat(15);
+        let shift = (idx >> splat(4)) << splat(2);
+        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+        let nib = (b >> shift) & splat(15);
+        let q = svload_at(lut, nib) as vec<f32>;
+        svstore(dst, dst_off + c, q * d);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 64-element block decoders -> shared<f32>[dst_off..dst_off+64]
+// ---------------------------------------------------------------------------
+
+// NVFP4 (36B / 64 elems: u8[4] ue4m3 scales + u8[32] qs; lut = init_fp4_lut)
+fn dequant_nvfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
+    let m_all = lane_id() < splat(W);
+    for h in 0..2 {
+        let d0 = decode_ue4m3(load(p_blk + h * 2) as u32);
+        let d1 = decode_ue4m3(load(p_blk + h * 2 + 1) as u32);
+        let p_qs = p_blk + 4 + h * 16;
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let hi16 = idx >= splat(16);
+            let d = select(hi16, splat(d1), splat(d0));
+            let sub_b = (idx >> splat(4)) << splat(3);
+            let j = idx & splat(15);
+            let byte_i = sub_b + (j & splat(7));
+            let shift = (j >> splat(3)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let nib = (b >> shift) & splat(15);
+            let q = svload_at(lut, nib) as vec<f32>;
+            svstore(dst, dst_off + h * 32 + c, q * d);
+        }
+    }
+}
+
+// Q2_0 (18B / 64 elems: f16 d + u8[16] qs)
+fn dequant_q2_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let p_qs = p_blk + 2;
+    let m_all = lane_id() < splat(W);
+    for h in 0..2 {
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = splat(h * 8) + (idx >> splat(2));
+            let shift = (idx & splat(3)) << splat(1);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let q = (((b >> shift) & splat(3)) as vec<i32>) - splat(1 as i32);
+            svstore(dst, dst_off + h * 32 + c, (q as vec<f32>) * d);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 128-element block decoders -> shared<f32>[dst_off..dst_off+128]
+// ---------------------------------------------------------------------------
+
+// Q1_0 (18B / 128 elems: f16 d + u32[4] qs bitmask)
+fn dequant_q1_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d_s = load(p_blk as ptr<f16>);
+    let vd = splat(d_s);
+    let vnd = splat(-d_s);
+    for w in 0..4 {
+        let bits = splat(load_u32_2x16(p_blk + 2 + w * 4));
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let is_one = ((bits >> idx) & splat(1)) != splat(0);
+            svstore(dst, dst_off + w * 32 + c, select(is_one, vd, vnd));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 256-element superblock decoders -> shared<f32>[dst_off..dst_off+256]
+// ---------------------------------------------------------------------------
+
+// TQ1_0 (54B / 256 elems: u8[48] qs + u8[4] qh + f16 d)
+fn dequant_tq1_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d_s = load((p_blk + 52) as ptr<f16>);
+    let d = splat(d_s);
+    // Groups 0..4 (160 elems) from bytes 0..31 with multipliers 1, 3, 9, 27, 81
+    let mut mul_k: u32 = 1;
+    for k in 0..5 {
+        let vmul = splat(mul_k);
+        for c in 0..32 step W {
+            let b = vload(p_blk + c) as vec<u32>;
+            let t = (((b * vmul) & splat(255)) * splat(3)) >> splat(8);
+            let q = (t as vec<i32>) - splat(1 as i32);
+            svstore(dst, dst_off + k * 32 + c, (q as vec<f32>) * d);
+        }
+        mul_k = mul_k * 3;
+    }
+    // Groups 5, 6 (64 elems) from bytes 32..47
+    for j in 0..32 {
+        let b = load(p_blk + 32 + (j & 15)) as u32;
+        let m5 = select_s_u32(j < 16, 1, 3);
+        let m6 = select_s_u32(j < 16, 9, 27);
+        let t5 = (((b * m5) & 255) * 3) >> 8;
+        let t6 = (((b * m6) & 255) * 3) >> 8;
+        sstore(dst, dst_off + 160 + j, (((t5 as i32) - (1 as i32)) as f32) * d_s);
+        sstore(dst, dst_off + 192 + j, (((t6 as i32) - (1 as i32)) as f32) * d_s);
+    }
+    // Group 7 (32 elems): j < 16 uses byte 32+j with mul 81; j >= 16 uses byte 48+(j&3) with 3^((j-16)>>2)
+    for j in 0..16 {
+        let b = load(p_blk + 32 + j) as u32;
+        let t = (((b * 81) & 255) * 3) >> 8;
+        sstore(dst, dst_off + 224 + j, (((t as i32) - (1 as i32)) as f32) * d_s);
+    }
+    let mut m7: u32 = 1;
+    for q in 0..4 {
+        for r in 0..4 {
+            let b = load(p_blk + 48 + r) as u32;
+            let t = (((b * m7) & 255) * 3) >> 8;
+            sstore(dst, dst_off + 240 + q * 4 + r, (((t as i32) - (1 as i32)) as f32) * d_s);
+        }
+        m7 = m7 * 3;
+    }
+}
+
+fn select_s_u32(cond: bool, a: u32, b: u32) -> u32 {
+    let mut r = b;
+    if cond {
+        r = a;
+    }
+    return r;
+}
+
+// TQ2_0 (66B / 256 elems: u8[64] qs + f16 d)
+fn dequant_tq2_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load((p_blk + 64) as ptr<f16>));
+    for k in 0..8 {
+        let p_qs = p_blk + (k >> 2) * 32;
+        let sh = splat((k & 3) * 2);
+        for c in 0..32 step W {
+            let b = vload(p_qs + c) as vec<u32>;
+            let q = (((b >> sh) & splat(3)) as vec<i32>) - splat(1 as i32);
+            svstore(dst, dst_off + k * 32 + c, (q as vec<f32>) * d);
+        }
+    }
+}
+
+// Q2_K (84B / 256 elems: u8[16] scales + u8[64] qs + f16 d + f16 dmin)
+fn dequant_q2_k_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load((p_blk + 80) as ptr<f16>);
+    let dmin = load((p_blk + 82) as ptr<f16>);
+    for k in 0..8 {
+        let sc0 = load(p_blk + k * 2) as u32;
+        let sc1 = load(p_blk + k * 2 + 1) as u32;
+        let dl0 = d * ((sc0 & 15) as f32);
+        let ml0 = dmin * ((sc0 >> 4) as f32);
+        let dl1 = d * ((sc1 & 15) as f32);
+        let ml1 = dmin * ((sc1 >> 4) as f32);
+        let p_qs = p_blk + 16 + (k >> 2) * 32;
+        let sh = splat((k & 3) * 2);
+        for c in 0..32 step W {
+            let hi = (splat(c) + lane_id()) >= splat(16);
+            let dl = select(hi, splat(dl1), splat(dl0));
+            let ml = select(hi, splat(ml1), splat(ml0));
+            let b = vload(p_qs + c) as vec<u32>;
+            let q = ((b >> sh) & splat(3)) as vec<f32>;
+            svstore(dst, dst_off + k * 32 + c, q * dl - ml);
+        }
+    }
+}
+
+// Q3_K (110B / 256 elems: u8[32] hmask + u8[64] qs + u8[12] scales + f16 d)
+fn dequant_q3_k_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load((p_blk + 108) as ptr<f16>);
+    for k in 0..8 {
+        let s0_lo = ((load(p_blk + 96 + (k & 3) * 2) as u32) >> ((k >> 2) * 4)) & 15;
+        let s0_hi = ((load(p_blk + 104 + (k & 1) * 2) as u32) >> ((k >> 1) * 2)) & 3;
+        let dl0 = d * ((((s0_lo | (s0_hi << 4)) as i32) - (32 as i32)) as f32);
+
+        let s1_lo = ((load(p_blk + 96 + (k & 3) * 2 + 1) as u32) >> ((k >> 2) * 4)) & 15;
+        let s1_hi = ((load(p_blk + 104 + (k & 1) * 2 + 1) as u32) >> ((k >> 1) * 2)) & 3;
+        let dl1 = d * ((((s1_lo | (s1_hi << 4)) as i32) - (32 as i32)) as f32);
+
+        let p_qs = p_blk + 32 + (k >> 2) * 32;
+        let q_sh = splat((k & 3) * 2);
+        let h_sh = splat(k);
+        for c in 0..32 step W {
+            let hi = (splat(c) + lane_id()) >= splat(16);
+            let dl = select(hi, splat(dl1), splat(dl0));
+            let ql = ((vload(p_qs + c) as vec<u32>) >> q_sh) & splat(3);
+            let qh = ((vload(p_blk + c) as vec<u32>) >> h_sh) & splat(1);
+            let q = ((ql | (qh << splat(2))) as vec<i32>) - splat(4 as i32);
+            svstore(dst, dst_off + k * 32 + c, (q as vec<f32>) * dl);
+        }
+    }
+}
+
+// Q4_K (144B / 256 elems: f16 d + f16 dmin + u8[12] scales + u8[128] qs)
+fn dequant_q4_k_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let dmin = load((p_blk + 2) as ptr<f16>);
+    for j in 0..8 {
+        let mut sc: u32 = 0;
+        let mut mv: u32 = 0;
+        if j < 4 {
+            sc = (load(p_blk + 4 + j) as u32) & 63;
+            mv = (load(p_blk + 8 + j) as u32) & 63;
+        } else {
+            let j4 = j - 4;
+            let b12 = load(p_blk + 12 + j4) as u32;
+            let b4 = load(p_blk + 4 + j4) as u32;
+            let b8 = load(p_blk + 8 + j4) as u32;
+            sc = (b12 & 15) | ((b4 >> 6) << 4);
+            mv = (b12 >> 4) | ((b8 >> 6) << 4);
+        }
+        let dl = splat(d * (sc as f32));
+        let ml = splat(dmin * (mv as f32));
+        let p_qs = p_blk + 16 + (j >> 1) * 32;
+        let sh = splat((j & 1) * 4);
+        for c in 0..32 step W {
+            let b = vload(p_qs + c) as vec<u32>;
+            let q = ((b >> sh) & splat(15)) as vec<f32>;
+            svstore(dst, dst_off + j * 32 + c, q * dl - ml);
+        }
+    }
+}
+
+// Q5_K (176B / 256 elems: f16 d + f16 dmin + u8[12] scales + u8[32] qh + u8[128] qs)
+fn dequant_q5_k_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let dmin = load((p_blk + 2) as ptr<f16>);
+    let p_qh = p_blk + 16;
+    for j in 0..8 {
+        let mut sc: u32 = 0;
+        let mut mv: u32 = 0;
+        if j < 4 {
+            sc = (load(p_blk + 4 + j) as u32) & 63;
+            mv = (load(p_blk + 8 + j) as u32) & 63;
+        } else {
+            let j4 = j - 4;
+            let b12 = load(p_blk + 12 + j4) as u32;
+            let b4 = load(p_blk + 4 + j4) as u32;
+            let b8 = load(p_blk + 8 + j4) as u32;
+            sc = (b12 & 15) | ((b4 >> 6) << 4);
+            mv = (b12 >> 4) | ((b8 >> 6) << 4);
+        }
+        let dl = splat(d * (sc as f32));
+        let ml = splat(dmin * (mv as f32));
+        let p_qs = p_blk + 48 + (j >> 1) * 32;
+        let sh = splat((j & 1) * 4);
+        let h_sh = splat(j);
+        for c in 0..32 step W {
+            let ql = ((vload(p_qs + c) as vec<u32>) >> sh) & splat(15);
+            let qh = ((vload(p_qh + c) as vec<u32>) >> h_sh) & splat(1);
+            let q = (ql | (qh << splat(4))) as vec<f32>;
+            svstore(dst, dst_off + j * 32 + c, q * dl - ml);
+        }
+    }
+}
+
+// Q6_K (210B / 256 elems: u8[128] ql + u8[64] qh + i8[16] scales + f16 d)
+fn dequant_q6_k_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load((p_blk + 208) as ptr<f16>);
+    for h in 0..2 {
+        let p_qh = p_blk + 128 + h * 32;
+        for q_idx in 0..4 {
+            let sc0 = load((p_blk + 192 + h * 8 + q_idx * 2) as ptr<i8>) as i32;
+            let sc1 = load((p_blk + 192 + h * 8 + q_idx * 2 + 1) as ptr<i8>) as i32;
+            let dl0 = d * (sc0 as f32);
+            let dl1 = d * (sc1 as f32);
+            let p_ql = p_blk + h * 64 + (q_idx & 1) * 32;
+            let ql_sh = splat((q_idx >> 1) * 4);
+            let qh_sh = splat(q_idx * 2);
+            for c in 0..32 step W {
+                let hi = (splat(c) + lane_id()) >= splat(16);
+                let dl = select(hi, splat(dl1), splat(dl0));
+                let ql = ((vload(p_ql + c) as vec<u32>) >> ql_sh) & splat(15);
+                let qh = ((vload(p_qh + c) as vec<u32>) >> qh_sh) & splat(3);
+                let q = ((ql | (qh << splat(4))) as vec<f32>) - splat(32.0);
+                svstore(dst, dst_off + h * 128 + q_idx * 32 + c, q * dl);
+            }
+        }
+    }
+}
+
+// IQ4_XS (136B / 256 elems: f16 d + u16 scales_h + u8[4] scales_l + u8[128] qs; lut = init_iq4nl_lut)
+fn dequant_iq4_xs_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let scales_h = load((p_blk + 2) as ptr<u16>) as u32;
+    let m_all = lane_id() < splat(W);
+    for s in 0..8 {
+        let sc_l = ((load(p_blk + 4 + (s >> 1)) as u32) >> ((s & 1) * 4)) & 15;
+        let sc_h = (scales_h >> (s * 2)) & 3;
+        let dl = splat(d * ((((sc_l | (sc_h << 4)) as i32) - (32 as i32)) as f32));
+        let p_qs = p_blk + 8 + s * 16;
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let nib = (b >> shift) & splat(15);
+            let q = svload_at(lut, nib) as vec<f32>;
+            svstore(dst, dst_off + s * 32 + c, q * dl);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7 LUT-based 256-element IQ superblock decoders -> shared<f32>[dst_off..dst_off+256]
+// ---------------------------------------------------------------------------
+
+// Helper: decode 8 signed i8 entries from p_lut + grid_idx*8 with optional signs bitmask
+fn _store_iq_i8x8_signed(p_lut_i8: ptr<i8>, grid_off: u32, signs: u32, dl: f32, dst: shared<f32>, out_off: u32) {
+    for k in 0..8 {
+        let q = (load(p_lut_i8 + grid_off + k) as i32) as f32;
+        let mut v = q * dl;
+        if ((signs >> k) & 1) != 0 {
+            v = -v;
+        }
+        sstore(dst, out_off + k, v);
+    }
+}
+
+// Helper: decode 8 signed i8 entries with additive delta (IQ1_S / IQ1_M)
+fn _store_iq_i8x8_delta(p_lut_i8: ptr<i8>, grid_off: u32, delta: f32, dl: f32, dst: shared<f32>, out_off: u32) {
+    for k in 0..8 {
+        let q = (load(p_lut_i8 + grid_off + k) as i32) as f32;
+        sstore(dst, out_off + k, (q + delta) * dl);
+    }
+}
+
+// IQ1_S (50B / 256 elems)
+fn dequant_iq1_s_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let qh = load((p_blk + 34 + ib * 2) as ptr<u16>) as u32;
+        let dl = d * ((((qh >> 12) & 7) * 2 + 1) as f32);
+        let mut delta: f32 = 0.125;
+        if (qh & 0x8000) != 0 {
+            delta = -0.125;
+        }
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let grid_idx = (load(p_blk + 2 + g) as u32) | (((qh >> (l * 3)) & 7) << 8);
+            _store_iq_i8x8_delta(p_lut_i8, grid_idx * 8, delta, dl, dst, dst_off + g * 8);
+        }
+    }
+}
+
+// IQ1_M (56B / 256 elems)
+fn dequant_iq1_m_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let sc0 = load((p_blk + 48) as ptr<u16>) as u32;
+    let sc1 = load((p_blk + 50) as ptr<u16>) as u32;
+    let sc2 = load((p_blk + 52) as ptr<u16>) as u32;
+    let sc3 = load((p_blk + 54) as ptr<u16>) as u32;
+    let d_bits = ((sc0 >> 12) & 15)
+        | (((sc1 >> 12) & 15) << 4)
+        | (((sc2 >> 12) & 15) << 8)
+        | (((sc3 >> 12) & 15) << 12);
+    let d = f16_bits_to_f32(d_bits);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let sc16 = load((p_blk + 48 + (ib & 6)) as ptr<u16>) as u32;
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let qh_nib = ((load(p_blk + 32 + (g >> 1)) as u32) >> ((l & 1) * 4)) & 15;
+            let grid_idx = (load(p_blk + g) as u32) | ((qh_nib & 7) << 8);
+            let mut delta: f32 = 0.125;
+            if (qh_nib & 8) != 0 {
+                delta = -0.125;
+            }
+            let sh = (ib & 1) * 6 + (l >> 1) * 3;
+            let dl = d * ((((sc16 >> sh) & 7) * 2 + 1) as f32);
+            _store_iq_i8x8_delta(p_lut_i8, grid_idx * 8, delta, dl, dst, dst_off + g * 8);
+        }
+    }
+}
+
+// IQ2_XXS (66B / 256 elems)
+fn dequant_iq2_xxs_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let aux = load_u32_2x16(p_blk + 6 + ib * 8);
+        let dl = d * 0.125 * ((((aux >> 28) & 15) * 2 + 1) as f32);
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let grid_idx = load(p_blk + 2 + ib * 8 + l) as u32;
+            let s7 = (aux >> (l * 7)) & 127;
+            let signs = s7 | (parity7(s7) << 7);
+            _store_iq_i8x8_signed(p_lut_i8, grid_idx * 8, signs, dl, dst, dst_off + g * 8);
+        }
+    }
+}
+
+// IQ2_XS (74B / 256 elems)
+fn dequant_iq2_xs_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let sc_byte = load(p_blk + 66 + ib) as u32;
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let q16 = load((p_blk + 2 + g * 2) as ptr<u16>) as u32;
+            let grid_idx = q16 & 511;
+            let s7 = (q16 >> 9) & 127;
+            let signs = s7 | (parity7(s7) << 7);
+            let sc4 = (sc_byte >> ((l >> 1) * 4)) & 15;
+            let dl = d * 0.125 * ((sc4 * 2 + 1) as f32);
+            _store_iq_i8x8_signed(p_lut_i8, grid_idx * 8, signs, dl, dst, dst_off + g * 8);
+        }
+    }
+}
+
+// IQ2_S (82B / 256 elems)
+fn dequant_iq2_s_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let qh = load(p_blk + 66 + ib) as u32;
+        let sc_byte = load(p_blk + 74 + ib) as u32;
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let grid_idx = (load(p_blk + 2 + g) as u32) | (((qh >> (l * 2)) & 3) << 8);
+            let signs = load(p_blk + 34 + g) as u32;
+            let sc4 = (sc_byte >> ((l >> 1) * 4)) & 15;
+            let dl = d * 0.125 * ((sc4 * 2 + 1) as f32);
+            _store_iq_i8x8_signed(p_lut_i8, grid_idx * 8, signs, dl, dst, dst_off + g * 8);
+        }
+    }
+}
+
+// IQ3_XXS (98B / 256 elems)
+fn dequant_iq3_xxs_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let aux = load_u32_2x16(p_blk + 66 + ib * 4);
+        let dl = d * 0.25 * ((((aux >> 28) & 15) * 2 + 1) as f32);
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let g0 = load(p_blk + 2 + g * 2) as u32;
+            let g1 = load(p_blk + 3 + g * 2) as u32;
+            let s7 = (aux >> (l * 7)) & 127;
+            let signs = s7 | (parity7(s7) << 7);
+            for k in 0..4 {
+                let q0 = (load(p_lut_i8 + g0 * 4 + k) as i32) as f32;
+                let mut v0 = q0 * dl;
+                if ((signs >> k) & 1) != 0 {
+                    v0 = -v0;
+                }
+                sstore(dst, dst_off + g * 8 + k, v0);
+                let q1 = (load(p_lut_i8 + g1 * 4 + k) as i32) as f32;
+                let mut v1 = q1 * dl;
+                if ((signs >> (k + 4)) & 1) != 0 {
+                    v1 = -v1;
+                }
+                sstore(dst, dst_off + g * 8 + 4 + k, v1);
+            }
+        }
+    }
+}
+
+// IQ3_S (110B / 256 elems)
+fn dequant_iq3_s_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = load(p_blk as ptr<f16>);
+    let p_lut_i8 = p_lut as ptr<i8>;
+    for ib in 0..8 {
+        let qh = load(p_blk + 66 + ib) as u32;
+        let sc_byte = load(p_blk + 106 + (ib >> 1)) as u32;
+        let sc4 = (sc_byte >> ((ib & 1) * 4)) & 15;
+        let dl = d * ((sc4 * 2 + 1) as f32);
+        for l in 0..4 {
+            let g = ib * 4 + l;
+            let g0 = (load(p_blk + 2 + g * 2) as u32) | (((qh >> (l * 2)) & 1) << 8);
+            let g1 = (load(p_blk + 3 + g * 2) as u32) | (((qh >> (l * 2 + 1)) & 1) << 8);
+            let signs = load(p_blk + 74 + g) as u32;
+            for k in 0..4 {
+                let q0 = (load(p_lut_i8 + g0 * 4 + k) as i32) as f32;
+                let mut v0 = q0 * dl;
+                if ((signs >> k) & 1) != 0 {
+                    v0 = -v0;
+                }
+                sstore(dst, dst_off + g * 8 + k, v0);
+                let q1 = (load(p_lut_i8 + g1 * 4 + k) as i32) as f32;
+                let mut v1 = q1 * dl;
+                if ((signs >> (k + 4)) & 1) != 0 {
+                    v1 = -v1;
+                }
+                sstore(dst, dst_off + g * 8 + 4 + k, v1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block quantizers from shared<f32>[src_off..src_off+32]
+// ---------------------------------------------------------------------------
+
+// Q8_0 (34B: f16 d + i8[32] qs)
 fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
     let mut amax: f32 = 0.0;
     for c in 0..32 step W {
@@ -133,9 +713,41 @@ fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
     }
 }
 
-// Quantize 32 f32 values from shared[src_off..src_off+32] to one Q4_0 block (18 bytes: f16 d + u8[16] qs).
+// SoA Q8_1 (p_qs: i8[32], p_ds: u32[2] = { f32 d, i16 sum_lo16 | (i16 sum_hi16 << 16) })
+fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>, p_ds: ptr<u32>) {
+    let mut amax: f32 = 0.0;
+    for c in 0..32 step W {
+        amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
+    }
+    let d = amax / 127.0;
+    let mut inv_d: f32 = 0.0;
+    if amax > 0.0 {
+        inv_d = 127.0 / amax;
+    }
+    let mut sum_lo: i32 = 0 as i32;
+    let mut sum_hi: i32 = 0 as i32;
+    for j in 0..32 {
+        let v = sload(src, src_off + j);
+        let sc = max(min(v * inv_d, 127.0), -127.0);
+        let mut qf = sc + 0.5;
+        if sc < 0.0 {
+            qf = sc - 0.5;
+        }
+        let qi = floor(qf) as i32;
+        store(p_qs + j, qi as i8);
+        if j < 16 {
+            sum_lo = sum_lo + qi;
+        } else {
+            sum_hi = sum_hi + qi;
+        }
+    }
+    let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+    store(p_ds, bitcast_u32(d));
+    store(p_ds + 1, packed);
+}
+
+// Q4_0 (18B: f16 d + u8[16] qs)
 fn quant_q4_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
-    // Signed argmax(|x|) matching ggml Q4_0 convention: d = max_signed / -8.0
     let mut max_abs: f32 = 0.0;
     let mut max_val: f32 = 0.0;
     for j in 0..32 {
@@ -160,4 +772,92 @@ fn quant_q4_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
         let q1 = (min(max(x1 * inv_d + 8.5, 0.0), 15.0) as u32) & 15;
         store(p_qs + j, (q0 | (q1 << 4)) as u8);
     }
+}
+
+// Q4_1 (20B: f16 d + f16 m + u8[16] qs)
+fn quant_q4_1_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
+    let mut vmin: f32 = sload(src, src_off);
+    let mut vmax: f32 = vmin;
+    for j in 1..32 {
+        let x = sload(src, src_off + j);
+        vmin = min(vmin, x);
+        vmax = max(vmax, x);
+    }
+    let d = (vmax - vmin) / 15.0;
+    let mut inv_d: f32 = 0.0;
+    if d != 0.0 {
+        inv_d = 1.0 / d;
+    }
+    store(p_dst as ptr<f16>, d);
+    store((p_dst + 2) as ptr<f16>, vmin);
+    let p_qs = p_dst + 4;
+    for j in 0..16 {
+        let x0 = sload(src, src_off + j);
+        let x1 = sload(src, src_off + 16 + j);
+        let q0 = (min(max((x0 - vmin) * inv_d + 0.5, 0.0), 15.0) as u32) & 15;
+        let q1 = (min(max((x1 - vmin) * inv_d + 0.5, 0.0), 15.0) as u32) & 15;
+        store(p_qs + j, (q0 | (q1 << 4)) as u8);
+    }
+}
+
+// Q5_0 (22B: f16 d + u32 qh + u8[16] qs)
+fn quant_q5_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
+    let mut max_abs: f32 = 0.0;
+    let mut max_val: f32 = 0.0;
+    for j in 0..32 {
+        let x = sload(src, src_off + j);
+        let ax = abs(x);
+        if ax > max_abs {
+            max_abs = ax;
+            max_val = x;
+        }
+    }
+    let d = max_val * (-0.0625);
+    let mut inv_d: f32 = 0.0;
+    if d != 0.0 {
+        inv_d = 1.0 / d;
+    }
+    store(p_dst as ptr<f16>, d);
+    let mut qh: u32 = 0;
+    let p_qs = p_dst + 6;
+    for j in 0..16 {
+        let x0 = sload(src, src_off + j);
+        let x1 = sload(src, src_off + 16 + j);
+        let q0 = (min(max(x0 * inv_d + 16.5, 0.0), 31.0) as u32) & 31;
+        let q1 = (min(max(x1 * inv_d + 16.5, 0.0), 31.0) as u32) & 31;
+        store(p_qs + j, ((q0 & 15) | ((q1 & 15) << 4)) as u8);
+        qh = qh | (((q0 >> 4) & 1) << j) | (((q1 >> 4) & 1) << (j + 16));
+    }
+    store((p_dst + 2) as ptr<u16>, (qh & 0xffff) as u16);
+    store((p_dst + 4) as ptr<u16>, (qh >> 16) as u16);
+}
+
+// Q5_1 (24B: f16 d + f16 m + u32 qh + u8[16] qs)
+fn quant_q5_1_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
+    let mut vmin: f32 = sload(src, src_off);
+    let mut vmax: f32 = vmin;
+    for j in 1..32 {
+        let x = sload(src, src_off + j);
+        vmin = min(vmin, x);
+        vmax = max(vmax, x);
+    }
+    let d = (vmax - vmin) / 31.0;
+    let mut inv_d: f32 = 0.0;
+    if d != 0.0 {
+        inv_d = 1.0 / d;
+    }
+    store(p_dst as ptr<f16>, d);
+    store((p_dst + 2) as ptr<f16>, vmin);
+    let mut qh: u32 = 0;
+    let p_qs = p_dst + 8;
+    for j in 0..16 {
+        let x0 = sload(src, src_off + j);
+        let x1 = sload(src, src_off + 16 + j);
+        let q0 = (min(max((x0 - vmin) * inv_d + 0.5, 0.0), 31.0) as u32) & 31;
+        let q1 = (min(max((x1 - vmin) * inv_d + 0.5, 0.0), 31.0) as u32) & 31;
+        store(p_qs + j, ((q0 & 15) | ((q1 & 15) << 4)) as u8);
+        qh = qh | (((q0 >> 4) & 1) << j) | (((q1 >> 4) & 1) << (j + 16));
+    }
+    store((p_dst + 4) as ptr<u16>, (qh & 0xffff) as u16);
+    store((p_dst + 6) as ptr<u16>, (qh >> 16) as u16);
 }

@@ -1,0 +1,24 @@
+// Portable Dequantize IQ2_S -> F16 (dequant_iq2_s_f16.spasm fallback)
+// Launch: grid = ((K / 256) * 32, rows, 1), wg = (32, 1, 1) on RDNA
+include "inc/dequant.spcl";
+
+@waves(1)
+kernel dequant_iq2_s_f16(
+    ptr_src: ptr<u8>,
+    ptr_dst: ptr<f16>,
+    ptr_lut: ptr<u8>,
+    src_nb1: u32,
+    dst_nb1: u32,
+) {
+    shared buf: [f32; 256];
+
+    let sb = gid.x;
+    let row = gid.y;
+    let ps = byte_offset(ptr_src, mul_wide(row, src_nb1)) + sb * 82;
+    let pd = byte_offset(ptr_dst, mul_wide(row, dst_nb1)) + sb * 256;
+
+    dequant_iq2_s_blk_to_shared(ps, ptr_lut, buf, 0);
+    for c in 0..256 step W {
+        vstore(pd + c, svload(buf, c));
+    }
+}

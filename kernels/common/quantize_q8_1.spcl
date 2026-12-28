@@ -1,0 +1,42 @@
+// Portable F32 -> Internal SoA Q8_1 Pre-Quantizer (quantize_q8_1.spasm fallback)
+// Launch: grid = (ceil(n_blks / 32) * 128, N, ne12), wg = (128, 1, 1) on RDNA
+include "inc/dequant.spcl";
+
+@waves(4)
+kernel quantize_q8_1(
+    ptr_src: ptr<f32>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    n_blks: u32,
+    nb11: u32,
+    nb12: u32,
+    n_cols: u32,
+    k_bytes: u32,
+    pad: u32,
+) {
+    shared tmp: [f32; 128];
+
+    let col = gid.y;
+    let head = gid.z;
+    let p_src = byte_offset(ptr_src, mul_wide(col, nb11) + mul_wide(head, nb12));
+    let col_idx = head * n_cols + col;
+    let p_qs_row = byte_offset(ptr_qs, mul_wide(col_idx, k_bytes));
+    let p_ds_row = byte_offset(ptr_ds, mul_wide(col_idx, n_blks * 8));
+
+    let wid = wave_id();
+    let s_off = wid * 32;
+    let blk_base = gid.x * 32;
+
+    let mut lb = wid;
+    while lb < 32 {
+        let blk = blk_base + lb;
+        if blk < n_blks {
+            let p_in = p_src + blk * 32;
+            for c in 0..32 step W {
+                svstore(tmp, s_off + c, vload(p_in + c));
+            }
+            quant_q8_1_soa_blk_from_shared(tmp, s_off, p_qs_row + blk * 32, p_ds_row + blk * 2);
+        }
+        lb = lb + NUM_WAVES;
+    }
+}

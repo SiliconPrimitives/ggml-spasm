@@ -1,0 +1,68 @@
+// Portable Fused SCALE -> [VIEW] -> SILU -> SoA Q8_1 Quantizer (scale_silu_q8_1.spasm fallback)
+// Launch: grid = (ceil((n_silu / 32) / 32) * 128, N, 1), wg = (128, 1, 1) on RDNA
+include "inc/dequant.spcl";
+
+@waves(4)
+kernel scale_silu_q8_1(
+    ptr_src: ptr<f32>,
+    ptr_scale: ptr<f32>,
+    ptr_silu: ptr<f32>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    scale_val: f32,
+    n_scale: u32,
+    n_silu: u32,
+    nb_src1: u32,
+    nb_sc1: u32,
+    nb_si1: u32,
+) {
+    shared tmp: [f32; 128];
+
+    let row = gid.y;
+    let n_blks = n_silu >> 5;
+    let has_sc = !is_null(ptr_scale);
+
+    let p_src = byte_offset(ptr_src, mul_wide(row, nb_src1));
+    let mut p_sc = ptr_scale;
+    if has_sc {
+        p_sc = byte_offset(ptr_scale, mul_wide(row, nb_sc1));
+    }
+    let p_si = byte_offset(ptr_silu, mul_wide(row, nb_si1));
+    let p_qs = byte_offset(ptr_qs, mul_wide(row, n_silu));
+    let p_ds = byte_offset(ptr_ds, mul_wide(row, n_blks * 8));
+
+    let wid = wave_id();
+    let s_off = wid * 32;
+    let blk_base = gid.x * 32;
+    let vscale = splat(scale_val);
+
+    let mut lb = wid;
+    while lb < 32 {
+        let blk = blk_base + lb;
+        if blk < n_blks {
+            let elem_off = blk * 32;
+            for c in 0..32 step W {
+                let x = vload(p_src + elem_off + c) * vscale;
+                if has_sc {
+                    vstore(p_sc + elem_off + c, x);
+                }
+                let y = x / (splat(1.0) + exp(-x));
+                vstore(p_si + elem_off + c, y);
+                svstore(tmp, s_off + c, y);
+            }
+            quant_q8_1_soa_blk_from_shared(tmp, s_off, p_qs + elem_off, p_ds + blk * 2);
+        }
+        lb = lb + NUM_WAVES;
+    }
+
+    // Tail elements [n_silu .. n_scale) scaled by gid.x == 0
+    if has_sc && (gid.x == 0) && (wid == 0) && (n_scale > n_silu) {
+        let mut idx = n_silu;
+        while idx < n_scale {
+            let m = (splat(idx) + lane_id()) < splat(n_scale);
+            let x = vload_masked(p_src + idx, m, 0.0) * vscale;
+            vstore_masked(p_sc + idx, x, m);
+            idx = idx + W;
+        }
+    }
+}

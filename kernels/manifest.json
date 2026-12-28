@@ -1293,5 +1293,65 @@
     "kernel": "common/set_rows_f32_scalar.spcl",
     "name": "set_rows_f32_scalar",
     "defines": "DST=bf16"
+  },
+  {
+    "kernel": "common/cpy_f32_q45.spcl",
+    "name": "cpy_f32_q45",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/cpy_q45_f32.spcl",
+    "name": "cpy_q45_f32",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/set_rows_f32_q45.spcl",
+    "name": "set_rows_f32_q45",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/cpy_f32_q45.spcl",
+    "name": "cpy_f32_q45",
+    "defines": "QUANT=q4_1"
+  },
+  {
+    "kernel": "common/cpy_q45_f32.spcl",
+    "name": "cpy_q45_f32",
+    "defines": "QUANT=q4_1"
+  },
+  {
+    "kernel": "common/set_rows_f32_q45.spcl",
+    "name": "set_rows_f32_q45",
+    "defines": "QUANT=q4_1"
+  },
+  {
+    "kernel": "common/cpy_f32_q45.spcl",
+    "name": "cpy_f32_q45",
+    "defines": "QUANT=q5_0"
+  },
+  {
+    "kernel": "common/cpy_q45_f32.spcl",
+    "name": "cpy_q45_f32",
+    "defines": "QUANT=q5_0"
+  },
+  {
+    "kernel": "common/set_rows_f32_q45.spcl",
+    "name": "set_rows_f32_q45",
+    "defines": "QUANT=q5_0"
+  },
+  {
+    "kernel": "common/cpy_f32_q45.spcl",
+    "name": "cpy_f32_q45",
+    "defines": "QUANT=q5_1"
+  },
+  {
+    "kernel": "common/cpy_q45_f32.spcl",
+    "name": "cpy_q45_f32",
+    "defines": "QUANT=q5_1"
+  },
+  {
+    "kernel": "common/set_rows_f32_q45.spcl",
+    "name": "set_rows_f32_q45",
+    "defines": "QUANT=q5_1"
   }
 ]

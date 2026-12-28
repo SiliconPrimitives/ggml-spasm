@@ -1,0 +1,34 @@
+// Portable GET_ROWS Q4_0 -> F32 (get_rows_q4_0.spasm fallback)
+// Launch: grid = (n_rows_out * 32, 1, 1), wg = (32, 1, 1) on RDNA
+include "inc/dequant.spcl";
+
+@waves(1)
+kernel get_rows_q4_0(
+    ptr_src: ptr<u8>,
+    ptr_idx: ptr<u32>,
+    ptr_dst: ptr<f32>,
+    ne00: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    idx_nb0: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    idx_nb1: u32,
+    pad: u32,
+    ptr_lut: ptr<u8>,
+) {
+    shared buf: [f32; 32];
+    let row_out = gid.x;
+    let row_src = load(byte_offset(ptr_idx, mul_wide(row_out, idx_nb0)));
+    let ps = byte_offset(ptr_src, mul_wide(row_src, src_nb1));
+    let pd = byte_offset(ptr_dst, mul_wide(row_out, dst_nb1));
+
+    let n_blks = ne00 >> 5;
+    for blk in 0..n_blks {
+        dequant_q4_0_blk_to_shared(ps + blk * 18, buf, 0);
+        let p_out = pd + blk * 32;
+        for c in 0..32 step W {
+            vstore(p_out + c, svload(buf, c));
+        }
+    }
+}
