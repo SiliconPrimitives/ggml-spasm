@@ -1,0 +1,249 @@
+// Portable Register-Resident GGML_OP_RWKV_WKV6 F32 (head_size <= 256)
+// Launch: groups = (S, H, n_seqs), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel rwkv_wkv6_f32(
+    ptr_k: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_r: ptr<f32>,
+    ptr_tf: ptr<f32>,
+    ptr_td: ptr<f32>,
+    ptr_state_in: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_state_out: ptr<f32>,
+    S: u32,
+    C_bytes: u32,
+    T_seq: u32,
+    seq_tok_bytes: u32,
+    seq_st_bytes: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+) {
+    let j = gid.x;
+    let h = gid.y;
+    let seq = gid.z;
+    let S_bytes = S * 4;
+
+    let mut pk = row_ptr2d(ptr_k, seq, seq_tok_bytes, h, S_bytes);
+    let mut pr = row_ptr2d(ptr_r, seq, seq_tok_bytes, h, S_bytes);
+    let mut ptd = row_ptr2d(ptr_td, seq, seq_tok_bytes, h, S_bytes);
+    let ptf = row_ptr(ptr_tf, h, S_bytes);
+    let mut pv = row_ptr2d(ptr_v, seq, seq_tok_bytes, h, S_bytes) + j;
+    let mut pd = row_ptr2d(ptr_dst, seq, seq_tok_bytes, h, S_bytes) + j;
+
+    let st_in = row_ptr2d(ptr_state_in, seq, seq_st_bytes, h, S * S_bytes) + j;
+    let st_out = row_ptr2d(ptr_state_out, seq, seq_st_bytes, h, S * S_bytes) + j;
+
+    if const W == 32 {
+        let mut s0 = vgather_masked(st_in, lane_id() * splat(S_bytes), lane_id() < splat(S), 0.0);
+        let mut tf0 = vload_masked(ptf, lane_id() < splat(S), 0.0);
+        let mut s1 = splat(0.0);
+        let mut tf1 = splat(0.0);
+        let mut s2 = splat(0.0);
+        let mut tf2 = splat(0.0);
+        let mut s3 = splat(0.0);
+        let mut tf3 = splat(0.0);
+        let mut s4 = splat(0.0);
+        let mut tf4 = splat(0.0);
+        let mut s5 = splat(0.0);
+        let mut tf5 = splat(0.0);
+        let mut s6 = splat(0.0);
+        let mut tf6 = splat(0.0);
+        let mut s7 = splat(0.0);
+        let mut tf7 = splat(0.0);
+
+        if S > 32 {
+            let idx = splat(32) + lane_id();
+            let m = idx < splat(S);
+            s1 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf1 = vload_masked(ptf + 32, m, 0.0);
+        }
+        if S > 64 {
+            let idx = splat(64) + lane_id();
+            let m = idx < splat(S);
+            s2 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf2 = vload_masked(ptf + 64, m, 0.0);
+        }
+        if S > 96 {
+            let idx = splat(96) + lane_id();
+            let m = idx < splat(S);
+            s3 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf3 = vload_masked(ptf + 96, m, 0.0);
+        }
+        if S > 128 {
+            let idx = splat(128) + lane_id();
+            let m = idx < splat(S);
+            s4 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf4 = vload_masked(ptf + 128, m, 0.0);
+        }
+        if S > 160 {
+            let idx = splat(160) + lane_id();
+            let m = idx < splat(S);
+            s5 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf5 = vload_masked(ptf + 160, m, 0.0);
+        }
+        if S > 192 {
+            let idx = splat(192) + lane_id();
+            let m = idx < splat(S);
+            s6 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf6 = vload_masked(ptf + 192, m, 0.0);
+        }
+        if S > 224 {
+            let idx = splat(224) + lane_id();
+            let m = idx < splat(S);
+            s7 = vgather_masked(st_in, idx * splat(S_bytes), m, 0.0);
+            tf7 = vload_masked(ptf + 224, m, 0.0);
+        }
+
+        for t in 0..T_seq {
+            let vv = splat(load(pv));
+            let mut acc = splat(0.0);
+            let m0 = lane_id() < splat(S);
+            let k0 = vload_masked(pk, m0, 0.0);
+            let r0 = vload_masked(pr, m0, 0.0);
+            let td0 = vload_masked(ptd, m0, 0.0);
+            let kv0 = vv * k0;
+            acc = fma(fma(kv0, tf0, s0), r0, acc);
+            s0 = fma(s0, td0, kv0);
+            if S > 32 {
+                let m = (splat(32) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 32, m, 0.0);
+                let r = vload_masked(pr + 32, m, 0.0);
+                let td = vload_masked(ptd + 32, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf1, s1), r, acc);
+                s1 = fma(s1, td, kv);
+            }
+            if S > 64 {
+                let m = (splat(64) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 64, m, 0.0);
+                let r = vload_masked(pr + 64, m, 0.0);
+                let td = vload_masked(ptd + 64, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf2, s2), r, acc);
+                s2 = fma(s2, td, kv);
+            }
+            if S > 96 {
+                let m = (splat(96) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 96, m, 0.0);
+                let r = vload_masked(pr + 96, m, 0.0);
+                let td = vload_masked(ptd + 96, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf3, s3), r, acc);
+                s3 = fma(s3, td, kv);
+            }
+            if S > 128 {
+                let m = (splat(128) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 128, m, 0.0);
+                let r = vload_masked(pr + 128, m, 0.0);
+                let td = vload_masked(ptd + 128, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf4, s4), r, acc);
+                s4 = fma(s4, td, kv);
+            }
+            if S > 160 {
+                let m = (splat(160) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 160, m, 0.0);
+                let r = vload_masked(pr + 160, m, 0.0);
+                let td = vload_masked(ptd + 160, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf5, s5), r, acc);
+                s5 = fma(s5, td, kv);
+            }
+            if S > 192 {
+                let m = (splat(192) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 192, m, 0.0);
+                let r = vload_masked(pr + 192, m, 0.0);
+                let td = vload_masked(ptd + 192, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf6, s6), r, acc);
+                s6 = fma(s6, td, kv);
+            }
+            if S > 224 {
+                let m = (splat(224) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 224, m, 0.0);
+                let r = vload_masked(pr + 224, m, 0.0);
+                let td = vload_masked(ptd + 224, m, 0.0);
+                let kv = vv * k;
+                acc = fma(fma(kv, tf7, s7), r, acc);
+                s7 = fma(s7, td, kv);
+            }
+
+            store(pd, reduce_sum(acc));
+
+            pk = byte_offset(pk, C_bytes);
+            pv = byte_offset(pv, C_bytes);
+            pr = byte_offset(pr, C_bytes);
+            ptd = byte_offset(ptd, C_bytes);
+            pd = byte_offset(pd, C_bytes);
+        }
+
+        vscatter_masked(st_out, lane_id() * splat(S_bytes), s0, lane_id() < splat(S));
+        if S > 32 {
+            let idx = splat(32) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s1, idx < splat(S));
+        }
+        if S > 64 {
+            let idx = splat(64) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s2, idx < splat(S));
+        }
+        if S > 96 {
+            let idx = splat(96) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s3, idx < splat(S));
+        }
+        if S > 128 {
+            let idx = splat(128) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s4, idx < splat(S));
+        }
+        if S > 160 {
+            let idx = splat(160) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s5, idx < splat(S));
+        }
+        if S > 192 {
+            let idx = splat(192) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s6, idx < splat(S));
+        }
+        if S > 224 {
+            let idx = splat(224) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s7, idx < splat(S));
+        }
+    } else {
+        shared st: [f32; 256];
+        shared tf_buf: [f32; 256];
+        for c in 0..S step W {
+            let idx = splat(c) + lane_id();
+            let m = idx < splat(S);
+            svstore(st, c, vgather_masked(st_in, idx * splat(S_bytes), m, 0.0));
+            svstore(tf_buf, c, vload_masked(ptf + c, m, 0.0));
+        }
+
+        for t in 0..T_seq {
+            let vv = splat(load(pv));
+            let mut acc = splat(0.0);
+            for c in 0..S step W {
+                let m = (splat(c) + lane_id()) < splat(S);
+                let k = vload_masked(pk + c, m, 0.0);
+                let r = vload_masked(pr + c, m, 0.0);
+                let td = vload_masked(ptd + c, m, 0.0);
+                let sc = svload(st, c);
+                let kv = vv * k;
+                let y = fma(kv, svload(tf_buf, c), sc);
+                acc = fma(y, r, acc);
+                svstore(st, c, fma(sc, td, kv));
+            }
+            store(pd, reduce_sum(acc));
+            pk = byte_offset(pk, C_bytes);
+            pv = byte_offset(pv, C_bytes);
+            pr = byte_offset(pr, C_bytes);
+            ptd = byte_offset(ptd, C_bytes);
+            pd = byte_offset(pd, C_bytes);
+        }
+
+        for c in 0..S step W {
+            let idx = splat(c) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), svload(st, c), idx < splat(S));
+        }
+    }
+}

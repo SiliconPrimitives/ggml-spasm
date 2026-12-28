@@ -1,0 +1,210 @@
+// Portable Register-Resident GGML_OP_GATED_LINEAR_ATTN (GLA) F32 (head_size <= 256)
+// Launch: groups = (S, H, n_seqs), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel gla_f32(
+    ptr_k: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_q: ptr<f32>,
+    ptr_g: ptr<f32>,
+    ptr_state_in: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_state_out: ptr<f32>,
+    S: u32,
+    C_bytes: u32,
+    T_seq: u32,
+    seq_tok_bytes: u32,
+    seq_st_bytes: u32,
+    scale: f32,
+) {
+    let j = gid.x;
+    let h = gid.y;
+    let seq = gid.z;
+    let S_bytes = S * 4;
+
+    let mut pk = row_ptr2d(ptr_k, seq, seq_tok_bytes, h, S_bytes);
+    let mut pq = row_ptr2d(ptr_q, seq, seq_tok_bytes, h, S_bytes);
+    let mut pg = row_ptr2d(ptr_g, seq, seq_tok_bytes, h, S_bytes);
+    let mut pv = row_ptr2d(ptr_v, seq, seq_tok_bytes, h, S_bytes) + j;
+    let mut pd = row_ptr2d(ptr_dst, seq, seq_tok_bytes, h, S_bytes) + j;
+
+    let st_in = row_ptr2d(ptr_state_in, seq, seq_st_bytes, h, S * S_bytes) + j;
+    let st_out = row_ptr2d(ptr_state_out, seq, seq_st_bytes, h, S * S_bytes) + j;
+
+    if const W == 32 {
+        let mut s0 = vgather_masked(st_in, lane_id() * splat(S_bytes), lane_id() < splat(S), 0.0);
+        let mut s1 = splat(0.0);
+        let mut s2 = splat(0.0);
+        let mut s3 = splat(0.0);
+        let mut s4 = splat(0.0);
+        let mut s5 = splat(0.0);
+        let mut s6 = splat(0.0);
+        let mut s7 = splat(0.0);
+        if S > 32 {
+            let idx = splat(32) + lane_id();
+            s1 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+        if S > 64 {
+            let idx = splat(64) + lane_id();
+            s2 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+        if S > 96 {
+            let idx = splat(96) + lane_id();
+            s3 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+        if S > 128 {
+            let idx = splat(128) + lane_id();
+            s4 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+        if S > 160 {
+            let idx = splat(160) + lane_id();
+            s5 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+        if S > 192 {
+            let idx = splat(192) + lane_id();
+            s6 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+        if S > 224 {
+            let idx = splat(224) + lane_id();
+            s7 = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+        }
+
+        for t in 0..T_seq {
+            let vv = splat(load(pv));
+            let mut acc = splat(0.0);
+            let m0 = lane_id() < splat(S);
+            let k0 = vload_masked(pk, m0, 0.0);
+            let q0 = vload_masked(pq, m0, 0.0);
+            let g0 = vload_masked(pg, m0, 0.0);
+            s0 = fma(s0, g0, vv * k0);
+            acc = fma(s0, q0, acc);
+            if S > 32 {
+                let m = (splat(32) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 32, m, 0.0);
+                let q = vload_masked(pq + 32, m, 0.0);
+                let g = vload_masked(pg + 32, m, 0.0);
+                s1 = fma(s1, g, vv * k);
+                acc = fma(s1, q, acc);
+            }
+            if S > 64 {
+                let m = (splat(64) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 64, m, 0.0);
+                let q = vload_masked(pq + 64, m, 0.0);
+                let g = vload_masked(pg + 64, m, 0.0);
+                s2 = fma(s2, g, vv * k);
+                acc = fma(s2, q, acc);
+            }
+            if S > 96 {
+                let m = (splat(96) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 96, m, 0.0);
+                let q = vload_masked(pq + 96, m, 0.0);
+                let g = vload_masked(pg + 96, m, 0.0);
+                s3 = fma(s3, g, vv * k);
+                acc = fma(s3, q, acc);
+            }
+            if S > 128 {
+                let m = (splat(128) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 128, m, 0.0);
+                let q = vload_masked(pq + 128, m, 0.0);
+                let g = vload_masked(pg + 128, m, 0.0);
+                s4 = fma(s4, g, vv * k);
+                acc = fma(s4, q, acc);
+            }
+            if S > 160 {
+                let m = (splat(160) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 160, m, 0.0);
+                let q = vload_masked(pq + 160, m, 0.0);
+                let g = vload_masked(pg + 160, m, 0.0);
+                s5 = fma(s5, g, vv * k);
+                acc = fma(s5, q, acc);
+            }
+            if S > 192 {
+                let m = (splat(192) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 192, m, 0.0);
+                let q = vload_masked(pq + 192, m, 0.0);
+                let g = vload_masked(pg + 192, m, 0.0);
+                s6 = fma(s6, g, vv * k);
+                acc = fma(s6, q, acc);
+            }
+            if S > 224 {
+                let m = (splat(224) + lane_id()) < splat(S);
+                let k = vload_masked(pk + 224, m, 0.0);
+                let q = vload_masked(pq + 224, m, 0.0);
+                let g = vload_masked(pg + 224, m, 0.0);
+                s7 = fma(s7, g, vv * k);
+                acc = fma(s7, q, acc);
+            }
+
+            store(pd, reduce_sum(acc) * scale);
+
+            pk = byte_offset(pk, C_bytes);
+            pv = byte_offset(pv, C_bytes);
+            pq = byte_offset(pq, C_bytes);
+            pg = byte_offset(pg, C_bytes);
+            pd = byte_offset(pd, C_bytes);
+        }
+
+        vscatter_masked(st_out, lane_id() * splat(S_bytes), s0, lane_id() < splat(S));
+        if S > 32 {
+            let idx = splat(32) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s1, idx < splat(S));
+        }
+        if S > 64 {
+            let idx = splat(64) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s2, idx < splat(S));
+        }
+        if S > 96 {
+            let idx = splat(96) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s3, idx < splat(S));
+        }
+        if S > 128 {
+            let idx = splat(128) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s4, idx < splat(S));
+        }
+        if S > 160 {
+            let idx = splat(160) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s5, idx < splat(S));
+        }
+        if S > 192 {
+            let idx = splat(192) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s6, idx < splat(S));
+        }
+        if S > 224 {
+            let idx = splat(224) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), s7, idx < splat(S));
+        }
+    } else {
+        shared st: [f32; 256];
+        for c in 0..S step W {
+            let idx = splat(c) + lane_id();
+            let v = vgather_masked(st_in, idx * splat(S_bytes), idx < splat(S), 0.0);
+            svstore(st, c, v);
+        }
+
+        for t in 0..T_seq {
+            let vv = splat(load(pv));
+            let mut acc = splat(0.0);
+            for c in 0..S step W {
+                let m = (splat(c) + lane_id()) < splat(S);
+                let k = vload_masked(pk + c, m, 0.0);
+                let q = vload_masked(pq + c, m, 0.0);
+                let g = vload_masked(pg + c, m, 0.0);
+                let s_new = fma(svload(st, c), g, vv * k);
+                svstore(st, c, s_new);
+                acc = fma(s_new, q, acc);
+            }
+            store(pd, reduce_sum(acc) * scale);
+            pk = byte_offset(pk, C_bytes);
+            pv = byte_offset(pv, C_bytes);
+            pq = byte_offset(pq, C_bytes);
+            pg = byte_offset(pg, C_bytes);
+            pd = byte_offset(pd, C_bytes);
+        }
+
+        for c in 0..S step W {
+            let idx = splat(c) + lane_id();
+            vscatter_masked(st_out, idx * splat(S_bytes), svload(st, c), idx < splat(S));
+        }
+    }
+}
