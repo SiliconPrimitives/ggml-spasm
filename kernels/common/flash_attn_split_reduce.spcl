@@ -1,0 +1,129 @@
+// Portable FlashAttention Split-KV Reduction Kernel (DV <= 512)
+// Fallback for flash_attn_split_reduce.spasm
+// Launch: grid = (nq * 32, hq, b), wg = (32, 1, 1) on RDNA
+
+@waves(1)
+kernel flash_attn_split_reduce(
+    ptr_partials: ptr<f32>,
+    ptr_sinks: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    dv: u32,
+    nq: u32,
+    hq: u32,
+    n_splits: u32,
+    partial_bytes: u32,
+    flags: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    dst_nb3: u32,
+    pad: u32,
+    ptr_gate: ptr<f32>,
+    gate_nb1: u32,
+    gate_nb2: u32,
+    gate_nb3: u32,
+    pad2: u32,
+) {
+    shared o_acc: [f32; 512];
+
+    let iq1 = gid.x;
+    let iq2 = gid.y;
+    let iq3 = gid.z;
+
+    let base_slot = ((iq3 * hq + iq2) * nq + iq1) * n_splits;
+    let p_part0 = byte_offset(ptr_partials, mul_wide(base_slot, partial_bytes));
+    let pd = byte_offset(ptr_dst, mul_wide(iq2, dst_nb1) + mul_wide(iq1, dst_nb2) + mul_wide(iq3, dst_nb3));
+
+    let has_gate = !is_null(ptr_gate);
+    let mut pg = ptr_gate;
+    if has_gate {
+        pg = byte_offset(ptr_gate, mul_wide(iq2, gate_nb1) + mul_wide(iq1, gate_nb2) + mul_wide(iq3, gate_nb3));
+    }
+
+    let has_sinks = (flags & 4) != 0;
+    let mut m_final: f32 = bitcast_f32(0xff800000);
+    let mut sink_val: f32 = 0.0;
+    if has_sinks {
+        sink_val = load(ptr_sinks + iq2);
+        m_final = sink_val;
+    }
+
+    // Pass 1: find M_final = max_s(m_s) over splits with l_s > 0
+    for s in 0..n_splits {
+        let p_s = byte_offset(p_part0, mul_wide(s, partial_bytes));
+        let l_s = load(p_s + 1);
+        if l_s > 0.0 {
+            let m_s = load(p_s);
+            m_final = max(m_final, m_s);
+        }
+    }
+
+    // Zero O accumulator in shared[0..dv)
+    let mut d: u32 = 0;
+    while d < dv {
+        if d + W <= dv {
+            svstore(o_acc, d, splat(0.0));
+        } else {
+            for j in d..dv {
+                sstore(o_acc, j, 0.0);
+            }
+        }
+        d = d + W;
+    }
+
+    // Pass 2: accumulate S_final and weighted O partials
+    let mut l_final: f32 = 0.0;
+    if has_sinks {
+        l_final = exp(sink_val - m_final);
+    }
+
+    for s in 0..n_splits {
+        let p_s = byte_offset(p_part0, mul_wide(s, partial_bytes));
+        let l_s = load(p_s + 1);
+        if l_s > 0.0 {
+            let m_s = load(p_s);
+            let w_s = exp(m_s - m_final);
+            l_final = fma(l_s, w_s, l_final);
+            let vw = splat(w_s);
+            let p_o = p_s + 2;
+            let mut c: u32 = 0;
+            while c < dv {
+                if c + W <= dv {
+                    let ov = svload(o_acc, c);
+                    svstore(o_acc, c, fma(vload(p_o + c), vw, ov));
+                } else {
+                    for j in c..dv {
+                        let ov_s = sload(o_acc, j);
+                        sstore(o_acc, j, fma(load(p_o + j), w_s, ov_s));
+                    }
+                }
+                c = c + W;
+            }
+        }
+    }
+
+    // Normalize & store (with optional sigmoid output gate)
+    let mut inv_l: f32 = 0.0;
+    if l_final > 0.0 {
+        inv_l = 1.0 / l_final;
+    }
+    let vinv = splat(inv_l);
+    let mut c: u32 = 0;
+    while c < dv {
+        let mask = (splat(c) + lane_id()) < splat(dv);
+        let mut ov = splat(0.0);
+        if c + W <= dv {
+            ov = svload(o_acc, c) * vinv;
+        } else {
+            let idx = splat(c) + lane_id();
+            let safe_idx = select(mask, idx, splat(0));
+            ov = svload_at(o_acc, safe_idx) * vinv;
+        }
+        if has_gate {
+            let gv = vload_masked(pg + c, mask, 0.0);
+            let sig = splat(1.0) / (splat(1.0) + exp(-gv));
+            ov = ov * sig;
+        }
+        vstore_masked(pd + c, ov, mask);
+        c = c + W;
+    }
+}

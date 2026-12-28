@@ -1,0 +1,96 @@
+// Portable FlashAttention Sparse-KV Mask Compactor (fa_sparse_compact.spasm fallback)
+// Compacts all ik in 0..nkv where f16 mask[ik] is finite into ptr_idx[0..n_kv_max), padding with -1.
+// Launch: grid = (nq * 256, hm, bm), wg = (256, 1, 1) on RDNA
+
+@waves(8)
+kernel fa_sparse_compact(
+    ptr_mask: ptr<u16>,
+    ptr_idx: ptr<i32>,
+    nkv: u32,
+    n_kv_max: u32,
+    nq: u32,
+    hm: u32,
+    m_nb1: u32,
+    m_nb2: u32,
+    m_nb3: u32,
+    pad: u32,
+) {
+    shared w_cnt: [u32; 8];
+
+    let iq1 = gid.x;
+    let im2 = gid.y;
+    let im3 = gid.z;
+    let wid = wave_id();
+
+    let pm = byte_offset(ptr_mask, mul_wide(iq1, m_nb1) + mul_wide(im2, m_nb2) + mul_wide(im3, m_nb3));
+    let out_row = (im3 * hm + im2) * nq + iq1;
+    let pi = byte_offset(ptr_idx, mul_wide(out_row, n_kv_max * 4));
+
+    // Partition [0..nkv) across NUM_WAVES contiguous slices (NUM_WAVES is 8 on GPU, 1 on CPU)
+    let mut chunk = nkv;
+    if const NUM_WAVES == 8 {
+        chunk = (nkv + 7) >> 3;
+    }
+    let mut s_start = wid * chunk;
+    if s_start > nkv {
+        s_start = nkv;
+    }
+    let mut s_end = s_start + chunk;
+    if s_end > nkv {
+        s_end = nkv;
+    }
+
+    // Pass 1: count finite F16 entries in [s_start .. s_end)
+    let mut my_cnt: u32 = 0;
+    let mut i = s_start;
+    while i < s_end {
+        let idx = splat(i) + lane_id();
+        let m_in = idx < splat(s_end);
+        let bits = vload_masked(pm + i, m_in, 0x7c00 as u16) as vec<u32>;
+        let m_fin = ((bits & splat(0x7c00)) != splat(0x7c00)) && m_in;
+        my_cnt = my_cnt + mask_count(m_fin);
+        i = i + W;
+    }
+    sstore(w_cnt, wid, my_cnt);
+    barrier();
+
+    // Exclusive prefix sum across waves
+    let mut slot: u32 = 0;
+    let mut total: u32 = 0;
+    for w in 0..NUM_WAVES {
+        let c = sload(w_cnt, w);
+        if w < wid {
+            slot = slot + c;
+        }
+        total = total + c;
+    }
+
+    // Pass 2: scatter finite indices into pi[slot..]
+    let mut pos = slot;
+    let mut j = s_start;
+    while (j < s_end) && (pos < n_kv_max) {
+        let idx = splat(j) + lane_id();
+        let m_in = idx < splat(s_end);
+        let bits = vload_masked(pm + j, m_in, 0x7c00 as u16) as vec<u32>;
+        let m_fin = ((bits & splat(0x7c00)) != splat(0x7c00)) && m_in;
+        let cnt = mask_count(m_fin);
+        if cnt > 0 {
+            let dst_i = splat(pos) + mask_prefix_count(m_fin);
+            let m_st = m_fin && (dst_i < splat(n_kv_max));
+            vscatter_masked(pi, dst_i * splat(4), idx as vec<i32>, m_st);
+            pos = pos + cnt;
+        }
+        j = j + W;
+    }
+
+    // Pad [total .. n_kv_max) with -1
+    if total < n_kv_max {
+        let wg_stride = NUM_WAVES * W;
+        let mut p = total + wid * W;
+        while p < n_kv_max {
+            let m = (splat(p) + lane_id()) < splat(n_kv_max);
+            vstore_masked(pi + p, splat(-1 as i32), m);
+            p = p + wg_stride;
+        }
+    }
+}

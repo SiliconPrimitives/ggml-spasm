@@ -1,0 +1,160 @@
+// Portable Direct TOP_K_MASK -> Sparse FlashAttention Index Compactor (fa_top_k_to_idx.spasm fallback)
+// Launch: grid = (nq * 256, hm, bm), wg = (256, 1, 1) on RDNA
+
+@waves(8)
+kernel fa_top_k_to_idx(
+    ptr_mask: ptr<u16>,
+    ptr_topk: ptr<u32>,
+    ptr_score: ptr<f32>,
+    ptr_blocks: ptr<u32>,
+    ptr_extra: ptr<u32>,
+    ptr_idx: ptr<i32>,
+    n_kv: u32,
+    n_top: u32,
+    n_blk: u32,
+    n_pick: u32,
+    n_extra: u32,
+    n_kv_max: u32,
+    nq: u32,
+    hm: u32,
+    mask_nb1: u32,
+    mask_nb2: u32,
+    mask_nb3: u32,
+    keep_all_finite: u32,
+    topk_nb0: u32,
+    topk_nb1: u32,
+    topk_nb2: u32,
+    topk_nb3: u32,
+    score_nb0: u32,
+    score_nb1: u32,
+    score_nb2: u32,
+    score_nb3: u32,
+    blk_nb0: u32,
+    blk_nb1: u32,
+    extra_nb0: u32,
+    extra_nb1: u32,
+    extra_nb2: u32,
+    extra_nb3: u32,
+) {
+    shared w_cnt: [u32; 8];
+
+    let iq1 = gid.x;
+    let im2 = gid.y;
+    let im3 = gid.z;
+    let wid = wave_id();
+    let wg_stride = NUM_WAVES * W;
+
+    let pm = byte_offset(ptr_mask, mul_wide(iq1, mask_nb1) + mul_wide(im2, mask_nb2) + mul_wide(im3, mask_nb3));
+    let out_row = (im3 * hm + im2) * nq + iq1;
+    let pi = byte_offset(ptr_idx, mul_wide(out_row, n_kv_max * 4));
+    let pt = byte_offset(ptr_topk, mul_wide(iq1, topk_nb1) + mul_wide(im2, topk_nb2) + mul_wide(im3, topk_nb3));
+
+    let has_score = !is_null(ptr_score);
+    let mut ps = ptr_score;
+    if has_score {
+        ps = byte_offset(ptr_score, mul_wide(iq1, score_nb1) + mul_wide(im2, score_nb2) + mul_wide(im3, score_nb3));
+    }
+    let has_blocks = !is_null(ptr_blocks);
+    let has_extra = !is_null(ptr_extra);
+    let mut pe = ptr_extra;
+    if has_extra {
+        pe = byte_offset(ptr_extra, mul_wide(iq1, extra_nb1) + mul_wide(im2, extra_nb2) + mul_wide(im3, extra_nb3));
+    }
+
+    let neg_inf: f32 = bitcast_f32(0xff800000);
+    let mut out_pos: u32 = 0;
+
+    // Step 1: compact live cells from top_k[0..n_top) x blk[0..n_blk)
+    if n_top > 0 {
+        let mut t_base: u32 = 0;
+        while t_base < n_top {
+            let tidx = splat(t_base + wid * W) + lane_id();
+            let mut m_t = tidx < splat(n_top);
+            let p_val = vgather_masked(pt, tidx * splat(topk_nb0), m_t, 0xffffffff);
+            m_t = m_t && (p_val < splat(n_pick));
+            if has_score {
+                let sc = vgather_masked(ps, p_val * splat(score_nb0), m_t, neg_inf);
+                m_t = m_t && (sc > splat(neg_inf));
+            }
+
+            for b in 0..n_blk {
+                let mut cell = p_val;
+                if has_blocks {
+                    let boff = p_val * splat(blk_nb1) + splat(b * blk_nb0);
+                    cell = vgather_masked(ptr_blocks, boff, m_t, 0xffffffff);
+                }
+                let mut m_keep = m_t && (cell < splat(n_kv));
+                if keep_all_finite == 0 {
+                    let mbits = vgather_masked(pm, cell * splat(2), m_keep, 0x7c00 as u16) as vec<u32>;
+                    m_keep = m_keep && ((mbits & splat(0x7c00)) != splat(0x7c00));
+                }
+
+                let l_cnt = mask_count(m_keep);
+                sstore(w_cnt, wid, l_cnt);
+                barrier();
+                let mut w_off: u32 = 0;
+                let mut step_tot: u32 = 0;
+                for w in 0..NUM_WAVES {
+                    let cw = sload(w_cnt, w);
+                    if w < wid {
+                        w_off = w_off + cw;
+                    }
+                    step_tot = step_tot + cw;
+                }
+                barrier();
+                if l_cnt > 0 {
+                    let dst_i = splat(out_pos + w_off) + mask_prefix_count(m_keep);
+                    let m_st = m_keep && (dst_i < splat(n_kv_max));
+                    vscatter_masked(pi, dst_i * splat(4), cell as vec<i32>, m_st);
+                }
+                out_pos = out_pos + step_tot;
+            }
+            t_base = t_base + wg_stride;
+        }
+    }
+
+    // Step 2: compact live cells from extra[0..n_extra)
+    if (n_extra > 0) && has_extra {
+        let mut e_base: u32 = 0;
+        while e_base < n_extra {
+            let eidx = splat(e_base + wid * W) + lane_id();
+            let m_in = eidx < splat(n_extra);
+            let cell = vgather_masked(pe, eidx * splat(extra_nb0), m_in, 0xffffffff);
+            let mut m_keep = m_in && (cell < splat(n_kv));
+            if keep_all_finite == 0 {
+                let mbits = vgather_masked(pm, cell * splat(2), m_keep, 0x7c00 as u16) as vec<u32>;
+                m_keep = m_keep && ((mbits & splat(0x7c00)) != splat(0x7c00));
+            }
+            let l_cnt = mask_count(m_keep);
+            sstore(w_cnt, wid, l_cnt);
+            barrier();
+            let mut w_off: u32 = 0;
+            let mut step_tot: u32 = 0;
+            for w in 0..NUM_WAVES {
+                let cw = sload(w_cnt, w);
+                if w < wid {
+                    w_off = w_off + cw;
+                }
+                step_tot = step_tot + cw;
+            }
+            barrier();
+            if l_cnt > 0 {
+                let dst_i = splat(out_pos + w_off) + mask_prefix_count(m_keep);
+                let m_st = m_keep && (dst_i < splat(n_kv_max));
+                vscatter_masked(pi, dst_i * splat(4), cell as vec<i32>, m_st);
+            }
+            out_pos = out_pos + step_tot;
+            e_base = e_base + wg_stride;
+        }
+    }
+
+    // Step 3: pad [out_pos .. n_kv_max) with -1
+    if out_pos < n_kv_max {
+        let mut p = out_pos + wid * W;
+        while p < n_kv_max {
+            let m = (splat(p) + lane_id()) < splat(n_kv_max);
+            vstore_masked(pi + p, splat(-1 as i32), m);
+            p = p + wg_stride;
+        }
+    }
+}

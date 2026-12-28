@@ -1,0 +1,433 @@
+// Portable General / Large-D FlashAttention-2 Kernel (fa_gen.spasm fallback)
+// Defines: IS_LARGE_D = 0 (4-wave LDS O buffer, DV <= 512, split-KV) | 1 (1-wave global O, unlimited DV)
+// Supports unlimited DK, all 11 KV types (F16, BF16, F32, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, Q1_0, Q2_0), F32/F16 Q.
+// Launch: grid = (nq * n_splits * 128, hq, b) [IS_LARGE_D=0] or (nq * 32, hq, b) [IS_LARGE_D=1]
+include "inc/dequant.spcl";
+
+const IS_LARGE_D: u32 = 0;
+
+// Exact unsigned integer division (for head/batch/split indices < 2^24) without hardware udiv.
+fn udiv_u32(num: u32, den: u32) -> u32 {
+    let mut q = ((num as f32) * rcp(den as f32)) as u32;
+    let mut prod = q * den;
+    if num < prod {
+        q = q - 1;
+        prod = prod - den;
+    }
+    if (num - prod) >= den {
+        q = q + 1;
+    }
+    return q;
+}
+
+// Decode up to 32 elements starting at d_off (multiple of 32) from any of the 11 FA KV formats into dst[dst_off..].
+fn fa_load_kv_32(
+    p_row: ptr<u8>,
+    kv_type: u32,
+    d_off: u32,
+    d_lim: u32,
+    iq4_lut: shared<i32>,
+    dst: shared<f32>,
+    dst_off: u32,
+) {
+    if kv_type == 0 {
+        let p16 = p_row as ptr<f16>;
+        for c in 0..32 step W {
+            let m = (splat(d_off + c) + lane_id()) < splat(d_lim);
+            svstore(dst, dst_off + c, vload_masked(p16 + d_off + c, m, 0.0));
+        }
+    } else if kv_type == 1 {
+        let pbf = p_row as ptr<bf16>;
+        for c in 0..32 step W {
+            let m = (splat(d_off + c) + lane_id()) < splat(d_lim);
+            svstore(dst, dst_off + c, vload_masked(pbf + d_off + c, m, 0.0));
+        }
+    } else if kv_type == 2 {
+        let pf = p_row as ptr<f32>;
+        for c in 0..32 step W {
+            let m = (splat(d_off + c) + lane_id()) < splat(d_lim);
+            svstore(dst, dst_off + c, vload_masked(pf + d_off + c, m, 0.0));
+        }
+    } else if kv_type == 3 {
+        dequant_q8_0_blk_to_shared(p_row + (d_off >> 5) * 34, dst, dst_off);
+    } else if kv_type == 4 {
+        dequant_q4_0_blk_to_shared(p_row + (d_off >> 5) * 18, dst, dst_off);
+    } else if kv_type == 5 {
+        dequant_q4_1_blk_to_shared(p_row + (d_off >> 5) * 20, dst, dst_off);
+    } else if kv_type == 6 {
+        dequant_q5_0_blk_to_shared(p_row + (d_off >> 5) * 22, dst, dst_off);
+    } else if kv_type == 7 {
+        dequant_q5_1_blk_to_shared(p_row + (d_off >> 5) * 24, dst, dst_off);
+    } else if kv_type == 8 {
+        dequant_iq4_nl_blk_to_shared(p_row + (d_off >> 5) * 18, iq4_lut, dst, dst_off);
+    } else if kv_type == 9 {
+        // Q1_0: 18B / 128 elems -> 32-elem sub-word w = (d_off >> 5) & 3
+        let p_blk = p_row + (d_off >> 7) * 18;
+        let d_s = load(p_blk as ptr<f16>);
+        let vd = splat(d_s);
+        let vnd = splat(-d_s);
+        let bits = splat(load_u32_2x16(p_blk + 2 + ((d_off >> 5) & 3) * 4));
+        for c in 0..32 step W {
+            let is_one = ((bits >> (splat(c) + lane_id())) & splat(1)) != splat(0);
+            svstore(dst, dst_off + c, select(is_one, vd, vnd));
+        }
+    } else {
+        // Q2_0: 18B / 64 elems -> 32-elem half h = (d_off >> 5) & 1
+        let p_blk = p_row + (d_off >> 6) * 18;
+        let d = splat(load(p_blk as ptr<f16>));
+        let p_qs = p_blk + 2 + ((d_off >> 5) & 1) * 8;
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let b = vgather_masked(p_qs, idx >> splat(2), m_all, 0) as vec<u32>;
+            let q = (((b >> ((idx & splat(3)) << splat(1))) & splat(3)) as vec<i32>) - splat(1 as i32);
+            svstore(dst, dst_off + c, (q as vec<f32>) * d);
+        }
+    }
+}
+
+@waves(4 - IS_LARGE_D * 3)
+kernel fa_gen(
+    ptr_q: ptr<u8>,
+    ptr_k: ptr<u8>,
+    ptr_v: ptr<u8>,
+    ptr_mask: ptr<f16>,
+    ptr_sinks: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    dk: u32,
+    dv: u32,
+    nq: u32,
+    nkv: u32,
+    hq: u32,
+    rk2: u32,
+    rv2: u32,
+    rk3: u32,
+    rv3: u32,
+    hm: u32,
+    bm: u32,
+    flags: u32,
+    scale: f32,
+    logit_softcap: f32,
+    alibi_k0: f32,
+    alibi_k1: f32,
+    n_head_log2: u32,
+    q_nb1: u32,
+    q_nb2: u32,
+    q_nb3: u32,
+    k_nb1: u32,
+    k_nb2: u32,
+    k_nb3: u32,
+    v_nb1: u32,
+    v_nb2: u32,
+    v_nb3: u32,
+    m_nb1: u32,
+    m_nb2: u32,
+    m_nb3: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    dst_nb3: u32,
+    n_splits: u32,
+    split_kv: u32,
+    partial_bytes: u32,
+    pad: u32,
+    ptr_bias_tbl: ptr<f32>,
+    ptr_bias_idx: ptr<u32>,
+    bt_nb1: u32,
+    bt_nb2: u32,
+    bi_nb1: u32,
+    pad2: u32,
+) {
+    shared o_acc: [f32; 2048 - IS_LARGE_D * 2044];
+    shared w_m: [f32; 4];
+    shared w_l: [f32; 4];
+    shared tmp32: [f32; 128];
+    shared iq4_lut: [i32; 16];
+    // Store rarely-used per-WG scalars in shared to keep RDNA SGPR usage minimal
+    shared wg_f: [f32; 1]; // [0] = alibi_slope
+    shared wg_u: [u32; 2]; // [0] = ik_start, [1] = ik_end
+
+    let wid = wave_id();
+    if wid == 0 {
+        init_iq4nl_lut(iq4_lut);
+        let mut slope: f32 = 1.0;
+        if (flags & 8) != 0 {
+            if gid.y < n_head_log2 {
+                slope = exp2(alibi_k0 * ((gid.y + 1) as f32));
+            } else {
+                slope = exp2(alibi_k1 * (((gid.y - n_head_log2) * 2 + 1) as f32));
+            }
+        }
+        sstore(wg_f, 0, slope);
+        let mut s_st: u32 = 0;
+        let mut s_en = nkv;
+        if const IS_LARGE_D == 0 {
+            if (flags & 64) != 0 {
+                let q1 = udiv_u32(gid.x, n_splits);
+                let sp = gid.x - q1 * n_splits;
+                s_st = sp * split_kv;
+                s_en = s_st + split_kv;
+                if s_en > nkv {
+                    s_en = nkv;
+                }
+            }
+        }
+        sstore(wg_u, 0, s_st);
+        sstore(wg_u, 1, s_en);
+    }
+    barrier();
+
+    let mut pq = ptr_q;
+    let mut pk_base = ptr_k;
+    let mut pv_base = ptr_v;
+    let mut pm = ptr_mask;
+    let mut p_bt = ptr_bias_tbl;
+    let mut p_bi = ptr_bias_idx;
+    let mut pd = ptr_dst;
+
+    // Scoped pointer setup so temporary div/mod SGPRs are freed immediately
+    if nq > 0 {
+        let mut iq1 = gid.x;
+        let mut split_id: u32 = 0;
+        if const IS_LARGE_D == 0 {
+            if (flags & 64) != 0 {
+                iq1 = udiv_u32(gid.x, n_splits);
+                split_id = gid.x - iq1 * n_splits;
+            }
+        }
+        pq = byte_offset(ptr_q, mul_wide(iq1, q_nb1) + mul_wide(gid.y, q_nb2) + mul_wide(gid.z, q_nb3));
+        pk_base = byte_offset(ptr_k, mul_wide(udiv_u32(gid.y, rk2), k_nb2) + mul_wide(udiv_u32(gid.z, rk3), k_nb3));
+        pv_base = byte_offset(ptr_v, mul_wide(udiv_u32(gid.y, rv2), v_nb2) + mul_wide(udiv_u32(gid.z, rv3), v_nb3));
+        if (flags & 1) != 0 {
+            let im2 = gid.y - udiv_u32(gid.y, hm) * hm;
+            let im3 = gid.z - udiv_u32(gid.z, bm) * bm;
+            pm = byte_offset(ptr_mask, mul_wide(iq1, m_nb1) + mul_wide(im2, m_nb2) + mul_wide(im3, m_nb3));
+        }
+        if (flags & 128) != 0 {
+            let row_qb = gid.z * nq + iq1;
+            p_bt = byte_offset(ptr_bias_tbl, mul_wide(row_qb, bt_nb2) + mul_wide(gid.y, bt_nb1));
+            p_bi = byte_offset(ptr_bias_idx, mul_wide(row_qb, bi_nb1));
+        }
+        if const IS_LARGE_D != 0 {
+            pd = byte_offset(ptr_dst, mul_wide(gid.y, dst_nb1) + mul_wide(iq1, dst_nb2) + mul_wide(gid.z, dst_nb3));
+        } else {
+            if (flags & 64) != 0 {
+                let slot = ((gid.z * hq + gid.y) * nq + iq1) * n_splits + split_id;
+                pd = byte_offset(ptr_dst, mul_wide(slot, partial_bytes));
+            } else {
+                pd = byte_offset(ptr_dst, mul_wide(gid.y, dst_nb1) + mul_wide(iq1, dst_nb2) + mul_wide(gid.z, dst_nb3));
+            }
+        }
+    }
+
+    let mut m_val: f32 = bitcast_f32(0xff800000);
+    let mut l_val: f32 = 0.0;
+
+    // Zero O accumulator
+    if dv > 0 {
+        let mut d: u32 = 0;
+        while d < dv {
+            if const IS_LARGE_D != 0 {
+                let mask = (splat(d) + lane_id()) < splat(dv);
+                vstore_masked(pd + d, splat(0.0), mask);
+            } else {
+                if d + W <= dv {
+                    svstore(o_acc, wid * 512 + d, splat(0.0));
+                } else {
+                    for j in d..dv {
+                        sstore(o_acc, wid * 512 + j, 0.0);
+                    }
+                }
+            }
+            d = d + W;
+        }
+    }
+
+    // Main KV loop: each wave strides by NUM_WAVES
+    let mut ik = sload(wg_u, 0) + wid;
+    while ik < sload(wg_u, 1) {
+        let mut skip = false;
+        let mut bias_sum: f32 = 0.0;
+        if (flags & 1) != 0 {
+            let mv = load(pm + ik);
+            if bitcast_u32(mv) == 0xff800000 {
+                skip = true;
+            } else {
+                bias_sum = mv * sload(wg_f, 0);
+            }
+        }
+        if !skip {
+            if (flags & 128) != 0 {
+                bias_sum = bias_sum + load(p_bt + load(p_bi + ik));
+            }
+
+            // Dot product s = dot(Q, K[ik])
+            let mut s: f32 = 0.0;
+            if dk > 0 {
+                let pk_row = byte_offset(pk_base, mul_wide(ik, k_nb1));
+                let mut dot_v = splat(0.0);
+                let mut d_off: u32 = 0;
+                while d_off < dk {
+                    fa_load_kv_32(pk_row, (flags >> 16) & 15, d_off, dk, iq4_lut, tmp32, wid * 32);
+                    for c in 0..32 step W {
+                        let col = d_off + c;
+                        if col < dk {
+                            let mask = (splat(col) + lane_id()) < splat(dk);
+                            let mut qv = splat(0.0);
+                            if (flags & 4096) != 0 {
+                                qv = vload_masked((pq as ptr<f16>) + col, mask, 0.0);
+                            } else {
+                                qv = vload_masked((pq as ptr<f32>) + col, mask, 0.0);
+                            }
+                            let kv = select(mask, svload(tmp32, wid * 32 + c), splat(0.0));
+                            dot_v = fma(qv, kv, dot_v);
+                        }
+                    }
+                    d_off = d_off + 32;
+                }
+                s = reduce_sum(dot_v) * scale;
+            }
+
+            if (flags & 2) != 0 {
+                s = logit_softcap * tanh(s);
+            }
+            s = s + bias_sum;
+
+            if bitcast_u32(s) != 0xff800000 {
+                let m_new = max(m_val, s);
+                let mut alpha: f32 = 0.0;
+                if bitcast_u32(m_val) != 0xff800000 {
+                    alpha = exp(m_val - m_new);
+                }
+                let p = exp(s - m_new);
+                l_val = fma(l_val, alpha, p);
+                m_val = m_new;
+
+                let pv_row = byte_offset(pv_base, mul_wide(ik, v_nb1));
+                let mut vd_off: u32 = 0;
+                while vd_off < dv {
+                    fa_load_kv_32(pv_row, (flags >> 20) & 15, vd_off, dv, iq4_lut, tmp32, wid * 32);
+                    for c in 0..32 step W {
+                        let col = vd_off + c;
+                        if col < dv {
+                            let vv = svload(tmp32, wid * 32 + c);
+                            if const IS_LARGE_D != 0 {
+                                let mask = (splat(col) + lane_id()) < splat(dv);
+                                let ov = vload_masked(pd + col, mask, 0.0);
+                                vstore_masked(pd + col, fma(splat(p), vv, ov * splat(alpha)), mask);
+                            } else {
+                                if col + W <= dv {
+                                    let ov = svload(o_acc, wid * 512 + col);
+                                    svstore(o_acc, wid * 512 + col, fma(splat(p), vv, ov * splat(alpha)));
+                                } else {
+                                    for j in col..dv {
+                                        let ov_s = sload(o_acc, wid * 512 + j);
+                                        let vv_s = sload(tmp32, wid * 32 + (j - vd_off));
+                                        sstore(o_acc, wid * 512 + j, fma(p, vv_s, ov_s * alpha));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    vd_off = vd_off + 32;
+                }
+            }
+        }
+        ik = ik + NUM_WAVES;
+    }
+
+    // Epilogue
+    if const IS_LARGE_D != 0 {
+        let mut o_scale: f32 = 1.0;
+        if (flags & 4) != 0 {
+            let sink_val = load(ptr_sinks + gid.y);
+            let m_new = max(m_val, sink_val);
+            if l_val > 0.0 {
+                o_scale = exp(m_val - m_new);
+            } else {
+                o_scale = 0.0;
+            }
+            l_val = fma(l_val, o_scale, exp(sink_val - m_new));
+        }
+        let mut norm_s: f32 = 0.0;
+        if l_val > 0.0 {
+            norm_s = o_scale / l_val;
+        }
+        let mut d: u32 = 0;
+        while d < dv {
+            let mask = (splat(d) + lane_id()) < splat(dv);
+            let ov = vload_masked(pd + d, mask, 0.0);
+            vstore_masked(pd + d, ov * splat(norm_s), mask);
+            d = d + W;
+        }
+    } else {
+        sstore(w_m, wid, m_val);
+        sstore(w_l, wid, l_val);
+        barrier();
+
+        if wid == 0 {
+            let mut m_tot: f32 = bitcast_f32(0xff800000);
+            for w in 0..NUM_WAVES {
+                if sload(w_l, w) > 0.0 {
+                    m_tot = max(m_tot, sload(w_m, w));
+                }
+            }
+            let mut l_tot: f32 = 0.0;
+            if ((flags & 64) == 0) && ((flags & 4) != 0) {
+                let sink_val = load(ptr_sinks + gid.y);
+                m_tot = max(m_tot, sink_val);
+                l_tot = exp(sink_val - m_tot);
+            }
+            for w in 0..NUM_WAVES {
+                let lw = sload(w_l, w);
+                let mut sc: f32 = 0.0;
+                if lw > 0.0 {
+                    sc = exp(sload(w_m, w) - m_tot);
+                    l_tot = fma(lw, sc, l_tot);
+                }
+                sstore(w_m, w, sc);
+            }
+
+            if (flags & 64) != 0 {
+                store(pd, m_tot);
+                store(pd + 1, l_tot);
+                let mut d: u32 = 0;
+                while d < dv {
+                    let mask = (splat(d) + lane_id()) < splat(dv);
+                    let mut acc = splat(0.0);
+                    for w in 0..NUM_WAVES {
+                        let sc_w = splat(sload(w_m, w));
+                        if d + W <= dv {
+                            acc = fma(svload(o_acc, w * 512 + d), sc_w, acc);
+                        } else {
+                            let idx = select(mask, splat(w * 512 + d) + lane_id(), splat(0));
+                            acc = fma(svload_at(o_acc, idx), sc_w, acc);
+                        }
+                    }
+                    vstore_masked(pd + 2 + d, acc, mask);
+                    d = d + W;
+                }
+            } else {
+                let mut inv_l: f32 = 0.0;
+                if l_tot > 0.0 {
+                    inv_l = 1.0 / l_tot;
+                }
+                let mut d: u32 = 0;
+                while d < dv {
+                    let mask = (splat(d) + lane_id()) < splat(dv);
+                    let mut acc = splat(0.0);
+                    for w in 0..NUM_WAVES {
+                        let sc_w = splat(sload(w_m, w));
+                        if d + W <= dv {
+                            acc = fma(svload(o_acc, w * 512 + d), sc_w, acc);
+                        } else {
+                            let idx = select(mask, splat(w * 512 + d) + lane_id(), splat(0));
+                            acc = fma(svload_at(o_acc, idx), sc_w, acc);
+                        }
+                    }
+                    vstore_masked(pd + d, acc * splat(inv_l), mask);
+                    d = d + W;
+                }
+            }
+        }
+    }
+}

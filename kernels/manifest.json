@@ -1643,5 +1643,15 @@
     "kernel": "common/mm_q8_1_iq.spcl",
     "name": "mm_q8_1_iq",
     "defines": "QUANT=nvfp4,IS_MMI=1"
+  },
+  {
+    "kernel": "common/fa_gen.spcl",
+    "name": "fa_gen",
+    "defines": "IS_LARGE_D=0"
+  },
+  {
+    "kernel": "common/fa_gen.spcl",
+    "name": "fa_gen",
+    "defines": "IS_LARGE_D=1"
   }
 ]
