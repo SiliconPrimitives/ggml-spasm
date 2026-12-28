@@ -34,6 +34,7 @@
 .include "arch/ops.inc"
 .wg_dims 3
 
+    ARCH_WGID_YZ       s11, s12
     s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
     ARCH_WAIT_KM       0
 
@@ -52,7 +53,6 @@
     s_cselect_b32      s5, 1, 0
     s_cselect_b32      s15, s23, 0
 
-    ARCH_WGID_YZ       s11, s12
     s_mov_b32          s13, s12
     s_cmp_eq_u32       s29, 0
     s_cbranch_scc1     head_a_done
