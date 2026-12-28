@@ -1653,7 +1653,7 @@ enum ggml_status op_inkling_ctrl_down_f32(
         bctx, SPASM_K(bctx, "inkling_ctrl_down_f32"),
         r * 64u, n, 1u,
         64u, 1u, 1u,
-        32u, &ka, sizeof(ka)
+        0u, &ka, sizeof(ka)
     );
 }
 
@@ -2015,7 +2015,7 @@ enum ggml_status op_inkling_mix_f32(
         bctx, SPASM_K(bctx, "inkling_mix_f32"),
         256u, N, 1u,
         256u, 1u, 1u,
-        1024u, &ka, sizeof(ka)
+        0u, &ka, sizeof(ka)
     );
     if (st != GGML_STATUS_SUCCESS || !use_tmp) {
         return st;

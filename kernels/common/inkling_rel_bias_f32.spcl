@@ -1,0 +1,78 @@
+// Portable Fused Inkling2 Relative Bias (K == 16, F32):
+//   dst[m, h, t] = (m < M_src ? dot(W[m, 0..15], R[0..15, h, t]) : 0.0f) - sink[0, h, t]
+// Launch: groups = (ceil((M_src + 1) / 16), H, N), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel inkling_rel_bias_f32(
+    ptr_w: ptr<f32>,
+    ptr_r: ptr<f32>,
+    ptr_sink: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    m_src: u32,
+    r_nb1: u32,
+    r_nb2: u32,
+    s_nb1: u32,
+    s_nb2: u32,
+    d_nb1: u32,
+    d_nb2: u32,
+    has_sink: u32,
+) {
+    let h = gid.y;
+    let tok = gid.z;
+
+    let mut sink_val = 0.0;
+    if has_sink != 0 {
+        sink_val = load(row_ptr2d(ptr_sink, h, s_nb1, tok, s_nb2));
+    }
+    let pr = row_ptr2d(ptr_r, h, r_nb1, tok, r_nb2);
+    let pd = row_ptr2d(ptr_dst, h, d_nb1, tok, d_nb2);
+    let m_dst = m_src + 1;
+
+    if const (NUM_WAVES * W) == 64 {
+        let tid = splat(wave_id() * W) + lane_id();
+        let q = tid >> splat(2);
+        let sub = tid & splat(3);
+        let m_idx = splat(gid.x << 4) + q;
+        let m_valid = m_idx < splat(m_dst);
+
+        if mask_any(m_valid) {
+            let r_off = sub << splat(4);
+            let (r0, r1, r2, r3) = vgather4_masked(pr, r_off, m_valid, 0.0);
+
+            let m_in = m_idx < splat(m_src);
+            let w_off = (m_idx << splat(6)) + r_off;
+            let (w0, w1, w2, w3) = vgather4_masked(ptr_w, w_off, m_in, 0.0);
+
+            let mut acc = w0 * r0;
+            acc = fma(w1, r1, acc);
+            acc = fma(w2, r2, acc);
+            acc = fma(w3, r3, acc);
+
+            // 4-lane quad butterfly reduction
+            acc = acc + wave_shuffle_xor(acc, 1);
+            acc = acc + wave_shuffle_xor(acc, 2);
+            acc = acc - splat(sink_val);
+
+            let m_st = m_valid && (sub == splat(0));
+            vscatter_masked(pd, m_idx << splat(2), acc, m_st);
+        }
+    } else {
+        let m0 = gid.x << 4;
+        for q in 0..16 {
+            let m_idx = m0 + q;
+            if m_idx < m_dst {
+                let mut val = -sink_val;
+                if m_idx < m_src {
+                    let pw = ptr_w + (m_idx << 4);
+                    let mut acc = splat(0.0);
+                    for k in 0..16 step W {
+                        acc = fma(vload(pw + k), vload(pr + k), acc);
+                    }
+                    val = reduce_sum(acc) - sink_val;
+                }
+                store(pd + m_idx, val);
+            }
+        }
+    }
+}

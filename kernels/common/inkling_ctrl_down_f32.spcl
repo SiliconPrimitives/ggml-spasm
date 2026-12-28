@@ -1,0 +1,107 @@
+// Portable Fused Inkling2 control() Down-Projection:
+//   gate[r, t] = rsq(cur[:,t]) * dot(W[r, 0..D-1], cur[:,t]) + rsq(msg[:,t]) * dot(W[r, D..2D-1], msg[:,t])
+// Launch: groups = (R, N, 1), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel inkling_ctrl_down_f32(
+    ptr_cur: ptr<f32>,
+    ptr_msg: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    d: u32,
+    eps: f32,
+    inv_d: f32,
+    w_nb1: u32,
+    cur_nb1: u32,
+    msg_nb1: u32,
+    dst_nb1: u32,
+    nb0_pk: u32,
+) {
+    shared sh_d0: [f32; 2];
+    shared sh_s0: [f32; 2];
+    shared sh_d1: [f32; 2];
+    shared sh_s1: [f32; 2];
+
+    let r = gid.x;
+    let tok = gid.y;
+
+    let p_cur = row_ptr(ptr_cur, tok, cur_nb1);
+    let p_msg = row_ptr(ptr_msg, tok, msg_nb1);
+    let p_dst = row_ptr(ptr_dst, tok, dst_nb1) + r;
+    let p_w0 = row_ptr(ptr_w, r, w_nb1);
+    let p_w1 = p_w0 + d;
+
+    let mut cur_nb0 = nb0_pk & 0xffff;
+    if cur_nb0 == 0 { cur_nb0 = 4; }
+    let mut msg_nb0 = nb0_pk >> 16;
+    if msg_nb0 == 0 { msg_nb0 = 4; }
+
+    let n_vec4 = d >> 2;
+    let wg_v = NUM_WAVES * W;
+    let w_off = wave_id() * W;
+
+    let mut dot0 = splat(0.0);
+    let mut ss0 = splat(0.0);
+    let mut dot1 = splat(0.0);
+    let mut ss1 = splat(0.0);
+
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let vidx = splat(vb) + lane_id();
+            let m = vidx < splat(n_vec4);
+            let fo = vb << 2;
+
+            let (w00, w01, w02, w03) = vload4_masked(p_w0 + fo, m, 0.0);
+            let (w10, w11, w12, w13) = vload4_masked(p_w1 + fo, m, 0.0);
+
+            let mut c0 = splat(0.0); let mut c1 = splat(0.0);
+            let mut c2 = splat(0.0); let mut c3 = splat(0.0);
+            if cur_nb0 == 4 {
+                let (t0, t1, t2, t3) = vload4_masked(p_cur + fo, m, 0.0);
+                c0 = t0; c1 = t1; c2 = t2; c3 = t3;
+            } else {
+                let co = vidx * splat(cur_nb0 << 2);
+                c0 = vgather_masked(p_cur, co, m, 0.0);
+                c1 = vgather_masked(p_cur, co + splat(cur_nb0), m, 0.0);
+                c2 = vgather_masked(p_cur, co + splat(cur_nb0 * 2), m, 0.0);
+                c3 = vgather_masked(p_cur, co + splat(cur_nb0 * 3), m, 0.0);
+            }
+
+            let mut m0 = splat(0.0); let mut m1 = splat(0.0);
+            let mut m2 = splat(0.0); let mut m3 = splat(0.0);
+            if msg_nb0 == 4 {
+                let (t0, t1, t2, t3) = vload4_masked(p_msg + fo, m, 0.0);
+                m0 = t0; m1 = t1; m2 = t2; m3 = t3;
+            } else {
+                let mo = vidx * splat(msg_nb0 << 2);
+                m0 = vgather_masked(p_msg, mo, m, 0.0);
+                m1 = vgather_masked(p_msg, mo + splat(msg_nb0), m, 0.0);
+                m2 = vgather_masked(p_msg, mo + splat(msg_nb0 * 2), m, 0.0);
+                m3 = vgather_masked(p_msg, mo + splat(msg_nb0 * 3), m, 0.0);
+            }
+
+            dot0 = fma(c0, w00, dot0); ss0 = fma(c0, c0, ss0);
+            dot0 = fma(c1, w01, dot0); ss0 = fma(c1, c1, ss0);
+            dot0 = fma(c2, w02, dot0); ss0 = fma(c2, c2, ss0);
+            dot0 = fma(c3, w03, dot0); ss0 = fma(c3, c3, ss0);
+
+            dot1 = fma(m0, w10, dot1); ss1 = fma(m0, m0, ss1);
+            dot1 = fma(m1, w11, dot1); ss1 = fma(m1, m1, ss1);
+            dot1 = fma(m2, w12, dot1); ss1 = fma(m2, m2, ss1);
+            dot1 = fma(m3, w13, dot1); ss1 = fma(m3, m3, ss1);
+        }
+    }
+
+    let td0 = wg_reduce_sum(dot0, sh_d0);
+    let ts0 = wg_reduce_sum(ss0, sh_s0);
+    let td1 = wg_reduce_sum(dot1, sh_d1);
+    let ts1 = wg_reduce_sum(ss1, sh_s1);
+
+    if wave_id() == 0 {
+        let rsq0 = rsqrt(fma(ts0, inv_d, eps));
+        let rsq1 = rsqrt(fma(ts1, inv_d, eps));
+        store(p_dst, fma(td1, rsq1, td0 * rsq0));
+    }
+}

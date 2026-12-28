@@ -1,0 +1,104 @@
+// Portable Fused Inkling2 control() Up-Projection + Gate Apply (R == 64, F32):
+//   g_raw[i,t] = dot(W_gain[i, 0..63], gate[0..63, t])
+//   f_raw[i,t] = dot(W_forget[i, 0..63], gate[0..63, t])
+//   dst[i,t]   = (cur[i,t] - tanh(f_raw) * cur[i,t]) + tanh(g_raw) * msg[i,t]
+// Launch: groups = (ceil(D / 16), N, 1), wg = (128, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(4)
+kernel inkling_ctrl_apply_f32(
+    ptr_cur: ptr<f32>,
+    ptr_msg: ptr<f32>,
+    ptr_gate: ptr<f32>,
+    ptr_wg: ptr<f32>,
+    ptr_wf: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    d: u32,
+    cur_nb1: u32,
+    msg_nb1: u32,
+    dst_nb1: u32,
+    cur_nb0: u32,
+    msg_nb0: u32,
+) {
+    let tok = gid.y;
+    let p_cur = row_ptr(ptr_cur, tok, cur_nb1);
+    let p_msg = row_ptr(ptr_msg, tok, msg_nb1);
+    let p_dst = row_ptr(ptr_dst, tok, dst_nb1);
+    let p_gate = byte_offset(ptr_gate, mul_wide(tok, 256));
+
+    if const (NUM_WAVES * W) == 128 {
+        let tid = splat(wave_id() * W) + lane_id();
+        let h = tid & splat(15);
+        let hw = tid >> splat(4);
+        let h_off = h << splat(4);
+
+        let row0 = splat(gid.x << 4) + (hw << splat(1));
+        let row1 = row0 + splat(1);
+        let m0 = row0 < splat(d);
+
+        if mask_any(m0) {
+            let (g0, g1, g2, g3) = vgather4_masked(p_gate, h_off, m0, 0.0);
+
+            let w_off0 = (row0 << splat(8)) + h_off;
+            let (wg00, wg01, wg02, wg03) = vgather4_masked(ptr_wg, w_off0, m0, 0.0);
+            let (wf00, wf01, wf02, wf03) = vgather4_masked(ptr_wf, w_off0, m0, 0.0);
+
+            let m1 = row1 < splat(d);
+            let w_off1 = w_off0 + splat(256);
+            let (wg10, wg11, wg12, wg13) = vgather4_masked(ptr_wg, w_off1, m1, 0.0);
+            let (wf10, wf11, wf12, wf13) = vgather4_masked(ptr_wf, w_off1, m1, 0.0);
+
+            let mut dg0 = wg00 * g0; dg0 = fma(wg01, g1, dg0); dg0 = fma(wg02, g2, dg0); dg0 = fma(wg03, g3, dg0);
+            let mut df0 = wf00 * g0; df0 = fma(wf01, g1, df0); df0 = fma(wf02, g2, df0); df0 = fma(wf03, g3, df0);
+            let mut dg1 = wg10 * g0; dg1 = fma(wg11, g1, dg1); dg1 = fma(wg12, g2, dg1); dg1 = fma(wg13, g3, dg1);
+            let mut df1 = wf10 * g0; df1 = fma(wf11, g1, df1); df1 = fma(wf12, g2, df1); df1 = fma(wf13, g3, df1);
+
+            // 16-lane half-wave butterfly reduction (stays inside [0..15] and [16..31])
+            dg0 = dg0 + wave_shuffle_xor(dg0, 1); df0 = df0 + wave_shuffle_xor(df0, 1);
+            dg1 = dg1 + wave_shuffle_xor(dg1, 1); df1 = df1 + wave_shuffle_xor(df1, 1);
+            dg0 = dg0 + wave_shuffle_xor(dg0, 2); df0 = df0 + wave_shuffle_xor(df0, 2);
+            dg1 = dg1 + wave_shuffle_xor(dg1, 2); df1 = df1 + wave_shuffle_xor(df1, 2);
+            dg0 = dg0 + wave_shuffle_xor(dg0, 4); df0 = df0 + wave_shuffle_xor(df0, 4);
+            dg1 = dg1 + wave_shuffle_xor(dg1, 4); df1 = df1 + wave_shuffle_xor(df1, 4);
+            dg0 = dg0 + wave_shuffle_xor(dg0, 8); df0 = df0 + wave_shuffle_xor(df0, 8);
+            dg1 = dg1 + wave_shuffle_xor(dg1, 8); df1 = df1 + wave_shuffle_xor(df1, 8);
+
+            let mh0 = m0 && (h == splat(0));
+            if mask_any(mh0) {
+                let c0 = vgather_masked(p_cur, row0 * splat(cur_nb0), mh0, 0.0);
+                let ms0 = vgather_masked(p_msg, row0 * splat(msg_nb0), mh0, 0.0);
+                let out0 = fma(tanh(dg0), ms0, c0 - tanh(df0) * c0);
+                vscatter_masked(p_dst, row0 << splat(2), out0, mh0);
+
+                let mh1 = m1 && (h == splat(0));
+                if mask_any(mh1) {
+                    let c1 = vgather_masked(p_cur, row1 * splat(cur_nb0), mh1, 0.0);
+                    let ms1 = vgather_masked(p_msg, row1 * splat(msg_nb0), mh1, 0.0);
+                    let out1 = fma(tanh(dg1), ms1, c1 - tanh(df1) * c1);
+                    vscatter_masked(p_dst, row1 << splat(2), out1, mh1);
+                }
+            }
+        }
+    } else {
+        let r0 = gid.x << 4;
+        for r in 0..16 {
+            let row = r0 + r;
+            if row < d {
+                let pwg = ptr_wg + (row << 6);
+                let pwf = ptr_wf + (row << 6);
+                let mut ag = splat(0.0);
+                let mut af = splat(0.0);
+                for k in 0..64 step W {
+                    let gv = vload(p_gate + k);
+                    ag = fma(vload(pwg + k), gv, ag);
+                    af = fma(vload(pwf + k), gv, af);
+                }
+                let gv = tanh(reduce_sum(ag));
+                let fv = tanh(reduce_sum(af));
+                let cv = load(byte_offset(p_cur, mul_wide(row, cur_nb0)));
+                let mv = load(byte_offset(p_msg, mul_wide(row, msg_nb0)));
+                store(p_dst + row, fma(gv, mv, cv - fv * cv));
+            }
+        }
+    }
+}

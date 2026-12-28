@@ -1,0 +1,229 @@
+// Portable Fused Inkling2 Depth-Attention mix() Kernel:
+//   scores[k, q, t] = dot(states[:, k, t], queries[:, q, t]) * scale
+//   probs[:, q, t]  = softmax_k(scores[:, q, t])
+//   dst[q, d, t]    = sum_{k=0..K-1} probs[k, q, t] * states[d, k, t]
+// Supports 1 <= K <= 32, 1 <= Q <= 4, any D >= 1, 1 <= N <= 65535.
+// Launch: groups = (1, N, 1), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel inkling_mix_f32(
+    ptr_states: ptr<f32>,
+    ptr_queries: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    D: u32,
+    K: u32,
+    Q_raw: u32,
+    scale: f32,
+    s_nb1: u32,
+    s_nb2: u32,
+    q_nb1: u32,
+    q_nb2: u32,
+    o_nb1: u32,
+    o_nb2: u32,
+) {
+    shared w_red: [f32; 32];   // 4 queries x 8 waves
+    shared probs: [f32; 128];  // 4 queries x 32 K slots
+
+    let layout_dqn = (Q_raw >> 31) != 0;
+    let Q = Q_raw & 0x7fffffff;
+    let tok = gid.y;
+
+    let ps0 = row_ptr(ptr_states, tok, s_nb2);
+    let pq0 = row_ptr(ptr_queries, tok, q_nb2);
+    let pq1 = byte_offset(pq0, q_nb1);
+    let pq2 = byte_offset(pq1, q_nb1);
+    let pq3 = byte_offset(pq2, q_nb1);
+    let pd0 = row_ptr(ptr_dst, tok, o_nb2);
+
+    let wid = wave_id();
+    let wg_v = NUM_WAVES * W;
+    let w_off = wid * W;
+    let is_vec4 = (D & 3) == 0;
+    let n_vec4 = D >> 2;
+
+    // Phase 1: scores[q, k] = dot(states[:, k], queries[:, q]) * scale
+    let mut ps_k = ps0;
+    for k in 0..K {
+        let mut a0 = splat(0.0);
+        let mut a1 = splat(0.0);
+        let mut a2 = splat(0.0);
+        let mut a3 = splat(0.0);
+
+        if is_vec4 {
+            for base in 0..n_vec4 step wg_v {
+                let vb = base + w_off;
+                if vb < n_vec4 {
+                    let m = (splat(vb) + lane_id()) < splat(n_vec4);
+                    let fo = vb << 2;
+                    let (s0, s1, s2, s3) = vload4_masked(ps_k + fo, m, 0.0);
+                    let (u0, u1, u2, u3) = vload4_masked(pq0 + fo, m, 0.0);
+                    a0 = fma(s0, u0, a0); a0 = fma(s1, u1, a0); a0 = fma(s2, u2, a0); a0 = fma(s3, u3, a0);
+                    if Q > 1 {
+                        let (v0, v1, v2, v3) = vload4_masked(pq1 + fo, m, 0.0);
+                        a1 = fma(s0, v0, a1); a1 = fma(s1, v1, a1); a1 = fma(s2, v2, a1); a1 = fma(s3, v3, a1);
+                    }
+                    if Q > 2 {
+                        let (v0, v1, v2, v3) = vload4_masked(pq2 + fo, m, 0.0);
+                        a2 = fma(s0, v0, a2); a2 = fma(s1, v1, a2); a2 = fma(s2, v2, a2); a2 = fma(s3, v3, a2);
+                    }
+                    if Q > 3 {
+                        let (v0, v1, v2, v3) = vload4_masked(pq3 + fo, m, 0.0);
+                        a3 = fma(s0, v0, a3); a3 = fma(s1, v1, a3); a3 = fma(s2, v2, a3); a3 = fma(s3, v3, a3);
+                    }
+                }
+            }
+        } else {
+            for base in 0..D step wg_v {
+                let db = base + w_off;
+                if db < D {
+                    let m = (splat(db) + lane_id()) < splat(D);
+                    let sv = vload_masked(ps_k + db, m, 0.0);
+                    a0 = fma(sv, vload_masked(pq0 + db, m, 0.0), a0);
+                    if Q > 1 { a1 = fma(sv, vload_masked(pq1 + db, m, 0.0), a1); }
+                    if Q > 2 { a2 = fma(sv, vload_masked(pq2 + db, m, 0.0), a2); }
+                    if Q > 3 { a3 = fma(sv, vload_masked(pq3 + db, m, 0.0), a3); }
+                }
+            }
+        }
+
+        sstore(w_red, wid, reduce_sum(a0));
+        if Q > 1 { sstore(w_red, 8 + wid, reduce_sum(a1)); }
+        if Q > 2 { sstore(w_red, 16 + wid, reduce_sum(a2)); }
+        if Q > 3 { sstore(w_red, 24 + wid, reduce_sum(a3)); }
+        barrier();
+
+        if wid == 0 {
+            for q in 0..Q {
+                let mut sum = 0.0;
+                for w in 0..NUM_WAVES {
+                    sum = sum + sload(w_red, q * 8 + w);
+                }
+                sstore(probs, q * 32 + k, sum * scale);
+            }
+        }
+        barrier();
+        ps_k = byte_offset(ps_k, s_nb1);
+    }
+
+    // Phase 2: Softmax over k=0..K-1 in probs[q*32 + k]
+    if wid == 0 {
+        let neg_inf = -rcp(0.0);
+        for q in 0..Q {
+            let qb = q * 32;
+            let mut mx = neg_inf;
+            for k in 0..K {
+                mx = max(mx, sload(probs, qb + k));
+            }
+            let mut sm = 0.0;
+            for k in 0..K {
+                let e = exp(sload(probs, qb + k) - mx);
+                sstore(probs, qb + k, e);
+                sm = sm + e;
+            }
+            let inv_sm = rcp(sm);
+            for k in 0..K {
+                sstore(probs, qb + k, sload(probs, qb + k) * inv_sm);
+            }
+        }
+    }
+    barrier();
+
+    // Phase 3: dst = sum_{k=0..K-1} probs[q, k] * states[d, k]
+    if is_vec4 {
+        for base in 0..n_vec4 step wg_v {
+            let vb = base + w_off;
+            if vb < n_vec4 {
+                let vidx = splat(vb) + lane_id();
+                let m = vidx < splat(n_vec4);
+                let fo = vb << 2;
+
+                let mut o00 = splat(0.0); let mut o01 = splat(0.0); let mut o02 = splat(0.0); let mut o03 = splat(0.0);
+                let mut o10 = splat(0.0); let mut o11 = splat(0.0); let mut o12 = splat(0.0); let mut o13 = splat(0.0);
+                let mut o20 = splat(0.0); let mut o21 = splat(0.0); let mut o22 = splat(0.0); let mut o23 = splat(0.0);
+                let mut o30 = splat(0.0); let mut o31 = splat(0.0); let mut o32 = splat(0.0); let mut o33 = splat(0.0);
+
+                let mut ps_p = ps0;
+                for k in 0..K {
+                    let (s0, s1, s2, s3) = vload4_masked(ps_p + fo, m, 0.0);
+                    let p0 = splat(sload(probs, k));
+                    o00 = fma(p0, s0, o00); o01 = fma(p0, s1, o01); o02 = fma(p0, s2, o02); o03 = fma(p0, s3, o03);
+                    if Q > 1 {
+                        let p1 = splat(sload(probs, 32 + k));
+                        o10 = fma(p1, s0, o10); o11 = fma(p1, s1, o11); o12 = fma(p1, s2, o12); o13 = fma(p1, s3, o13);
+                    }
+                    if Q > 2 {
+                        let p2 = splat(sload(probs, 64 + k));
+                        o20 = fma(p2, s0, o20); o21 = fma(p2, s1, o21); o22 = fma(p2, s2, o22); o23 = fma(p2, s3, o23);
+                    }
+                    if Q > 3 {
+                        let p3 = splat(sload(probs, 96 + k));
+                        o30 = fma(p3, s0, o30); o31 = fma(p3, s1, o31); o32 = fma(p3, s2, o32); o33 = fma(p3, s3, o33);
+                    }
+                    ps_p = byte_offset(ps_p, s_nb1);
+                }
+
+                if layout_dqn {
+                    vstore4_masked(pd0 + fo, o00, o01, o02, o03, m);
+                    if Q > 1 { vstore4_masked(byte_offset(pd0, o_nb1) + fo, o10, o11, o12, o13, m); }
+                    if Q > 2 { vstore4_masked(byte_offset(pd0, o_nb1 * 2) + fo, o20, o21, o22, o23, m); }
+                    if Q > 3 { vstore4_masked(byte_offset(pd0, o_nb1 * 3) + fo, o30, o31, o32, o33, m); }
+                } else if (Q == 1) && (o_nb1 == 4) {
+                    vstore4_masked(pd0 + fo, o00, o01, o02, o03, m);
+                } else {
+                    let mut bo = (vidx << splat(2)) * splat(o_nb1);
+                    vscatter_masked(pd0, bo, o00, m);
+                    if Q > 1 { vscatter_masked(pd0, bo + splat(4), o10, m); }
+                    if Q > 2 { vscatter_masked(pd0, bo + splat(8), o20, m); }
+                    if Q > 3 { vscatter_masked(pd0, bo + splat(12), o30, m); }
+                    bo = bo + splat(o_nb1);
+                    vscatter_masked(pd0, bo, o01, m);
+                    if Q > 1 { vscatter_masked(pd0, bo + splat(4), o11, m); }
+                    if Q > 2 { vscatter_masked(pd0, bo + splat(8), o21, m); }
+                    if Q > 3 { vscatter_masked(pd0, bo + splat(12), o31, m); }
+                    bo = bo + splat(o_nb1);
+                    vscatter_masked(pd0, bo, o02, m);
+                    if Q > 1 { vscatter_masked(pd0, bo + splat(4), o12, m); }
+                    if Q > 2 { vscatter_masked(pd0, bo + splat(8), o22, m); }
+                    if Q > 3 { vscatter_masked(pd0, bo + splat(12), o32, m); }
+                    bo = bo + splat(o_nb1);
+                    vscatter_masked(pd0, bo, o03, m);
+                    if Q > 1 { vscatter_masked(pd0, bo + splat(4), o13, m); }
+                    if Q > 2 { vscatter_masked(pd0, bo + splat(8), o23, m); }
+                    if Q > 3 { vscatter_masked(pd0, bo + splat(12), o33, m); }
+                }
+            }
+        }
+    } else {
+        for base in 0..D step wg_v {
+            let db = base + w_off;
+            if db < D {
+                let didx = splat(db) + lane_id();
+                let m = didx < splat(D);
+                let mut o0 = splat(0.0); let mut o1 = splat(0.0);
+                let mut o2 = splat(0.0); let mut o3 = splat(0.0);
+                let mut ps_p = ps0;
+                for k in 0..K {
+                    let sv = vload_masked(ps_p + db, m, 0.0);
+                    o0 = fma(splat(sload(probs, k)), sv, o0);
+                    if Q > 1 { o1 = fma(splat(sload(probs, 32 + k)), sv, o1); }
+                    if Q > 2 { o2 = fma(splat(sload(probs, 64 + k)), sv, o2); }
+                    if Q > 3 { o3 = fma(splat(sload(probs, 96 + k)), sv, o3); }
+                    ps_p = byte_offset(ps_p, s_nb1);
+                }
+                if layout_dqn {
+                    vstore_masked(pd0 + db, o0, m);
+                    if Q > 1 { vstore_masked(byte_offset(pd0, o_nb1) + db, o1, m); }
+                    if Q > 2 { vstore_masked(byte_offset(pd0, o_nb1 * 2) + db, o2, m); }
+                    if Q > 3 { vstore_masked(byte_offset(pd0, o_nb1 * 3) + db, o3, m); }
+                } else {
+                    let bo = didx * splat(o_nb1);
+                    vscatter_masked(pd0, bo, o0, m);
+                    if Q > 1 { vscatter_masked(pd0, bo + splat(4), o1, m); }
+                    if Q > 2 { vscatter_masked(pd0, bo + splat(8), o2, m); }
+                    if Q > 3 { vscatter_masked(pd0, bo + splat(12), o3, m); }
+                }
+            }
+        }
+    }
+}
