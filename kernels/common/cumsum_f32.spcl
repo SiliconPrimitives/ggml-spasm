@@ -1,0 +1,88 @@
+// Portable 2D-Batched Row-wise Inclusive Prefix Sum (GGML_OP_CUMSUM) F32
+// Safe for in-place (ptr_src == ptr_dst) and arbitrarily long ne0.
+// Launch: groups = (ne1, chunk_ne2, 1), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel cumsum_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+) {
+    let s = row_ptr2d(ptr_src, gid.x, src_nb1, gid.y, src_nb2);
+    let d = row_ptr2d(ptr_dst, gid.x, dst_nb1, gid.y, dst_nb2);
+
+    if const NUM_WAVES == 8 && W == 32 {
+        shared buf0: [f32; 256];
+        shared buf1: [f32; 256];
+
+        let wave_off = wave_id() * W;
+        let tid = splat(wave_off) + lane_id();
+        let mut prefix = 0.0;
+
+        for base in 0..ne0 step 256 {
+            let idx = base + wave_off;
+            let m = (splat(idx) + lane_id()) < splat(ne0);
+            let x = vload_masked(s + idx, m, 0.0);
+            svstore(buf0, wave_off, x);
+            barrier();
+
+            // 8-step Hillis-Steele inclusive block scan (buf0 <-> buf1)
+            // d = 1
+            let a1 = svload(buf0, wave_off);
+            let b1 = select(tid >= splat(1), svload_at(buf0, select(tid >= splat(1), tid - splat(1), splat(0))), splat(0.0));
+            svstore(buf1, wave_off, a1 + b1);
+            barrier();
+            // d = 2
+            let a2 = svload(buf1, wave_off);
+            let b2 = select(tid >= splat(2), svload_at(buf1, select(tid >= splat(2), tid - splat(2), splat(0))), splat(0.0));
+            svstore(buf0, wave_off, a2 + b2);
+            barrier();
+            // d = 4
+            let a4 = svload(buf0, wave_off);
+            let b4 = select(tid >= splat(4), svload_at(buf0, select(tid >= splat(4), tid - splat(4), splat(0))), splat(0.0));
+            svstore(buf1, wave_off, a4 + b4);
+            barrier();
+            // d = 8
+            let a8 = svload(buf1, wave_off);
+            let b8 = select(tid >= splat(8), svload_at(buf1, select(tid >= splat(8), tid - splat(8), splat(0))), splat(0.0));
+            svstore(buf0, wave_off, a8 + b8);
+            barrier();
+            // d = 16
+            let a16 = svload(buf0, wave_off);
+            let b16 = select(tid >= splat(16), svload_at(buf0, select(tid >= splat(16), tid - splat(16), splat(0))), splat(0.0));
+            svstore(buf1, wave_off, a16 + b16);
+            barrier();
+            // d = 32
+            let a32 = svload(buf1, wave_off);
+            let b32 = select(tid >= splat(32), svload_at(buf1, select(tid >= splat(32), tid - splat(32), splat(0))), splat(0.0));
+            svstore(buf0, wave_off, a32 + b32);
+            barrier();
+            // d = 64
+            let a64 = svload(buf0, wave_off);
+            let b64 = select(tid >= splat(64), svload_at(buf0, select(tid >= splat(64), tid - splat(64), splat(0))), splat(0.0));
+            svstore(buf1, wave_off, a64 + b64);
+            barrier();
+            // d = 128
+            let a128 = svload(buf1, wave_off);
+            let b128 = select(tid >= splat(128), svload_at(buf1, select(tid >= splat(128), tid - splat(128), splat(0))), splat(0.0));
+            let scanned = a128 + b128;
+            svstore(buf0, wave_off, scanned);
+            barrier();
+
+            vstore_masked(d + idx, scanned + splat(prefix), m);
+            prefix = prefix + sload(buf0, 255);
+            barrier();
+        }
+    } else {
+        let mut acc = 0.0;
+        for i in 0..ne0 {
+            acc = acc + load(s + i);
+            store(d + i, acc);
+        }
+    }
+}

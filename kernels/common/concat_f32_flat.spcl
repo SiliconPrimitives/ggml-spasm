@@ -1,0 +1,109 @@
+// Portable Flat 2D-Batched CONCAT F32/I32 for small ne0 (dim = 0, 1, or 2)
+// Launch: groups = (ceil(total_x / 64), slow_dim, 1), wg = (64, 1, 1) on RDNA
+@waves(2)
+kernel concat_f32_flat(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_d: ptr<f32>,
+    total_x: u32,
+    ne0: u32,
+    inv_ne0: f32,
+    split: u32,
+    dim: u32,
+    a_nb0: u32,
+    a_nb1: u32,
+    a_nb2: u32,
+    b_nb0: u32,
+    b_nb1: u32,
+    b_nb2: u32,
+    d_nb0: u32,
+    d_nb1: u32,
+    d_nb2: u32,
+) {
+    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if base < total_x {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(total_x);
+        let wg_y = gid.y;
+
+        // q = idx / ne0, i0 = idx % ne0
+        let mut q = ((idx as f32) * splat(inv_ne0)) as vec<u32>;
+        let mut p = q * splat(ne0);
+        let over = p > idx;
+        q = select(over, q - splat(1), q);
+        p = select(over, p - splat(ne0), p);
+        let mut i0 = idx - p;
+        let under = i0 >= splat(ne0);
+        q = select(under, q + splat(1), q);
+        i0 = select(under, i0 - splat(ne0), i0);
+
+        let mut i1 = q;
+        let mut i2 = splat(wg_y);
+        if (dim & 16) != 0 {
+            i2 = q;
+            i1 = splat(wg_y);
+        }
+
+        let dim_idx = dim & 3;
+        let mut coord = i2;
+        if dim_idx == 0 {
+            coord = i0;
+        } else if dim_idx == 1 {
+            coord = i1;
+        }
+
+        let from_a = m && (coord < splat(split));
+        let from_b = m && (coord >= splat(split));
+
+        // 64-bit offset for src0
+        let a0_lo = i0 * splat(a_nb0);
+        let a0_hi = mul_hi(i0, splat(a_nb0));
+        let a1_lo = i1 * splat(a_nb1);
+        let a1_hi = mul_hi(i1, splat(a_nb1));
+        let as1 = a0_lo + a1_lo;
+        let ah1 = a0_hi + a1_hi + select(as1 < a0_lo, splat(1), splat(0));
+        let a2_lo = i2 * splat(a_nb2);
+        let a2_hi = mul_hi(i2, splat(a_nb2));
+        let alo = as1 + a2_lo;
+        let ahi = ah1 + a2_hi + select(alo < as1, splat(1), splat(0));
+        let va = vgather_masked_wide(ptr_a, alo, ahi, from_a, 0.0);
+
+        // 64-bit offset for src1 (subtract split on dim_idx)
+        let mut j0 = i0;
+        let mut j1 = i1;
+        let mut j2 = i2;
+        if dim_idx == 0 {
+            j0 = j0 - splat(split);
+        } else if dim_idx == 1 {
+            j1 = j1 - splat(split);
+        } else {
+            j2 = j2 - splat(split);
+        }
+        let b0_lo = j0 * splat(b_nb0);
+        let b0_hi = mul_hi(j0, splat(b_nb0));
+        let b1_lo = j1 * splat(b_nb1);
+        let b1_hi = mul_hi(j1, splat(b_nb1));
+        let bs1 = b0_lo + b1_lo;
+        let bh1 = b0_hi + b1_hi + select(bs1 < b0_lo, splat(1), splat(0));
+        let b2_lo = j2 * splat(b_nb2);
+        let b2_hi = mul_hi(j2, splat(b_nb2));
+        let blo = bs1 + b2_lo;
+        let bhi = bh1 + b2_hi + select(blo < bs1, splat(1), splat(0));
+        let vb = vgather_masked_wide(ptr_b, blo, bhi, from_b, 0.0);
+
+        let val = select(from_a, va, vb);
+
+        // 64-bit offset for dst
+        let d0_lo = i0 * splat(d_nb0);
+        let d0_hi = mul_hi(i0, splat(d_nb0));
+        let d1_lo = i1 * splat(d_nb1);
+        let d1_hi = mul_hi(i1, splat(d_nb1));
+        let ds1 = d0_lo + d1_lo;
+        let dh1 = d0_hi + d1_hi + select(ds1 < d0_lo, splat(1), splat(0));
+        let d2_lo = i2 * splat(d_nb2);
+        let d2_hi = mul_hi(i2, splat(d_nb2));
+        let dlo = ds1 + d2_lo;
+        let dhi = dh1 + d2_hi + select(dlo < ds1, splat(1), splat(0));
+        vscatter_masked_wide(ptr_d, dlo, dhi, val, m);
+    }
+}

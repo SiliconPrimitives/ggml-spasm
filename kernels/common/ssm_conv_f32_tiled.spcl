@@ -1,0 +1,74 @@
+// Portable Coalesced LDS-Tiled 3D SSM_CONV F32 (+ optional fused SiLU)
+// out[c, t, s] = sum_{k=0..d_conv-1} src[t + k, c, s] * w[k, c]
+// Launch: groups = (ceil(d_inner / 32), ceil(n_t / 32), n_s), wg = (128, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(4)
+kernel ssm_conv_f32_tiled(
+    ptr_src: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    d_conv: u32,
+    d_inner: u32,
+    src_nb1: u32,
+    src_nb2: u32,
+    w_nb1: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    n_t: u32,
+    do_silu: u32,
+) {
+    shared tile: [f32; 1056]; // 32 * 33 bank-conflict-free
+
+    let c0 = gid.x * 32;
+    let t0 = gid.y * 32;
+    let s_idx = gid.z;
+
+    let p_src = row_ptr(ptr_src, s_idx, src_nb2) + t0;
+    let p_dst = row_ptr(ptr_dst, s_idx, dst_nb2) + c0;
+
+    let silu = do_silu != 0;
+
+    // Phase 1: coalesced reads along t -> tile[dt * 33 + dc]
+    for c_off in 0..32 step W {
+        let dt = splat(c_off) + lane_id();
+        let mt = (splat(t0) + dt) < splat(n_t);
+        let lds_col = dt * splat(33);
+        let mut dc = wave_id();
+        while dc < 32 {
+            let c = c0 + dc;
+            if c < d_inner {
+                let s_row = byte_offset(p_src, mul_wide(c, src_nb1));
+                let w_row = byte_offset(ptr_w, mul_wide(c, w_nb1));
+                let mut sum = splat(0.0);
+                for k in 0..d_conv {
+                    let wv = load(w_row + k);
+                    let xv = vload_masked(s_row + (c_off + k), mt, 0.0);
+                    sum = fma(xv, splat(wv), sum);
+                }
+                if silu {
+                    sum = sum * rcp(splat(1.0) + exp(-sum));
+                }
+                svstore_at(tile, lds_col + splat(dc), sum);
+            }
+            dc = dc + NUM_WAVES;
+        }
+    }
+    barrier();
+
+    // Phase 2: coalesced writes along c from tile[dt * 33 + dc]
+    for c_off in 0..32 step W {
+        let dc = splat(c_off) + lane_id();
+        let mc = (splat(c0) + dc) < splat(d_inner);
+        let mut dt = wave_id();
+        while dt < 32 {
+            let t = t0 + dt;
+            if t < n_t {
+                let d_row = byte_offset(p_dst, mul_wide(t, dst_nb1));
+                let v = svload_at(tile, splat(dt * 33) + dc);
+                vstore_masked(d_row + c_off, v, mc);
+            }
+            dt = dt + NUM_WAVES;
+        }
+    }
+}

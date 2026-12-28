@@ -1,0 +1,125 @@
+// Portable Tiled 32x32 LDS Transpose Copy F32 (src_nb1 == 4, dst_nb0 == 4)
+// With bijective diagonal tile swizzle and 4x batched loads/stores on RDNA.
+// Launch: groups = (ceil(ne0 / 32), ceil(ne1 / 32), ne2), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel cpy_f32_transpose2d(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    ne1: u32,
+    s_nb0: u32,
+    s_nb2: u32,
+    d_nb1: u32,
+    d_nb2: u32,
+) {
+    shared tile: [f32; 1056]; // 32 * 33 bank-conflict-free
+
+    let bx_raw = gid.x;
+    let by = gid.y;
+    let i2 = gid.z;
+
+    // Bijective diagonal tile swizzle: bx = (bx_raw + by) % gx_tiles
+    let gx_tiles = (ne0 + 31) >> 5;
+    let sum = bx_raw + by;
+    let q_approx = ((sum as f32) * rcp(gx_tiles as f32)) as u32;
+    let mut prod = q_approx * gx_tiles;
+    if sum < prod {
+        prod = prod - gx_tiles;
+    }
+    let mut bx = sum - prod;
+    if bx >= gx_tiles {
+        bx = bx - gx_tiles;
+    }
+
+    let x0 = bx * 32;
+    let y0 = by * 32;
+
+    let p_src = row_ptr(ptr_src, i2, s_nb2) + y0;
+    let p_dst = row_ptr(ptr_dst, i2, d_nb2) + x0;
+
+    if const W == 32 && NUM_WAVES == 8 {
+        // 8 Wave32s = 4 batched rows per wave (wave_id + {0, 8, 16, 24})
+        let ty = wave_id();
+        let tx = lane_id();
+        let m_y = (splat(y0) + tx) < splat(ne1);
+
+        let r0 = x0 + ty;
+        let r1 = r0 + 8;
+        let r2 = r0 + 16;
+        let r3 = r0 + 24;
+
+        let mut v0 = splat(0.0);
+        let mut v1 = splat(0.0);
+        let mut v2 = splat(0.0);
+        let mut v3 = splat(0.0);
+        if r0 < ne0 {
+            v0 = vload_masked(byte_offset(p_src, mul_wide(r0, s_nb0)), m_y, 0.0);
+        }
+        if r1 < ne0 {
+            v1 = vload_masked(byte_offset(p_src, mul_wide(r1, s_nb0)), m_y, 0.0);
+        }
+        if r2 < ne0 {
+            v2 = vload_masked(byte_offset(p_src, mul_wide(r2, s_nb0)), m_y, 0.0);
+        }
+        if r3 < ne0 {
+            v3 = vload_masked(byte_offset(p_src, mul_wide(r3, s_nb0)), m_y, 0.0);
+        }
+
+        let base_st = splat(ty * 33) + tx;
+        svstore_at(tile, base_st, v0);
+        svstore_at(tile, base_st + splat(8 * 33), v1);
+        svstore_at(tile, base_st + splat(16 * 33), v2);
+        svstore_at(tile, base_st + splat(24 * 33), v3);
+        barrier();
+
+        let base_ld = tx * splat(33) + splat(ty);
+        let o0 = svload_at(tile, base_ld);
+        let o1 = svload_at(tile, base_ld + splat(8));
+        let o2 = svload_at(tile, base_ld + splat(16));
+        let o3 = svload_at(tile, base_ld + splat(24));
+
+        let m_x = (splat(x0) + tx) < splat(ne0);
+        let c0 = y0 + ty;
+        let c1 = c0 + 8;
+        let c2 = c0 + 16;
+        let c3 = c0 + 24;
+        if c0 < ne1 {
+            vstore_masked(byte_offset(p_dst, mul_wide(c0, d_nb1)), o0, m_x);
+        }
+        if c1 < ne1 {
+            vstore_masked(byte_offset(p_dst, mul_wide(c1, d_nb1)), o1, m_x);
+        }
+        if c2 < ne1 {
+            vstore_masked(byte_offset(p_dst, mul_wide(c2, d_nb1)), o2, m_x);
+        }
+        if c3 < ne1 {
+            vstore_masked(byte_offset(p_dst, mul_wide(c3, d_nb1)), o3, m_x);
+        }
+    } else {
+        for c_off in 0..32 step W {
+            let tx = splat(c_off) + lane_id();
+            let m_y = (splat(y0) + tx) < splat(ne1);
+            for r in 0..32 {
+                let i0 = x0 + r;
+                if i0 < ne0 {
+                    let v = vload_masked(byte_offset(p_src, mul_wide(i0, s_nb0)) + c_off, m_y, 0.0);
+                    svstore_at(tile, splat(r * 33) + tx, v);
+                }
+            }
+        }
+        barrier();
+        for c_off in 0..32 step W {
+            let tx = splat(c_off) + lane_id();
+            let m_x = (splat(x0) + tx) < splat(ne0);
+            for r in 0..32 {
+                let i1 = y0 + r;
+                if i1 < ne1 {
+                    let v = svload_at(tile, tx * splat(33) + splat(r));
+                    vstore_masked(byte_offset(p_dst, mul_wide(i1, d_nb1)) + c_off, v, m_x);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,106 @@
+// Portable 2D-Batched MROPE / IMROPE F32 (all heads x tokens in 1 dispatch)
+// Launch: groups = (ne1, ne2, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel mrope_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_pos: ptr<i32>,
+    ptr_ff: ptr<f32>,
+    ne0: u32,
+    n_dims: u32,
+    n_offs: u32,
+    flags: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    freq_scale: f32,
+    log2_th_scale: f32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    pos_nb0: u32,
+    pos_plane_bytes: u32,
+    sec0: u32,
+    sec1: u32,
+    sec2: u32,
+    sect_dims: u32,
+) {
+    let head = gid.x;
+    let tok = gid.y;
+
+    let mut pp = byte_offset(ptr_pos, mul_wide(tok, pos_nb0));
+    let p_t = (load(pp) as f32) * freq_scale;
+    pp = byte_offset(pp, pos_plane_bytes);
+    let p_h = (load(pp) as f32) * freq_scale;
+    pp = byte_offset(pp, pos_plane_bytes);
+    let p_w = (load(pp) as f32) * freq_scale;
+    pp = byte_offset(pp, pos_plane_bytes);
+    let p_e = (load(pp) as f32) * freq_scale;
+
+    let s = row_ptr2d(ptr_src, head, src_nb1, tok, src_nb2);
+    let d = row_ptr2d(ptr_dst, head, dst_nb1, tok, dst_nb2);
+
+    let half_dims = n_dims >> 1;
+    let is_imrope = (flags & 1) != 0;
+    let has_ff = (flags & 2) != 0;
+
+    let s0_3 = sec0 * 3;
+    let s1_3 = sec1 * 3;
+    let s2_3 = sec2 * 3;
+    let s01 = sec0 + sec1;
+    let s012 = s01 + sec2;
+
+    for base in 0..half_dims step W {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(half_dims);
+
+        // sector = idx % sect_dims
+        let mut sec = select(m, idx, splat(0));
+        while mask_any(sec >= splat(sect_dims)) {
+            sec = select(sec >= splat(sect_dims), sec - splat(sect_dims), sec);
+        }
+
+        let mut pos_v = splat(p_e);
+        if is_imrope {
+            let q3 = mul_hi(sec, splat(0xaaaaaaab)) >> splat(1);
+            let rem3 = sec - q3 * splat(3);
+            pos_v = select((rem3 == splat(0)) && (sec < splat(s0_3)), splat(p_t), pos_v);
+            pos_v = select((rem3 == splat(1)) && (sec < splat(s1_3)), splat(p_h), pos_v);
+            pos_v = select((rem3 == splat(2)) && (sec < splat(s2_3)), splat(p_w), pos_v);
+        } else {
+            pos_v = select(sec < splat(s012), splat(p_w), pos_v);
+            pos_v = select(sec < splat(s01), splat(p_h), pos_v);
+            pos_v = select(sec < splat(sec0), splat(p_t), pos_v);
+        }
+
+        let mut theta = pos_v * exp2(splat(log2_th_scale) * (idx as f32));
+        if has_ff {
+            let ff = vload_masked(ptr_ff + base, m, 1.0);
+            theta = theta * rcp(ff);
+        }
+
+        let turns_int = trunc(theta * splat(0.15915494309189535));
+        let theta_red = fma(-turns_int, splat(6.283185307179586), theta);
+        let c = cos(theta_red);
+        let sn = sin(theta_red);
+
+        let off0 = n_offs + base;
+        let off1 = off0 + half_dims;
+        let x0 = vload_masked(s + off0, m, 0.0);
+        let x1 = vload_masked(s + off1, m, 0.0);
+        let o0 = x0 * c - x1 * sn;
+        let o1 = fma(x1, c, x0 * sn);
+        vstore_masked(d + off0, o0, m);
+        vstore_masked(d + off1, o1, m);
+    }
+
+    if n_dims < ne0 {
+        let rot_end = n_offs + n_dims;
+        for base in 0..ne0 step W {
+            let idx = splat(base) + lane_id();
+            let m = (idx < splat(ne0)) && ((idx < splat(n_offs)) || (idx >= splat(rot_end)));
+            let v = vload_masked(s + base, m, 0.0);
+            vstore_masked(d + base, v, m);
+        }
+    }
+}
