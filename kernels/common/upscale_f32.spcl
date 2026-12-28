@@ -60,7 +60,9 @@ kernel upscale_f32(
     nbd1: u32,
     nbd2: u32,
 ) {
-    let i0_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let i0_base = wg_base + k_wg;
     if i0_base < ne0 {
         let i1 = gid.y;
         let i2 = i2_base + gid.z;
@@ -203,5 +205,6 @@ kernel upscale_f32(
         let dlo = i0 * splat(nbd0);
         let dhi = mul_hi(i0, splat(nbd0));
         vscatter_masked_wide(d_row, dlo, dhi, out, m);
+    }
     }
 }

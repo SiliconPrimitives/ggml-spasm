@@ -26,7 +26,9 @@ kernel col2im_1d(
     elem_type: u32,
     oc_base: u32,
 ) {
-    let t_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let t_base = wg_base + k_wg;
     if t_base < T_out {
         let oc = oc_base + gid.y;
         let oc_K = oc * K;
@@ -92,5 +94,6 @@ kernel col2im_1d(
         } else {
             vscatter_masked_wide(ptr_dst as ptr<bf16>, dlo, dhi, sum, m_out);
         }
+    }
     }
 }

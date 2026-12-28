@@ -711,7 +711,7 @@ fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
     for c in 0..32 step W {
         let v = svload(src, src_off + c);
         let sc = max(min(v * vinv, splat(127.0)), splat(-127.0));
-        let qi = floor(sc + select(sc >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
+        let qi = trunc(sc + select(sc >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
         vstore(p_qs + c, qi as vec<i8>);
     }
 }
@@ -736,7 +736,7 @@ fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>,
         if sc < 0.0 {
             qf = sc - 0.5;
         }
-        let qi = floor(qf) as i32;
+        let qi = trunc(qf) as i32;
         store(p_qs + j, qi as i8);
         if j < 16 {
             sum_lo = sum_lo + qi;

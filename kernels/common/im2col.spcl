@@ -33,7 +33,9 @@ kernel im2col(
     nb_d: u32,
     nb_ic: u32,
 ) {
-    let col_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let col_base = wg_base + k_wg;
     if col_base < col_size {
         let iow = iow_base + gid.y;
         let ioh = gid.z;
@@ -127,5 +129,6 @@ kernel im2col(
                 vstore_masked(d_row + col_base, vf, m);
             }
         }
+    }
     }
 }

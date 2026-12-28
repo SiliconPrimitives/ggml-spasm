@@ -16,7 +16,9 @@ kernel im2col_1d_flat(
     nb_n: u32,
     flags: u32,
 ) {
-    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let base = wg_base + k_wg;
     if base < total_x {
         let idx = splat(base) + lane_id();
         let m = idx < splat(total_x);
@@ -75,5 +77,6 @@ kernel im2col_1d_flat(
                 vscatter_masked_wide(ptr_dst, dlo, dhi, vf, m);
             }
         }
+    }
     }
 }

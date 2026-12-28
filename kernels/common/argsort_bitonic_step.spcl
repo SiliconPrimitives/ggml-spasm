@@ -8,7 +8,9 @@ kernel argsort_bitonic_step(
     k_global: u32,
     j_step: u32,
 ) {
-    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 256 + wave_id() * W;
+    for k_wg in 0..256 step NUM_WAVES * W {
+    let base = wg_base + k_wg;
     if base < half_n {
         let p = splat(base) + lane_id();
         let m = p < splat(half_n);
@@ -43,5 +45,6 @@ kernel argsort_bitonic_step(
             vscatter_masked(ptr_idxs, off_lo, i_hi, m_swap);
             vscatter_masked(ptr_idxs, off_hi, i_lo, m_swap);
         }
+    }
     }
 }

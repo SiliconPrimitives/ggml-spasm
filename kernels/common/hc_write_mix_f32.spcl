@@ -17,7 +17,9 @@ kernel hc_write_mix_f32(
     let w1 = splat(load(ptr_w + 1));
     let w2 = splat(load(ptr_w + 2));
 
-    let v4_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let v4_base = wg_base + k_wg;
     let j0 = (splat(v4_base) + lane_id()) << splat(2);
     let m_full = (j0 + splat(4)) <= splat(L);
 
@@ -70,5 +72,6 @@ kernel hc_write_mix_f32(
                 vscatter_masked(ptr_dst, so + splat(8), o2, mt);
             }
         }
+    }
     }
 }

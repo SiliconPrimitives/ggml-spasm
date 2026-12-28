@@ -3252,7 +3252,8 @@ enum ggml_status op_gated_delta_net_ex(
         ? state_out_override
         : (base_d + (uint64_t)(S_v * H * n_tokens * n_seqs) * sizeof(float));
 
-    const bool use_prefill = (K == 1 && S_v == 128 && !kda && keep == 0 && n_tokens >= 16);
+    const bool use_prefill = arch_is_rdna(bctx->dev_ctx->arch) &&
+        (K == 1 && S_v == 128 && !kda && keep == 0 && n_tokens >= 16);
 
     if (K > 1 || S_v > 128 || src_pk != NULL) {
         const uint64_t snap_stride = (uint64_t)(S_v * S_v * H * n_seqs) * sizeof(float);

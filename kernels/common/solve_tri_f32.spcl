@@ -23,7 +23,9 @@ kernel solve_tri_f32(
     pad1: u32,
     pad2: u32,
 ) {
-    let col_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let col_base = wg_base + k_wg;
     if col_base < k {
         let b1 = gid.y;
         let b2 = gid.z;
@@ -59,5 +61,6 @@ kernel solve_tri_f32(
             B_row = byte_offset(B_row, B_nb1);
             X_row = byte_offset(X_row, X_nb1);
         }
+    }
     }
 }

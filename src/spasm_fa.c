@@ -53,6 +53,7 @@ enum ggml_status op_flash_attn_ext_ex(
     const bool any_ext  = k_q8 || v_q8 || k_bf16 || v_bf16 || k_q4 || v_q4;
     const bool use_large_d = (dv > 512u);
     const bool use_gen_vec = !use_large_d && (
+        !arch_is_rdna(bctx->dev_ctx->arch) ||
         q_f16 || dk > 576u ||
         (k_tid == 2 || k_tid >= 5) ||
         (v_tid == 2 || v_tid >= 5));

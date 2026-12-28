@@ -16,7 +16,9 @@ kernel inkling_conv_f32(
     past_nb1: u32,
     w_nb1: u32,
 ) {
-    let c_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let c_base = wg_base + k_wg;
     if c_base < n_ch {
         let c = splat(c_base) + lane_id();
         let m = c < splat(n_ch);
@@ -61,5 +63,6 @@ kernel inkling_conv_f32(
             out = out + vload_masked(ptr_res + c_base, m, 0.0);
         }
         vstore_masked(ptr_dst + c_base, out, m);
+    }
     }
 }

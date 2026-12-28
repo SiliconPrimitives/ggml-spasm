@@ -15,7 +15,9 @@ kernel inkling_ctrl_f32(
     msg_nb1: u32,
     dst_nb1: u32,
 ) {
-    let col_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let col_base = wg_base + k_wg;
     if col_base < d {
         let row = gid.y;
         let p_cur = row_ptr(ptr_cur, row, cur_nb1);
@@ -34,5 +36,6 @@ kernel inkling_ctrl_f32(
         let gain = tanh(g_raw);
         let out = fma(gain, msg, cur - forget * cur);
         vstore_masked(p_dst + col_base, out, m);
+    }
     }
 }

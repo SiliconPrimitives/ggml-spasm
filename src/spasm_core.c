@@ -988,7 +988,7 @@ static void spasm_buf_get_tensor(
 
     /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM by copying VRAM -> coherent GTT via hardware SDMA.
      * On RDNA 3.5 APUs, buffers live in CPU-cached GTT system RAM so direct memcpy is much faster. */
-    if (!arch_is_rdna35(bctx->dev_ctx->arch) && size >= 256u && ensure_dma_staging(bctx->dev_ctx)) {
+    if (!arch_is_unified_cpu_mem(bctx->dev_ctx->arch) && size >= 256u && ensure_dma_staging(bctx->dev_ctx)) {
         struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
         const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
         const void * staging_host = spasm_buffer_host_ptr(dctx->dma_staging);
@@ -1017,7 +1017,7 @@ static void spasm_buf_get_tensor(
     }
 
     /* Fallback to compute-queue DMA copy if SDMA is unavailable (discrete VRAM only). */
-    if (!arch_is_rdna35(bctx->dev_ctx->arch) && size >= 256u && ((buf_off & 3u) == 0u) && ensure_dma_ready(bctx->dev_ctx)) {
+    if (!arch_is_unified_cpu_mem(bctx->dev_ctx->arch) && size >= 256u && ((buf_off & 3u) == 0u) && ensure_dma_ready(bctx->dev_ctx)) {
         struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
         const size_t aligned = size & ~(size_t)3u;
         const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
@@ -1541,7 +1541,7 @@ static void spasm_backend_set_tensor_2d_async(
      * so waiting for idle once and doing direct CPU memcpy avoids SDMA + event-wait
      * roundtrips and never bumps pending_dispatches on host->device input copies.
      * On discrete GPUs, use direct upload when idle for small transfers (<= 64 KB). */
-    if (arch_is_rdna35(dctx->arch) ||
+    if (arch_is_unified_cpu_mem(dctx->arch) ||
         (bctx->pending_dispatches == 0 && !bctx->dma_pending && total <= 65536u)) {
         if (bctx->pending_dispatches > 0 || bctx->dma_pending) {
             spasm_backend_synchronize(backend);
@@ -1666,7 +1666,7 @@ static void spasm_backend_get_tensor_2d_async(
     }
 
     const size_t total = size * n_copies;
-    if (arch_is_rdna35(dctx->arch) || total > SPASM_ASYNC_STAGING_BYTES || !ensure_async_dma_resources(bctx)) {
+    if (arch_is_unified_cpu_mem(dctx->arch) || total > SPASM_ASYNC_STAGING_BYTES || !ensure_async_dma_resources(bctx)) {
         spasm_backend_synchronize(backend);
         if (n_copies == 1u || (size == stride_tensor && size == stride_data)) {
             spasm_buf_get_tensor(tensor->buffer, tensor, data, offset, total);
@@ -1930,15 +1930,15 @@ static void spasm_dev_get_memory(ggml_backend_dev_t dev, size_t * free_mem, size
 }
 
 static enum ggml_backend_dev_type spasm_dev_get_type(ggml_backend_dev_t dev) {
-    GGML_UNUSED(dev);
-    return GGML_BACKEND_DEVICE_TYPE_GPU;
+    struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)dev->context;
+    return arch_is_rdna(dctx->arch) ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
 static void spasm_dev_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
     struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)dev->context;
     props->name        = dctx->name;
     props->description = dctx->description;
-    props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
+    props->type        = spasm_dev_get_type(dev);
     props->device_id   = dctx->pci_bus_id[0] ? dctx->pci_bus_id : NULL;
     spasm_dev_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps.async                 = true;
@@ -1962,8 +1962,8 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
         return NULL;
     }
     bctx->dev_ctx        = dctx;
-    bctx->has_wmma_mm    = true;
-    bctx->has_wmma_rdna4 = !arch_is_rdna35(dctx->arch);
+    bctx->has_wmma_mm    = arch_is_rdna(dctx->arch);
+    bctx->has_wmma_rdna4 = arch_is_rdna4(dctx->arch);
 
     spasm_status st = spasm_queue_create(dctx->dev, SPASM_QUEUE_COMPUTE, &bctx->queue);
     if (st != SPASM_OK) {
@@ -2167,7 +2167,7 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             } else if (strcmp(uarch_str, "rdna4") == 0) {
                 arch = GGML_SPASM_UARCH_RDNA4;
             } else {
-                continue;
+                arch = GGML_SPASM_UARCH_PORTABLE;
             }
 
             size_t slot = g_reg_ctx.n_devices++;
@@ -2190,10 +2190,12 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             snprintf(dctx->name, sizeof(dctx->name), "SPASM%zu", slot);
             snprintf(dctx->host_name, sizeof(dctx->host_name), "SPASM%zu_Host", slot);
             snprintf(dctx->description, sizeof(dctx->description),
-                     "SPASM %s (%s, %u CUs, %s)",
-                     arch_is_rdna35(dctx->arch) ? "RDNA3.5" : "RDNA4",
+                     "SPASM %s (%s, %u %s, %s)",
+                     arch_is_rdna35(dctx->arch) ? "RDNA3.5"
+                         : (arch_is_rdna4(dctx->arch) ? "RDNA4" : "Portable"),
                      dctx->model[0] ? dctx->model : uarch_str, dctx->cu_count,
-                     dctx->pci_bus_id[0] ? dctx->pci_bus_id : "kfd");
+                     arch_is_rdna(dctx->arch) ? "CUs" : "threads",
+                     dctx->pci_bus_id[0] ? dctx->pci_bus_id : (arch_is_rdna(dctx->arch) ? "kfd" : "cpu"));
 
             struct ggml_backend_device * gdev = &g_reg_ctx.devices[slot];
             gdev->iface   = spasm_dev_i;

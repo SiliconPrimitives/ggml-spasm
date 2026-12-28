@@ -18,7 +18,9 @@ kernel dflash2_conv_f32(
     h_bytes: u32,
 ) {
     let n_vec4 = H >> 2;
-    let c_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let c_base = wg_base + k_wg;
     if c_base < n_vec4 {
         let p = gid.y;
         let b = gid.z;
@@ -59,5 +61,6 @@ kernel dflash2_conv_f32(
         }
 
         vstore4_masked(p_dst + c_base * 4, a0, a1, a2, a3, m);
+    }
     }
 }

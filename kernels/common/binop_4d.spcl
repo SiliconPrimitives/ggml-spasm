@@ -50,7 +50,9 @@ kernel binop_4d(
     c_nb2: u32,
     c_nb3: u32,
 ) {
-    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let base = wg_base + k_wg;
     if base < n_elem {
         let idx = splat(base) + lane_id();
         let m = idx < splat(n_elem);
@@ -177,5 +179,6 @@ kernel binop_4d(
                 vscatter_masked(ptr_c as ptr<bf16>, off_c, res, m);
             }
         }
+    }
     }
 }

@@ -20,7 +20,9 @@ kernel concat_f32_flat(
     d_nb1: u32,
     d_nb2: u32,
 ) {
-    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let base = wg_base + k_wg;
     if base < total_x {
         let idx = splat(base) + lane_id();
         let m = idx < splat(total_x);
@@ -105,5 +107,6 @@ kernel concat_f32_flat(
         let dlo = ds1 + d2_lo;
         let dhi = dh1 + d2_hi + select(dlo < ds1, splat(1), splat(0));
         vscatter_masked_wide(ptr_d, dlo, dhi, val, m);
+    }
     }
 }

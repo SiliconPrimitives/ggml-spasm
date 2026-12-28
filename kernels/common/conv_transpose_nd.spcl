@@ -51,7 +51,9 @@ kernel conv_transpose_nd(
     nbd1: u32,
     nbd2: u32,
 ) {
-    let dx_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let dx_base = wg_base + k_wg;
     if dx_base < Dw {
         let dy = gid.y;
         let ioc = oc_base + gid.z;
@@ -127,5 +129,6 @@ kernel conv_transpose_nd(
         }
 
         vstore_masked(dst_row + dx_base, sum, m);
+    }
     }
 }

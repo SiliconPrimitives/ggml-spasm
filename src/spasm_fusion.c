@@ -2077,6 +2077,9 @@ static bool can_fuse_mul_mat_add(
     struct ggml_tensor ** out_dst,
     int * out_last_idx
 ) {
+    if (!arch_is_rdna(bctx->dev_ctx->arch)) {
+        return false;
+    }
     if ((mm_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         ref_table_get(bctx, mm_node) != 1u ||
         mm_node->type != GGML_TYPE_F32 ||
@@ -2162,6 +2165,9 @@ static bool can_fuse_mul_mat_id_add_id(
     struct ggml_tensor ** out_dst,
     int * out_last_idx
 ) {
+    if (!arch_is_rdna(bctx->dev_ctx->arch)) {
+        return false;
+    }
     if ((mmid_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         ref_table_get(bctx, mmid_node) != 1u ||
         mmid_node->type != GGML_TYPE_F32 ||
@@ -2236,6 +2242,9 @@ static bool can_fuse_mul_mat_id_mul(
     struct ggml_tensor ** out_dst,
     int * out_last_idx
 ) {
+    if (!arch_is_rdna(bctx->dev_ctx->arch)) {
+        return false;
+    }
     if ((mmid_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         ref_table_get(bctx, mmid_node) != 1u ||
         mmid_node->type != GGML_TYPE_F32 ||

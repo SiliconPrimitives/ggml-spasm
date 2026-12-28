@@ -37,7 +37,9 @@ kernel conv_nd(
     nbd_h: u32,
     nbd_oc: u32,
 ) {
-    let dx_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    let wg_base = gid.x * 64 + wave_id() * W;
+    for k_wg in 0..64 step NUM_WAVES * W {
+    let dx_base = wg_base + k_wg;
     if dx_base < dst_w {
         let dy = gid.y;
         let ioc = oc_base + gid.z;
@@ -113,5 +115,6 @@ kernel conv_nd(
         }
 
         vscatter_masked(dst_row, dx * splat(nbd_w), sum, m_dx);
+    }
     }
 }

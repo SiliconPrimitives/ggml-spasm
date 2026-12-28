@@ -23,9 +23,10 @@ extern const uint8_t spasm_kernels_sppk_start[];
 extern const uint8_t spasm_kernels_sppk_end[];
 
 enum ggml_spasm_uarch {
-    GGML_SPASM_UARCH_UNKNOWN = 0,
-    GGML_SPASM_UARCH_RDNA35  = 1,
-    GGML_SPASM_UARCH_RDNA4   = 2,
+    GGML_SPASM_UARCH_UNKNOWN  = 0,
+    GGML_SPASM_UARCH_RDNA35   = 1,
+    GGML_SPASM_UARCH_RDNA4    = 2,
+    GGML_SPASM_UARCH_PORTABLE = 3,
 };
 
 #include <inttypes.h>
@@ -2532,9 +2533,23 @@ static inline bool arch_is_rdna35(enum ggml_spasm_uarch arch) {
     return arch == GGML_SPASM_UARCH_RDNA35;
 }
 
+static inline bool arch_is_rdna4(enum ggml_spasm_uarch arch) {
+    return arch == GGML_SPASM_UARCH_RDNA4;
+}
+
+static inline bool arch_is_rdna(enum ggml_spasm_uarch arch) {
+    return arch == GGML_SPASM_UARCH_RDNA35 || arch == GGML_SPASM_UARCH_RDNA4;
+}
+
+static inline bool arch_is_unified_cpu_mem(enum ggml_spasm_uarch arch) {
+    return arch == GGML_SPASM_UARCH_RDNA35 || arch == GGML_SPASM_UARCH_PORTABLE;
+}
+
 
 #define SPASM_K(bctx, lbl)           spasm_kslot_lookup((bctx), (lbl), NULL)
 #define SPASM_KD(bctx, lbl, d)       spasm_kslot_lookup((bctx), (lbl), (d))
+#define SPASM_KRDNA(bctx, lbl)       (arch_is_rdna((bctx)->dev_ctx->arch) ? spasm_kslot_lookup((bctx), (lbl), NULL) : NULL)
+#define SPASM_KRDNAD(bctx, lbl, d)   (arch_is_rdna((bctx)->dev_ctx->arch) ? spasm_kslot_lookup((bctx), (lbl), (d)) : NULL)
 #define SPASM_KMM(bctx, lbl)         ((bctx)->has_wmma_mm ? spasm_kslot_lookup((bctx), (lbl), NULL) : NULL)
 #define SPASM_KMMD(bctx, lbl, d)     ((bctx)->has_wmma_mm ? spasm_kslot_lookup((bctx), (lbl), (d)) : NULL)
 #define SPASM_K35(bctx, lbl)         (arch_is_rdna35((bctx)->dev_ctx->arch) ? spasm_kslot_lookup((bctx), (lbl), NULL) : NULL)
