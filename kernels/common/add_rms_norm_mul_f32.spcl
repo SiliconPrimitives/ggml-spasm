@@ -1,0 +1,138 @@
+// Portable 2D-Batched Vectorized Fused ADD + [MUL(scalar)] + RMS_NORM + broadcast MUL F32
+// add_out[i0, i1, i2]  = (a[i0, i1, i2] + b[i0, i1, i2]) * (ptr_scale ? *ptr_scale : 1.0f)
+// norm_out[i0, i1, i2] = rms_norm(add_out[i0, i1, i2]) * w[i0]
+// Launch: groups = (ne01, ne02, 1), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel add_rms_norm_mul_f32(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_add_out: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_norm_out: ptr<f32>,
+    ne00: u32,
+    eps: f32,
+    inv_ne00: f32,
+    nb1: u32,
+    nb2: u32,
+    pad0: u32,
+    ptr_scale: ptr<f32>,
+) {
+    shared scratch: [f32; 8];
+
+    let mut pre_sc = 1.0;
+    if !is_null(ptr_scale) {
+        pre_sc = load(ptr_scale);
+    }
+    let psc = splat(pre_sc);
+
+    let pa = row_ptr2d(ptr_a, gid.x, nb1, gid.y, nb2);
+    let pb = row_ptr2d(ptr_b, gid.x, nb1, gid.y, nb2);
+    let padd = row_ptr2d(ptr_add_out, gid.x, nb1, gid.y, nb2);
+    let pnorm = row_ptr2d(ptr_norm_out, gid.x, nb1, gid.y, nb2);
+
+    let n_vec4 = ne00 >> 2;
+    let vec_end = n_vec4 << 2;
+    let wid = wave_id();
+
+    if const (NUM_WAVES * W) == 256 {
+        if ((ne00 & 3) == 0) && (ne00 <= 4096) {
+            let wo = wid * 128;
+            let l0 = splat(wid * 32) + lane_id();
+            let m0 = l0 < splat(n_vec4);
+            let m1 = (l0 + splat(256)) < splat(n_vec4);
+            let m2 = (l0 + splat(512)) < splat(n_vec4);
+            let m3 = (l0 + splat(768)) < splat(n_vec4);
+
+            let mut (a0, a1, a2, a3) = vload4_masked(pa + wo, m0, 0.0);
+            let (x0, x1, x2, x3) = vload4_masked(pb + wo, m0, 0.0);
+            a0 = (a0 + x0) * psc; a1 = (a1 + x1) * psc; a2 = (a2 + x2) * psc; a3 = (a3 + x3) * psc;
+            vstore4_masked(padd + wo, a0, a1, a2, a3, m0);
+
+            let mut (b0, b1, b2, b3) = vload4_masked(pa + (wo + 1024), m1, 0.0);
+            let (y0, y1, y2, y3) = vload4_masked(pb + (wo + 1024), m1, 0.0);
+            b0 = (b0 + y0) * psc; b1 = (b1 + y1) * psc; b2 = (b2 + y2) * psc; b3 = (b3 + y3) * psc;
+            vstore4_masked(padd + (wo + 1024), b0, b1, b2, b3, m1);
+
+            let mut (c0, c1, c2, c3) = vload4_masked(pa + (wo + 2048), m2, 0.0);
+            let (z0, z1, z2, z3) = vload4_masked(pb + (wo + 2048), m2, 0.0);
+            c0 = (c0 + z0) * psc; c1 = (c1 + z1) * psc; c2 = (c2 + z2) * psc; c3 = (c3 + z3) * psc;
+            vstore4_masked(padd + (wo + 2048), c0, c1, c2, c3, m2);
+
+            let mut (e0, e1, e2, e3) = vload4_masked(pa + (wo + 3072), m3, 0.0);
+            let (t0, t1, t2, t3) = vload4_masked(pb + (wo + 3072), m3, 0.0);
+            e0 = (e0 + t0) * psc; e1 = (e1 + t1) * psc; e2 = (e2 + t2) * psc; e3 = (e3 + t3) * psc;
+            vstore4_masked(padd + (wo + 3072), e0, e1, e2, e3, m3);
+
+            let mut acc = a0 * a0;
+            acc = fma(a1, a1, acc); acc = fma(a2, a2, acc); acc = fma(a3, a3, acc);
+            acc = fma(b0, b0, acc); acc = fma(b1, b1, acc); acc = fma(b2, b2, acc); acc = fma(b3, b3, acc);
+            acc = fma(c0, c0, acc); acc = fma(c1, c1, acc); acc = fma(c2, c2, acc); acc = fma(c3, c3, acc);
+            acc = fma(e0, e0, acc); acc = fma(e1, e1, acc); acc = fma(e2, e2, acc); acc = fma(e3, e3, acc);
+            let total = wg_reduce_sum(acc, scratch);
+            let sc = splat(rsqrt(fma(total, inv_ne00, eps)));
+
+            let (w0, w1, w2, w3) = vload4_masked(ptr_w + wo, m0, 0.0);
+            vstore4_masked(pnorm + wo,          (a0 * sc) * w0, (a1 * sc) * w1, (a2 * sc) * w2, (a3 * sc) * w3, m0);
+            let (w4, w5, w6, w7) = vload4_masked(ptr_w + (wo + 1024), m1, 0.0);
+            vstore4_masked(pnorm + (wo + 1024), (b0 * sc) * w4, (b1 * sc) * w5, (b2 * sc) * w6, (b3 * sc) * w7, m1);
+            let (u0, u1, u2, u3) = vload4_masked(ptr_w + (wo + 2048), m2, 0.0);
+            vstore4_masked(pnorm + (wo + 2048), (c0 * sc) * u0, (c1 * sc) * u1, (c2 * sc) * u2, (c3 * sc) * u3, m2);
+            let (u4, u5, u6, u7) = vload4_masked(ptr_w + (wo + 3072), m3, 0.0);
+            vstore4_masked(pnorm + (wo + 3072), (e0 * sc) * u4, (e1 * sc) * u5, (e2 * sc) * u6, (e3 * sc) * u7, m3);
+            return;
+        }
+    }
+
+    // General path (handles > 4096 and non-multiple-of-4)
+    let wg_v = NUM_WAVES * W;
+    let w_off = wid * W;
+    let mut acc = splat(0.0);
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let m = (splat(vb) + lane_id()) < splat(n_vec4);
+            let fo = vb << 2;
+            let (a0, a1, a2, a3) = vload4_masked(pa + fo, m, 0.0);
+            let (b0, b1, b2, b3) = vload4_masked(pb + fo, m, 0.0);
+            let s0 = (a0 + b0) * psc; let s1 = (a1 + b1) * psc;
+            let s2 = (a2 + b2) * psc; let s3 = (a3 + b3) * psc;
+            vstore4_masked(padd + fo, s0, s1, s2, s3, m);
+            acc = fma(s0, s0, acc); acc = fma(s1, s1, acc);
+            acc = fma(s2, s2, acc); acc = fma(s3, s3, acc);
+        }
+    }
+    if vec_end < ne00 {
+        let tb = vec_end + w_off;
+        if tb < ne00 {
+            let mt = (splat(tb) + lane_id()) < splat(ne00);
+            let sv = (vload_masked(pa + tb, mt, 0.0) + vload_masked(pb + tb, mt, 0.0)) * psc;
+            vstore_masked(padd + tb, sv, mt);
+            acc = fma(sv, sv, acc);
+        }
+    }
+
+    let total = wg_reduce_sum(acc, scratch);
+    let sc = splat(rsqrt(fma(total, inv_ne00, eps)));
+
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let m = (splat(vb) + lane_id()) < splat(n_vec4);
+            let fo = vb << 2;
+            let (s0, s1, s2, s3) = vload4_masked(padd + fo, m, 0.0);
+            let (w0, w1, w2, w3) = vload4_masked(ptr_w + fo, m, 0.0);
+            vstore4_masked(pnorm + fo, (s0 * sc) * w0, (s1 * sc) * w1, (s2 * sc) * w2, (s3 * sc) * w3, m);
+        }
+    }
+    if vec_end < ne00 {
+        let tb = vec_end + w_off;
+        if tb < ne00 {
+            let mt = (splat(tb) + lane_id()) < splat(ne00);
+            let sv = vload_masked(padd + tb, mt, 0.0);
+            let wv = vload_masked(ptr_w + tb, mt, 0.0);
+            vstore_masked(pnorm + tb, (sv * sc) * wv, mt);
+        }
+    }
+}

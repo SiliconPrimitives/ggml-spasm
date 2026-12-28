@@ -1,0 +1,278 @@
+// Portable 2D-Batched Vectorized SOFT_MAX F32 (wg = 256 on RDNA)
+// Single-pass register-cached b128 fast path for ne00 <= 4096 && ne00 % 4 == 0,
+// plus 3-pass b128 + scalar tail general path for arbitrary ne00.
+// Launch: groups = (ne01, ne02, 1), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel soft_max_f32_wg256(
+    ptr_src: ptr<f32>,
+    ptr_mask: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_sink: ptr<f32>,
+    ne00: u32,
+    scale: f32,
+    slope: f32,
+    flags: u32,
+    src_nb1: u32,
+    mask_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    mask_nb2: u32,
+    dst_nb2: u32,
+    sink_nb0: u32,
+) {
+    shared scratch: [f32; 8];
+
+    let row = gid.x;
+    let head = gid.y;
+    let s = row_ptr2d(ptr_src, row, src_nb1, head, src_nb2);
+    let mp = row_ptr2d(ptr_mask, row, mask_nb1, head, mask_nb2);
+    let d = row_ptr2d(ptr_dst, row, dst_nb1, head, dst_nb2);
+
+    let has_mask = (flags & 1) != 0;
+    let mask_f16 = (flags & 2) != 0;
+    let has_sink = (flags & 4) != 0;
+
+    let neg_inf = -rcp(0.0);
+    let mut sink_val = neg_inf;
+    if has_sink {
+        sink_val = load(byte_offset(ptr_sink, mul_wide(head, sink_nb0)));
+    }
+
+    let n_vec4 = ne00 >> 2;
+    let vec_end = n_vec4 << 2;
+    let wid = wave_id();
+    let vsc = splat(scale);
+    let vsl = splat(slope);
+
+    if const (NUM_WAVES * W) == 256 {
+        if ((ne00 & 3) == 0) && (ne00 <= 4096) {
+            let wo = wid * 128;
+            let l0 = splat(wid * 32) + lane_id();
+            let m0 = l0 < splat(n_vec4);
+            let m1 = (l0 + splat(256)) < splat(n_vec4);
+            let m2 = (l0 + splat(512)) < splat(n_vec4);
+            let m3 = (l0 + splat(768)) < splat(n_vec4);
+
+            let mut (a0, a1, a2, a3) = vload4_masked(s + wo, m0, neg_inf);
+            let mut (b0, b1, b2, b3) = vload4_masked(s + (wo + 1024), m1, neg_inf);
+            let mut (c0, c1, c2, c3) = vload4_masked(s + (wo + 2048), m2, neg_inf);
+            let mut (e0, e1, e2, e3) = vload4_masked(s + (wo + 3072), m3, neg_inf);
+
+            a0 = select(m0, a0 * vsc, splat(neg_inf)); a1 = select(m0, a1 * vsc, splat(neg_inf));
+            a2 = select(m0, a2 * vsc, splat(neg_inf)); a3 = select(m0, a3 * vsc, splat(neg_inf));
+            b0 = select(m1, b0 * vsc, splat(neg_inf)); b1 = select(m1, b1 * vsc, splat(neg_inf));
+            b2 = select(m1, b2 * vsc, splat(neg_inf)); b3 = select(m1, b3 * vsc, splat(neg_inf));
+            c0 = select(m2, c0 * vsc, splat(neg_inf)); c1 = select(m2, c1 * vsc, splat(neg_inf));
+            c2 = select(m2, c2 * vsc, splat(neg_inf)); c3 = select(m2, c3 * vsc, splat(neg_inf));
+            e0 = select(m3, e0 * vsc, splat(neg_inf)); e1 = select(m3, e1 * vsc, splat(neg_inf));
+            e2 = select(m3, e2 * vsc, splat(neg_inf)); e3 = select(m3, e3 * vsc, splat(neg_inf));
+
+            if has_mask {
+                if mask_f16 {
+                    let mp16 = mp as ptr<f16>;
+                    let o0 = l0 << splat(3);
+                    a0 = fma(vgather_masked(mp16, o0, m0, 0.0), vsl, a0);
+                    a1 = fma(vgather_masked(mp16, o0 + splat(2), m0, 0.0), vsl, a1);
+                    a2 = fma(vgather_masked(mp16, o0 + splat(4), m0, 0.0), vsl, a2);
+                    a3 = fma(vgather_masked(mp16, o0 + splat(6), m0, 0.0), vsl, a3);
+                    if n_vec4 > 256 {
+                        let o1 = (l0 + splat(256)) << splat(3);
+                        b0 = fma(vgather_masked(mp16, o1, m1, 0.0), vsl, b0);
+                        b1 = fma(vgather_masked(mp16, o1 + splat(2), m1, 0.0), vsl, b1);
+                        b2 = fma(vgather_masked(mp16, o1 + splat(4), m1, 0.0), vsl, b2);
+                        b3 = fma(vgather_masked(mp16, o1 + splat(6), m1, 0.0), vsl, b3);
+                    }
+                    if n_vec4 > 512 {
+                        let o2 = (l0 + splat(512)) << splat(3);
+                        c0 = fma(vgather_masked(mp16, o2, m2, 0.0), vsl, c0);
+                        c1 = fma(vgather_masked(mp16, o2 + splat(2), m2, 0.0), vsl, c1);
+                        c2 = fma(vgather_masked(mp16, o2 + splat(4), m2, 0.0), vsl, c2);
+                        c3 = fma(vgather_masked(mp16, o2 + splat(6), m2, 0.0), vsl, c3);
+                    }
+                    if n_vec4 > 768 {
+                        let o3 = (l0 + splat(768)) << splat(3);
+                        e0 = fma(vgather_masked(mp16, o3, m3, 0.0), vsl, e0);
+                        e1 = fma(vgather_masked(mp16, o3 + splat(2), m3, 0.0), vsl, e1);
+                        e2 = fma(vgather_masked(mp16, o3 + splat(4), m3, 0.0), vsl, e2);
+                        e3 = fma(vgather_masked(mp16, o3 + splat(6), m3, 0.0), vsl, e3);
+                    }
+                } else {
+                    let (k0, k1, k2, k3) = vload4_masked(mp + wo, m0, 0.0);
+                    a0 = fma(k0, vsl, a0); a1 = fma(k1, vsl, a1); a2 = fma(k2, vsl, a2); a3 = fma(k3, vsl, a3);
+                    if n_vec4 > 256 {
+                        let (k4, k5, k6, k7) = vload4_masked(mp + (wo + 1024), m1, 0.0);
+                        b0 = fma(k4, vsl, b0); b1 = fma(k5, vsl, b1); b2 = fma(k6, vsl, b2); b3 = fma(k7, vsl, b3);
+                    }
+                    if n_vec4 > 512 {
+                        let (q0, q1, q2, q3) = vload4_masked(mp + (wo + 2048), m2, 0.0);
+                        c0 = fma(q0, vsl, c0); c1 = fma(q1, vsl, c1); c2 = fma(q2, vsl, c2); c3 = fma(q3, vsl, c3);
+                    }
+                    if n_vec4 > 768 {
+                        let (q4, q5, q6, q7) = vload4_masked(mp + (wo + 3072), m3, 0.0);
+                        e0 = fma(q4, vsl, e0); e1 = fma(q5, vsl, e1); e2 = fma(q6, vsl, e2); e3 = fma(q7, vsl, e3);
+                    }
+                }
+            }
+
+            let vmax0 = max(max(a0, a1), max(a2, a3));
+            let vmax1 = max(max(b0, b1), max(b2, b3));
+            let vmax2 = max(max(c0, c1), max(c2, c3));
+            let vmax3 = max(max(e0, e1), max(e2, e3));
+            let gmax_s = max(wg_reduce_max(max(max(vmax0, vmax1), max(vmax2, vmax3)), scratch), sink_val);
+            let gmax = splat(gmax_s);
+
+            a0 = select(m0, exp(a0 - gmax), splat(0.0)); a1 = select(m0, exp(a1 - gmax), splat(0.0));
+            a2 = select(m0, exp(a2 - gmax), splat(0.0)); a3 = select(m0, exp(a3 - gmax), splat(0.0));
+            b0 = select(m1, exp(b0 - gmax), splat(0.0)); b1 = select(m1, exp(b1 - gmax), splat(0.0));
+            b2 = select(m1, exp(b2 - gmax), splat(0.0)); b3 = select(m1, exp(b3 - gmax), splat(0.0));
+            c0 = select(m2, exp(c0 - gmax), splat(0.0)); c1 = select(m2, exp(c1 - gmax), splat(0.0));
+            c2 = select(m2, exp(c2 - gmax), splat(0.0)); c3 = select(m2, exp(c3 - gmax), splat(0.0));
+            e0 = select(m3, exp(e0 - gmax), splat(0.0)); e1 = select(m3, exp(e1 - gmax), splat(0.0));
+            e2 = select(m3, exp(e2 - gmax), splat(0.0)); e3 = select(m3, exp(e3 - gmax), splat(0.0));
+
+            let lsum = ((a0 + a1) + (a2 + a3)) + ((b0 + b1) + (b2 + b3)) + ((c0 + c1) + (c2 + c3)) + ((e0 + e1) + (e2 + e3));
+            let mut gsum = wg_reduce_sum(lsum, scratch);
+            if has_sink {
+                gsum = gsum + exp(sink_val - gmax_s);
+            }
+            let inv_s = splat(rcp(gsum));
+
+            vstore4_masked(d + wo,          a0 * inv_s, a1 * inv_s, a2 * inv_s, a3 * inv_s, m0);
+            if n_vec4 > 256 {
+                vstore4_masked(d + (wo + 1024), b0 * inv_s, b1 * inv_s, b2 * inv_s, b3 * inv_s, m1);
+            }
+            if n_vec4 > 512 {
+                vstore4_masked(d + (wo + 2048), c0 * inv_s, c1 * inv_s, c2 * inv_s, c3 * inv_s, m2);
+            }
+            if n_vec4 > 768 {
+                vstore4_masked(d + (wo + 3072), e0 * inv_s, e1 * inv_s, e2 * inv_s, e3 * inv_s, m3);
+            }
+            return;
+        }
+    }
+
+    // General 3-pass b128 + scalar tail path (any ne00, all targets)
+    let wg_v = NUM_WAVES * W;
+    let w_off = wid * W;
+
+    // Pass 1: Max
+    let mut vmax = splat(sink_val);
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let vidx = splat(vb) + lane_id();
+            let m = vidx < splat(n_vec4);
+            let fo = vb << 2;
+            let mut (a0, a1, a2, a3) = vload4_masked(s + fo, m, neg_inf);
+            a0 = select(m, a0 * vsc, splat(neg_inf)); a1 = select(m, a1 * vsc, splat(neg_inf));
+            a2 = select(m, a2 * vsc, splat(neg_inf)); a3 = select(m, a3 * vsc, splat(neg_inf));
+            if has_mask {
+                if mask_f16 {
+                    let mp16 = mp as ptr<f16>;
+                    let o = vidx << splat(3);
+                    a0 = fma(vgather_masked(mp16, o, m, 0.0), vsl, a0);
+                    a1 = fma(vgather_masked(mp16, o + splat(2), m, 0.0), vsl, a1);
+                    a2 = fma(vgather_masked(mp16, o + splat(4), m, 0.0), vsl, a2);
+                    a3 = fma(vgather_masked(mp16, o + splat(6), m, 0.0), vsl, a3);
+                } else {
+                    let (k0, k1, k2, k3) = vload4_masked(mp + fo, m, 0.0);
+                    a0 = fma(k0, vsl, a0); a1 = fma(k1, vsl, a1);
+                    a2 = fma(k2, vsl, a2); a3 = fma(k3, vsl, a3);
+                }
+            }
+            vmax = max(vmax, max(max(a0, a1), max(a2, a3)));
+        }
+    }
+    if vec_end < ne00 {
+        let tb = vec_end + w_off;
+        if tb < ne00 {
+            let mt = (splat(tb) + lane_id()) < splat(ne00);
+            let mut x = select(mt, vload_masked(s + tb, mt, neg_inf) * vsc, splat(neg_inf));
+            if has_mask {
+                if mask_f16 {
+                    x = fma(vload_masked((mp as ptr<f16>) + tb, mt, 0.0), vsl, x);
+                } else {
+                    x = fma(vload_masked(mp + tb, mt, 0.0), vsl, x);
+                }
+            }
+            vmax = max(vmax, x);
+        }
+    }
+    let gmax_s = wg_reduce_max(vmax, scratch);
+    let gmax = splat(gmax_s);
+
+    // Pass 2: Exp + Store + Sum
+    let mut esum = splat(0.0);
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let vidx = splat(vb) + lane_id();
+            let m = vidx < splat(n_vec4);
+            let fo = vb << 2;
+            let mut (a0, a1, a2, a3) = vload4_masked(s + fo, m, neg_inf);
+            a0 = a0 * vsc; a1 = a1 * vsc; a2 = a2 * vsc; a3 = a3 * vsc;
+            if has_mask {
+                if mask_f16 {
+                    let mp16 = mp as ptr<f16>;
+                    let o = vidx << splat(3);
+                    a0 = fma(vgather_masked(mp16, o, m, 0.0), vsl, a0);
+                    a1 = fma(vgather_masked(mp16, o + splat(2), m, 0.0), vsl, a1);
+                    a2 = fma(vgather_masked(mp16, o + splat(4), m, 0.0), vsl, a2);
+                    a3 = fma(vgather_masked(mp16, o + splat(6), m, 0.0), vsl, a3);
+                } else {
+                    let (k0, k1, k2, k3) = vload4_masked(mp + fo, m, 0.0);
+                    a0 = fma(k0, vsl, a0); a1 = fma(k1, vsl, a1);
+                    a2 = fma(k2, vsl, a2); a3 = fma(k3, vsl, a3);
+                }
+            }
+            a0 = select(m, exp(a0 - gmax), splat(0.0)); a1 = select(m, exp(a1 - gmax), splat(0.0));
+            a2 = select(m, exp(a2 - gmax), splat(0.0)); a3 = select(m, exp(a3 - gmax), splat(0.0));
+            vstore4_masked(d + fo, a0, a1, a2, a3, m);
+            esum = esum + ((a0 + a1) + (a2 + a3));
+        }
+    }
+    if vec_end < ne00 {
+        let tb = vec_end + w_off;
+        if tb < ne00 {
+            let mt = (splat(tb) + lane_id()) < splat(ne00);
+            let mut x = vload_masked(s + tb, mt, neg_inf) * vsc;
+            if has_mask {
+                if mask_f16 {
+                    x = fma(vload_masked((mp as ptr<f16>) + tb, mt, 0.0), vsl, x);
+                } else {
+                    x = fma(vload_masked(mp + tb, mt, 0.0), vsl, x);
+                }
+            }
+            let e = select(mt, exp(x - gmax), splat(0.0));
+            vstore_masked(d + tb, e, mt);
+            esum = esum + e;
+        }
+    }
+
+    let mut gsum = wg_reduce_sum(esum, scratch);
+    if has_sink {
+        gsum = gsum + exp(sink_val - gmax_s);
+    }
+    let inv_s = splat(rcp(gsum));
+
+    // Pass 3: Normalize
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let m = (splat(vb) + lane_id()) < splat(n_vec4);
+            let fo = vb << 2;
+            let (a0, a1, a2, a3) = vload4_masked(d + fo, m, 0.0);
+            vstore4_masked(d + fo, a0 * inv_s, a1 * inv_s, a2 * inv_s, a3 * inv_s, m);
+        }
+    }
+    if vec_end < ne00 {
+        let tb = vec_end + w_off;
+        if tb < ne00 {
+            let mt = (splat(tb) + lane_id()) < splat(ne00);
+            let e = vload_masked(d + tb, mt, 0.0);
+            vstore_masked(d + tb, e * inv_s, mt);
+        }
+    }
+}

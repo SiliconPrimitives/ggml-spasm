@@ -1,0 +1,120 @@
+// Portable Multi-Row Independent-Wave Single-Pass Fused RMS_NORM + MUL F32 (ZERO LDS)
+// 4 independent rows per workgroup (wg = 128 on RDNA = 4 Wave32s).
+// Launch: groups = (ceil(ne01 / 4), ne02, 1), wg = (128, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(4)
+kernel rms_norm_mul_f32_w32(
+    ptr_src: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne00: u32,
+    eps: f32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    inv_ne00: f32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    scale: f32,
+    w_nb1: u32,
+    nrows: u32,
+) {
+    let i2 = gid.y;
+    let r_end = min((gid.x + 1) * 4, nrows);
+    let mut row = gid.x * 4 + wave_id();
+
+    while row < r_end {
+        let s = row_ptr2d(ptr_src, row, src_nb1, i2, src_nb2);
+        let mut pw = ptr_w;
+        if w_nb1 != 0 {
+            pw = row_ptr(ptr_w, row, w_nb1);
+        }
+        let d = row_ptr2d(ptr_dst, row, dst_nb1, i2, dst_nb2);
+
+        if const W == 32 {
+            if ne00 == 128 {
+                let (a0, a1, a2, a3) = vload4(s);
+                let (w0, w1, w2, w3) = vload4(pw);
+                let mut acc = a0 * a0;
+                acc = fma(a1, a1, acc); acc = fma(a2, a2, acc); acc = fma(a3, a3, acc);
+                let sc = splat(rsqrt(fma(reduce_sum(acc), inv_ne00, eps)) * scale);
+                vstore4(d, (a0 * sc) * w0, (a1 * sc) * w1, (a2 * sc) * w2, (a3 * sc) * w3);
+            } else if ne00 == 256 {
+                let (a0, a1, a2, a3) = vload4(s);
+                let (b0, b1, b2, b3) = vload4(s + 128);
+                let (w0, w1, w2, w3) = vload4(pw);
+                let (w4, w5, w6, w7) = vload4(pw + 128);
+                let mut acc = a0 * a0;
+                acc = fma(a1, a1, acc); acc = fma(a2, a2, acc); acc = fma(a3, a3, acc);
+                acc = fma(b0, b0, acc); acc = fma(b1, b1, acc); acc = fma(b2, b2, acc); acc = fma(b3, b3, acc);
+                let sc = splat(rsqrt(fma(reduce_sum(acc), inv_ne00, eps)) * scale);
+                vstore4(d,       (a0 * sc) * w0, (a1 * sc) * w1, (a2 * sc) * w2, (a3 * sc) * w3);
+                vstore4(d + 128, (b0 * sc) * w4, (b1 * sc) * w5, (b2 * sc) * w6, (b3 * sc) * w7);
+            } else if ne00 == 512 {
+                let (a0, a1, a2, a3) = vload4(s);
+                let (b0, b1, b2, b3) = vload4(s + 128);
+                let (c0, c1, c2, c3) = vload4(s + 256);
+                let (e0, e1, e2, e3) = vload4(s + 384);
+                let mut acc = a0 * a0;
+                acc = fma(a1, a1, acc); acc = fma(a2, a2, acc); acc = fma(a3, a3, acc);
+                acc = fma(b0, b0, acc); acc = fma(b1, b1, acc); acc = fma(b2, b2, acc); acc = fma(b3, b3, acc);
+                acc = fma(c0, c0, acc); acc = fma(c1, c1, acc); acc = fma(c2, c2, acc); acc = fma(c3, c3, acc);
+                acc = fma(e0, e0, acc); acc = fma(e1, e1, acc); acc = fma(e2, e2, acc); acc = fma(e3, e3, acc);
+                let sc = splat(rsqrt(fma(reduce_sum(acc), inv_ne00, eps)) * scale);
+                let (w0, w1, w2, w3) = vload4(pw);
+                let (w4, w5, w6, w7) = vload4(pw + 128);
+                vstore4(d,       (a0 * sc) * w0, (a1 * sc) * w1, (a2 * sc) * w2, (a3 * sc) * w3);
+                vstore4(d + 128, (b0 * sc) * w4, (b1 * sc) * w5, (b2 * sc) * w6, (b3 * sc) * w7);
+                let (u0, u1, u2, u3) = vload4(pw + 256);
+                let (u4, u5, u6, u7) = vload4(pw + 384);
+                vstore4(d + 256, (c0 * sc) * u0, (c1 * sc) * u1, (c2 * sc) * u2, (c3 * sc) * u3);
+                vstore4(d + 384, (e0 * sc) * u4, (e1 * sc) * u5, (e2 * sc) * u6, (e3 * sc) * u7);
+            } else {
+                let n_vec4 = ne00 >> 2;
+                let vec_end = n_vec4 << 2;
+                let mut acc = splat(0.0);
+                for vb in 0..n_vec4 step 32 {
+                    let m = (splat(vb) + lane_id()) < splat(n_vec4);
+                    let (a0, a1, a2, a3) = vload4_masked(s + (vb << 2), m, 0.0);
+                    acc = fma(a0, a0, acc); acc = fma(a1, a1, acc);
+                    acc = fma(a2, a2, acc); acc = fma(a3, a3, acc);
+                }
+                if vec_end < ne00 {
+                    let mt = (splat(vec_end) + lane_id()) < splat(ne00);
+                    let x = vload_masked(s + vec_end, mt, 0.0);
+                    acc = fma(x, x, acc);
+                }
+                let sc = splat(rsqrt(fma(reduce_sum(acc), inv_ne00, eps)) * scale);
+                for vb in 0..n_vec4 step 32 {
+                    let m = (splat(vb) + lane_id()) < splat(n_vec4);
+                    let fo = vb << 2;
+                    let (a0, a1, a2, a3) = vload4_masked(s + fo, m, 0.0);
+                    let (w0, w1, w2, w3) = vload4_masked(pw + fo, m, 0.0);
+                    vstore4_masked(d + fo, (a0 * sc) * w0, (a1 * sc) * w1, (a2 * sc) * w2, (a3 * sc) * w3, m);
+                }
+                if vec_end < ne00 {
+                    let mt = (splat(vec_end) + lane_id()) < splat(ne00);
+                    let x = vload_masked(s + vec_end, mt, 0.0);
+                    let wv = vload_masked(pw + vec_end, mt, 0.0);
+                    vstore_masked(d + vec_end, (x * sc) * wv, mt);
+                }
+            }
+        } else {
+            let mut acc = splat(0.0);
+            for base in 0..ne00 step W {
+                let m = (splat(base) + lane_id()) < splat(ne00);
+                let x = vload_masked(s + base, m, 0.0);
+                acc = fma(x, x, acc);
+            }
+            let sc = splat(rsqrt(fma(reduce_sum(acc), inv_ne00, eps)) * scale);
+            for base in 0..ne00 step W {
+                let m = (splat(base) + lane_id()) < splat(ne00);
+                let x = vload_masked(s + base, m, 0.0);
+                let wv = vload_masked(pw + base, m, 0.0);
+                vstore_masked(d + base, (x * sc) * wv, m);
+            }
+        }
+
+        row = row + NUM_WAVES;
+    }
+}
