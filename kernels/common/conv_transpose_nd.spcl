@@ -1,0 +1,131 @@
+// Portable unified GGML_OP_CONV_TRANSPOSE_1D & GGML_OP_CONV_TRANSPOSE_2D (gather)
+// Supports F32/F16 kernel weights, F32 src1/dst, zero atomics.
+// Launch per batch: groups = (ceil(Dw / 64), Dh, oc_chunk), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+fn udiv_approx_fix_v(n: vec<u32>, d: u32, inv_d: f32) -> vec<u32> {
+    let mut q = ((n as f32) * splat(inv_d)) as vec<u32>;
+    let mut p = q * splat(d);
+    let over = p > n;
+    q = select(over, q - splat(1), q);
+    p = select(over, p - splat(d), p);
+    let rem = n - p;
+    q = select(rem >= splat(d), q + splat(1), q);
+    return q;
+}
+
+fn udiv_approx_fix_s(n: u32, d: u32, inv_d: f32) -> u32 {
+    let mut q = ((n as f32) * inv_d) as u32;
+    let mut p = q * d;
+    if p > n {
+        q = q - 1;
+        p = p - d;
+    }
+    if (n - p) >= d {
+        q = q + 1;
+    }
+    return q;
+}
+
+@waves(2)
+kernel conv_transpose_nd(
+    ptr_knl: ptr<f32>,
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    Dw: u32,
+    oc_base: u32,
+    Sw: u32,
+    Sh: u32,
+    Kw: u32,
+    Kh: u32,
+    Cin: u32,
+    stride: u32,
+    inv_str: f32,
+    knl_f16: u32,
+    nb00: u32,
+    nb01: u32,
+    nb02: u32,
+    nb03: u32,
+    nb11: u32,
+    nb12: u32,
+    nbd1: u32,
+    nbd2: u32,
+) {
+    let dx_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if dx_base < Dw {
+        let dy = gid.y;
+        let ioc = oc_base + gid.z;
+
+        let knl_oc = row_ptr(ptr_knl, ioc, nb02);
+        let dst_row = row_ptr2d(ptr_dst, dy, nbd1, ioc, nbd2);
+
+        let dx = splat(dx_base) + lane_id();
+        let m = dx < splat(Dw);
+
+        let mut ix_min = splat(0 as i32);
+        let mut ix_max = splat(0 as i32);
+        if stride == 1 {
+            ix_max = min(dx as vec<i32>, splat((Sw as i32) - (1 as i32)));
+            ix_min = max((dx as vec<i32>) - splat((Kw as i32) - (1 as i32)), splat(0 as i32));
+        } else {
+            ix_max = min(udiv_approx_fix_v(dx, stride, inv_str) as vec<i32>, splat((Sw as i32) - (1 as i32)));
+            let num = (dx as vec<i32>) - splat((Kw as i32) - (1 as i32));
+            let num_up = max(num + splat((stride as i32) - (1 as i32)), splat(0 as i32)) as vec<u32>;
+            let q_min = udiv_approx_fix_v(num_up, stride, inv_str) as vec<i32>;
+            ix_min = select(num > splat(0 as i32), q_min, splat(0 as i32));
+        }
+
+        let iy_max = min(udiv_approx_fix_s(dy, stride, inv_str) as i32, (Sh as i32) - (1 as i32));
+        let num_y = (dy as i32) - (Kh as i32) + (1 as i32);
+        let mut iy_min: i32 = 0 as i32;
+        if num_y > (0 as i32) {
+            iy_min = udiv_approx_fix_s((num_y + (stride as i32) - (1 as i32)) as u32, stride, inv_str) as i32;
+        }
+
+        let is_f16 = knl_f16 != 0;
+        let mut sum = splat(0.0);
+
+        let mut iy = iy_min;
+        while iy <= iy_max {
+            let ky = (dy as i32) - iy * (stride as i32);
+            if (ky as u32) < Kh {
+                let src_y = row_ptr(ptr_src, iy as u32, nb11);
+                let knl_y = row_ptr(knl_oc, ky as u32, nb01);
+
+                let mut ix = select(m, ix_min, ix_max + splat(1 as i32));
+                while mask_any(m && (ix <= ix_max)) {
+                    let m_ix = m && (ix <= ix_max);
+                    let kx = dx - (ix as vec<u32>) * splat(stride);
+                    let m_kx = m_ix && (kx < splat(Kw));
+
+                    let src_off = (ix as vec<u32>) << splat(2);
+                    let knl_off = kx * splat(nb00);
+
+                    let mut src_ic = src_y;
+                    let mut knl_ic = knl_y;
+                    if is_f16 {
+                        for ic in 0..Cin {
+                            let sv = vgather_masked(src_ic, src_off, m_kx, 0.0);
+                            let kv = vgather_masked(knl_ic as ptr<f16>, knl_off, m_kx, 0.0);
+                            sum = fma(sv, kv, sum);
+                            src_ic = byte_offset(src_ic, nb12);
+                            knl_ic = byte_offset(knl_ic, nb03);
+                        }
+                    } else {
+                        for ic in 0..Cin {
+                            let sv = vgather_masked(src_ic, src_off, m_kx, 0.0);
+                            let kv = vgather_masked(knl_ic, knl_off, m_kx, 0.0);
+                            sum = fma(sv, kv, sum);
+                            src_ic = byte_offset(src_ic, nb12);
+                            knl_ic = byte_offset(knl_ic, nb03);
+                        }
+                    }
+                    ix = select(m_ix, ix + splat(1 as i32), ix);
+                }
+            }
+            iy = iy + (1 as i32);
+        }
+
+        vstore_masked(dst_row + dx_base, sum, m);
+    }
+}

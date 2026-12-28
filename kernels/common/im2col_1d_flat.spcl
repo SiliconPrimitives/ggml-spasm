@@ -1,0 +1,79 @@
+// Portable single-dispatch flat 1D IM2COL (IC == 1, OH == 1)
+// Launch: groups = (ceil(total_x / 64), slow_dim, 1), wg = (64, 1, 1) on RDNA
+@waves(2)
+kernel im2col_1d_flat(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    total_x: u32,
+    KW: u32,
+    inv_KW: f32,
+    IW: u32,
+    s0: i32,
+    p0: i32,
+    d0: i32,
+    OW: u32,
+    nb_w: u32,
+    nb_n: u32,
+    flags: u32,
+) {
+    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if base < total_x {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(total_x);
+        let wg_y = gid.y;
+
+        let mut q = ((idx as f32) * splat(inv_KW)) as vec<u32>;
+        let mut p = q * splat(KW);
+        let ov = p > idx;
+        q = select(ov, q - splat(1), q);
+        p = select(ov, p - splat(KW), p);
+        let mut ikw = idx - p;
+        let un = ikw >= splat(KW);
+        q = select(un, q + splat(1), q);
+        ikw = select(un, ikw - splat(KW), ikw);
+
+        let mut iow = q;
+        let mut in_idx = splat(wg_y);
+        if (flags & 4) != 0 {
+            in_idx = q;
+            iow = splat(wg_y);
+        }
+
+        let iiw = ((iow as vec<i32>) * splat(s0) - splat(p0) + (ikw as vec<i32>) * splat(d0)) as vec<u32>;
+        let m_in = m && (iiw < splat(IW));
+
+        let n_lo = in_idx * splat(nb_n);
+        let n_hi = mul_hi(in_idx, splat(nb_n));
+        let w_lo = iiw * splat(nb_w);
+        let w_hi = mul_hi(iiw, splat(nb_w));
+        let slo = n_lo + w_lo;
+        let shi = n_hi + w_hi + select(slo < n_lo, splat(1), splat(0));
+
+        let elem_idx = (in_idx * splat(OW) + iow) * splat(KW) + ikw;
+        let src_f16 = (flags & 1) != 0;
+        let dst_f16 = (flags & 2) != 0;
+
+        if src_f16 && dst_f16 {
+            let v16 = vgather_masked_wide(ptr_src as ptr<u16>, slo, shi, m_in, 0);
+            let dlo = elem_idx << splat(1);
+            let dhi = elem_idx >> splat(31);
+            vscatter_masked_wide(ptr_dst as ptr<u16>, dlo, dhi, v16, m);
+        } else {
+            let mut vf = splat(0.0);
+            if src_f16 {
+                vf = vgather_masked_wide(ptr_src as ptr<f16>, slo, shi, m_in, 0.0);
+            } else {
+                vf = vgather_masked_wide(ptr_src, slo, shi, m_in, 0.0);
+            }
+            if dst_f16 {
+                let dlo = elem_idx << splat(1);
+                let dhi = elem_idx >> splat(31);
+                vscatter_masked_wide(ptr_dst as ptr<f16>, dlo, dhi, vf, m);
+            } else {
+                let dlo = elem_idx << splat(2);
+                let dhi = elem_idx >> splat(30);
+                vscatter_masked_wide(ptr_dst, dlo, dhi, vf, m);
+            }
+        }
+    }
+}

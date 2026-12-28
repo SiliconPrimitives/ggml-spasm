@@ -1,0 +1,96 @@
+// Portable GGML_OP_COL2IM_1D (F32 / F16 / BF16)
+// Gather: dst[t_out, oc] = sum_{t_in} src[oc*K + (t_out + p0 - t_in*s0), t_in]
+// Launch: groups = (ceil(T_out / 64), OC_chunk, 1), wg = (64, 1, 1) on RDNA
+fn udiv_approx_fix(n: vec<u32>, d: u32, inv_d: f32) -> vec<u32> {
+    let mut q = ((n as f32) * splat(inv_d)) as vec<u32>;
+    let mut p = q * splat(d);
+    let over = p > n;
+    q = select(over, q - splat(1), q);
+    p = select(over, p - splat(d), p);
+    let rem = n - p;
+    q = select(rem >= splat(d), q + splat(1), q);
+    return q;
+}
+
+@waves(2)
+kernel col2im_1d(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    T_out: u32,
+    T_in: u32,
+    K: u32,
+    K_OC: u32,
+    s0: u32,
+    p0: i32,
+    inv_s0: f32,
+    elem_type: u32,
+    oc_base: u32,
+) {
+    let t_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if t_base < T_out {
+        let oc = oc_base + gid.y;
+        let oc_K = oc * K;
+        let oc_Tout = oc * T_out;
+
+        let mut elem_shift: u32 = 1;
+        let mut hi_shift: u32 = 31;
+        if elem_type == 0 {
+            elem_shift = 2;
+            hi_shift = 30;
+        }
+
+        let t_out = splat(t_base) + lane_id();
+        let m_out = t_out < splat(T_out);
+        let t_abs = (t_out as vec<i32>) + splat(p0);
+        let m_pos = m_out && (t_abs >= splat(0 as i32));
+        let t_abs_u = select(m_pos, t_abs as vec<u32>, splat(0));
+
+        let mut t_in_max = splat(0 as i32);
+        let mut t_in_min = splat(1 as i32);
+        if s0 == 1 {
+            t_in_max = min(t_abs, splat((T_in as i32) - (1 as i32)));
+            t_in_min = max(t_abs - splat((K as i32) - (1 as i32)), splat(0 as i32));
+        } else {
+            let q_max = udiv_approx_fix(t_abs_u, s0, inv_s0) as vec<i32>;
+            t_in_max = min(q_max, splat((T_in as i32) - (1 as i32)));
+            let num = t_abs - splat((K as i32) - (1 as i32));
+            let num_up = max(num + splat((s0 as i32) - (1 as i32)), splat(0 as i32)) as vec<u32>;
+            let q_min = udiv_approx_fix(num_up, s0, inv_s0) as vec<i32>;
+            t_in_min = select(num > splat(0 as i32), q_min, splat(0 as i32));
+        }
+
+        let mut t_in = select(m_pos, t_in_min, t_in_max + splat(1 as i32));
+        let mut sum = splat(0.0);
+
+        while mask_any(m_pos && (t_in <= t_in_max)) {
+            let m_loop = m_pos && (t_in <= t_in_max);
+            let k = t_abs_u - (t_in as vec<u32>) * splat(s0);
+            let m_k = m_loop && (k < splat(K));
+            let idx = (splat(oc_K) + k) + (t_in as vec<u32>) * splat(K_OC);
+            let lo = idx << splat(elem_shift);
+            let hi = idx >> splat(hi_shift);
+
+            let mut v = splat(0.0);
+            if elem_type == 0 {
+                v = vgather_masked_wide(ptr_src, lo, hi, m_k, 0.0);
+            } else if elem_type == 1 {
+                v = vgather_masked_wide(ptr_src as ptr<f16>, lo, hi, m_k, 0.0);
+            } else {
+                v = vgather_masked_wide(ptr_src as ptr<bf16>, lo, hi, m_k, 0.0);
+            }
+            sum = sum + v;
+            t_in = select(m_loop, t_in + splat(1 as i32), t_in);
+        }
+
+        let dst_idx = splat(oc_Tout) + t_out;
+        let dlo = dst_idx << splat(elem_shift);
+        let dhi = dst_idx >> splat(hi_shift);
+        if elem_type == 0 {
+            vscatter_masked_wide(ptr_dst, dlo, dhi, sum, m_out);
+        } else if elem_type == 1 {
+            vscatter_masked_wide(ptr_dst as ptr<f16>, dlo, dhi, sum, m_out);
+        } else {
+            vscatter_masked_wide(ptr_dst as ptr<bf16>, dlo, dhi, sum, m_out);
+        }
+    }
+}

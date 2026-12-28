@@ -1,0 +1,199 @@
+// Portable unified GGML_OP_ROPE & GGML_OP_ROPE_BACK extended kernel
+// Supports: F32 / F16 / BF16, NORMAL / NEOX / MROPE / IMROPE / VISION, YaRN, freq_factors, fwd & bwd.
+// Launch per i3: groups = (n_head, ne2_chunk, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel rope_ext(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_pos: ptr<i32>,
+    ptr_ff: ptr<f32>,
+    ne0: u32,
+    n_dims: u32,
+    n_offs: u32,
+    mode_id: u32,
+    elem_type: u32,
+    flags: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    pos_nb0: u32,
+    pos_plane_bytes: u32,
+    sec0: u32,
+    sec1: u32,
+    sec2: u32,
+    sect_dims: u32,
+    freq_scale: f32,
+    log2_th_scale: f32,
+    ext_factor: f32,
+    corr_low: f32,
+    inv_corr_span: f32,
+    mscale_eff: f32,
+) {
+    let head = gid.x;
+    let tok = gid.y;
+
+    let s = row_ptr2d(ptr_src, head, src_nb1, tok, src_nb2);
+    let d = row_ptr2d(ptr_dst, head, dst_nb1, tok, dst_nb2);
+    let mut pp = byte_offset(ptr_pos, mul_wide(tok, pos_nb0));
+
+    let p0 = load(pp) as f32;
+    let mut p1 = p0;
+    let mut p2 = p0;
+    let mut p3 = p0;
+    if mode_id >= 2 {
+        pp = byte_offset(pp, pos_plane_bytes);
+        p1 = load(pp) as f32;
+        pp = byte_offset(pp, pos_plane_bytes);
+        p2 = load(pp) as f32;
+        pp = byte_offset(pp, pos_plane_bytes);
+        p3 = load(pp) as f32;
+    }
+
+    let mut half_dims = n_dims >> 1;
+    if mode_id == 4 {
+        half_dims = ne0 >> 1;
+    }
+
+    let s01 = sec0 + sec1;
+    let s012 = s01 + sec2;
+    let s0_3 = sec0 * 3;
+    let s1_3 = sec1 * 3;
+    let s2_3 = sec2 * 3;
+    let has_ff = (flags & 1) != 0;
+    let has_ext = (flags & 2) != 0;
+    let is_back = (flags & 4) != 0;
+
+    let mut elem_shift: u32 = 1;
+    if elem_type == 0 {
+        elem_shift = 2;
+    }
+
+    for base in 0..half_dims step W {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(half_dims);
+
+        let mut pos_v = splat(p0);
+        let mut exp_i = idx;
+
+        if mode_id >= 2 {
+            let mut sec = select(m, idx, splat(0));
+            while mask_any(sec >= splat(sect_dims)) {
+                sec = select(sec >= splat(sect_dims), sec - splat(sect_dims), sec);
+            }
+            if mode_id == 3 {
+                let q3 = mul_hi(sec, splat(0xaaaaaaab)) >> splat(1);
+                let rem3 = sec - q3 * splat(3);
+                pos_v = splat(p3);
+                pos_v = select((rem3 == splat(0)) && (sec < splat(s0_3)), splat(p0), pos_v);
+                pos_v = select((rem3 == splat(1)) && (sec < splat(s1_3)), splat(p1), pos_v);
+                pos_v = select((rem3 == splat(2)) && (sec < splat(s2_3)), splat(p2), pos_v);
+            } else {
+                let mut sec_base = splat(s012);
+                pos_v = splat(p3);
+                pos_v = select(sec < splat(s012), splat(p2), pos_v);
+                sec_base = select(sec < splat(s012), splat(s01), sec_base);
+                pos_v = select(sec < splat(s01), splat(p1), pos_v);
+                sec_base = select(sec < splat(s01), splat(sec0), sec_base);
+                pos_v = select(sec < splat(sec0), splat(p0), pos_v);
+                sec_base = select(sec < splat(sec0), splat(0), sec_base);
+                if mode_id == 4 {
+                    exp_i = sec - sec_base;
+                }
+            }
+        }
+
+        let mut theta_base = pos_v * exp2(splat(log2_th_scale) * (exp_i as f32));
+        if has_ff {
+            let ff = vload_masked(ptr_ff + base, m, 1.0);
+            let mut r = rcp(ff);
+            r = fma(fma(-ff, r, splat(1.0)), r, r);
+            let q = theta_base * r;
+            theta_base = fma(fma(-ff, q, theta_base), r, q);
+        }
+
+        let mut theta = splat(freq_scale) * theta_base;
+        if has_ext {
+            let ramp = splat(1.0) - min(max(((idx as f32) - splat(corr_low)) * splat(inv_corr_span), splat(0.0)), splat(1.0));
+            let w = splat(ext_factor) * ramp;
+            theta = fma(theta_base, w, theta * (splat(1.0) - w));
+        }
+
+        let turns = trunc(theta * splat(0.15915494309189535));
+        let theta_red = fma(turns, splat(-3.019896605210379e-7), fma(turns, splat(-6.283185005187988), theta));
+        let c = splat(mscale_eff) * cos(theta_red);
+        let mut sn = splat(mscale_eff) * sin(theta_red);
+        if is_back {
+            sn = -sn;
+        }
+
+        let mut i0 = splat(n_offs) + idx;
+        let mut i1 = i0 + splat(half_dims);
+        if mode_id == 0 {
+            i0 = splat(n_offs) + (idx << splat(1));
+            i1 = i0 + splat(1);
+        }
+
+        let bo0 = i0 << splat(elem_shift);
+        let bo1 = i1 << splat(elem_shift);
+
+        let mut x0 = splat(0.0);
+        let mut x1 = splat(0.0);
+        if elem_type == 0 {
+            x0 = vgather_masked(s, bo0, m, 0.0);
+            x1 = vgather_masked(s, bo1, m, 0.0);
+        } else if elem_type == 1 {
+            x0 = vgather_masked(s as ptr<f16>, bo0, m, 0.0);
+            x1 = vgather_masked(s as ptr<f16>, bo1, m, 0.0);
+        } else {
+            x0 = vgather_masked(s as ptr<bf16>, bo0, m, 0.0);
+            x1 = vgather_masked(s as ptr<bf16>, bo1, m, 0.0);
+        }
+
+        let o0 = fma(-x1, sn, x0 * c);
+        let o1 = fma(x1, c, x0 * sn);
+
+        if elem_type == 0 {
+            vscatter_masked(d, bo0, o0, m);
+            vscatter_masked(d, bo1, o1, m);
+        } else if elem_type == 1 {
+            vscatter_masked(d as ptr<f16>, bo0, o0, m);
+            vscatter_masked(d as ptr<f16>, bo1, o1, m);
+        } else {
+            vscatter_masked(d as ptr<bf16>, bo0, o0, m);
+            vscatter_masked(d as ptr<bf16>, bo1, o1, m);
+        }
+    }
+
+    if mode_id != 4 {
+        let rot_end = n_offs + n_dims;
+        if n_offs > 0 {
+            for base in 0..n_offs step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(n_offs);
+                if elem_type == 0 {
+                    let v = vload_masked(s + base, m, 0.0);
+                    vstore_masked(d + base, v, m);
+                } else {
+                    let v = vload_masked((s as ptr<u16>) + base, m, 0);
+                    vstore_masked((d as ptr<u16>) + base, v, m);
+                }
+            }
+        }
+        if rot_end < ne0 {
+            for base in rot_end..ne0 step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(ne0);
+                if elem_type == 0 {
+                    let v = vload_masked(s + base, m, 0.0);
+                    vstore_masked(d + base, v, m);
+                } else {
+                    let v = vload_masked((s as ptr<u16>) + base, m, 0);
+                    vstore_masked((d as ptr<u16>) + base, v, m);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,131 @@
+// Portable unified GGML_OP_IM2COL (1D/2D) and GGML_OP_IM2COL_3D
+// Supports src1 in F32/F16 and dst in F32/F16, arbitrary src1 strides.
+// Launch per (in, iod): groups = (ceil(col_size / 64), OW_chunk, OH), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel im2col(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    col_size: u32,
+    OW: u32,
+    iow_base: u32,
+    flags: u32,
+    KW: u32,
+    KH: u32,
+    KD: u32,
+    IW: u32,
+    IH: u32,
+    ID: u32,
+    inv_KW: f32,
+    inv_KH: f32,
+    inv_KD: f32,
+    s0: i32,
+    s1: i32,
+    p0: i32,
+    p1: i32,
+    d0: i32,
+    d1: i32,
+    d2: i32,
+    iod_s2_m_p2: i32,
+    nb_w: u32,
+    nb_h: u32,
+    nb_d: u32,
+    nb_ic: u32,
+) {
+    let col_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if col_base < col_size {
+        let iow = iow_base + gid.y;
+        let ioh = gid.z;
+        let row_idx = ioh * OW + iow;
+        let src_f16 = (flags & 1) != 0;
+        let dst_f16 = (flags & 2) != 0;
+
+        let mut dst_row_bytes = col_size << 2;
+        if dst_f16 {
+            dst_row_bytes = col_size << 1;
+        }
+        let d_row = byte_offset(ptr_dst, mul_wide(row_idx, dst_row_bytes));
+
+        let col_idx = splat(col_base) + lane_id();
+        let m = col_idx < splat(col_size);
+
+        // q1 = col_idx / KW, ikw = col_idx % KW
+        let mut q1 = ((col_idx as f32) * splat(inv_KW)) as vec<u32>;
+        let mut p = q1 * splat(KW);
+        let ov1 = p > col_idx;
+        q1 = select(ov1, q1 - splat(1), q1);
+        p = select(ov1, p - splat(KW), p);
+        let mut ikw = col_idx - p;
+        let un1 = ikw >= splat(KW);
+        q1 = select(un1, q1 + splat(1), q1);
+        ikw = select(un1, ikw - splat(KW), ikw);
+
+        // q2 = q1 / KH, ikh = q1 % KH
+        let mut q2 = ((q1 as f32) * splat(inv_KH)) as vec<u32>;
+        p = q2 * splat(KH);
+        let ov2 = p > q1;
+        q2 = select(ov2, q2 - splat(1), q2);
+        p = select(ov2, p - splat(KH), p);
+        let mut ikh = q1 - p;
+        let un2 = ikh >= splat(KH);
+        q2 = select(un2, q2 + splat(1), q2);
+        ikh = select(un2, ikh - splat(KH), ikh);
+
+        // iic = q2 / KD, ikd = q2 % KD
+        let mut iic = ((q2 as f32) * splat(inv_KD)) as vec<u32>;
+        p = iic * splat(KD);
+        let ov3 = p > q2;
+        iic = select(ov3, iic - splat(1), iic);
+        p = select(ov3, p - splat(KD), p);
+        let mut ikd = q2 - p;
+        let un3 = ikd >= splat(KD);
+        iic = select(un3, iic + splat(1), iic);
+        ikd = select(un3, ikd - splat(KD), ikd);
+
+        let iiw = (splat((iow as i32) * s0 - p0) + (ikw as vec<i32>) * splat(d0)) as vec<u32>;
+        let iih = (splat((ioh as i32) * s1 - p1) + (ikh as vec<i32>) * splat(d1)) as vec<u32>;
+        let iid = (splat(iod_s2_m_p2) + (ikd as vec<i32>) * splat(d2)) as vec<u32>;
+
+        let m_in = m && (iiw < splat(IW)) && (iih < splat(IH)) && (iid < splat(ID));
+
+        // 64-bit byte offset: iic*nb_ic + iid*nb_d + iih*nb_h + iiw*nb_w
+        let mut lo = iic * splat(nb_ic);
+        let mut hi = mul_hi(iic, splat(nb_ic));
+
+        let d_lo = iid * splat(nb_d);
+        let d_hi = mul_hi(iid, splat(nb_d));
+        let s_1 = lo + d_lo;
+        hi = hi + d_hi + select(s_1 < lo, splat(1), splat(0));
+        lo = s_1;
+
+        let h_lo = iih * splat(nb_h);
+        let h_hi = mul_hi(iih, splat(nb_h));
+        let s_2 = lo + h_lo;
+        hi = hi + h_hi + select(s_2 < lo, splat(1), splat(0));
+        lo = s_2;
+
+        let w_lo = iiw * splat(nb_w);
+        let w_hi = mul_hi(iiw, splat(nb_w));
+        let s_3 = lo + w_lo;
+        hi = hi + w_hi + select(s_3 < lo, splat(1), splat(0));
+        lo = s_3;
+
+        if src_f16 && dst_f16 {
+            let v16 = vgather_masked_wide(ptr_src as ptr<u16>, lo, hi, m_in, 0);
+            vstore_masked((d_row as ptr<u16>) + col_base, v16, m);
+        } else {
+            let mut vf = splat(0.0);
+            if src_f16 {
+                vf = vgather_masked_wide(ptr_src as ptr<f16>, lo, hi, m_in, 0.0);
+            } else {
+                vf = vgather_masked_wide(ptr_src, lo, hi, m_in, 0.0);
+            }
+            if dst_f16 {
+                vstore_masked((d_row as ptr<f16>) + col_base, vf, m);
+            } else {
+                vstore_masked(d_row + col_base, vf, m);
+            }
+        }
+    }
+}
