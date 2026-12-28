@@ -1,0 +1,66 @@
+// Portable Row-wise ARGMAX F32 -> I32 (deterministic smallest-index tie-break)
+// Launch: groups = (ne01, 1, 1), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(8)
+kernel argmax_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ne00: u32,
+    src_nb1: u32,
+    dst_nb0: u32,
+) {
+    shared s_val: [f32; 8];
+    shared s_idx: [u32; 8];
+
+    let row = gid.x;
+    let s = row_ptr(ptr_src, row, src_nb1);
+    let d = byte_offset(ptr_dst, mul_wide(row, dst_nb0));
+
+    let neg_inf = -rcp(0.0);
+    let mut best_val = splat(neg_inf);
+    let mut best_idx = splat(0x7fffffff);
+
+    let wave_off = wave_id() * W;
+    let wg_stride = NUM_WAVES * W;
+
+    for base in wave_off..ne00 step wg_stride {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(ne00);
+        let x = vload_masked(s + base, m, neg_inf);
+        let better = m && ((x > best_val) || ((x == best_val) && (idx < best_idx)));
+        best_val = select(better, x, best_val);
+        best_idx = select(better, idx, best_idx);
+    }
+
+    let wmax = reduce_max(best_val);
+    let widx = reduce_min(select(best_val == splat(wmax), best_idx, splat(0x7fffffff)));
+
+    let mut final_idx = widx;
+    if const NUM_WAVES > 1 {
+        sstore(s_val, wave_id(), wmax);
+        sstore(s_idx, wave_id(), widx);
+        barrier();
+        if wave_id() == 0 {
+            let mut bv = sload(s_val, 0);
+            let mut bi = sload(s_idx, 0);
+            @unroll for w in 1..NUM_WAVES {
+                let cv = sload(s_val, w);
+                let ci = sload(s_idx, w);
+                if cv > bv || (cv == bv && ci < bi) {
+                    bv = cv;
+                    bi = ci;
+                }
+            }
+            if bi == 0x7fffffff {
+                bi = 0;
+            }
+            store(d, bi);
+        }
+    } else {
+        if final_idx == 0x7fffffff {
+            final_idx = 0;
+        }
+        store(d, final_idx);
+    }
+}

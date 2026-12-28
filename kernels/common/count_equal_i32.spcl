@@ -1,0 +1,63 @@
+// Portable 4D-Strided COUNT_EQUAL (I32 == I32 -> scalar I64)
+// Single workgroup of 256 threads (8 Wave32s on RDNA).
+// Launch: groups = (1, 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel count_equal_i32(
+    ptr_a: ptr<i32>,
+    ptr_b: ptr<i32>,
+    ptr_c: ptr<u64>,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    ne3: u32,
+    a_nb0: u32,
+    a_nb1: u32,
+    a_nb2: u32,
+    a_nb3: u32,
+    b_nb0: u32,
+    b_nb1: u32,
+    b_nb2: u32,
+    b_nb3: u32,
+) {
+    shared s_cnt: [u32; 8];
+
+    let wave_off = wave_id() * W;
+    let wg_stride = NUM_WAVES * W;
+    let mut cnt = splat(0);
+
+    for i3 in 0..ne3 {
+        let a3 = byte_offset(ptr_a, mul_wide(i3, a_nb3));
+        let b3 = byte_offset(ptr_b, mul_wide(i3, b_nb3));
+        for i2 in 0..ne2 {
+            let a2 = byte_offset(a3, mul_wide(i2, a_nb2));
+            let b2 = byte_offset(b3, mul_wide(i2, b_nb2));
+            for i1 in 0..ne1 {
+                let a1 = byte_offset(a2, mul_wide(i1, a_nb1));
+                let b1 = byte_offset(b2, mul_wide(i1, b_nb1));
+                for base in wave_off..ne0 step wg_stride {
+                    let idx = splat(base) + lane_id();
+                    let m = idx < splat(ne0);
+                    let va = vgather_masked(a1, idx * splat(a_nb0), m, 0);
+                    let vb = vgather_masked(b1, idx * splat(b_nb0), m, 1);
+                    let eq = m && (va == vb);
+                    cnt = cnt + select(eq, splat(1), splat(0));
+                }
+            }
+        }
+    }
+
+    let wsum = reduce_sum(cnt);
+    if const NUM_WAVES > 1 {
+        sstore(s_cnt, wave_id(), wsum);
+        barrier();
+        if wave_id() == 0 {
+            let mut total = 0;
+            @unroll for w in 0..NUM_WAVES {
+                total = total + sload(s_cnt, w);
+            }
+            store(ptr_c, total as u64);
+        }
+    } else {
+        store(ptr_c, wsum as u64);
+    }
+}

@@ -1,0 +1,181 @@
+// Portable General 4D Strided/Broadcast Binary Op (ADD/SUB/MUL/DIV x F32/F16/BF16/I32)
+// Launch: groups = (ceil(n_elem / 64), 1, 1), wg = (64, 1, 1) on RDNA
+fn vmod_exact(x: vec<u32>, d: u32, recip: u32) -> vec<u32> {
+    let mut out = splat(0);
+    if d > 1 {
+        let vd = splat(d);
+        let q0 = mul_hi(x, splat(recip));
+        let p_lo = q0 * vd;
+        let p_hi = mul_hi(q0, vd);
+        let over = (p_lo > x) || (p_hi != splat(0));
+        let prod = select(over, p_lo - vd, p_lo);
+        out = x - prod;
+    }
+    return out;
+}
+
+@waves(2)
+kernel binop_4d(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    n_elem: u32,
+    flags: u32,
+    ne0: u32,
+    ne1: u32,
+    ne2: u32,
+    mul_ne0: u32,
+    mul_ne1: u32,
+    mul_ne2: u32,
+    ne10: u32,
+    mul_ne10: u32,
+    ne11: u32,
+    mul_ne11: u32,
+    ne12: u32,
+    mul_ne12: u32,
+    ne13: u32,
+    mul_ne13: u32,
+    pad0: u32,
+    pad1: u32,
+    a_nb0: u32,
+    a_nb1: u32,
+    a_nb2: u32,
+    a_nb3: u32,
+    b_nb0: u32,
+    b_nb1: u32,
+    b_nb2: u32,
+    b_nb3: u32,
+    c_nb0: u32,
+    c_nb1: u32,
+    c_nb2: u32,
+    c_nb3: u32,
+) {
+    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if base < n_elem {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(n_elem);
+
+        // Unpack idx -> (i0, i1, i2, i3)
+        let mut q1 = idx;
+        let mut i0 = splat(0);
+        if ne0 > 1 {
+            let vd = splat(ne0);
+            let q0 = mul_hi(idx, splat(mul_ne0));
+            let p_lo = q0 * vd;
+            let p_hi = mul_hi(q0, vd);
+            let over = (p_lo > idx) || (p_hi != splat(0));
+            q1 = select(over, q0 - splat(1), q0);
+            i0 = idx - select(over, p_lo - vd, p_lo);
+        }
+
+        let mut q2 = q1;
+        let mut i1 = splat(0);
+        if ne1 > 1 {
+            let vd = splat(ne1);
+            let q0 = mul_hi(q1, splat(mul_ne1));
+            let p_lo = q0 * vd;
+            let p_hi = mul_hi(q0, vd);
+            let over = (p_lo > q1) || (p_hi != splat(0));
+            q2 = select(over, q0 - splat(1), q0);
+            i1 = q1 - select(over, p_lo - vd, p_lo);
+        }
+
+        let mut i3 = q2;
+        let mut i2 = splat(0);
+        if ne2 > 1 {
+            let vd = splat(ne2);
+            let q0 = mul_hi(q2, splat(mul_ne2));
+            let p_lo = q0 * vd;
+            let p_hi = mul_hi(q0, vd);
+            let over = (p_lo > q2) || (p_hi != splat(0));
+            i3 = select(over, q0 - splat(1), q0);
+            i2 = q2 - select(over, p_lo - vd, p_lo);
+        }
+
+        let off_a = i0 * splat(a_nb0) + i1 * splat(a_nb1) + i2 * splat(a_nb2) + i3 * splat(a_nb3);
+        let off_c = i0 * splat(c_nb0) + i1 * splat(c_nb1) + i2 * splat(c_nb2) + i3 * splat(c_nb3);
+
+        let b0 = vmod_exact(i0, ne10, mul_ne10);
+        let b1 = vmod_exact(i1, ne11, mul_ne11);
+        let b2 = vmod_exact(i2, ne12, mul_ne12);
+        let b3 = vmod_exact(i3, ne13, mul_ne13);
+        let off_b = b0 * splat(b_nb0) + b1 * splat(b_nb1) + b2 * splat(b_nb2) + b3 * splat(b_nb3);
+
+        let op = flags & 3;
+        let t0 = (flags >> 2) & 3;
+        let t1 = (flags >> 4) & 3;
+        let td = (flags >> 6) & 3;
+
+        if t0 == 3 {
+            // I32 path
+            let ia = vgather_masked(ptr_a as ptr<i32>, off_a, m, 0);
+            let ib = vgather_masked(ptr_b as ptr<i32>, off_b, m, 1);
+            let mut ir = ia + ib;
+            if op == 1 {
+                ir = ia - ib;
+            } else if op == 2 {
+                ir = ia * ib;
+            } else if op == 3 {
+                // Exact signed 32-bit truncated division ia / ib
+                let sign = (ia ^ ib) >> splat(31 as i32);
+                let sa = ia >> splat(31 as i32);
+                let sb = ib >> splat(31 as i32);
+                let mut ua = ((ia ^ sa) - sa) as vec<u32>;
+                let ub = ((ib ^ sb) - sb) as vec<u32>;
+                let mut q = splat(0);
+                let mut rem = splat(0);
+                for bit in 0..32 {
+                    rem = (rem << splat(1)) | (ua >> splat(31));
+                    ua = ua << splat(1);
+                    q = q << splat(1);
+                    let ge = rem >= ub;
+                    rem = select(ge, rem - ub, rem);
+                    q = select(ge, q | splat(1), q);
+                }
+                q = select(ub != splat(0), q, splat(0));
+                let qs = q as vec<i32>;
+                ir = (qs ^ sign) - sign;
+            }
+            vscatter_masked(ptr_c as ptr<i32>, off_c, ir, m);
+        } else {
+            // Float path (F32 / F16 / BF16)
+            let mut va = splat(0.0);
+            if t0 == 0 {
+                va = vgather_masked(ptr_a, off_a, m, 0.0);
+            } else if t0 == 1 {
+                va = vgather_masked(ptr_a as ptr<f16>, off_a, m, 0.0);
+            } else {
+                va = vgather_masked(ptr_a as ptr<bf16>, off_a, m, 0.0);
+            }
+
+            let mut vb = splat(0.0);
+            if t1 == 0 {
+                vb = vgather_masked(ptr_b, off_b, m, 0.0);
+            } else if t1 == 1 {
+                vb = vgather_masked(ptr_b as ptr<f16>, off_b, m, 0.0);
+            } else {
+                vb = vgather_masked(ptr_b as ptr<bf16>, off_b, m, 0.0);
+            }
+
+            let mut res = va + vb;
+            if op == 1 {
+                res = va - vb;
+            } else if op == 2 {
+                res = va * vb;
+            } else if op == 3 {
+                let r0 = rcp(vb);
+                let r1 = fma(r0, fma(-vb, r0, splat(1.0)), r0);
+                let r = select((r1 - r1) == splat(0.0), r1, r0);
+                res = va * r;
+            }
+
+            if td == 0 {
+                vscatter_masked(ptr_c, off_c, res, m);
+            } else if td == 1 {
+                vscatter_masked(ptr_c as ptr<f16>, off_c, res, m);
+            } else {
+                vscatter_masked(ptr_c as ptr<bf16>, off_c, res, m);
+            }
+        }
+    }
+}

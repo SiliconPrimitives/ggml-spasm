@@ -1,0 +1,63 @@
+// Portable Coalesced b128 Fused DFlash2 2-Tap+ Grouped Dynamic Convolution F32
+// Each lane computes 4 contiguous channels via vload4_masked / vstore4_masked (global_load_b128/store_b128 on RDNA).
+// Separate add / mul / add preserves bit-exact IEEE FP32 parity with GGML.
+// Launch: groups = (ceil((H/4) / 64), block_size, n_blocks), wg = (64, 1, 1) on RDNA
+@waves(2)
+kernel dflash2_conv_f32(
+    ptr_hidden: ptr<f32>,
+    ptr_dyn: ptr<f32>,
+    ptr_base: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    H: u32,
+    n_taps: u32,
+    block_size: u32,
+    n_blocks: u32,
+    group_shift_vec4: u32,
+    dyn_nb_tap: u32,
+    dyn_nb_tok: u32,
+    h_bytes: u32,
+) {
+    let n_vec4 = H >> 2;
+    let c_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if c_base < n_vec4 {
+        let p = gid.y;
+        let b = gid.z;
+        let tok = b * block_size + p;
+        let active_taps = min(n_taps, p + 1);
+
+        let p_dst = byte_offset(ptr_dst, mul_wide(tok, h_bytes));
+        let mut p_dyn = byte_offset(ptr_dyn, mul_wide(tok, dyn_nb_tok));
+        let mut p_base = ptr_base;
+
+        let c_v4 = splat(c_base) + lane_id();
+        let m = c_v4 < splat(n_vec4);
+        let g_off = (c_v4 >> splat(group_shift_vec4)) * splat(4);
+
+        let p_h0 = byte_offset(ptr_hidden, mul_wide(tok, h_bytes));
+        let d0 = vgather_masked(p_dyn, g_off, m, 0.0);
+        let (b0, b1, b2, b3) = vload4_masked(p_base + c_base * 4, m, 0.0);
+        let (h0, h1, h2, h3) = vload4_masked(p_h0 + c_base * 4, m, 0.0);
+
+        let mut a0 = (b0 + d0) * h0;
+        let mut a1 = (b1 + d0) * h1;
+        let mut a2 = (b2 + d0) * h2;
+        let mut a3 = (b3 + d0) * h3;
+
+        for tap in 1..active_taps {
+            p_dyn = byte_offset(p_dyn, dyn_nb_tap);
+            p_base = byte_offset(p_base, h_bytes);
+            let p_ht = byte_offset(ptr_hidden, mul_wide(tok - tap, h_bytes));
+
+            let dt = vgather_masked(p_dyn, g_off, m, 0.0);
+            let (bt0, bt1, bt2, bt3) = vload4_masked(p_base + c_base * 4, m, 0.0);
+            let (ht0, ht1, ht2, ht3) = vload4_masked(p_ht + c_base * 4, m, 0.0);
+
+            a0 = a0 + (bt0 + dt) * ht0;
+            a1 = a1 + (bt1 + dt) * ht1;
+            a2 = a2 + (bt2 + dt) * ht2;
+            a3 = a3 + (bt3 + dt) * ht3;
+        }
+
+        vstore4_masked(p_dst + c_base * 4, a0, a1, a2, a3, m);
+    }
+}

@@ -1,0 +1,65 @@
+// Portable Fused Inkling2 Decode Short Convolution (n_conv == 4, n_tokens == 1, n_seqs == 1)
+// Safe even if ptr_cell == ptr_past (in-place shift per disjoint channel c).
+// Launch: groups = (ceil(n_ch / 64), 1, 1), wg = (64, 1, 1) on RDNA
+@waves(2)
+kernel inkling_conv_f32(
+    ptr_past: ptr<f32>,
+    ptr_cur: ptr<f32>,
+    ptr_cell: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_dyn: ptr<f32>,
+    ptr_res: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_ch: u32,
+    inv_sqrt: f32,
+    head_shift: u32,
+    past_nb1: u32,
+    w_nb1: u32,
+) {
+    let c_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if c_base < n_ch {
+        let c = splat(c_base) + lane_id();
+        let m = c < splat(n_ch);
+
+        let past_off = c * splat(past_nb1);
+        let w_off = c * splat(w_nb1);
+
+        let x0 = vgather_masked(ptr_past, past_off, m, 0.0);
+        let x1 = vgather_masked(ptr_past, past_off + splat(4), m, 0.0);
+        let x2 = vgather_masked(ptr_past, past_off + splat(8), m, 0.0);
+        let x3 = vload_masked(ptr_cur + c_base, m, 0.0);
+
+        let w0 = vgather_masked(ptr_w, w_off, m, 0.0);
+        let w1 = vgather_masked(ptr_w, w_off + splat(4), m, 0.0);
+        let w2 = vgather_masked(ptr_w, w_off + splat(8), m, 0.0);
+        let w3 = vgather_masked(ptr_w, w_off + splat(12), m, 0.0);
+
+        let cell_off = c * splat(12);
+        vscatter_masked(ptr_cell, cell_off, x1, m);
+        vscatter_masked(ptr_cell, cell_off + splat(4), x2, m);
+        vscatter_masked(ptr_cell, cell_off + splat(8), x3, m);
+
+        let mut acc = x0 * w0;
+        acc = fma(x1, w1, acc);
+        acc = fma(x2, w2, acc);
+        acc = fma(x3, w3, acc);
+
+        if !is_null(ptr_dyn) {
+            let dyn_off = (c >> splat(head_shift)) * splat(16);
+            let d0 = vgather_masked(ptr_dyn, dyn_off, m, 0.0);
+            let d1 = vgather_masked(ptr_dyn, dyn_off + splat(4), m, 0.0);
+            let d2 = vgather_masked(ptr_dyn, dyn_off + splat(8), m, 0.0);
+            let d3 = vgather_masked(ptr_dyn, dyn_off + splat(12), m, 0.0);
+            acc = fma(x3, d0, acc);
+            acc = fma(x2, d1, acc);
+            acc = fma(x1, d2, acc);
+            acc = fma(x0, d3, acc);
+        }
+
+        let mut out = (x3 + acc) * splat(inv_sqrt);
+        if !is_null(ptr_res) {
+            out = out + vload_masked(ptr_res + c_base, m, 0.0);
+        }
+        vstore_masked(ptr_dst + c_base, out, m);
+    }
+}
