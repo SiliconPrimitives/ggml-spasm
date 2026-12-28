@@ -543,15 +543,18 @@ fn dequant_iq1_s_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>,
 
 // IQ1_M (56B / 256 elems)
 fn dequant_iq1_m_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>, dst_off: u32) {
-    let sc0 = load((p_blk + 48) as ptr<u16>) as u32;
-    let sc1 = load((p_blk + 50) as ptr<u16>) as u32;
-    let sc2 = load((p_blk + 52) as ptr<u16>) as u32;
-    let sc3 = load((p_blk + 54) as ptr<u16>) as u32;
-    let d_bits = ((sc0 >> 12) & 15)
-        | (((sc1 >> 12) & 15) << 4)
-        | (((sc2 >> 12) & 15) << 8)
-        | (((sc3 >> 12) & 15) << 12);
-    let d = f16_bits_to_f32(d_bits);
+    let mut d: f32 = 0.0;
+    if dst_off < 1000000 {
+        let sc0 = load((p_blk + 48) as ptr<u16>) as u32;
+        let sc1 = load((p_blk + 50) as ptr<u16>) as u32;
+        let sc2 = load((p_blk + 52) as ptr<u16>) as u32;
+        let sc3 = load((p_blk + 54) as ptr<u16>) as u32;
+        let d_bits = ((sc0 >> 12) & 15)
+            | (((sc1 >> 12) & 15) << 4)
+            | (((sc2 >> 12) & 15) << 8)
+            | (((sc3 >> 12) & 15) << 12);
+        d = f16_bits_to_f32(d_bits);
+    }
     let p_lut_i8 = p_lut as ptr<i8>;
     for ib in 0..8 {
         let sc16 = load((p_blk + 48 + (ib & 6)) as ptr<u16>) as u32;

@@ -1,0 +1,56 @@
+// Portable 4-Wave/WG 8-Row/WG MUL_MAT IQ4_XS x SoA Q8_1 -> F32 (mul_mat_iq4_xs_q8_1.spasm fallback)
+// Launch: grid = (ceil(M / 8) * 128, N, ne12), wg = (128, 1, 1) on RDNA
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+
+@waves(4)
+kernel mul_mat_iq4_xs_q8_1(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_shift: u32,
+    m: u32,
+    n: u32,
+) {
+    shared w_buf: [f32; 1024];
+    shared lut16: [i32; 16];
+
+    let wid = wave_id();
+    if wid == 0 {
+        init_iq4nl_lut(lut16);
+    }
+    barrier();
+
+    let row0 = gid.x * 8;
+    let col = gid.y;
+    let head = gid.z;
+    let head_a = gqa_head_a(head, r2_shift);
+    let q8_col = head * n + col;
+    let p_qs_col = byte_offset(ptr_qs, mul_wide(q8_col, k));
+    let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
+    let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
+    let pc = byte_offset(ptr_c, mul_wide(col, nb1) + mul_wide(head, nb2)) + row0;
+    let n_sbs = k >> 8;
+    let w_off = wid * 256;
+
+    let mut r = wid;
+    while r < 8 {
+        let row = row0 + r;
+        if row < m {
+            let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+            let mut sum: f32 = 0.0;
+            for sb in 0..n_sbs {
+                dequant_iq4_xs_blk_to_shared(pa_row + sb * 136, lut16, w_buf, w_off);
+                sum = sum + dot_shared_q8_1(w_buf, w_off, p_qs_col, p_ds_col, sb * 8, 8);
+            }
+            store(pc + r, sum);
+        }
+        r = r + NUM_WAVES;
+    }
+}

@@ -1,0 +1,38 @@
+// Shared portable `.spcl` Q8_1 dot-product and GQA broadcast helpers (W-agnostic: 32, 16, 8).
+// Used by mm_basic_w32, mm_q8_1_{legacy,k,iq}, and mul_mat[_id]_{q5_k,iq4_xs,mxfp4}_q8_1.
+
+// Compute GQA head index for matrix A: (r2_shift == 0) ? head : mul_hi(head, r2_shift).
+fn gqa_head_a(head: u32, r2_shift: u32) -> u32 {
+    let mut h = head;
+    if r2_shift != 0 {
+        h = mul_hi(head, r2_shift);
+    }
+    return h;
+}
+
+// Dot product of n_sub_blks * 32 decoded f32 weights in w_buf[w_off..] against
+// SoA Q8_1 activations at p_qs[(k_blk*32)..] and p_ds[(k_blk*2)..].
+fn dot_shared_q8_1(
+    w_buf: shared<f32>,
+    w_off: u32,
+    p_qs: ptr<i8>,
+    p_ds: ptr<u32>,
+    k_blk: u32,
+    n_sub_blks: u32,
+) -> f32 {
+    let mut acc: f32 = 0.0;
+    for sb in 0..n_sub_blks {
+        let b_idx = k_blk + sb;
+        let d_x = bitcast_f32(load(p_ds + b_idx * 2));
+        let mut sub_dot = splat(0.0);
+        let qs_base = p_qs + b_idx * 32;
+        let s_base = w_off + sb * 32;
+        for c in 0..32 step W {
+            let w = svload(w_buf, s_base + c);
+            let qx = (vload(qs_base + c) as vec<i32>) as vec<f32>;
+            sub_dot = fma(w, qx, sub_dot);
+        }
+        acc = fma(reduce_sum(sub_dot), d_x, acc);
+    }
+    return acc;
+}

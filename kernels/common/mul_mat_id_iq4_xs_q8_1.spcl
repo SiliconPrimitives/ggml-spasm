@@ -1,0 +1,64 @@
+// Portable 4-Row/Wave MUL_MAT_ID IQ4_XS x SoA Q8_1 -> F32 (mul_mat_id_iq4_xs_q8_1.spasm fallback)
+// Launch: grid = (ceil(M / 4) * 32, n_used, n_tok), wg = (32, 1, 1) on RDNA
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+
+@waves(1)
+kernel mul_mat_id_iq4_xs_q8_1(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    ids_nb0: u32,
+    m: u32,
+    b_ne1: u32,
+    ptr_ids: ptr<i32>,
+    ids_nb1: u32,
+    b_col_stride: u32,
+) {
+    shared w_buf: [f32; 256];
+    shared lut16: [i32; 16];
+    init_iq4nl_lut(lut16);
+
+    let row0 = gid.x * 4;
+    if row0 < m {
+        let e = gid.y;
+        let t = gid.z;
+        let pc = byte_offset(ptr_c, mul_wide(e, nb1) + mul_wide(t, nb2)) + row0;
+        let eid = load(byte_offset(ptr_ids, mul_wide(e, ids_nb0) + mul_wide(t, ids_nb1)));
+        if eid < (0 as i32) {
+            for r in 0..4 {
+                if row0 + r < m {
+                    store(pc + r, 0.0);
+                }
+            }
+        } else {
+            let mut q8_col = t * b_ne1;
+            if b_col_stride != 0 {
+                q8_col = q8_col + e;
+            }
+            let p_qs_col = byte_offset(ptr_qs, mul_wide(q8_col, k));
+            let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
+            let pa_head = byte_offset(ptr_a, mul_wide(eid as u32, nb02));
+            let n_sbs = k >> 8;
+
+            for r in 0..4 {
+                let row = row0 + r;
+                if row < m {
+                    let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+                    let mut sum: f32 = 0.0;
+                    for sb in 0..n_sbs {
+                        dequant_iq4_xs_blk_to_shared(pa_row + sb * 136, lut16, w_buf, 0);
+                        sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, sb * 8, 8);
+                    }
+                    store(pc + r, sum);
+                }
+            }
+        }
+    }
+}

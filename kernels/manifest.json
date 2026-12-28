@@ -1353,5 +1353,295 @@
     "kernel": "common/set_rows_f32_q45.spcl",
     "name": "set_rows_f32_q45",
     "defines": "QUANT=q5_1"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=0,IS_ID=0"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=0,IS_ID=1"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=1,IS_ID=0"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=1,IS_ID=1"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=2,IS_ID=0"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=2,IS_ID=1"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=3,IS_ID=0"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=3,IS_ID=1"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=4,IS_ID=0"
+  },
+  {
+    "kernel": "common/mm_basic_w32.spcl",
+    "name": "mm_basic_w32",
+    "defines": "MM_FMT=4,IS_ID=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q1_0,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q1_0,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q2_0,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q2_0,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q4_0,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q4_0,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q4_1,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q4_1,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q5_0,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q5_0,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q5_1,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=q5_1,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=tq1_0,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=tq1_0,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=tq2_0,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_legacy.spcl",
+    "name": "mm_q8_1_legacy",
+    "defines": "QUANT=tq2_0,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q2_k,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q2_k,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q3_k,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q3_k,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q4_k,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q4_k,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q5_k,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q5_k,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q6_k,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_k.spcl",
+    "name": "mm_q8_1_k",
+    "defines": "QUANT=q6_k,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq1_m,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq1_m,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq1_s,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq1_s,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq2_s,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq2_s,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq2_xs,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq2_xs,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq2_xxs,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq2_xxs,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq3_s,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq3_s,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq3_xxs,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq3_xxs,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq4_nl,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq4_nl,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq4_xs,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=iq4_xs,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=mxfp4,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=mxfp4,IS_MMI=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=nvfp4,IS_MMI=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_iq.spcl",
+    "name": "mm_q8_1_iq",
+    "defines": "QUANT=nvfp4,IS_MMI=1"
   }
 ]

@@ -1,0 +1,107 @@
+// Portable 3D-Batched general-K MUL_MAT / MUL_MAT_ID x F32 -> F32 (mm_basic_w32.spasm fallback)
+// Defines: MM_FMT = 0 (F32) | 1 (F16) | 2 (BF16) | 3 (Q4_0) | 4 (Q8_0), IS_ID = 0 | 1
+// Launch: grid = (M * 32, N_or_nused, ne12_or_ntok), wg = (32, 1, 1) on RDNA
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+
+const MM_FMT: u32 = 0;
+const IS_ID: u32 = 0;
+
+@waves(1)
+kernel mm_basic_w32(
+    ptr_a: ptr<u8>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb11: u32,
+    nb12: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_or_ids_nb0: u32,
+    m: u32,
+    n_or_ids_nb1: u32,
+    ptr_bias_or_ids: ptr<i32>,
+) {
+    shared w_buf: [f32; 32];
+
+    let row = gid.x;
+    let col = gid.y;
+    let head = gid.z;
+
+    let pc = byte_offset(ptr_c, mul_wide(col, nb1) + mul_wide(head, nb2));
+
+    let mut head_a: u32 = 0;
+    let mut valid = true;
+    if const IS_ID != 0 {
+        let p_id = byte_offset(ptr_bias_or_ids, mul_wide(col, r2_or_ids_nb0) + mul_wide(head, n_or_ids_nb1));
+        let eid = load(p_id);
+        if eid < (0 as i32) {
+            valid = false;
+        } else {
+            head_a = eid as u32;
+        }
+    } else {
+        head_a = gqa_head_a(head, r2_or_ids_nb0);
+    }
+
+    if !valid {
+        store(pc + row, 0.0);
+    } else {
+        let pa = byte_offset(ptr_a, mul_wide(row, nb01) + mul_wide(head_a, nb02));
+        let pb = byte_offset(ptr_b, mul_wide(col, nb11) + mul_wide(head, nb12));
+
+        let mut acc_v = splat(0.0);
+        if const MM_FMT == 0 {
+            let paf = pa as ptr<f32>;
+            let mut j: u32 = 0;
+            while j < k {
+                let mask = (splat(j) + lane_id()) < splat(k);
+                let va = vload_masked(paf + j, mask, 0.0);
+                let vb = vload_masked(pb + j, mask, 0.0);
+                acc_v = fma(va, vb, acc_v);
+                j = j + W;
+            }
+        } else if const MM_FMT == 1 {
+            let pah = pa as ptr<f16>;
+            let mut j: u32 = 0;
+            while j < k {
+                let mask = (splat(j) + lane_id()) < splat(k);
+                let va = vload_masked(pah + j, mask, 0.0);
+                let vb = vload_masked(pb + j, mask, 0.0);
+                acc_v = fma(va, vb, acc_v);
+                j = j + W;
+            }
+        } else if const MM_FMT == 2 {
+            let pab = pa as ptr<bf16>;
+            let mut j: u32 = 0;
+            while j < k {
+                let mask = (splat(j) + lane_id()) < splat(k);
+                let va = vload_masked(pab + j, mask, 0.0);
+                let vb = vload_masked(pb + j, mask, 0.0);
+                acc_v = fma(va, vb, acc_v);
+                j = j + W;
+            }
+        } else if const MM_FMT == 3 {
+            let n_blks = k >> 5;
+            for blk in 0..n_blks {
+                dequant_q4_0_blk_to_shared(pa + blk * 18, w_buf, 0);
+                let p_b = pb + blk * 32;
+                for c in 0..32 step W {
+                    acc_v = fma(svload(w_buf, c), vload(p_b + c), acc_v);
+                }
+            }
+        } else {
+            let n_blks = k >> 5;
+            for blk in 0..n_blks {
+                dequant_q8_0_blk_to_shared(pa + blk * 34, w_buf, 0);
+                let p_b = pb + blk * 32;
+                for c in 0..32 step W {
+                    acc_v = fma(svload(w_buf, c), vload(p_b + c), acc_v);
+                }
+            }
+        }
+        store(pc + row, reduce_sum(acc_v));
+    }
+}

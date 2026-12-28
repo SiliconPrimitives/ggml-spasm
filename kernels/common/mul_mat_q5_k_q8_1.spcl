@@ -1,0 +1,48 @@
+// Portable 4-Row/Wave MUL_MAT Q5_K x SoA Q8_1 -> F32 (mul_mat_q5_k_q8_1.spasm fallback)
+// Launch: grid = (ceil(M / 4) * 32, N, ne12), wg = (32, 1, 1) on RDNA
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+
+@waves(1)
+kernel mul_mat_q5_k_q8_1(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_shift: u32,
+    m: u32,
+    n: u32,
+) {
+    shared w_buf: [f32; 256];
+
+    let row0 = gid.x * 4;
+    if row0 < m {
+        let col = gid.y;
+        let head = gid.z;
+        let head_a = gqa_head_a(head, r2_shift);
+        let q8_col = head * n + col;
+        let p_qs_col = byte_offset(ptr_qs, mul_wide(q8_col, k));
+        let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
+        let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
+        let pc = byte_offset(ptr_c, mul_wide(col, nb1) + mul_wide(head, nb2)) + row0;
+        let n_sbs = k >> 8;
+
+        for r in 0..4 {
+            let row = row0 + r;
+            if row < m {
+                let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+                let mut sum: f32 = 0.0;
+                for sb in 0..n_sbs {
+                    dequant_q5_k_blk_to_shared(pa_row + sb * 176, w_buf, 0);
+                    sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, sb * 8, 8);
+                }
+                store(pc + r, sum);
+            }
+        }
+    }
+}

@@ -1,0 +1,125 @@
+// Portable 4-Row/Wave MUL_MAT / MUL_MAT_ID legacy quants x SoA Q8_1 -> F32 (mm_q8_1_legacy.spasm fallback)
+// Defines: QUANT = "q1_0" | "q2_0" | "q4_0" | "q4_1" | "q5_0" | "q5_1" | "tq1_0" | "tq2_0", IS_MMI = 0 | 1
+// Launch: grid = (ceil(M / 4) * 32, N_or_nused, ne12_or_ntok), wg = (32, 1, 1) on RDNA
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+
+const QUANT: str = "q4_0";
+const IS_MMI: u32 = 0;
+
+@waves(1)
+kernel mm_q8_1_legacy(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_or_ids_nb0: u32,
+    m: u32,
+    n_or_b_ne1: u32,
+    p64: ptr<u8>,
+    ids_nb1: u32,
+    b_col_stride: u32,
+) {
+    shared w_buf: [f32; 256];
+
+    let row0 = gid.x * 4;
+    if row0 < m {
+        let col = gid.y;
+        let head = gid.z;
+        let pc = byte_offset(ptr_c, mul_wide(col, nb1) + mul_wide(head, nb2)) + row0;
+
+        let mut head_a: u32 = 0;
+        let mut valid = true;
+        let mut q8_col: u32 = head * n_or_b_ne1;
+        if const IS_MMI != 0 {
+            let p_ids = p64 as ptr<i32>;
+            let eid = load(byte_offset(p_ids, mul_wide(col, r2_or_ids_nb0) + mul_wide(head, ids_nb1)));
+            if eid < (0 as i32) {
+                valid = false;
+            } else {
+                head_a = eid as u32;
+            }
+            if b_col_stride != 0 {
+                q8_col = q8_col + col;
+            }
+        } else {
+            head_a = gqa_head_a(head, r2_or_ids_nb0);
+            q8_col = q8_col + col;
+        }
+
+        if !valid {
+            for r in 0..4 {
+                if row0 + r < m {
+                    store(pc + r, 0.0);
+                }
+            }
+        } else {
+            let p_qs_col = byte_offset(ptr_qs, mul_wide(q8_col, k));
+            let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
+            let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
+
+            for r in 0..4 {
+                let row = row0 + r;
+                if row < m {
+                    let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+                    let mut sum: f32 = 0.0;
+                    if const QUANT == "q4_0" {
+                        let n_blks = k >> 5;
+                        for b in 0..n_blks {
+                            dequant_q4_0_blk_to_shared(pa_row + b * 18, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b, 1);
+                        }
+                    } else if const QUANT == "q4_1" {
+                        let n_blks = k >> 5;
+                        for b in 0..n_blks {
+                            dequant_q4_1_blk_to_shared(pa_row + b * 20, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b, 1);
+                        }
+                    } else if const QUANT == "q5_0" {
+                        let n_blks = k >> 5;
+                        for b in 0..n_blks {
+                            dequant_q5_0_blk_to_shared(pa_row + b * 22, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b, 1);
+                        }
+                    } else if const QUANT == "q5_1" {
+                        let n_blks = k >> 5;
+                        for b in 0..n_blks {
+                            dequant_q5_1_blk_to_shared(pa_row + b * 24, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b, 1);
+                        }
+                    } else if const QUANT == "q2_0" {
+                        let n_blks = k >> 6;
+                        for b in 0..n_blks {
+                            dequant_q2_0_blk_to_shared(pa_row + b * 18, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b * 2, 2);
+                        }
+                    } else if const QUANT == "q1_0" {
+                        let n_blks = k >> 7;
+                        for b in 0..n_blks {
+                            dequant_q1_0_blk_to_shared(pa_row + b * 18, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b * 4, 4);
+                        }
+                    } else if const QUANT == "tq1_0" {
+                        let n_blks = k >> 8;
+                        for b in 0..n_blks {
+                            dequant_tq1_0_blk_to_shared(pa_row + b * 54, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b * 8, 8);
+                        }
+                    } else {
+                        let n_blks = k >> 8;
+                        for b in 0..n_blks {
+                            dequant_tq2_0_blk_to_shared(pa_row + b * 66, w_buf, 0);
+                            sum = sum + dot_shared_q8_1(w_buf, 0, p_qs_col, p_ds_col, b * 8, 8);
+                        }
+                    }
+                    store(pc + r, sum);
+                }
+            }
+        }
+    }
+}
