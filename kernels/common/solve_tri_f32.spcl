@@ -1,0 +1,56 @@
+// Portable 3D-Batched Lower-Triangular Linear Solver (GGML_OP_SOLVE_TRI) F32
+// Solves A * X = B where A is [n, n, B1, B2] lower-triangular, B & X are [k, n, B1, B2].
+// Launch: groups = (ceil(k / 64), B1, B2), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel solve_tri_f32(
+    ptr_A: ptr<f32>,
+    ptr_B: ptr<f32>,
+    ptr_X: ptr<f32>,
+    n: u32,
+    k: u32,
+    A_nb1: u32,
+    A_nb2: u32,
+    A_nb3: u32,
+    B_nb1: u32,
+    B_nb2: u32,
+    B_nb3: u32,
+    X_nb1: u32,
+    X_nb2: u32,
+    X_nb3: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+) {
+    let col_base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if col_base < k {
+        let b1 = gid.y;
+        let b2 = gid.z;
+        let base_A = row_ptr2d(ptr_A, b1, A_nb2, b2, A_nb3);
+        let base_B = row_ptr2d(ptr_B, b1, B_nb2, b2, B_nb3);
+        let base_X = row_ptr2d(ptr_X, b1, X_nb2, b2, X_nb3);
+
+        let m = (splat(col_base) + lane_id()) < splat(k);
+
+        for row in 0..n {
+            let A_row = byte_offset(base_A, mul_wide(row, A_nb1));
+            let B_row = byte_offset(base_B, mul_wide(row, B_nb1));
+            let X_row = byte_offset(base_X, mul_wide(row, X_nb1));
+
+            let mut sum = splat(0.0);
+            for t in 0..row {
+                let a_rt = load(A_row + t);
+                let X_t = byte_offset(base_X, mul_wide(t, X_nb1));
+                let x_tc = vload_masked(X_t + col_base, m, 0.0);
+                sum = fma(splat(a_rt), x_tc, sum);
+            }
+
+            let diag = load(A_row + row);
+            let b_val = vload_masked(B_row + col_base, m, 0.0);
+            let inv_diag = nr_rcp_f32(diag);
+            let x_val = (b_val - sum) * splat(inv_diag);
+            vstore_masked(X_row + col_base, x_val, m);
+        }
+    }
+}

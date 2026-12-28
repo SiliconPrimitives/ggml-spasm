@@ -1,0 +1,98 @@
+// Portable 2D-Batched ROPE F32 (all heads x tokens in 1 dispatch)
+// Launch: groups = (ne1, ne2, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel rope_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_pos: ptr<i32>,
+    ptr_ff: ptr<f32>,
+    ne0: u32,
+    n_dims: u32,
+    n_offs: u32,
+    flags: u32,
+    src_nb1: u32,
+    dst_nb1: u32,
+    freq_scale: f32,
+    log2_th_scale: f32,
+    src_nb2: u32,
+    dst_nb2: u32,
+    pos_nb0: u32,
+    pad: u32,
+    ext_factor: f32,
+    mscale_eff: f32,
+    corr_low: f32,
+    inv_corr_span: f32,
+) {
+    let head = gid.x;
+    let tok = gid.y;
+
+    let pos_i = load(byte_offset(ptr_pos, mul_wide(tok, pos_nb0)));
+    let pos = pos_i as f32;
+
+    let s = row_ptr2d(ptr_src, head, src_nb1, tok, src_nb2);
+    let d = row_ptr2d(ptr_dst, head, dst_nb1, tok, dst_nb2);
+
+    let half_dims = n_dims >> 1;
+    let is_neox = (flags & 1) != 0;
+    let has_ff = (flags & 2) != 0;
+    let has_yarn = (flags & 4) != 0;
+
+    for base in 0..half_dims step W {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(half_dims);
+        let dim_pair = idx as f32;
+        let mut theta_extrap = splat(pos) * exp2(splat(log2_th_scale) * dim_pair);
+
+        if has_ff {
+            let ff = vload_masked(ptr_ff + base, m, 1.0);
+            theta_extrap = theta_extrap * rcp(ff);
+        }
+
+        let mut theta = splat(freq_scale) * theta_extrap;
+        if has_yarn {
+            let y = min(max((dim_pair - splat(corr_low)) * splat(inv_corr_span), splat(0.0)), splat(1.0));
+            let ramp_mix = (splat(1.0) - y) * splat(ext_factor);
+            theta = fma(ramp_mix, theta_extrap - theta, theta);
+        }
+
+        // Reduce radians to [-2*pi, 2*pi] so RDNA v_sin_f32 / v_cos_f32 stay accurate at huge positions.
+        let turns_int = trunc(theta * splat(0.15915494309189535));
+        let theta_red = fma(-turns_int, splat(6.283185307179586), theta);
+        let c = cos(theta_red) * splat(mscale_eff);
+        let sn = sin(theta_red) * splat(mscale_eff);
+
+        if is_neox {
+            let off0 = n_offs + base;
+            let off1 = off0 + half_dims;
+            let x0 = vload_masked(s + off0, m, 0.0);
+            let x1 = vload_masked(s + off1, m, 0.0);
+            let o0 = x0 * c - x1 * sn;
+            let o1 = fma(x1, c, x0 * sn);
+            vstore_masked(d + off0, o0, m);
+            vstore_masked(d + off1, o1, m);
+        } else {
+            let off0 = (splat(n_offs) + idx * splat(2)) * splat(4);
+            let off1 = off0 + splat(4);
+            let x0 = vgather_masked(s, off0, m, 0.0);
+            let x1 = vgather_masked(s, off1, m, 0.0);
+            let o0 = x0 * c - x1 * sn;
+            let o1 = fma(x1, c, x0 * sn);
+            vscatter_masked(d, off0, o0, m);
+            vscatter_masked(d, off1, o1, m);
+        }
+    }
+
+    if n_dims < ne0 {
+        let rot_end = n_offs + n_dims;
+        for base in 0..ne0 step W {
+            let idx = splat(base) + lane_id();
+            let in_bounds = idx < splat(ne0);
+            let is_pass = (idx < splat(n_offs)) || (idx >= splat(rot_end));
+            let m = in_bounds && is_pass;
+            let v = vload_masked(s + base, m, 0.0);
+            vstore_masked(d + base, v, m);
+        }
+    }
+}

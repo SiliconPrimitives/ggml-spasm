@@ -1,0 +1,162 @@
+// Portable 2D-Batched SOFT_MAX F32 (all rows x heads in 1 dispatch when max_bias==0)
+// Launch: groups = (ne01, ne02, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel soft_max_f32(
+    ptr_src: ptr<f32>,
+    ptr_mask: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ptr_sink: ptr<f32>,
+    ne00: u32,
+    scale: f32,
+    slope: f32,
+    flags: u32,
+    src_nb1: u32,
+    mask_nb1: u32,
+    dst_nb1: u32,
+    src_nb2: u32,
+    mask_nb2: u32,
+    dst_nb2: u32,
+    sink_nb0: u32,
+    pad: u32,
+) {
+    let row = gid.x;
+    let head = gid.y;
+    let s = row_ptr2d(ptr_src, row, src_nb1, head, src_nb2);
+    let mp = row_ptr2d(ptr_mask, row, mask_nb1, head, mask_nb2);
+    let d = row_ptr2d(ptr_dst, row, dst_nb1, head, dst_nb2);
+
+    let has_mask = (flags & 1) != 0;
+    let mask_is_f16 = (flags & 2) != 0;
+    let has_sink = (flags & 4) != 0;
+
+    let neg_inf = -3.402823466e38;
+    let mut sink_val = neg_inf;
+    if has_sink {
+        sink_val = load(byte_offset(ptr_sink, mul_wide(head, sink_nb0)));
+    }
+
+    if ne00 <= W {
+        let m0 = lane_id() < splat(ne00);
+        let mut c0 = vload_masked(s, m0, 0.0) * splat(scale);
+        if has_mask {
+            if mask_is_f16 {
+                let k0 = vload_masked(mp as ptr<f16>, m0, 0.0);
+                c0 = fma(k0, splat(slope), c0);
+            } else {
+                let k0 = vload_masked(mp, m0, 0.0);
+                c0 = fma(k0, splat(slope), c0);
+            }
+        }
+        c0 = select(m0, c0, splat(neg_inf));
+        let row_max = max(sink_val, reduce_max(c0));
+        c0 = select(m0, exp(c0 - splat(row_max)), splat(0.0));
+        let mut sum = reduce_sum(c0);
+        if has_sink {
+            sum = sum + exp(sink_val - row_max);
+        }
+        let inv_sum = rcp(sum);
+        vstore_masked(d, c0 * splat(inv_sum), m0);
+    } else if ne00 <= 4 * W {
+        let mut c0 = vload_masked(s, lane_id() < splat(ne00), 0.0);
+        let mut c1 = vload_masked(s + W, (splat(W) + lane_id()) < splat(ne00), 0.0);
+        let mut c2 = vload_masked(s + 2 * W, (splat(2 * W) + lane_id()) < splat(ne00), 0.0);
+        let mut c3 = vload_masked(s + 3 * W, (splat(3 * W) + lane_id()) < splat(ne00), 0.0);
+
+        if has_mask {
+            if mask_is_f16 {
+                let mf = mp as ptr<f16>;
+                let k0 = vload_masked(mf, lane_id() < splat(ne00), 0.0);
+                let k1 = vload_masked(mf + W, (splat(W) + lane_id()) < splat(ne00), 0.0);
+                let k2 = vload_masked(mf + 2 * W, (splat(2 * W) + lane_id()) < splat(ne00), 0.0);
+                let k3 = vload_masked(mf + 3 * W, (splat(3 * W) + lane_id()) < splat(ne00), 0.0);
+                c0 = fma(k0, splat(slope), c0 * splat(scale));
+                c1 = fma(k1, splat(slope), c1 * splat(scale));
+                c2 = fma(k2, splat(slope), c2 * splat(scale));
+                c3 = fma(k3, splat(slope), c3 * splat(scale));
+            } else {
+                let k0 = vload_masked(mp, lane_id() < splat(ne00), 0.0);
+                let k1 = vload_masked(mp + W, (splat(W) + lane_id()) < splat(ne00), 0.0);
+                let k2 = vload_masked(mp + 2 * W, (splat(2 * W) + lane_id()) < splat(ne00), 0.0);
+                let k3 = vload_masked(mp + 3 * W, (splat(3 * W) + lane_id()) < splat(ne00), 0.0);
+                c0 = fma(k0, splat(slope), c0 * splat(scale));
+                c1 = fma(k1, splat(slope), c1 * splat(scale));
+                c2 = fma(k2, splat(slope), c2 * splat(scale));
+                c3 = fma(k3, splat(slope), c3 * splat(scale));
+            }
+        } else {
+            c0 = c0 * splat(scale);
+            c1 = c1 * splat(scale);
+            c2 = c2 * splat(scale);
+            c3 = c3 * splat(scale);
+        }
+
+        c0 = select(lane_id() < splat(ne00), c0, splat(neg_inf));
+        c1 = select((splat(W) + lane_id()) < splat(ne00), c1, splat(neg_inf));
+        c2 = select((splat(2 * W) + lane_id()) < splat(ne00), c2, splat(neg_inf));
+        c3 = select((splat(3 * W) + lane_id()) < splat(ne00), c3, splat(neg_inf));
+
+        let row_max = max(sink_val, reduce_max(max(max(c0, c1), max(c2, c3))));
+
+        c0 = select(lane_id() < splat(ne00), exp(c0 - splat(row_max)), splat(0.0));
+        c1 = select((splat(W) + lane_id()) < splat(ne00), exp(c1 - splat(row_max)), splat(0.0));
+        c2 = select((splat(2 * W) + lane_id()) < splat(ne00), exp(c2 - splat(row_max)), splat(0.0));
+        c3 = select((splat(3 * W) + lane_id()) < splat(ne00), exp(c3 - splat(row_max)), splat(0.0));
+
+        let mut sum = reduce_sum((c0 + c1) + (c2 + c3));
+        if has_sink {
+            sum = sum + exp(sink_val - row_max);
+        }
+        let inv_sum = rcp(sum);
+        vstore_masked(d, c0 * splat(inv_sum), lane_id() < splat(ne00));
+        vstore_masked(d + W, c1 * splat(inv_sum), (splat(W) + lane_id()) < splat(ne00));
+        vstore_masked(d + 2 * W, c2 * splat(inv_sum), (splat(2 * W) + lane_id()) < splat(ne00));
+        vstore_masked(d + 3 * W, c3 * splat(inv_sum), (splat(3 * W) + lane_id()) < splat(ne00));
+    } else {
+        let mut vmax = splat(sink_val);
+        for i in 0..ne00 step W {
+            let m = (splat(i) + lane_id()) < splat(ne00);
+            let mut v = vload_masked(s + i, m, 0.0) * splat(scale);
+            if has_mask {
+                if mask_is_f16 {
+                    let k = vload_masked((mp as ptr<f16>) + i, m, 0.0);
+                    v = fma(k, splat(slope), v);
+                } else {
+                    let k = vload_masked(mp + i, m, 0.0);
+                    v = fma(k, splat(slope), v);
+                }
+            }
+            vmax = max(vmax, select(m, v, splat(neg_inf)));
+        }
+        let row_max = max(sink_val, reduce_max(vmax));
+
+        let mut vsum = splat(0.0);
+        for i in 0..ne00 step W {
+            let m = (splat(i) + lane_id()) < splat(ne00);
+            let mut v = vload_masked(s + i, m, 0.0) * splat(scale);
+            if has_mask {
+                if mask_is_f16 {
+                    let k = vload_masked((mp as ptr<f16>) + i, m, 0.0);
+                    v = fma(k, splat(slope), v);
+                } else {
+                    let k = vload_masked(mp + i, m, 0.0);
+                    v = fma(k, splat(slope), v);
+                }
+            }
+            let e = select(m, exp(v - splat(row_max)), splat(0.0));
+            vstore_masked(d + i, e, m);
+            vsum = vsum + e;
+        }
+        let mut sum = reduce_sum(vsum);
+        if has_sink {
+            sum = sum + exp(sink_val - row_max);
+        }
+        let inv_sum = rcp(sum);
+        for i in 0..ne00 step W {
+            let m = (splat(i) + lane_id()) < splat(ne00);
+            let e = vload_masked(d + i, m, 0.0);
+            vstore_masked(d + i, e * splat(inv_sum), m);
+        }
+    }
+}
