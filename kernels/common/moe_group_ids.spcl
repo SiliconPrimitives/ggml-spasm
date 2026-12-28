@@ -1,0 +1,148 @@
+// Portable MoE Expert Bucketing into (1 << TILE_SHIFT)-Column Tiles (moe_group_ids.spasm)
+// Caller defines TILE_SHIFT (3 -> 8 cols/64B meta, 5 -> 32 cols/256B meta, 6 -> 64 cols/512B meta)
+// Launch: grid = (256, 1, 1), wg = (256, 1, 1) on RDNA
+const TILE_SHIFT: u32 = 3;
+
+@waves(8)
+kernel moe_group_ids(
+    ptr_ids: ptr<u32>,
+    ptr_tiles: ptr<u32>,
+    ids_nb0: u32,
+    ids_nb1: u32,
+    n_used: u32,
+    n_tok: u32,
+    n_mats: u32,
+    max_tiles: u32,
+    n_used_mul: u32,
+    total_pairs: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+) {
+    shared cnt: [u32; 513];
+    shared tile_off: [u32; 513];
+    shared write_pos: [u32; 513];
+    shared total_tiles_s: [u32; 1];
+
+    let tile_cols: u32 = 1 << TILE_SHIFT;
+    let tile_mask: u32 = tile_cols - 1;
+    let meta_shift: u32 = TILE_SHIFT + 3;
+    let n_buckets = n_mats + 1;
+    let wg_stride = NUM_WAVES * W;
+    let wid = wave_id();
+    let w_off = wid * W;
+
+    // Pass 0: Zero cnt[0..n_mats] and write_pos[0..n_mats]
+    for base in 0..n_buckets step wg_stride {
+        let lb = base + w_off;
+        if lb < n_buckets {
+            let idx = splat(lb) + lane_id();
+            let m = idx < splat(n_buckets);
+            let slot = select(m, idx, splat(n_mats));
+            // Only write valid buckets via safe masked loop on tail
+            if lb + W <= n_buckets {
+                svstore(cnt, lb, splat(0));
+                svstore(write_pos, lb, splat(0));
+            } else {
+                for j in lb..n_buckets {
+                    sstore(cnt, j, 0);
+                    sstore(write_pos, j, 0);
+                }
+            }
+        }
+    }
+    barrier();
+
+    // Pass 1: Histogram eid counts into cnt[bucket]
+    for base in 0..total_pairs step wg_stride {
+        let lb = base + w_off;
+        if lb < total_pairs {
+            let p = splat(lb) + lane_id();
+            let m = p < splat(total_pairs);
+            let mut tok = p;
+            let mut slot = splat(0);
+            if n_used > 1 {
+                tok = mul_hi(p, splat(n_used_mul));
+                slot = p - tok * splat(n_used);
+            }
+            let off = slot * splat(ids_nb0) + tok * splat(ids_nb1);
+            let eid = vgather_masked(ptr_ids, off, m, n_mats);
+            let bucket = select(eid < splat(n_mats), eid, splat(n_mats));
+            let _prev = svatomic_add(cnt, bucket, splat(1), m);
+        }
+    }
+    barrier();
+
+    // Pass 2a: Prefix sum of ceil(cnt[b] / tile_cols) on wave 0
+    if wid == 0 {
+        let mut running: u32 = 0;
+        for b in 0..n_buckets {
+            let c = sload(cnt, b);
+            sstore(tile_off, b, running);
+            running = running + ((c + tile_mask) >> TILE_SHIFT);
+        }
+        sstore(total_tiles_s, 0, running);
+    }
+    barrier();
+
+    let total_tiles = sload(total_tiles_s, 0);
+
+    // Pass 2b: Write (eid, n_cols) header for every active tile
+    let mut b = wid;
+    while b < n_buckets {
+        let mut rem = sload(cnt, b);
+        let mut t = sload(tile_off, b);
+        let mut eid_hdr = b;
+        if b == n_mats {
+            eid_hdr = 0xfffffffe;
+        }
+        while rem > 0 {
+            let n_cols = min(tile_cols, rem);
+            let meta_w = t << (meta_shift - 2);
+            store(ptr_tiles + meta_w, eid_hdr);
+            store(ptr_tiles + (meta_w + 1), n_cols);
+            rem = rem - n_cols;
+            t = t + 1;
+        }
+        b = b + NUM_WAVES;
+    }
+
+    // Pass 2c: Mark trailing unused tiles with eid = -1, n_cols = 0
+    for base in total_tiles..max_tiles step wg_stride {
+        let lb = base + w_off;
+        if lb < max_tiles {
+            let t = splat(lb) + lane_id();
+            let m = t < splat(max_tiles);
+            let byte_off = t << splat(meta_shift);
+            vscatter_masked(ptr_tiles, byte_off, splat(0xffffffff), m);
+            vscatter_masked(ptr_tiles, byte_off + splat(4), splat(0), m);
+        }
+    }
+    barrier();
+
+    // Pass 3: Scatter packed_st = (tok << 16) | slot into tile_meta[t].packed_st[c]
+    for base in 0..total_pairs step wg_stride {
+        let lb = base + w_off;
+        if lb < total_pairs {
+            let p = splat(lb) + lane_id();
+            let m = p < splat(total_pairs);
+            let mut tok = p;
+            let mut slot = splat(0);
+            if n_used > 1 {
+                tok = mul_hi(p, splat(n_used_mul));
+                slot = p - tok * splat(n_used);
+            }
+            let off = slot * splat(ids_nb0) + tok * splat(ids_nb1);
+            let eid = vgather_masked(ptr_ids, off, m, n_mats);
+            let bucket = select(eid < splat(n_mats), eid, splat(n_mats));
+            let pos = svatomic_add(write_pos, bucket, splat(1), m);
+            let t_base = svload_at(tile_off, bucket);
+            let t_idx = t_base + (pos >> splat(TILE_SHIFT));
+            let col = pos & splat(tile_mask);
+            let dst_off = (t_idx << splat(meta_shift)) + (col << splat(2)) + splat(8);
+            let packed = (tok << splat(16)) | slot;
+            vscatter_masked(ptr_tiles, dst_off, packed, m);
+        }
+    }
+}

@@ -1,0 +1,172 @@
+// Portable Multi-WG Parallel TOP_K Pass 4: Finish Candidates via 3x 7-bit Radix Select (top_k_mwg_finish.spasm)
+// Launch: grid = (256, 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel top_k_mwg_finish(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ptr_hist: ptr<u32>,
+    ptr_meta: ptr<u32>,
+    ptr_cand: ptr<u32>,
+    ne0: u32,
+    k: u32,
+    n_wg: u32,
+    chunk: u32,
+    pad0: u32,
+    pad1: u32,
+) {
+    shared hist: [u32; 128];
+    shared s_state: [u32; 3];
+    shared w_gt: [u32; 8];
+    shared w_eq: [u32; 8];
+
+    let bin0 = load(ptr_meta + 0);
+    let gt0 = load(ptr_meta + 1);
+    let rem0 = load(ptr_meta + 2);
+    let bin0_cnt = load(ptr_meta + 3);
+
+    if rem0 == 0 {
+        return;
+    }
+
+    let wid = wave_id();
+    let w_off = wid * W;
+    let wg_stride = NUM_WAVES * W;
+    let d_out = ptr_dst + gt0;
+
+    // Fast path: rem0 == bin0_cnt -> copy all candidate indices directly
+    if rem0 == bin0_cnt {
+        for base in 0..bin0_cnt step wg_stride {
+            let lb = base + w_off;
+            if lb < bin0_cnt {
+                let idx = splat(lb) + lane_id();
+                let m = idx < splat(bin0_cnt);
+                let ci = vgather_masked(ptr_cand, (idx << splat(3)) + splat(4), m, 0);
+                vstore_masked(d_out + lb, ci, m);
+            }
+        }
+        return;
+    }
+
+    // 3x 7-bit radix passes over bits [20..14], [13..7], [6..0]
+    let mut prefix_mask: u32 = 0xffe00000;
+    let mut prefix_val: u32 = (2047 - bin0) << 21;
+    let mut rem_k = rem0;
+    let mut gt_total: u32 = 0;
+    let mut shift: u32 = 14;
+
+    for pass in 0..3 {
+        // Zero 128-bin histogram
+        for b in 0..128 step wg_stride {
+            let lb = b + w_off;
+            if lb < 128 {
+                if lb + W <= 128 {
+                    svstore(hist, lb, splat(0));
+                } else {
+                    for j in lb..128 {
+                        sstore(hist, j, 0);
+                    }
+                }
+            }
+        }
+        barrier();
+
+        // Build 128-bin histogram over matching candidates
+        for base in 0..bin0_cnt step wg_stride {
+            let lb = base + w_off;
+            if lb < bin0_cnt {
+                let idx = splat(lb) + lane_id();
+                let m_in = idx < splat(bin0_cnt);
+                let key = vgather_masked(ptr_cand, idx << splat(3), m_in, 0);
+                let m_match = m_in && ((key & splat(prefix_mask)) == splat(prefix_val));
+                let bin = splat(127) - ((key >> splat(shift)) & splat(127));
+                let _prev = svatomic_add(hist, bin, splat(1), m_match);
+            }
+        }
+        barrier();
+
+        // Pick threshold bin on wave 0
+        if wid == 0 {
+            let mut running: u32 = 0;
+            let mut found = false;
+            for b in 0..128 {
+                let c = sload(hist, b);
+                if !found && (running < rem_k) && (running + c >= rem_k) {
+                    found = true;
+                    sstore(s_state, 0, prefix_val | ((127 - b) << shift));
+                    sstore(s_state, 1, rem_k - running);
+                    sstore(s_state, 2, gt_total + running);
+                }
+                running = running + c;
+            }
+        }
+        barrier();
+
+        prefix_val = sload(s_state, 0);
+        rem_k = sload(s_state, 1);
+        gt_total = sload(s_state, 2);
+        prefix_mask = prefix_mask | (127 << shift);
+        if shift >= 7 {
+            shift = shift - 7;
+        }
+    }
+
+    // Emit candidates with key > prefix_val and first (rem0 - gt_total) with key == prefix_val
+    let eq_limit = rem0 - gt_total;
+    let mut gt_pos: u32 = 0;
+    let mut eq_pos: u32 = 0;
+    let mut base: u32 = 0;
+    while (base < bin0_cnt) && ((gt_pos < gt_total) || (eq_pos < eq_limit)) {
+        let lb = base + w_off;
+        let idx = splat(lb) + lane_id();
+        let m_in = idx < splat(bin0_cnt);
+        let key = vgather_masked(ptr_cand, idx << splat(3), m_in, 0);
+        let ci = vgather_masked(ptr_cand, (idx << splat(3)) + splat(4), m_in, 0);
+
+        let m_gt = m_in && (key > splat(prefix_val));
+        let m_eq = m_in && (key == splat(prefix_val));
+
+        let gt_rank = mask_prefix_count(m_gt);
+        let eq_rank = mask_prefix_count(m_eq);
+        let gt_wcnt = mask_count(m_gt);
+        let eq_wcnt = mask_count(m_eq);
+
+        let mut gt_woff: u32 = 0;
+        let mut eq_woff: u32 = 0;
+        let mut tile_gt = gt_wcnt;
+        let mut tile_eq = eq_wcnt;
+
+        if const NUM_WAVES > 1 {
+            sstore(w_gt, wid, gt_wcnt);
+            sstore(w_eq, wid, eq_wcnt);
+            barrier();
+            tile_gt = 0;
+            tile_eq = 0;
+            @unroll for w in 0..NUM_WAVES {
+                let cg = sload(w_gt, w);
+                let ce = sload(w_eq, w);
+                if w < wid {
+                    gt_woff = gt_woff + cg;
+                    eq_woff = eq_woff + ce;
+                }
+                tile_gt = tile_gt + cg;
+                tile_eq = tile_eq + ce;
+            }
+            barrier();
+        }
+
+        if mask_any(m_gt) {
+            let dst_off = (splat(gt_pos + gt_woff) + gt_rank) << splat(2);
+            vscatter_masked(d_out, dst_off, ci, m_gt);
+        }
+        let eq_slot = splat(eq_pos + eq_woff) + eq_rank;
+        let m_eq_emit = m_eq && (eq_slot < splat(eq_limit));
+        if mask_any(m_eq_emit) {
+            let dst_off = (splat(gt_total) + eq_slot) << splat(2);
+            vscatter_masked(d_out, dst_off, ci, m_eq_emit);
+        }
+
+        gt_pos = gt_pos + tile_gt;
+        eq_pos = eq_pos + tile_eq;
+        base = base + wg_stride;
+    }
+}

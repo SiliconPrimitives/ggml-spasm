@@ -1,0 +1,108 @@
+// Portable Fused SITU Activation F32 [+ optional SoA Q8_1 Quantizer] (Inkling2 MoE)
+// dst = (beta * tanh(gate * inv_beta) * sigmoid(gate)) * ((lb != 0) ? (lb * tanh(up * inv_lb)) : up)
+// Launch: grid = (align_up(ne0, 64), ne1, ne2), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel situ_f32(
+    ptr_gate: ptr<f32>,
+    ptr_up: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    ne0: u32,
+    inv_beta: f32,
+    beta: f32,
+    inv_lb: f32,
+    lb: f32,
+    g_nb1: u32,
+    g_nb2: u32,
+    u_nb1: u32,
+    u_nb2: u32,
+    d_nb1: u32,
+    d_nb2: u32,
+    ne1: u32,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    pad0: u32,
+    pad1: u32,
+) {
+    shared blk_f: [f32; 64];
+
+    let i1 = gid.y;
+    let i2 = gid.z;
+    let pg = row_ptr2d(ptr_gate, i1, g_nb1, i2, g_nb2);
+    let pu = row_ptr2d(ptr_up, i1, u_nb1, i2, u_nb2);
+    let pd = row_ptr2d(ptr_dst, i1, d_nb1, i2, d_nb2);
+
+    let tile_base = gid.x * 64;
+    let has_lb = lb != 0.0;
+    let do_q8 = !is_null(ptr_qs);
+
+    let w_off = wave_id() * W;
+    let wg_stride = NUM_WAVES * W;
+
+    for off in 0..64 step wg_stride {
+        let lb_i = tile_base + off + w_off;
+        if lb_i < ne0 {
+            let idx = splat(lb_i) + lane_id();
+            let m = idx < splat(ne0);
+            let gv = vload_masked(pg + lb_i, m, 0.0);
+            let mut uv = vload_masked(pu + lb_i, m, 0.0);
+
+            let sig = rcp(splat(1.0) + exp(-gv));
+            let act = splat(beta) * tanh(gv * splat(inv_beta)) * sig;
+            if has_lb {
+                uv = splat(lb) * tanh(uv * splat(inv_lb));
+            }
+            let out_v = act * uv;
+            vstore_masked(pd + lb_i, out_v, m);
+            if do_q8 {
+                svstore(blk_f, off + w_off, out_v);
+            }
+        }
+    }
+
+    if do_q8 {
+        barrier();
+        let col_idx = i2 * ne1 + i1;
+        let p_qs = byte_offset(ptr_qs, mul_wide(col_idx, ne0));
+        let p_ds = byte_offset(ptr_ds, mul_wide(col_idx, ne0 >> 2));
+
+        let inv_127: f32 = 1.0 / 127.0;
+        let wid = wave_id();
+        let mut b = wid;
+        while b < 2 {
+            let blk_off = b * 32;
+            let elem_base = tile_base + blk_off;
+            if elem_base < ne0 {
+                let mut amax: f32 = 0.0;
+                for c in 0..32 step W {
+                    let v = svload(blk_f, blk_off + c);
+                    amax = max(amax, reduce_max(abs(v)));
+                }
+                let d_scale = amax * inv_127;
+                let mut inv_d: f32 = 0.0;
+                if amax > 0.0 {
+                    inv_d = 127.0 * rcp(amax);
+                }
+                let vinv_d = splat(inv_d);
+                let mut sum_lo: i32 = 0 as i32;
+                let mut sum_hi: i32 = 0 as i32;
+                for c in 0..32 step W {
+                    let v = svload(blk_f, blk_off + c);
+                    let scaled = max(min(v * vinv_d, splat(127.0)), splat(-127.0));
+                    let qi = floor(scaled + select(scaled >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
+                    vstore(p_qs + (elem_base + c), qi as vec<i8>);
+                    let lane_c = splat(c) + lane_id();
+                    let m_lo = lane_c < splat(16);
+                    sum_lo = sum_lo + reduce_sum(select(m_lo, qi, splat(0 as i32)));
+                    sum_hi = sum_hi + reduce_sum(select(!m_lo, qi, splat(0 as i32)));
+                }
+                let packed_s = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                let blk_idx = elem_base >> 5;
+                store(p_ds + (blk_idx << 1), bitcast_u32(d_scale));
+                store(p_ds + ((blk_idx << 1) + 1), packed_s);
+            }
+            b = b + NUM_WAVES;
+        }
+    }
+}

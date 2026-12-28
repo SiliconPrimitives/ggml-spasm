@@ -1,0 +1,97 @@
+// Portable Multi-WG Parallel TOP_K Pass 3: Parallel Filter & Emit (top_k_mwg_filter.spasm)
+// Launch: grid = (n_wg * 256, 1, 1), wg = (256, 1, 1) on RDNA
+fn f32_to_asc_key(v: vec<f32>) -> vec<u32> {
+    let bits = bitcast_u32(v + splat(0.0));
+    let sgn = ((bits as vec<i32>) >> splat(31 as i32)) as vec<u32>;
+    return bits ^ (sgn | splat(0x80000000));
+}
+
+@waves(8)
+kernel top_k_mwg_filter(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ptr_hist: ptr<u32>,
+    ptr_meta: ptr<u32>,
+    ptr_cand: ptr<u32>,
+    ne0: u32,
+    k: u32,
+    n_wg: u32,
+    chunk: u32,
+    pad0: u32,
+    pad1: u32,
+) {
+    shared w_gt: [u32; 8];
+    shared w_eq: [u32; 8];
+
+    let wg_id = gid.x;
+    let bin0 = load(ptr_meta + 0);
+    let mut gt_pos = load(ptr_meta + (4 + wg_id));
+    let mut eq_pos = load(ptr_meta + (36 + wg_id));
+
+    let start = min(wg_id * chunk, ne0);
+    let end = min(start + chunk, ne0);
+    if start >= end {
+        return;
+    }
+
+    let wid = wave_id();
+    let w_off = wid * W;
+    let wg_stride = NUM_WAVES * W;
+
+    let mut base = start;
+    while base < end {
+        let lb = base + w_off;
+        let idx = splat(lb) + lane_id();
+        let m_in = idx < splat(end);
+
+        let vf = vload_masked(ptr_src + lb, m_in, 0.0);
+        let key = f32_to_asc_key(vf);
+        let bin = splat(2047) - (key >> splat(21));
+
+        let m_gt = m_in && (bin < splat(bin0));
+        let m_eq = m_in && (bin == splat(bin0));
+
+        let gt_rank = mask_prefix_count(m_gt);
+        let eq_rank = mask_prefix_count(m_eq);
+        let gt_wcnt = mask_count(m_gt);
+        let eq_wcnt = mask_count(m_eq);
+
+        let mut gt_woff: u32 = 0;
+        let mut eq_woff: u32 = 0;
+        let mut tile_gt = gt_wcnt;
+        let mut tile_eq = eq_wcnt;
+
+        if const NUM_WAVES > 1 {
+            sstore(w_gt, wid, gt_wcnt);
+            sstore(w_eq, wid, eq_wcnt);
+            barrier();
+            tile_gt = 0;
+            tile_eq = 0;
+            @unroll for w in 0..NUM_WAVES {
+                let cg = sload(w_gt, w);
+                let ce = sload(w_eq, w);
+                if w < wid {
+                    gt_woff = gt_woff + cg;
+                    eq_woff = eq_woff + ce;
+                }
+                tile_gt = tile_gt + cg;
+                tile_eq = tile_eq + ce;
+            }
+            barrier();
+        }
+
+        if mask_any(m_gt) {
+            let dst_off = (splat(gt_pos + gt_woff) + gt_rank) << splat(2);
+            vscatter_masked(ptr_dst, dst_off, idx, m_gt);
+        }
+        if mask_any(m_eq) {
+            let cand_off = (splat(eq_pos + eq_woff) + eq_rank) << splat(3);
+            vscatter_masked(ptr_cand, cand_off, key, m_eq);
+            vscatter_masked(ptr_cand, cand_off + splat(4), idx, m_eq);
+        }
+
+        gt_pos = gt_pos + tile_gt;
+        eq_pos = eq_pos + tile_eq;
+        base = base + wg_stride;
+    }
+}

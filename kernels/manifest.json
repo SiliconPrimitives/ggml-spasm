@@ -720,6 +720,21 @@
     "defines": "TILE_SHIFT=6"
   },
   {
+    "kernel": "common/moe_group_ids.spcl",
+    "name": "moe_group_ids",
+    "defines": "TILE_SHIFT=3"
+  },
+  {
+    "kernel": "common/moe_group_ids.spcl",
+    "name": "moe_group_ids",
+    "defines": "TILE_SHIFT=5"
+  },
+  {
+    "kernel": "common/moe_group_ids.spcl",
+    "name": "moe_group_ids",
+    "defines": "TILE_SHIFT=6"
+  },
+  {
     "kernel": "amd/rdna/rdna35/rms_norm_mul_q8_1_w64.spasm",
     "name": "rms_norm_mul_q8_1_w64",
     "defines": "IS_ADD=1"
@@ -756,6 +771,36 @@
   },
   {
     "kernel": "amd/rdna/rope_fused.spasm",
+    "name": "rope_fused",
+    "defines": "IS_MROPE=0,DST_FMT=2"
+  },
+  {
+    "kernel": "common/rope_fused.spcl",
+    "name": "rope_fused",
+    "defines": "IS_MROPE=1,DST_FMT=1"
+  },
+  {
+    "kernel": "common/rope_fused.spcl",
+    "name": "rope_fused",
+    "defines": "IS_MROPE=1,DST_FMT=2"
+  },
+  {
+    "kernel": "common/rope_fused.spcl",
+    "name": "rope_fused",
+    "defines": "IS_MROPE=1,DST_FMT=0"
+  },
+  {
+    "kernel": "common/rope_fused.spcl",
+    "name": "rope_fused",
+    "defines": "IS_MROPE=0,DST_FMT=0"
+  },
+  {
+    "kernel": "common/rope_fused.spcl",
+    "name": "rope_fused",
+    "defines": "IS_MROPE=0,DST_FMT=1"
+  },
+  {
+    "kernel": "common/rope_fused.spcl",
     "name": "rope_fused",
     "defines": "IS_MROPE=0,DST_FMT=2"
   },

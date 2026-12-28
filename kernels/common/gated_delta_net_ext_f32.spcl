@@ -1,0 +1,181 @@
+// Portable Extended GATED_DELTA_NET F32 (S_v in 1..256, K >= 1 snapshots, KDA & GDN, optional replay)
+// Launch (per sequence): grid = (S_v * 32, H, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(1)
+kernel gated_delta_net_ext_f32(
+    ptr_q: ptr<f32>,
+    ptr_k: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_g: ptr<f32>,
+    ptr_beta: ptr<f32>,
+    ptr_state_in: ptr<f32>,
+    ptr_attn_out: ptr<f32>,
+    ptr_state_out: ptr<f32>,
+    ptr_pk: ptr<f32>,
+    ptr_pv: ptr<f32>,
+    ptr_pgb: ptr<f32>,
+    ptr_n_rep: ptr<u32>,
+    snap_stride: u64,
+    n_tokens: u32,
+    H: u32,
+    H_q: u32,
+    H_k: u32,
+    nbq1: u32,
+    nbq2: u32,
+    nbk1: u32,
+    nbk2: u32,
+    nbv1: u32,
+    nbv2: u32,
+    nbg1: u32,
+    nbg2: u32,
+    nbb1: u32,
+    nbb2: u32,
+    flags_sv: u32,
+    scale: f32,
+    K: u32,
+    n_pend: u32,
+    keep: u32,
+    pk_nb1: u32,
+    pk_nb2: u32,
+    pv_nb1: u32,
+    pv_nb2: u32,
+    pgb_nb1: u32,
+    pgb_nb2: u32,
+    pad: u32,
+) {
+    shared st: [f32; 256];
+
+    let j = gid.x;
+    let h = gid.y;
+    let S_v = flags_sv >> 16;
+
+    let mut iq = h;
+    while iq >= H_q { iq = iq - H_q; }
+    let mut ik = h;
+    while ik >= H_k { ik = ik - H_k; }
+
+    let ps_out = byte_offset(ptr_state_out, mul_wide(h * S_v + j, S_v << 2));
+    if S_v > 0 {
+        let ps_in = byte_offset(ptr_state_in, mul_wide(h * S_v + j, S_v << 2));
+        for c in 0..S_v step W {
+            let m = (splat(c) + lane_id()) < splat(S_v);
+            svstore(st, c, vload_masked(ps_in + c, m, 0.0));
+        }
+    }
+
+    // Optional pending-token replay (scoped so replay pointers reclaim SGPRs)
+    if !is_null(ptr_pk) {
+        let n_rep = load(ptr_n_rep);
+        let mut r_pk = row_ptr(ptr_pk, ik, pk_nb1);
+        let mut r_pv = row_ptr(ptr_pv, h, pv_nb1) + j;
+        let mut r_pg = row_ptr(ptr_pgb, h, pgb_nb1);
+        let mut r_pb = byte_offset(r_pg, mul_wide(n_pend, pgb_nb2));
+
+        for r in 0..n_rep {
+            let v_val = load(r_pv);
+            let beta = load(r_pb);
+            let mut eg_s = 1.0;
+            if (flags_sv & 1) == 0 {
+                eg_s = exp(load(r_pg));
+            }
+
+            let mut kv_dot = splat(0.0);
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                let mut sv = svload(st, c);
+                if (flags_sv & 1) != 0 {
+                    sv = sv * exp(vload_masked(r_pg + c, m, 0.0));
+                } else {
+                    sv = sv * splat(eg_s);
+                }
+                svstore(st, c, sv);
+                kv_dot = fma(sv, vload_masked(r_pk + c, m, 0.0), kv_dot);
+            }
+            let vdelta = splat((v_val - reduce_sum(kv_dot)) * beta);
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                svstore(st, c, fma(vload_masked(r_pk + c, m, 0.0), vdelta, svload(st, c)));
+            }
+
+            r_pk = byte_offset(r_pk, pk_nb2);
+            r_pv = byte_offset(r_pv, pv_nb2);
+            r_pg = byte_offset(r_pg, pgb_nb2);
+            r_pb = byte_offset(r_pb, pgb_nb2);
+        }
+
+        if keep != 0 {
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                vstore_masked(ps_out + c, svload(st, c), m);
+            }
+        }
+    }
+
+    // Main token loop (scoped so pointers don't overlap replay pointers)
+    if n_tokens > 0 {
+        let mut pq = row_ptr(ptr_q, iq, nbq1);
+        let mut pk = row_ptr(ptr_k, ik, nbk1);
+        let mut pv = row_ptr(ptr_v, h, nbv1) + j;
+        let mut pg = row_ptr(ptr_g, h, nbg1);
+        let mut pb = row_ptr(ptr_beta, h, nbb1);
+        let mut pa_out = ptr_attn_out + (h * S_v + j);
+
+        for t in 0..n_tokens {
+            let v_val = load(pv);
+            let beta = load(pb);
+            let mut eg_s = 1.0;
+            if (flags_sv & 1) == 0 {
+                eg_s = exp(load(pg));
+            }
+
+            let mut kv_dot = splat(0.0);
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                let mut sv = svload(st, c);
+                if (flags_sv & 1) != 0 {
+                    sv = sv * exp(vload_masked(pg + c, m, 0.0));
+                } else {
+                    sv = sv * splat(eg_s);
+                }
+                svstore(st, c, sv);
+                kv_dot = fma(sv, vload_masked(pk + c, m, 0.0), kv_dot);
+            }
+
+            let vdelta = splat((v_val - reduce_sum(kv_dot)) * beta);
+            let mut q_dot = splat(0.0);
+            for c in 0..S_v step W {
+                let m = (splat(c) + lane_id()) < splat(S_v);
+                let s_new = fma(vload_masked(pk + c, m, 0.0), vdelta, svload(st, c));
+                svstore(st, c, s_new);
+                q_dot = fma(s_new, vload_masked(pq + c, m, 0.0), q_dot);
+            }
+            store(pa_out, reduce_sum(q_dot) * scale);
+
+            if K > 1 {
+                let slot = n_tokens - 1 - t;
+                if slot < K {
+                    let p_snap = byte_offset(ps_out, (slot as u64) * snap_stride);
+                    for c in 0..S_v step W {
+                        let m = (splat(c) + lane_id()) < splat(S_v);
+                        vstore_masked(p_snap + c, svload(st, c), m);
+                    }
+                }
+            }
+
+            pq = byte_offset(pq, nbq2);
+            pk = byte_offset(pk, nbk2);
+            pv = byte_offset(pv, nbv2);
+            pg = byte_offset(pg, nbg2);
+            pb = byte_offset(pb, nbb2);
+            pa_out = byte_offset(pa_out, (H * S_v) << 2);
+        }
+    }
+
+    if (K == 1) && (keep == 0) {
+        for c in 0..S_v step W {
+            let m = (splat(c) + lane_id()) < splat(S_v);
+            vstore_masked(ps_out + c, svload(st, c), m);
+        }
+    }
+}

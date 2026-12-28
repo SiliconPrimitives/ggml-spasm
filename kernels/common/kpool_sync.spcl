@@ -1,0 +1,102 @@
+// Portable fallback for Sparse Indexer K-Pool Shadow Cache Sync (kpool_sync.spasm)
+// Launch: grid = (((n_pool + 1023) / 1024) * 256, 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel kpool_sync(
+    ptr_k_src: ptr<u32>,
+    ptr_ids: ptr<u32>,
+    ptr_shadow_k: ptr<u32>,
+    ptr_shadow_id: ptr<u32>,
+    ptr_dirty0: ptr<u32>,
+    ptr_dirty1: ptr<u32>,
+    n_pool: u32,
+    prev_n_pool: u32,
+    k_nb1: u32,
+    row_bytes: u32,
+    flags: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+) {
+    let slot_start = gid.x * 1024;
+    if slot_start >= n_pool {
+        return;
+    }
+    let slot_end = min(slot_start + 1024, n_pool);
+    let force_all = (flags & 1) != 0;
+
+    let n_d0 = (flags >> 8) & 15;
+    let d0_stride: u32 = select_u32((flags & 4096) != 0, 2, 1);
+    let n_d1 = (flags >> 16) & 15;
+    let d1_stride: u32 = select_u32((flags & 1048576) != 0, 2, 1);
+
+    let mut d0_0: u32 = 0xffffffff;
+    let mut d0_1: u32 = 0xffffffff;
+    let mut d0_2: u32 = 0xffffffff;
+    let mut d0_3: u32 = 0xffffffff;
+    if !force_all && (n_d0 > 0) {
+        d0_0 = load(ptr_dirty0);
+        if n_d0 > 1 { d0_1 = load(ptr_dirty0 + d0_stride); }
+        if n_d0 > 2 { d0_2 = load(ptr_dirty0 + d0_stride * 2); }
+        if n_d0 > 3 { d0_3 = load(ptr_dirty0 + d0_stride * 3); }
+    }
+    let mut d1_0: u32 = 0xffffffff;
+    let mut d1_1: u32 = 0xffffffff;
+    let mut d1_2: u32 = 0xffffffff;
+    let mut d1_3: u32 = 0xffffffff;
+    if !force_all && (n_d1 > 0) {
+        d1_0 = load(ptr_dirty1);
+        if n_d1 > 1 { d1_1 = load(ptr_dirty1 + d1_stride); }
+        if n_d1 > 2 { d1_2 = load(ptr_dirty1 + d1_stride * 2); }
+        if n_d1 > 3 { d1_3 = load(ptr_dirty1 + d1_stride * 3); }
+    }
+
+    let row_words = row_bytes >> 2;
+    let mut slot = slot_start + wave_id();
+    while slot < slot_end {
+        let src_id = load(ptr_ids + slot);
+        let mut need_copy = force_all || (slot >= prev_n_pool);
+        if !need_copy {
+            let sh_id = load(ptr_shadow_id + slot);
+            if src_id != sh_id {
+                need_copy = true;
+            }
+        }
+        if !need_copy && (n_d0 > 0) {
+            if (src_id == d0_0)
+                || ((n_d0 > 1) && (src_id == d0_1))
+                || ((n_d0 > 2) && (src_id == d0_2))
+                || ((n_d0 > 3) && (src_id == d0_3))
+            {
+                need_copy = true;
+            }
+        }
+        if !need_copy && (n_d1 > 0) {
+            if (src_id == d1_0)
+                || ((n_d1 > 1) && (src_id == d1_1))
+                || ((n_d1 > 2) && (src_id == d1_2))
+                || ((n_d1 > 3) && (src_id == d1_3))
+            {
+                need_copy = true;
+            }
+        }
+        if need_copy {
+            let ps = byte_offset(ptr_k_src, mul_wide(src_id, k_nb1));
+            let pd = byte_offset(ptr_shadow_k, mul_wide(slot, row_bytes));
+            for w in 0..row_words step W {
+                let m = (splat(w) + lane_id()) < splat(row_words);
+                let v = vload_masked(ps + w, m, 0);
+                vstore_masked(pd + w, v, m);
+            }
+            store(ptr_shadow_id + slot, src_id);
+        }
+        slot = slot + NUM_WAVES;
+    }
+}
+
+fn select_u32(cond: bool, a: u32, b: u32) -> u32 {
+    let mut r = b;
+    if cond {
+        r = a;
+    }
+    return r;
+}

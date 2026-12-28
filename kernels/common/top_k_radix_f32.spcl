@@ -1,0 +1,147 @@
+// Portable Single-Dispatch 3D-Batched Radix-Select TOP_K F32 -> I32 (top_k_radix_f32.spasm)
+// Launch: grid = (256, ne1, ne2), wg = (256, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+fn f32_to_asc_key(v: vec<f32>) -> vec<u32> {
+    let bits = bitcast_u32(v + splat(0.0));
+    let sgn = ((bits as vec<i32>) >> splat(31 as i32)) as vec<u32>;
+    return bits ^ (sgn | splat(0x80000000));
+}
+
+@waves(8)
+kernel top_k_radix_f32(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ne0: u32,
+    k: u32,
+    n_chunks: u32,
+    src_nb1: u32,
+    src_nb2: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    chunk_size: u32,
+) {
+    shared hist: [u32; 256];
+    shared s_state: [u32; 3];
+    shared w_gt: [u32; 8];
+    shared w_eq: [u32; 8];
+
+    let s = row_ptr2d(ptr_src, gid.y, src_nb1, gid.z, src_nb2);
+    let d = row_ptr2d(ptr_dst as ptr<f32>, gid.y, dst_nb1, gid.z, dst_nb2) as ptr<u32>;
+
+    let wid = wave_id();
+    let w_off = wid * W;
+    let wg_stride = NUM_WAVES * W;
+
+    // 4x 8-bit radix passes over bits [31..24], [23..16], [15..8], [7..0]
+    let mut prefix_mask: u32 = 0;
+    let mut prefix_val: u32 = 0;
+    let mut rem_k = k;
+    let mut gt_total: u32 = 0;
+    let mut shift: u32 = 24;
+
+    for pass in 0..4 {
+        for b in 0..256 step wg_stride {
+            svstore(hist, b + w_off, splat(0));
+        }
+        barrier();
+
+        for base in 0..ne0 step wg_stride {
+            let lb = base + w_off;
+            if lb < ne0 {
+                let idx = splat(lb) + lane_id();
+                let m_in = idx < splat(ne0);
+                let vf = vload_masked(s + lb, m_in, 0.0);
+                let key = f32_to_asc_key(vf);
+                let m_match = m_in && ((key & splat(prefix_mask)) == splat(prefix_val));
+                let bin = splat(255) - ((key >> splat(shift)) & splat(255));
+                let _prev = svatomic_add(hist, bin, splat(1), m_match);
+            }
+        }
+        barrier();
+
+        if wid == 0 {
+            let mut running: u32 = 0;
+            let mut found = false;
+            for b in 0..256 {
+                let c = sload(hist, b);
+                if !found && (running < rem_k) && (running + c >= rem_k) {
+                    found = true;
+                    sstore(s_state, 0, prefix_val | ((255 - b) << shift));
+                    sstore(s_state, 1, rem_k - running);
+                    sstore(s_state, 2, gt_total + running);
+                }
+                running = running + c;
+            }
+        }
+        barrier();
+
+        prefix_val = sload(s_state, 0);
+        rem_k = sload(s_state, 1);
+        gt_total = sload(s_state, 2);
+        prefix_mask = (prefix_mask >> 8) | 0xff000000;
+        if shift >= 8 {
+            shift = shift - 8;
+        }
+    }
+
+    // Emit indices with key > prefix_val and first (k - gt_total) with key == prefix_val
+    let eq_limit = k - gt_total;
+    let mut gt_pos: u32 = 0;
+    let mut eq_pos: u32 = 0;
+    let mut base: u32 = 0;
+    while (base < ne0) && ((gt_pos < gt_total) || (eq_pos < eq_limit)) {
+        let lb = base + w_off;
+        let idx = splat(lb) + lane_id();
+        let m_in = idx < splat(ne0);
+        let vf = vload_masked(s + lb, m_in, 0.0);
+        let key = f32_to_asc_key(vf);
+
+        let m_gt = m_in && (key > splat(prefix_val));
+        let m_eq = m_in && (key == splat(prefix_val));
+
+        let gt_rank = mask_prefix_count(m_gt);
+        let eq_rank = mask_prefix_count(m_eq);
+        let gt_wcnt = mask_count(m_gt);
+        let eq_wcnt = mask_count(m_eq);
+
+        let mut gt_woff: u32 = 0;
+        let mut eq_woff: u32 = 0;
+        let mut tile_gt = gt_wcnt;
+        let mut tile_eq = eq_wcnt;
+
+        if const NUM_WAVES > 1 {
+            sstore(w_gt, wid, gt_wcnt);
+            sstore(w_eq, wid, eq_wcnt);
+            barrier();
+            tile_gt = 0;
+            tile_eq = 0;
+            @unroll for w in 0..NUM_WAVES {
+                let cg = sload(w_gt, w);
+                let ce = sload(w_eq, w);
+                if w < wid {
+                    gt_woff = gt_woff + cg;
+                    eq_woff = eq_woff + ce;
+                }
+                tile_gt = tile_gt + cg;
+                tile_eq = tile_eq + ce;
+            }
+            barrier();
+        }
+
+        if mask_any(m_gt) {
+            let dst_off = (splat(gt_pos + gt_woff) + gt_rank) << splat(2);
+            vscatter_masked(d, dst_off, idx, m_gt);
+        }
+        let eq_slot = splat(eq_pos + eq_woff) + eq_rank;
+        let m_eq_emit = m_eq && (eq_slot < splat(eq_limit));
+        if mask_any(m_eq_emit) {
+            let dst_off = (splat(gt_total) + eq_slot) << splat(2);
+            vscatter_masked(d, dst_off, idx, m_eq_emit);
+        }
+
+        gt_pos = gt_pos + tile_gt;
+        eq_pos = eq_pos + tile_eq;
+        base = base + wg_stride;
+    }
+}

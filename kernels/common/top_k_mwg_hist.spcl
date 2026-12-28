@@ -1,0 +1,67 @@
+// Portable Multi-WG Parallel TOP_K Pass 1: 11-bit (2048-bin) Histogram (top_k_mwg_hist.spasm)
+// Launch: grid = (n_wg * 256, 1, 1), wg = (256, 1, 1) on RDNA
+fn f32_to_desc_bin11(v: vec<f32>) -> vec<u32> {
+    let bits = bitcast_u32(v + splat(0.0));
+    let sgn = ((bits as vec<i32>) >> splat(31 as i32)) as vec<u32>;
+    let key = bits ^ (sgn | splat(0x80000000));
+    return splat(2047) - (key >> splat(21));
+}
+
+@waves(8)
+kernel top_k_mwg_hist(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ptr_hist: ptr<u32>,
+    ptr_meta: ptr<u32>,
+    ptr_cand: ptr<u32>,
+    ne0: u32,
+    k: u32,
+    n_wg: u32,
+    chunk: u32,
+    pad0: u32,
+    pad1: u32,
+) {
+    shared hist: [u32; 2048];
+
+    let wg_id = gid.x;
+    let wid = wave_id();
+    let w_off = wid * W;
+    let wg_stride = NUM_WAVES * W;
+
+    for base in 0..2048 step wg_stride {
+        svstore(hist, base + w_off, splat(0));
+    }
+    barrier();
+
+    let start = min(wg_id * chunk, ne0);
+    let end = min(start + chunk, ne0);
+
+    let vec4_step = wg_stride * 4;
+    let w4_off = w_off * 4;
+    let m_all = lane_id() < splat(W);
+    let mut base = start;
+    while base + vec4_step <= end {
+        let (v0, v1, v2, v3) = vload4(ptr_src + (base + w4_off));
+        let _a0 = svatomic_add(hist, f32_to_desc_bin11(v0), splat(1), m_all);
+        let _a1 = svatomic_add(hist, f32_to_desc_bin11(v1), splat(1), m_all);
+        let _a2 = svatomic_add(hist, f32_to_desc_bin11(v2), splat(1), m_all);
+        let _a3 = svatomic_add(hist, f32_to_desc_bin11(v3), splat(1), m_all);
+        base = base + vec4_step;
+    }
+    while base < end {
+        let lb = base + w_off;
+        if lb < end {
+            let m = (splat(lb) + lane_id()) < splat(end);
+            let vf = vload_masked(ptr_src + lb, m, 0.0);
+            let _a = svatomic_add(hist, f32_to_desc_bin11(vf), splat(1), m);
+        }
+        base = base + wg_stride;
+    }
+    barrier();
+
+    let dst_h = ptr_hist + (wg_id << 11);
+    for b in 0..2048 step wg_stride {
+        let lb = b + w_off;
+        vstore(dst_h + lb, svload(hist, lb));
+    }
+}

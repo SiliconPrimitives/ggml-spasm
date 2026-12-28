@@ -1,0 +1,163 @@
+// Shared portable `.spcl` block quantization & dequantization helpers (W-agnostic: 32, 16, 8).
+// Used by lightning_indexer, fwht_set_rows, rope_fused, attn_qkv_prep, get_rows, cpy, mul_mat, flash_attn.
+
+// Decode a single 32-element Q8_0 block (34 bytes: f16 d + i8[32] qs) into shared f32[dst_off..dst_off+32].
+fn dequant_q8_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let p_qs = (p_blk + 2) as ptr<i8>;
+    for c in 0..32 step W {
+        let q = (vload(p_qs + c) as vec<i32>) as vec<f32>;
+        svstore(dst, dst_off + c, q * d);
+    }
+}
+
+// Decode a single 32-element Q4_0 block (18 bytes: f16 d + u8[16] qs) into shared f32[dst_off..dst_off+32].
+fn dequant_q4_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let p_qs = p_blk + 2;
+    let m_all = lane_id() < splat(W);
+    for c in 0..32 step W {
+        let idx = splat(c) + lane_id();
+        let byte_i = idx & splat(15);
+        let shift = (idx >> splat(4)) << splat(2);
+        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+        let nib = ((b >> shift) & splat(15)) as vec<i32>;
+        let v = ((nib - splat(8 as i32)) as vec<f32>) * d;
+        svstore(dst, dst_off + c, v);
+    }
+}
+
+// Decode a single 32-element Q4_1 block (20 bytes: f16 d + f16 m + u8[16] qs) into shared f32.
+fn dequant_q4_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let dm = splat(load((p_blk + 2) as ptr<f16>));
+    let p_qs = p_blk + 4;
+    let m_all = lane_id() < splat(W);
+    for c in 0..32 step W {
+        let idx = splat(c) + lane_id();
+        let byte_i = idx & splat(15);
+        let shift = (idx >> splat(4)) << splat(2);
+        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+        let nib = ((b >> shift) & splat(15)) as vec<f32>;
+        svstore(dst, dst_off + c, fma(nib, d, dm));
+    }
+}
+
+// Decode a single 32-element Q5_0 block (22 bytes: f16 d + u16 qh_lo + u16 qh_hi + u8[16] qs) into shared f32.
+fn dequant_q5_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let qh_lo = load((p_blk + 2) as ptr<u16>) as u32;
+    let qh_hi = load((p_blk + 4) as ptr<u16>) as u32;
+    let qh = splat(qh_lo | (qh_hi << 16));
+    let p_qs = p_blk + 6;
+    let m_all = lane_id() < splat(W);
+    for c in 0..32 step W {
+        let idx = splat(c) + lane_id();
+        let byte_i = idx & splat(15);
+        let shift = (idx >> splat(4)) << splat(2);
+        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+        let lo4 = (b >> shift) & splat(15);
+        let hi1 = ((qh >> idx) & splat(1)) << splat(4);
+        let q = ((lo4 | hi1) as vec<i32>) - splat(16 as i32);
+        svstore(dst, dst_off + c, (q as vec<f32>) * d);
+    }
+}
+
+// Decode a single 32-element Q5_1 block (24 bytes: f16 d + f16 m + u32 qh + u8[16] qs) into shared f32.
+fn dequant_q5_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let dm = splat(load((p_blk + 2) as ptr<f16>));
+    let qh_lo = load((p_blk + 4) as ptr<u16>) as u32;
+    let qh_hi = load((p_blk + 6) as ptr<u16>) as u32;
+    let qh = splat(qh_lo | (qh_hi << 16));
+    let p_qs = p_blk + 8;
+    let m_all = lane_id() < splat(W);
+    for c in 0..32 step W {
+        let idx = splat(c) + lane_id();
+        let byte_i = idx & splat(15);
+        let shift = (idx >> splat(4)) << splat(2);
+        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+        let lo4 = (b >> shift) & splat(15);
+        let hi1 = ((qh >> idx) & splat(1)) << splat(4);
+        let q = (lo4 | hi1) as vec<f32>;
+        svstore(dst, dst_off + c, fma(q, d, dm));
+    }
+}
+
+// Decode IQ4_NL nibble (0..15) to signed i32 via constant table in shared i32[16].
+fn init_iq4nl_lut(lut: shared<i32>) {
+    sstore(lut, 0, -127 as i32);  sstore(lut, 1, -104 as i32);
+    sstore(lut, 2, -83 as i32);   sstore(lut, 3, -65 as i32);
+    sstore(lut, 4, -49 as i32);   sstore(lut, 5, -35 as i32);
+    sstore(lut, 6, -22 as i32);   sstore(lut, 7, -10 as i32);
+    sstore(lut, 8, 1 as i32);     sstore(lut, 9, 13 as i32);
+    sstore(lut, 10, 25 as i32);   sstore(lut, 11, 38 as i32);
+    sstore(lut, 12, 53 as i32);   sstore(lut, 13, 69 as i32);
+    sstore(lut, 14, 89 as i32);   sstore(lut, 15, 113 as i32);
+}
+
+fn dequant_iq4_nl_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
+    let d = splat(load(p_blk as ptr<f16>));
+    let p_qs = p_blk + 2;
+    let m_all = lane_id() < splat(W);
+    for c in 0..32 step W {
+        let idx = splat(c) + lane_id();
+        let byte_i = idx & splat(15);
+        let shift = (idx >> splat(4)) << splat(2);
+        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+        let nib = (b >> shift) & splat(15);
+        let q = svload_at(lut, nib) as vec<f32>;
+        svstore(dst, dst_off + c, q * d);
+    }
+}
+
+// Quantize 32 f32 values from shared[src_off..src_off+32] to one Q8_0 block (34 bytes: f16 d + i8[32] qs).
+fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
+    let mut amax: f32 = 0.0;
+    for c in 0..32 step W {
+        amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
+    }
+    let d = amax / 127.0;
+    let mut inv_d: f32 = 0.0;
+    if amax > 0.0 {
+        inv_d = 127.0 / amax;
+    }
+    store(p_dst as ptr<f16>, d);
+    let p_qs = (p_dst + 2) as ptr<i8>;
+    let vinv = splat(inv_d);
+    for c in 0..32 step W {
+        let v = svload(src, src_off + c);
+        let sc = max(min(v * vinv, splat(127.0)), splat(-127.0));
+        let qi = floor(sc + select(sc >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
+        vstore(p_qs + c, qi as vec<i8>);
+    }
+}
+
+// Quantize 32 f32 values from shared[src_off..src_off+32] to one Q4_0 block (18 bytes: f16 d + u8[16] qs).
+fn quant_q4_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
+    // Signed argmax(|x|) matching ggml Q4_0 convention: d = max_signed / -8.0
+    let mut max_abs: f32 = 0.0;
+    let mut max_val: f32 = 0.0;
+    for j in 0..32 {
+        let x = sload(src, src_off + j);
+        let ax = abs(x);
+        if ax > max_abs {
+            max_abs = ax;
+            max_val = x;
+        }
+    }
+    let d = max_val * (-0.125);
+    let mut inv_d: f32 = 0.0;
+    if d != 0.0 {
+        inv_d = 1.0 / d;
+    }
+    store(p_dst as ptr<f16>, d);
+    let p_qs = p_dst + 2;
+    for j in 0..16 {
+        let x0 = sload(src, src_off + j);
+        let x1 = sload(src, src_off + 16 + j);
+        let q0 = (min(max(x0 * inv_d + 8.5, 0.0), 15.0) as u32) & 15;
+        let q1 = (min(max(x1 * inv_d + 8.5, 0.0), 15.0) as u32) & 15;
+        store(p_qs + j, (q0 | (q1 << 4)) as u8);
+    }
+}

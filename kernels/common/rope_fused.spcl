@@ -1,0 +1,203 @@
+// Portable 2D-Batched Fused [RMS_NORM + [MUL]] + ROPE/MROPE -> F32 / F16 / Q8_0 (rope_fused.spasm)
+// Caller defines IS_MROPE (0 or 1) and DST_FMT (0=F32, 1=F16 SET_ROWS, 2=Q8_0 SET_ROWS)
+// Launch: grid = (ne1 * 32, ne2, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+include "inc/dequant.spcl";
+
+const IS_MROPE: u32 = 0;
+const DST_FMT: u32 = 0;
+
+@waves(1)
+kernel rope_fused(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u8>,
+    ptr_pos: ptr<i32>,
+    ptr_ff: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_idx: ptr<u32>,
+    ne0: u32,
+    n_dims: u32,
+    n_offs: u32,
+    flags: u32,
+    src_nb1: u32,
+    src_nb2: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    pos_nb0: u32,
+    idx_or_plane: u32,
+    freq_scale: f32,
+    log2_th_scale: f32,
+    eps: f32,
+    inv_ne0: f32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    mrope_idx_nb0: u32,
+    pad: u32,
+) {
+    shared buf: [f32; 1024];
+
+    let head = gid.x;
+    let tok = gid.y;
+    let ps = row_ptr2d(ptr_src, head, src_nb1, tok, src_nb2);
+
+    let mut pd = ptr_dst;
+    if const DST_FMT == 0 {
+        pd = byte_offset(byte_offset(ptr_dst, mul_wide(head, dst_nb1)), mul_wide(tok, dst_nb2));
+    } else {
+        let mut idx_stride = idx_or_plane;
+        if const IS_MROPE != 0 {
+            idx_stride = mrope_idx_nb0;
+        }
+        let dst_row = load(byte_offset(ptr_idx, mul_wide(tok, idx_stride)));
+        pd = byte_offset(byte_offset(ptr_dst, mul_wide(dst_row, dst_nb1)), mul_wide(head, dst_nb2));
+    }
+
+    // 1) Load row into shared buf + optional RMS_NORM + weight mul
+    let do_rms = (flags & 8) != 0;
+    let do_w = (flags & 16) != 0;
+    let mut sq_acc = splat(0.0);
+    for c in 0..ne0 step W {
+        let m = (splat(c) + lane_id()) < splat(ne0);
+        let x = vload_masked(ps + c, m, 0.0);
+        svstore(buf, c, x);
+        if do_rms {
+            sq_acc = fma(x, x, sq_acc);
+        }
+    }
+    if do_rms || do_w {
+        let mut rms_s: f32 = 1.0;
+        if do_rms {
+            rms_s = rsqrt(reduce_sum(sq_acc) * inv_ne0 + eps);
+        }
+        let vrms = splat(rms_s);
+        for c in 0..ne0 step W {
+            let m = (splat(c) + lane_id()) < splat(ne0);
+            let mut x = svload(buf, c) * vrms;
+            if do_w {
+                x = x * vload_masked(ptr_w + c, m, 1.0);
+            }
+            svstore(buf, c, x);
+        }
+    }
+
+    // 2) Optional RoPE / MRoPE / IMRoPE rotation
+    if n_dims > 0 {
+        let has_ff = (flags & 2) != 0;
+        let half = n_dims >> 1;
+        let pp = byte_offset(ptr_pos, mul_wide(tok, pos_nb0));
+
+        if const IS_MROPE == 0 {
+            let is_neox = (flags & 1) != 0;
+            let has_yarn = (flags & 4) != 0;
+            let pos_f = (load(pp) as f32) * freq_scale;
+            let ext_factor = bitcast_f32(p0);
+            let mscale_eff = bitcast_f32(p1);
+            let corr_low = bitcast_f32(p2);
+            let inv_corr_span = bitcast_f32(p3);
+
+            for i in 0..half {
+                let mut th_ext = pos_f * exp2(log2_th_scale * (i as f32));
+                if has_ff {
+                    th_ext = th_ext * rcp(load(ptr_ff + i));
+                }
+                let mut th = th_ext * freq_scale;
+                if !has_yarn {
+                    th = th_ext;
+                } else {
+                    let ramp = 1.0 - min(max(((i as f32) - corr_low) * inv_corr_span, 0.0), 1.0);
+                    let th_int = th_ext * freq_scale;
+                    th = fma(ramp * ext_factor, th_ext - th_int, th_int);
+                }
+                let c_v = cos(th) * mscale_eff;
+                let s_v = sin(th) * mscale_eff;
+                let mut i0 = n_offs + (i << 1);
+                let mut i1 = i0 + 1;
+                if is_neox {
+                    i0 = n_offs + i;
+                    i1 = i0 + half;
+                }
+                let a = sload(buf, i0);
+                let b = sload(buf, i1);
+                sstore(buf, i0, a * c_v - b * s_v);
+                sstore(buf, i1, a * s_v + b * c_v);
+            }
+        } else {
+            let is_imrope = (flags & 1) != 0;
+            let pos0 = (load(pp) as f32) * freq_scale;
+            let pos1 = (load(byte_offset(pp, idx_or_plane)) as f32) * freq_scale;
+            let pos2 = (load(byte_offset(pp, idx_or_plane * 2)) as f32) * freq_scale;
+            let pos3 = (load(byte_offset(pp, idx_or_plane * 3)) as f32) * freq_scale;
+            let s0 = p0;
+            let s01 = p0 + p1;
+            let s012 = s01 + p2;
+            let s_tot = p3;
+
+            for i in 0..half {
+                let mut im = i;
+                if s_tot > 0 {
+                    while im >= s_tot {
+                        im = im - s_tot;
+                    }
+                }
+                let mut pos_sel = pos3;
+                if is_imrope {
+                    let mut rem = im;
+                    while rem >= 3 {
+                        rem = rem - 3;
+                    }
+                    if (rem == 0) && (im < p0 * 3) {
+                        pos_sel = pos0;
+                    } else if (rem == 1) && (im < p1 * 3) {
+                        pos_sel = pos1;
+                    } else if (rem == 2) && (im < p2 * 3) {
+                        pos_sel = pos2;
+                    }
+                } else {
+                    if im < s0 {
+                        pos_sel = pos0;
+                    } else if im < s01 {
+                        pos_sel = pos1;
+                    } else if im < s012 {
+                        pos_sel = pos2;
+                    }
+                }
+                let mut th = pos_sel * exp2(log2_th_scale * (i as f32));
+                if has_ff {
+                    th = th * rcp(load(ptr_ff + i));
+                }
+                let c_v = cos(th);
+                let s_v = sin(th);
+                let i0 = n_offs + i;
+                let i1 = i0 + half;
+                let a = sload(buf, i0);
+                let b = sload(buf, i1);
+                sstore(buf, i0, a * c_v - b * s_v);
+                sstore(buf, i1, a * s_v + b * c_v);
+            }
+        }
+    }
+
+    // 3) Store output (F32 / F16 / Q8_0)
+    if const DST_FMT == 0 {
+        let pdf = pd as ptr<f32>;
+        for c in 0..ne0 step W {
+            let m = (splat(c) + lane_id()) < splat(ne0);
+            vstore_masked(pdf + c, svload(buf, c), m);
+        }
+    } else if const DST_FMT == 1 {
+        let pdh = pd as ptr<f16>;
+        for c in 0..ne0 step W {
+            let m = (splat(c) + lane_id()) < splat(ne0);
+            vstore_masked(pdh + c, svload(buf, c), m);
+        }
+    } else {
+        let n_blks = ne0 >> 5;
+        let mut p_out = pd;
+        for b in 0..n_blks {
+            quant_q8_0_blk_from_shared(buf, b << 5, p_out);
+            p_out = p_out + 34;
+        }
+    }
+}

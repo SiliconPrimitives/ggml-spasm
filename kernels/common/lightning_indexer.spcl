@@ -1,0 +1,118 @@
+// Portable GGML_OP_LIGHTNING_INDEXER fallback (lightning_indexer.spasm)
+// dst[ik, t, s] = m[ik, t, s%nm] + sum_{h=0..n_head-1} max(dot(q[:, h, t, s], k[:, ik, s]), 0) * w[h, t, s]
+// Launch: grid = (n_kv * 32, n_tokens, n_stream), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+include "inc/dequant.spcl";
+
+@waves(1)
+kernel lightning_indexer(
+    ptr_q: ptr<f32>,
+    ptr_k: ptr<u8>,
+    ptr_w: ptr<f32>,
+    ptr_m: ptr<f16>,
+    ptr_dst: ptr<f32>,
+    n_embd: u32,
+    n_head: u32,
+    k_type: u32,
+    m_s_mod: u32,
+    nbq1: u32,
+    nbq2: u32,
+    nbq3: u32,
+    nbk2: u32,
+    nbk3: u32,
+    nbw1: u32,
+    nbw3: u32,
+    nbm1: u32,
+    nbm3: u32,
+    nbd1: u32,
+    nbd3: u32,
+    n_kv: u32,
+    n_tokens: u32,
+    pad0: u32,
+    ptr_ids: ptr<u32>,
+    n_k_rows: u32,
+    pad1: u32,
+) {
+    shared iq4_lut: [i32; 16];
+    shared k_buf: [f32; 512];
+
+    let ik = gid.x;
+    let tok = gid.y;
+    let st = gid.z;
+
+    let mut pq = row_ptr2d(ptr_q, tok, nbq2, st, nbq3);
+    let pk_row = byte_offset(byte_offset(ptr_k, mul_wide(ik, nbk2)), mul_wide(st, nbk3));
+    let pw = row_ptr2d(ptr_w, tok, nbw1, st, nbw3);
+    let mut pm = byte_offset(ptr_m + ik, mul_wide(tok, nbm1));
+    if m_s_mod == 0 {
+        pm = byte_offset(pm, mul_wide(st, nbm3));
+    }
+    let pd = row_ptr2d(ptr_dst + ik, tok, nbd1, st, nbd3);
+
+    if k_type == 8 {
+        init_iq4nl_lut(iq4_lut);
+    }
+
+    // Step 1: Decode k_row[0..n_embd-1] into shared k_buf
+    if k_type == 0 {
+        let pkf = pk_row as ptr<f32>;
+        for c in 0..n_embd step W {
+            let m = (splat(c) + lane_id()) < splat(n_embd);
+            svstore(k_buf, c, vload_masked(pkf + c, m, 0.0));
+        }
+    } else if k_type == 1 {
+        let pkh = pk_row as ptr<f16>;
+        for c in 0..n_embd step W {
+            let m = (splat(c) + lane_id()) < splat(n_embd);
+            svstore(k_buf, c, vload_masked(pkh + c, m, 0.0));
+        }
+    } else if k_type == 2 {
+        let pkb = pk_row as ptr<bf16>;
+        for c in 0..n_embd step W {
+            let m = (splat(c) + lane_id()) < splat(n_embd);
+            svstore(k_buf, c, vload_masked(pkb + c, m, 0.0));
+        }
+    } else {
+        let mut p_blk = pk_row;
+        for c in 0..n_embd step 32 {
+            if k_type == 3 {
+                dequant_q8_0_blk_to_shared(p_blk, k_buf, c);
+                p_blk = p_blk + 34;
+            } else if k_type == 4 {
+                dequant_q4_0_blk_to_shared(p_blk, k_buf, c);
+                p_blk = p_blk + 18;
+            } else if k_type == 5 {
+                dequant_q4_1_blk_to_shared(p_blk, k_buf, c);
+                p_blk = p_blk + 20;
+            } else if k_type == 6 {
+                dequant_q5_0_blk_to_shared(p_blk, k_buf, c);
+                p_blk = p_blk + 22;
+            } else if k_type == 7 {
+                dequant_q5_1_blk_to_shared(p_blk, k_buf, c);
+                p_blk = p_blk + 24;
+            } else {
+                dequant_iq4_nl_blk_to_shared(p_blk, iq4_lut, k_buf, c);
+                p_blk = p_blk + 18;
+            }
+        }
+    }
+
+    // Step 2: sum_{h=0..n_head-1} max(dot(q[h], k), 0) * w[h]
+    let mut score: f32 = 0.0;
+    for h in 0..n_head {
+        let mut acc = splat(0.0);
+        for c in 0..n_embd step W {
+            let m = (splat(c) + lane_id()) < splat(n_embd);
+            let qv = vload_masked(pq + c, m, 0.0);
+            let kv = svload(k_buf, c);
+            acc = fma(qv, kv, acc);
+        }
+        let dot = max(reduce_sum(acc), 0.0);
+        let wh = load(pw + h);
+        score = fma(dot, wh, score);
+        pq = byte_offset(pq, nbq1);
+    }
+
+    let m_val = load(pm);
+    store(pd, score + m_val);
+}

@@ -1,0 +1,33 @@
+// Portable vectorized b128 DMA copy (u32 words) fallback for dma_copy_u32.spasm
+// Launch: grid = (align_up((n_u32 + 3) / 4, 256), 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel dma_copy_u32(
+    ptr_src: ptr<u32>,
+    ptr_dst: ptr<u32>,
+    n_u32: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+) {
+    let n_vec4 = n_u32 >> 2;
+    let wg_base = gid.x * 256;
+    let w_off = wave_id() * W;
+    let wg_stride = NUM_WAVES * W;
+
+    for off in 0..256 step wg_stride {
+        let vbase = wg_base + off + w_off;
+        if vbase < n_vec4 {
+            let m = (splat(vbase) + lane_id()) < splat(n_vec4);
+            let (a, b, c, d) = vload4_masked(ptr_src + (vbase << 2), m, 0);
+            vstore4_masked(ptr_dst + (vbase << 2), a, b, c, d, m);
+        }
+    }
+
+    let rem = n_u32 & 3;
+    if (rem != 0) && (gid.x == 0) && (wave_id() == 0) {
+        let tail_base = n_vec4 << 2;
+        for j in 0..rem {
+            store(ptr_dst + (tail_base + j), load(ptr_src + (tail_base + j)));
+        }
+    }
+}

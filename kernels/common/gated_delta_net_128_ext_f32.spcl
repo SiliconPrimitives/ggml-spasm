@@ -1,0 +1,176 @@
+// Portable 4-Row/Wave Extended GATED_DELTA_NET F32 (S_v = 128, K >= 1 snapshots, replay)
+// Launch (per sequence): grid = (1024, H, 1), wg = (128, 1, 1) on RDNA (each WG owns 16 rows j = wg_x*16..wg_x*16+15)
+include "inc/reduce.spcl";
+
+@waves(4)
+kernel gated_delta_net_128_ext_f32(
+    ptr_q: ptr<f32>,
+    ptr_k: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_g: ptr<f32>,
+    ptr_beta: ptr<f32>,
+    ptr_state_in: ptr<f32>,
+    ptr_attn_out: ptr<f32>,
+    ptr_state_out: ptr<f32>,
+    ptr_pk: ptr<f32>,
+    ptr_pv: ptr<f32>,
+    ptr_pgb: ptr<f32>,
+    ptr_n_rep: ptr<u32>,
+    snap_stride: u64,
+    n_tokens: u32,
+    H: u32,
+    H_q: u32,
+    H_k: u32,
+    nbq1: u32,
+    nbq2: u32,
+    nbk1: u32,
+    nbk2: u32,
+    nbv1: u32,
+    nbv2: u32,
+    nbg1: u32,
+    nbg2: u32,
+    nbb1: u32,
+    nbb2: u32,
+    flags_sv: u32,
+    scale: f32,
+    K: u32,
+    n_pend: u32,
+    keep: u32,
+    pk_nb1: u32,
+    pk_nb2: u32,
+    pv_nb1: u32,
+    pv_nb2: u32,
+    pgb_nb1: u32,
+    pgb_nb2: u32,
+    pad: u32,
+) {
+    shared st_all: [f32; 512]; // 4 waves * 128 floats
+
+    let h = gid.y;
+    let mut iq = h;
+    while iq >= H_q { iq = iq - H_q; }
+    let mut ik = h;
+    while ik >= H_k { ik = ik - H_k; }
+
+    let st_base = wave_id() * 128;
+    let mut r_off = wave_id();
+    while r_off < 16 {
+        let j = (gid.x << 4) + r_off;
+        let ps_out = byte_offset(ptr_state_out, mul_wide((h << 7) + j, 512));
+
+        if true {
+            let ps_in = byte_offset(ptr_state_in, mul_wide((h << 7) + j, 512));
+            for c in 0..128 step W {
+                svstore(st_all, st_base + c, vload(ps_in + c));
+            }
+        }
+
+        if !is_null(ptr_pk) {
+            let n_rep = load(ptr_n_rep);
+            let mut r_pk = row_ptr(ptr_pk, ik, pk_nb1);
+            let mut r_pv = row_ptr(ptr_pv, h, pv_nb1) + j;
+            let mut r_pg = row_ptr(ptr_pgb, h, pgb_nb1);
+            let mut r_pb = byte_offset(r_pg, mul_wide(n_pend, pgb_nb2));
+
+            for r in 0..n_rep {
+                let v_val = load(r_pv);
+                let beta = load(r_pb);
+                let mut eg_s = 1.0;
+                if (flags_sv & 1) == 0 {
+                    eg_s = exp(load(r_pg));
+                }
+
+                let mut kv_dot = splat(0.0);
+                for c in 0..128 step W {
+                    let mut sv = svload(st_all, st_base + c);
+                    if (flags_sv & 1) != 0 {
+                        sv = sv * exp(vload(r_pg + c));
+                    } else {
+                        sv = sv * splat(eg_s);
+                    }
+                    svstore(st_all, st_base + c, sv);
+                    kv_dot = fma(sv, vload(r_pk + c), kv_dot);
+                }
+                let vdelta = splat((v_val - reduce_sum(kv_dot)) * beta);
+                for c in 0..128 step W {
+                    svstore(st_all, st_base + c, fma(vload(r_pk + c), vdelta, svload(st_all, st_base + c)));
+                }
+
+                r_pk = byte_offset(r_pk, pk_nb2);
+                r_pv = byte_offset(r_pv, pv_nb2);
+                r_pg = byte_offset(r_pg, pgb_nb2);
+                r_pb = byte_offset(r_pb, pgb_nb2);
+            }
+
+            if keep != 0 {
+                for c in 0..128 step W {
+                    vstore(ps_out + c, svload(st_all, st_base + c));
+                }
+            }
+        }
+
+        if n_tokens > 0 {
+            let mut pq = row_ptr(ptr_q, iq, nbq1);
+            let mut pk = row_ptr(ptr_k, ik, nbk1);
+            let mut pv = row_ptr(ptr_v, h, nbv1) + j;
+            let mut pg = row_ptr(ptr_g, h, nbg1);
+            let mut pb = row_ptr(ptr_beta, h, nbb1);
+            let mut pa_out = ptr_attn_out + ((h << 7) + j);
+
+            for t in 0..n_tokens {
+                let v_val = load(pv);
+                let beta = load(pb);
+                let mut eg_s = 1.0;
+                if (flags_sv & 1) == 0 {
+                    eg_s = exp(load(pg));
+                }
+
+                let mut kv_dot = splat(0.0);
+                for c in 0..128 step W {
+                    let mut sv = svload(st_all, st_base + c);
+                    if (flags_sv & 1) != 0 {
+                        sv = sv * exp(vload(pg + c));
+                    } else {
+                        sv = sv * splat(eg_s);
+                    }
+                    svstore(st_all, st_base + c, sv);
+                    kv_dot = fma(sv, vload(pk + c), kv_dot);
+                }
+
+                let vdelta = splat((v_val - reduce_sum(kv_dot)) * beta);
+                let mut q_dot = splat(0.0);
+                for c in 0..128 step W {
+                    let s_new = fma(vload(pk + c), vdelta, svload(st_all, st_base + c));
+                    svstore(st_all, st_base + c, s_new);
+                    q_dot = fma(s_new, vload(pq + c), q_dot);
+                }
+                store(pa_out, reduce_sum(q_dot) * scale);
+
+                if K > 1 {
+                    let slot = n_tokens - 1 - t;
+                    if slot < K {
+                        let p_snap = byte_offset(ps_out, (slot as u64) * snap_stride);
+                        for c in 0..128 step W {
+                            vstore(p_snap + c, svload(st_all, st_base + c));
+                        }
+                    }
+                }
+
+                pq = byte_offset(pq, nbq2);
+                pk = byte_offset(pk, nbk2);
+                pv = byte_offset(pv, nbv2);
+                pg = byte_offset(pg, nbg2);
+                pb = byte_offset(pb, nbb2);
+                pa_out = byte_offset(pa_out, H << 9);
+            }
+        }
+
+        if (K == 1) && (keep == 0) {
+            for c in 0..128 step W {
+                vstore(ps_out + c, svload(st_all, st_base + c));
+            }
+        }
+
+        r_off = r_off + NUM_WAVES;
+    }
+}

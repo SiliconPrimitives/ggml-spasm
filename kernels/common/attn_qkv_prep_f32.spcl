@@ -1,0 +1,263 @@
+// Portable 1-Launch Fused Attention QKV-Prep fallback (attn_qkv_prep_f32.spasm)
+// Handles Q (RMS+w+RoPE/MRoPE/IMRoPE+FWHT -> F32), K & V (RMS+w+RoPE+FWHT -> F16/Q8_0/Q4_0/F32).
+// Launch: grid = ((hq + hkv + hv) * 32, n_tok, 1), wg = (32, 1, 1) on RDNA
+include "inc/reduce.spcl";
+include "inc/dequant.spcl";
+
+@waves(1)
+kernel attn_qkv_prep_f32(
+    ptr_q_in: ptr<f32>,
+    ptr_q_out: ptr<f32>,
+    ptr_q_w: ptr<f32>,
+    ptr_k_in: ptr<f32>,
+    ptr_k_dst: ptr<u8>,
+    ptr_k_w: ptr<f32>,
+    ptr_v_in: ptr<f32>,
+    ptr_v_dst: ptr<u8>,
+    ptr_pos: ptr<i32>,
+    ptr_ff: ptr<f32>,
+    ptr_k_idx: ptr<u32>,
+    ptr_v_idx: ptr<u32>,
+    ne0: u32,
+    hq: u32,
+    hkv: u32,
+    hv: u32,
+    n_dims: u32,
+    flags: u32,
+    eps: f32,
+    inv_ne0: f32,
+    q_in_nb1: u32,
+    q_in_nb2: u32,
+    q_out_nb1: u32,
+    q_out_nb2: u32,
+    k_in_nb1: u32,
+    k_in_nb2: u32,
+    k_dst_nb1: u32,
+    k_dst_nb2: u32,
+    v_in_nb1: u32,
+    v_in_nb2: u32,
+    v_dst_nb1: u32,
+    v_dst_nb2: u32,
+    pos_nb0: u32,
+    k_idx_nb0: u32,
+    v_idx_nb0: u32,
+    pos_plane_bytes: u32,
+    freq_scale: f32,
+    log2_th_scale: f32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    pad0: u32,
+    pad1: u32,
+) {
+    shared buf: [f32; 512];
+
+    // Pack per-head mode bits into ONE scalar `cfg`:
+    //   bit 0: do_rms, bit 1: do_w, bit 2: do_rope, bits 3..4: dst_type, bits 5..7: fwht_code
+    let mut cfg: u32 = 0;
+
+    // 1) Load + optional RMS_NORM + weight (scoped so ps/pw SGPRs reclaim!)
+    if ne0 > 0 {
+        let mut ps = ptr_q_in;
+        let mut pw = ptr_q_w;
+        if gid.x < hq {
+            ps = row_ptr2d(ptr_q_in, gid.x, q_in_nb1, gid.y, q_in_nb2);
+            pw = ptr_q_w;
+            cfg = (flags & 7) | (3 << 3) | (((flags >> 16) & 7) << 5);
+        } else if gid.x < hq + hkv {
+            ps = row_ptr2d(ptr_k_in, gid.x - hq, k_in_nb1, gid.y, k_in_nb2);
+            pw = ptr_k_w;
+            cfg = ((flags >> 3) & 7) | (((flags >> 11) & 3) << 3) | (((flags >> 19) & 7) << 5);
+        } else {
+            ps = row_ptr2d(ptr_v_in, gid.x - (hq + hkv), v_in_nb1, gid.y, v_in_nb2);
+            cfg = ((flags >> 6) & 1) | (((flags >> 13) & 3) << 3) | (((flags >> 22) & 7) << 5);
+        }
+
+        let mut sq_acc = splat(0.0);
+        for c in 0..ne0 step W {
+            let m = (splat(c) + lane_id()) < splat(ne0);
+            let x = vload_masked(ps + c, m, 0.0);
+            svstore(buf, c, x);
+            if (cfg & 1) != 0 {
+                sq_acc = fma(x, x, sq_acc);
+            }
+        }
+        if (cfg & 3) != 0 {
+            let mut rms_s: f32 = 1.0;
+            if (cfg & 1) != 0 {
+                rms_s = rsqrt(reduce_sum(sq_acc) * inv_ne0 + eps);
+            }
+            let vrms = splat(rms_s);
+            for c in 0..ne0 step W {
+                let m = (splat(c) + lane_id()) < splat(ne0);
+                let mut x = svload(buf, c) * vrms;
+                if (cfg & 2) != 0 {
+                    x = x * vload_masked(pw + c, m, 1.0);
+                }
+                svstore(buf, c, x);
+            }
+        }
+    }
+
+    // 2) Optional RoPE / MRoPE / IMRoPE (scoped!)
+    if ((cfg & 4) != 0) && (n_dims > 0) {
+        let half = n_dims >> 1;
+        let pp = byte_offset(ptr_pos, mul_wide(gid.y, pos_nb0));
+
+        if (flags & 512) == 0 {
+            let pos_f = (load(pp) as f32) * freq_scale;
+            for i in 0..half {
+                let mut th_ext = pos_f * exp2(log2_th_scale * (i as f32));
+                if (flags & 128) != 0 {
+                    th_ext = th_ext * rcp(load(ptr_ff + i));
+                }
+                let mut th = th_ext;
+                if (flags & 256) != 0 {
+                    let ramp = 1.0 - min(max(((i as f32) - bitcast_f32(p2)) * bitcast_f32(p3), 0.0), 1.0);
+                    let th_int = th_ext * freq_scale;
+                    th = fma(ramp * bitcast_f32(p0), th_ext - th_int, th_int);
+                }
+                let c_v = cos(th) * bitcast_f32(p1);
+                let s_v = sin(th) * bitcast_f32(p1);
+                let mut i0 = i;
+                let mut i1 = i + half;
+                if (flags & 32768) != 0 {
+                    i0 = i << 1;
+                    i1 = i0 + 1;
+                }
+                let a = sload(buf, i0);
+                let b = sload(buf, i1);
+                sstore(buf, i0, a * c_v - b * s_v);
+                sstore(buf, i1, a * s_v + b * c_v);
+            }
+        } else {
+            let pos0 = (load(pp) as f32) * freq_scale;
+            let pos1 = (load(byte_offset(pp, pos_plane_bytes)) as f32) * freq_scale;
+            let pos2 = (load(byte_offset(pp, pos_plane_bytes * 2)) as f32) * freq_scale;
+            let pos3 = (load(byte_offset(pp, pos_plane_bytes * 3)) as f32) * freq_scale;
+
+            for i in 0..half {
+                let mut im = i;
+                if p3 > 0 {
+                    while im >= p3 {
+                        im = im - p3;
+                    }
+                }
+                let mut pos_sel = pos3;
+                if (flags & 1024) != 0 {
+                    let mut rem = im;
+                    while rem >= 3 {
+                        rem = rem - 3;
+                    }
+                    if (rem == 0) && (im < p0 * 3) {
+                        pos_sel = pos0;
+                    } else if (rem == 1) && (im < p1 * 3) {
+                        pos_sel = pos1;
+                    } else if (rem == 2) && (im < p2 * 3) {
+                        pos_sel = pos2;
+                    }
+                } else {
+                    if im < p0 {
+                        pos_sel = pos0;
+                    } else if im < p0 + p1 {
+                        pos_sel = pos1;
+                    } else if im < p0 + p1 + p2 {
+                        pos_sel = pos2;
+                    }
+                }
+                let mut th = pos_sel * exp2(log2_th_scale * (i as f32));
+                if (flags & 128) != 0 {
+                    th = th * rcp(load(ptr_ff + i));
+                }
+                let c_v = cos(th);
+                let s_v = sin(th);
+                let a = sload(buf, i);
+                let b = sload(buf, i + half);
+                sstore(buf, i, a * c_v - b * s_v);
+                sstore(buf, i + half, a * s_v + b * c_v);
+            }
+        }
+    }
+
+    // 3) Optional blockwise FWHT (scoped!)
+    if ((cfg >> 5) & 7) != 0 {
+        let blk_n: u32 = 32 << ((cfg >> 5) & 7);
+        let inv_sqrt_n = rsqrt(blk_n as f32);
+        let mut blk_off: u32 = 0;
+        while blk_off < ne0 {
+            let mut half: u32 = 1;
+            while half < blk_n {
+                let step_len = half << 1;
+                let mut base: u32 = 0;
+                while base < blk_n {
+                    for j in 0..half {
+                        let a = sload(buf, blk_off + base + j);
+                        let b = sload(buf, blk_off + base + j + half);
+                        sstore(buf, blk_off + base + j, a + b);
+                        sstore(buf, blk_off + base + j + half, a - b);
+                    }
+                    base = base + step_len;
+                }
+                half = step_len;
+            }
+            for c in 0..blk_n step W {
+                svstore(buf, blk_off + c, svload(buf, blk_off + c) * splat(inv_sqrt_n));
+            }
+            blk_off = blk_off + blk_n;
+        }
+    }
+
+    // 4) Compute destination pointer & store output (0=F16, 1=Q8_0, 2=Q4_0, 3=F32)
+    if ne0 > 0 {
+        let mut pd = ptr_q_out as ptr<u8>;
+        if gid.x < hq {
+            pd = row_ptr2d(ptr_q_out, gid.x, q_out_nb1, gid.y, q_out_nb2) as ptr<u8>;
+        } else if gid.x < hq + hkv {
+            let hk = gid.x - hq;
+            if !is_null(ptr_k_idx) {
+                let dst_row = load(byte_offset(ptr_k_idx, mul_wide(gid.y, k_idx_nb0)));
+                pd = byte_offset(byte_offset(ptr_k_dst, mul_wide(dst_row, k_dst_nb1)), mul_wide(hk, k_dst_nb2));
+            } else {
+                pd = byte_offset(byte_offset(ptr_k_dst, mul_wide(hk, k_dst_nb1)), mul_wide(gid.y, k_dst_nb2));
+            }
+        } else {
+            let h_v = gid.x - (hq + hkv);
+            if !is_null(ptr_v_idx) {
+                let dst_row = load(byte_offset(ptr_v_idx, mul_wide(gid.y, v_idx_nb0)));
+                pd = byte_offset(byte_offset(ptr_v_dst, mul_wide(dst_row, v_dst_nb1)), mul_wide(h_v, v_dst_nb2));
+            } else {
+                pd = byte_offset(byte_offset(ptr_v_dst, mul_wide(h_v, v_dst_nb1)), mul_wide(gid.y, v_dst_nb2));
+            }
+        }
+
+        let dst_type = (cfg >> 3) & 3;
+        if dst_type == 3 {
+            let pdf = pd as ptr<f32>;
+            for c in 0..ne0 step W {
+                let m = (splat(c) + lane_id()) < splat(ne0);
+                vstore_masked(pdf + c, svload(buf, c), m);
+            }
+        } else if dst_type == 0 {
+            let pdh = pd as ptr<f16>;
+            for c in 0..ne0 step W {
+                let m = (splat(c) + lane_id()) < splat(ne0);
+                vstore_masked(pdh + c, svload(buf, c), m);
+            }
+        } else if dst_type == 1 {
+            let n_blks = ne0 >> 5;
+            let mut p_out = pd;
+            for b in 0..n_blks {
+                quant_q8_0_blk_from_shared(buf, b << 5, p_out);
+                p_out = p_out + 34;
+            }
+        } else {
+            let n_blks = ne0 >> 5;
+            let mut p_out = pd;
+            for b in 0..n_blks {
+                quant_q4_0_blk_from_shared(buf, b << 5, p_out);
+                p_out = p_out + 18;
+            }
+        }
+    }
+}

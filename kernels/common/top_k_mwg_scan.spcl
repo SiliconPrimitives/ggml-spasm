@@ -1,0 +1,96 @@
+// Portable Multi-WG Parallel TOP_K Pass 2: 2048-bin Prefix Scan & Per-WG Offsets (top_k_mwg_scan.spasm)
+// Launch: grid = (256, 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel top_k_mwg_scan(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<u32>,
+    ptr_hist: ptr<u32>,
+    ptr_meta: ptr<u32>,
+    ptr_cand: ptr<u32>,
+    ne0: u32,
+    k: u32,
+    n_wg: u32,
+    chunk: u32,
+    pad0: u32,
+    pad1: u32,
+) {
+    shared total_bins: [u32; 2048];
+    shared s_bin0: [u32; 1];
+    shared wg_gt_cnt: [u32; 32];
+    shared wg_eq_cnt: [u32; 32];
+
+    let wid = wave_id();
+    let w_off = wid * W;
+    let wg_stride = NUM_WAVES * W;
+
+    // Step 1: Sum 2048 bins across all w = 0..n_wg-1
+    for b in 0..2048 step wg_stride {
+        let lb = b + w_off;
+        let mut acc = splat(0);
+        let mut p = ptr_hist + lb;
+        for w in 0..n_wg {
+            acc = acc + vload(p);
+            p = p + 2048;
+        }
+        svstore(total_bins, lb, acc);
+    }
+    barrier();
+
+    // Step 2: Find unique bin0 where excl < k && excl + cnt >= k (wave 0)
+    if wid == 0 {
+        let mut running: u32 = 0;
+        let mut found = false;
+        let mut bin0: u32 = 2047;
+        let mut gt0: u32 = 0;
+        let mut rem0: u32 = 0;
+        let mut bin0_cnt: u32 = 0;
+        for b in 0..2048 {
+            let c = sload(total_bins, b);
+            if !found && (running < k) && (running + c >= k) {
+                found = true;
+                bin0 = b;
+                gt0 = running;
+                rem0 = k - running;
+                bin0_cnt = c;
+            }
+            running = running + c;
+        }
+        sstore(s_bin0, 0, bin0);
+        store(ptr_meta + 0, bin0);
+        store(ptr_meta + 1, gt0);
+        store(ptr_meta + 2, rem0);
+        store(ptr_meta + 3, bin0_cnt);
+    }
+    barrier();
+
+    let bin0 = sload(s_bin0, 0);
+
+    // Step 3: Per-WG gt_cnt (sum of bins 0..bin0-1) and eq_cnt (bin0)
+    let mut w = wid;
+    while w < n_wg {
+        let ph = ptr_hist + (w << 11);
+        let mut vsum = splat(0);
+        for b in 0..bin0 step W {
+            let m = (splat(b) + lane_id()) < splat(bin0);
+            vsum = vsum + vload_masked(ph + b, m, 0);
+        }
+        sstore(wg_gt_cnt, w, reduce_sum(vsum));
+        sstore(wg_eq_cnt, w, load(ph + bin0));
+        w = w + NUM_WAVES;
+    }
+    barrier();
+
+    // Step 4: Exclusive prefix of wg_gt_cnt -> ptr_meta[4..35] and wg_eq_cnt -> ptr_meta[36..67]
+    if wid == 0 {
+        let mut gt_off: u32 = 0;
+        let mut eq_off: u32 = 0;
+        for j in 0..32 {
+            store(ptr_meta + (4 + j), gt_off);
+            store(ptr_meta + (36 + j), eq_off);
+            if j < n_wg {
+                gt_off = gt_off + sload(wg_gt_cnt, j);
+                eq_off = eq_off + sload(wg_eq_cnt, j);
+            }
+        }
+    }
+}
