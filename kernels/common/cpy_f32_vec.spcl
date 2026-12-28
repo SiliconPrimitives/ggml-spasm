@@ -1,0 +1,29 @@
+// Portable 4x-Coalesced b128 Contiguous F32/I32 Copy (n_elem % 4096 == 0)
+// Each WG copies 4096 floats (16 KB) via 4 coalesced 128-bit vector loads/stores.
+// Launch: groups = (n_elem / 4096, 1, 1), wg = (256, 1, 1) on RDNA
+@waves(8)
+kernel cpy_f32_vec(
+    ptr_src: ptr<f32>,
+    ptr_dst: ptr<f32>,
+) {
+    let wg_off = mul_wide(gid.x, 16384);
+    let s = byte_offset(ptr_src, wg_off);
+    let d = byte_offset(ptr_dst, wg_off);
+
+    if const (NUM_WAVES * W) == 256 {
+        let wo = wave_id() * (W * 4);
+        let (a0, a1, a2, a3) = vload4(s + wo);
+        let (b0, b1, b2, b3) = vload4(s + (wo + 1024));
+        let (c0, c1, c2, c3) = vload4(s + (wo + 2048));
+        let (e0, e1, e2, e3) = vload4(s + (wo + 3072));
+        vstore4(d + wo, a0, a1, a2, a3);
+        vstore4(d + (wo + 1024), b0, b1, b2, b3);
+        vstore4(d + (wo + 2048), c0, c1, c2, c3);
+        vstore4(d + (wo + 3072), e0, e1, e2, e3);
+    } else {
+        for off in 0..4096 step (W * 4) {
+            let (a0, a1, a2, a3) = vload4(s + off);
+            vstore4(d + off, a0, a1, a2, a3);
+        }
+    }
+}

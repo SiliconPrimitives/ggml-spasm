@@ -1,0 +1,61 @@
+// Portable Fused Shared Expert Gate + Apply + Residual Add (F32, D % 4 == 0):
+//   g[t] = sigmoid(dot(w_gate[0..D-1], cur[0..D-1, t]))
+//   dst[j, t] = fma(g[t], shexp[j, t], moe[j, t])
+// Launch: groups = (1, N, 1), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel shared_expert_gate_f32(
+    ptr_cur: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_shexp: ptr<f32>,
+    ptr_moe: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_vec4: u32,
+    cur_nb1: u32,
+    shexp_nb1: u32,
+    moe_nb1: u32,
+    dst_nb1: u32,
+) {
+    shared scratch: [f32; 2];
+
+    let tok = gid.y;
+    let p_cur = row_ptr(ptr_cur, tok, cur_nb1);
+    let p_sh = row_ptr(ptr_shexp, tok, shexp_nb1);
+    let p_moe = row_ptr(ptr_moe, tok, moe_nb1);
+    let p_dst = row_ptr(ptr_dst, tok, dst_nb1);
+
+    let wg_v = NUM_WAVES * W;
+    let w_off = wave_id() * W;
+
+    // Pass 1: dot(w_gate, cur) via 4-wide b128 loads
+    let mut acc = splat(0.0);
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let m = (splat(vb) + lane_id()) < splat(n_vec4);
+            let fo = vb << 2;
+            let (c0, c1, c2, c3) = vload4_masked(p_cur + fo, m, 0.0);
+            let (w0, w1, w2, w3) = vload4_masked(ptr_w + fo, m, 0.0);
+            acc = fma(c0, w0, acc);
+            acc = fma(c1, w1, acc);
+            acc = fma(c2, w2, acc);
+            acc = fma(c3, w3, acc);
+        }
+    }
+
+    let dot_total = wg_reduce_sum(acc, scratch);
+    let g = splat(rcp(1.0 + exp(-dot_total)));
+
+    // Pass 2: dst[j] = fma(g, shexp[j], moe[j]) via 4-wide b128 loads & stores
+    for base in 0..n_vec4 step wg_v {
+        let vb = base + w_off;
+        if vb < n_vec4 {
+            let m = (splat(vb) + lane_id()) < splat(n_vec4);
+            let fo = vb << 2;
+            let (s0, s1, s2, s3) = vload4_masked(p_sh + fo, m, 0.0);
+            let (m0, m1, m2, m3) = vload4_masked(p_moe + fo, m, 0.0);
+            vstore4_masked(p_dst + fo, fma(g, s0, m0), fma(g, s1, m1), fma(g, s2, m2), fma(g, s3, m3), m);
+        }
+    }
+}

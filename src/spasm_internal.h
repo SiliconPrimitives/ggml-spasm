@@ -88,6 +88,8 @@ struct ka_vec_binop {
     uint64_t ptr_c;
     uint32_t n_vec4;
     uint32_t op_id;
+    float    scale;
+    float    bias;
 };
 
 struct ka_binop_bcast0 {

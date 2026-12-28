@@ -285,16 +285,15 @@ static enum ggml_status op_unary_2p_f32(
 
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && n_elem <= (int64_t)UINT32_MAX) {
         if (kern == SPASM_KD(bctx, "unary_f32", "OP=scale") && n_elem >= 16384 && (n_elem & 3) == 0) {
-            uint32_t u0 = 0u, u1 = 0u;
-            memcpy(&u0, &p0, sizeof(uint32_t));
-            memcpy(&u1, &p1, sizeof(uint32_t));
             const uint32_t n_vec4 = (uint32_t)(n_elem >> 2);
             struct ka_vec_binop ka = {
                 .ptr_a  = tensor_va(src0),
-                .ptr_b  = (uint64_t)u0 | ((uint64_t)u1 << 32),
+                .ptr_b  = 0u,
                 .ptr_c  = tensor_va(dst),
                 .n_vec4 = n_vec4,
                 .op_id  = 3u,
+                .scale  = p0,
+                .bias   = p1,
             };
             const uint32_t n_wg = (n_vec4 + 1023u) / 1024u;
             return dispatch_async(
@@ -1887,7 +1886,7 @@ enum ggml_status op_shared_expert_gate_f32(
         bctx, SPASM_K(bctx, "shared_expert_gate_f32"),
         64u, n_tok, 1u,
         64u, 1u, 1u,
-        8u, &ka, sizeof(ka)
+        0u, &ka, sizeof(ka)
     );
     if (st != GGML_STATUS_SUCCESS || !use_tmp) {
         return st;

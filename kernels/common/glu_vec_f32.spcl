@@ -1,0 +1,73 @@
+// Portable 2x-Coalesced b128 Contiguous F32 GLU Ops (op_id==2: SWIGLU, else GEGLU)
+// Launch: groups = (ceil(n_vec4 / 512), 1, 1), wg = (256, 1, 1) on RDNA
+fn swiglu_v(x: vec<f32>, u: vec<f32>) -> vec<f32> {
+    return (x * rcp(splat(1.0) + exp(-x))) * u;
+}
+
+fn geglu_v(x: vec<f32>, u: vec<f32>) -> vec<f32> {
+    let inner = splat(0.7978845608) * (x * fma(x * x, splat(0.044715), splat(1.0)));
+    let g = splat(0.5) * x * (splat(1.0) + tanh(inner));
+    let out = select(abs(x) > splat(10.0), max(x, splat(0.0)), g);
+    return out * u;
+}
+
+@waves(8)
+kernel glu_vec_f32(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    n_vec4: u32,
+    op_id: u32,
+) {
+    let wg_vec4 = gid.x << 9;
+    let wg_off = mul_wide(gid.x, 8192);
+    let pa = byte_offset(ptr_a, wg_off);
+    let pb = byte_offset(ptr_b, wg_off);
+    let pc = byte_offset(ptr_c, wg_off);
+    let is_swiglu = op_id == 2;
+
+    if wg_vec4 + 512 <= n_vec4 {
+        if const (NUM_WAVES * W) == 256 {
+            let wo = wave_id() * (W * 4);
+            let (a0, a1, a2, a3) = vload4(pa + wo);
+            let (b0, b1, b2, b3) = vload4(pa + (wo + 1024));
+            let (u0, u1, u2, u3) = vload4(pb + wo);
+            let (v0, v1, v2, v3) = vload4(pb + (wo + 1024));
+            if is_swiglu {
+                vstore4(pc + wo,          swiglu_v(a0, u0), swiglu_v(a1, u1), swiglu_v(a2, u2), swiglu_v(a3, u3));
+                vstore4(pc + (wo + 1024), swiglu_v(b0, v0), swiglu_v(b1, v1), swiglu_v(b2, v2), swiglu_v(b3, v3));
+            } else {
+                vstore4(pc + wo,          geglu_v(a0, u0), geglu_v(a1, u1), geglu_v(a2, u2), geglu_v(a3, u3));
+                vstore4(pc + (wo + 1024), geglu_v(b0, v0), geglu_v(b1, v1), geglu_v(b2, v2), geglu_v(b3, v3));
+            }
+        } else {
+            for off in 0..2048 step (W * 4) {
+                let (a0, a1, a2, a3) = vload4(pa + off);
+                let (u0, u1, u2, u3) = vload4(pb + off);
+                if is_swiglu {
+                    vstore4(pc + off, swiglu_v(a0, u0), swiglu_v(a1, u1), swiglu_v(a2, u2), swiglu_v(a3, u3));
+                } else {
+                    vstore4(pc + off, geglu_v(a0, u0), geglu_v(a1, u1), geglu_v(a2, u2), geglu_v(a3, u3));
+                }
+            }
+        }
+    } else {
+        let rem = n_vec4 - wg_vec4;
+        let wg_v = NUM_WAVES * W;
+        let w_off = wave_id() * W;
+        for base in 0..rem step wg_v {
+            let vb = base + w_off;
+            if vb < rem {
+                let m = (splat(vb) + lane_id()) < splat(rem);
+                let fo = vb << 2;
+                let (a0, a1, a2, a3) = vload4_masked(pa + fo, m, 0.0);
+                let (u0, u1, u2, u3) = vload4_masked(pb + fo, m, 0.0);
+                if is_swiglu {
+                    vstore4_masked(pc + fo, swiglu_v(a0, u0), swiglu_v(a1, u1), swiglu_v(a2, u2), swiglu_v(a3, u3), m);
+                } else {
+                    vstore4_masked(pc + fo, geglu_v(a0, u0), geglu_v(a1, u1), geglu_v(a2, u2), geglu_v(a3, u3), m);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,57 @@
+// Portable Fused Conv State Update + 4-Tap SSM_CONV [+ SiLU] (N == 1, k_conv == 4, D % 4 == 0)
+// Safe in-place when ptr_state == ptr_past.
+// Launch: groups = (ceil((D / 4) / 64), 1, 1), wg = (64, 1, 1) on RDNA
+fn silu_v(x: vec<f32>) -> vec<f32> {
+    return x * rcp(splat(1.0) + exp(-x));
+}
+
+@waves(2)
+kernel ssm_conv_state_silu_f32(
+    ptr_past: ptr<f32>,
+    ptr_cur: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_state: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    n_vec4: u32,
+    do_silu: u32,
+) {
+    let base = gid.x * (NUM_WAVES * W) + wave_id() * W;
+    if base < n_vec4 {
+        let idx = splat(base) + lane_id();
+        let m = idx < splat(n_vec4);
+
+        let off_past = idx * splat(48);
+        let off_w = idx << splat(6);
+
+        let (p0, p1, p2, p3) = vgather4_masked(ptr_past, off_past, m, 0.0);
+        let (p4, p5, p6, p7) = vgather4_masked(ptr_past, off_past + splat(16), m, 0.0);
+        let (p8, p9, p10, p11) = vgather4_masked(ptr_past, off_past + splat(32), m, 0.0);
+
+        let (x0, x1, x2, x3) = vload4_masked(ptr_cur + (base << 2), m, 0.0);
+
+        let (w00, w01, w02, w03) = vgather4_masked(ptr_w, off_w, m, 0.0);
+        let (w10, w11, w12, w13) = vgather4_masked(ptr_w, off_w + splat(16), m, 0.0);
+        let (w20, w21, w22, w23) = vgather4_masked(ptr_w, off_w + splat(32), m, 0.0);
+        let (w30, w31, w32, w33) = vgather4_masked(ptr_w, off_w + splat(48), m, 0.0);
+
+        // 4-tap dot products for channels 0..3
+        let mut y0 = w00 * p0; y0 = fma(w01, p1, y0); y0 = fma(w02, p2, y0); y0 = fma(w03, x0, y0);
+        let mut y1 = w10 * p3; y1 = fma(w11, p4, y1); y1 = fma(w12, p5, y1); y1 = fma(w13, x1, y1);
+        let mut y2 = w20 * p6; y2 = fma(w21, p7, y2); y2 = fma(w22, p8, y2); y2 = fma(w23, x2, y2);
+        let mut y3 = w30 * p9; y3 = fma(w31, p10, y3); y3 = fma(w32, p11, y3); y3 = fma(w33, x3, y3);
+
+        // Store updated conv state (safe in-place: all past values are already loaded)
+        vscatter4_masked(ptr_state, off_past, p1, p2, x0, p4, m);
+        vscatter4_masked(ptr_state, off_past + splat(16), p5, x1, p7, p8, m);
+        vscatter4_masked(ptr_state, off_past + splat(32), x2, p10, p11, x3, m);
+
+        if do_silu != 0 {
+            y0 = silu_v(y0);
+            y1 = silu_v(y1);
+            y2 = silu_v(y2);
+            y3 = silu_v(y3);
+        }
+
+        vstore4_masked(ptr_dst + (base << 2), y0, y1, y2, y3, m);
+    }
+}

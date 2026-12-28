@@ -1,0 +1,83 @@
+// Portable 4x-Coalesced b128 Dim0-Scalar-Broadcast F32 Binary Ops (0=ADD, 1=SUB, 2=MUL)
+// Launch: groups = (ceil(n_vec4 / 256), ne1, ne2), wg = (64, 1, 1) on RDNA
+include "inc/reduce.spcl";
+
+@waves(2)
+kernel binop_bcast0_vec_f32(
+    ptr_a: ptr<f32>,
+    ptr_b: ptr<f32>,
+    ptr_c: ptr<f32>,
+    n_vec4: u32,
+    op_id: u32,
+    nb_a1: u32,
+    nb_b1: u32,
+    nb_c1: u32,
+    nb_a2: u32,
+    nb_b2: u32,
+    nb_c2: u32,
+) {
+    let i1 = gid.y;
+    let i2 = gid.z;
+    let bval = splat(load(row_ptr2d(ptr_b, i1, nb_b1, i2, nb_b2)));
+
+    let wg_vec4 = gid.x << 8;
+    let wg_off = mul_wide(gid.x, 4096);
+    let pa = byte_offset(row_ptr2d(ptr_a, i1, nb_a1, i2, nb_a2), wg_off);
+    let pc = byte_offset(row_ptr2d(ptr_c, i1, nb_c1, i2, nb_c2), wg_off);
+
+    if wg_vec4 + 256 <= n_vec4 {
+        if const (NUM_WAVES * W) == 64 {
+            let wo = wave_id() * (W * 4);
+            let (a0, a1, a2, a3) = vload4(pa + wo);
+            let (b0, b1, b2, b3) = vload4(pa + (wo + 256));
+            let (c0, c1, c2, c3) = vload4(pa + (wo + 512));
+            let (d0, d1, d2, d3) = vload4(pa + (wo + 768));
+            if op_id == 0 {
+                vstore4(pc + wo,         a0 + bval, a1 + bval, a2 + bval, a3 + bval);
+                vstore4(pc + (wo + 256), b0 + bval, b1 + bval, b2 + bval, b3 + bval);
+                vstore4(pc + (wo + 512), c0 + bval, c1 + bval, c2 + bval, c3 + bval);
+                vstore4(pc + (wo + 768), d0 + bval, d1 + bval, d2 + bval, d3 + bval);
+            } else if op_id == 1 {
+                vstore4(pc + wo,         a0 - bval, a1 - bval, a2 - bval, a3 - bval);
+                vstore4(pc + (wo + 256), b0 - bval, b1 - bval, b2 - bval, b3 - bval);
+                vstore4(pc + (wo + 512), c0 - bval, c1 - bval, c2 - bval, c3 - bval);
+                vstore4(pc + (wo + 768), d0 - bval, d1 - bval, d2 - bval, d3 - bval);
+            } else {
+                vstore4(pc + wo,         a0 * bval, a1 * bval, a2 * bval, a3 * bval);
+                vstore4(pc + (wo + 256), b0 * bval, b1 * bval, b2 * bval, b3 * bval);
+                vstore4(pc + (wo + 512), c0 * bval, c1 * bval, c2 * bval, c3 * bval);
+                vstore4(pc + (wo + 768), d0 * bval, d1 * bval, d2 * bval, d3 * bval);
+            }
+        } else {
+            for off in 0..1024 step (W * 4) {
+                let (a0, a1, a2, a3) = vload4(pa + off);
+                if op_id == 0 {
+                    vstore4(pc + off, a0 + bval, a1 + bval, a2 + bval, a3 + bval);
+                } else if op_id == 1 {
+                    vstore4(pc + off, a0 - bval, a1 - bval, a2 - bval, a3 - bval);
+                } else {
+                    vstore4(pc + off, a0 * bval, a1 * bval, a2 * bval, a3 * bval);
+                }
+            }
+        }
+    } else {
+        let rem = n_vec4 - wg_vec4;
+        let wg_v = NUM_WAVES * W;
+        let w_off = wave_id() * W;
+        for base in 0..rem step wg_v {
+            let vb = base + w_off;
+            if vb < rem {
+                let m = (splat(vb) + lane_id()) < splat(rem);
+                let fo = vb << 2;
+                let (a0, a1, a2, a3) = vload4_masked(pa + fo, m, 0.0);
+                if op_id == 0 {
+                    vstore4_masked(pc + fo, a0 + bval, a1 + bval, a2 + bval, a3 + bval, m);
+                } else if op_id == 1 {
+                    vstore4_masked(pc + fo, a0 - bval, a1 - bval, a2 - bval, a3 - bval, m);
+                } else {
+                    vstore4_masked(pc + fo, a0 * bval, a1 * bval, a2 * bval, a3 * bval, m);
+                }
+            }
+        }
+    }
+}
