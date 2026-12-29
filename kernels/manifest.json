@@ -1870,6 +1870,66 @@
     "defines": "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1"
   },
   {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q4_k,IS_TILED=1,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q5_k,IS_TILED=1,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=iq4_xs,IS_TILED=1,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q6_k,IS_TILED=1,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_repack.spcl",
+    "name": "mm_q8_k_repack",
+    "defines": "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1"
+  },
+  {
     "kernel": "common/mm_q8_k_mmi_grp.spcl",
     "name": "mm_q8_k_mmi_grp",
     "defines": "QUANT=q2_k,IS_SWIGLU=0"

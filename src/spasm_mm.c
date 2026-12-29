@@ -144,20 +144,36 @@ static enum ggml_status op_mul_mat_portable(
     // in pure integer vpdpbusd + vpmulld + vpaddd with 1 FP32 convert per 256 elements!
     if (can_3d_base && (K & 255) == 0) {
         const bool is_tiled = (N >= 8);
+        const bool use_cpu_repack =
+            !arch_is_rdna(bctx->dev_ctx->arch) &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            spasm_repack_lookup_cpu(bctx->dev_ctx, base_a, src0->type, K, M, src0->nb[1]);
         struct spasm_kslot * q8k_kern = NULL;
-        switch (src0->type) {
-            case GGML_TYPE_Q2_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q2_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=0"); break;
-            case GGML_TYPE_Q3_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q3_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=0"); break;
-            case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q4_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=0"); break;
-            case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q5_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=0"); break;
-            case GGML_TYPE_Q6_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q6_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=0"); break;
-            case GGML_TYPE_IQ4_XS: q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=iq4_xs,IS_TILED=1,IS_SWIGLU=0" : "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=0"); break;
-            default: break;
+        if (use_cpu_repack) {
+            switch (src0->type) {
+                case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", is_tiled ? "QUANT=q4_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", is_tiled ? "QUANT=q5_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_Q6_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", is_tiled ? "QUANT=q6_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_IQ4_XS: q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", is_tiled ? "QUANT=iq4_xs,IS_TILED=1,IS_SWIGLU=0" : "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=0"); break;
+                default: break;
+            }
+        } else {
+            switch (src0->type) {
+                case GGML_TYPE_Q2_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q2_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_Q3_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q3_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q4_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q5_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_Q6_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q6_k,IS_TILED=1,IS_SWIGLU=0"   : "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=0"); break;
+                case GGML_TYPE_IQ4_XS: q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=iq4_xs,IS_TILED=1,IS_SWIGLU=0" : "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=0"); break;
+                default: break;
+            }
         }
         if (q8k_kern != NULL) {
             const uint32_t n_sbs = (uint32_t)(K / 256);
             const uint32_t q_gx  = n_sbs * 32u;
-            const uint32_t mm_gx = (((uint32_t)M + 3u) / 4u) * 32u;
+            const uint32_t mm_gx = use_cpu_repack
+                ? (((uint32_t)M / 16u) * 32u)
+                : ((((uint32_t)M + 3u) / 4u) * 32u);
             const bool can_cache = (src1->ne[3] == 1 && N <= 65535);
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
@@ -1945,15 +1961,28 @@ enum ggml_status op_mul_mat_gate_up_glu_t16(
         const bool can_cache = !dst_overlaps_b;
 
         if ((K & 255) == 0) {
+            const bool rep_g = spasm_repack_lookup_cpu(bctx->dev_ctx, base_g, w_gate->type, K, M, w_gate->nb[1]);
+            const bool rep_u = spasm_repack_lookup_cpu(bctx->dev_ctx, base_u, w_up->type,   K, M, w_up->nb[1]);
+            if (rep_g != rep_u) return GGML_STATUS_FAILED;
             struct spasm_kslot * q8k_kern = NULL;
-            switch (w_gate->type) {
-                case GGML_TYPE_Q2_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=1"); break;
-                case GGML_TYPE_Q3_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=1"); break;
-                case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1"); break;
-                case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1"); break;
-                case GGML_TYPE_Q6_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1"); break;
-                case GGML_TYPE_IQ4_XS: q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1"); break;
-                default: break;
+            if (rep_g) {
+                switch (w_gate->type) {
+                    case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_Q6_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_IQ4_XS: q8k_kern = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1"); break;
+                    default: break;
+                }
+            } else {
+                switch (w_gate->type) {
+                    case GGML_TYPE_Q2_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_Q3_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_Q6_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1"); break;
+                    case GGML_TYPE_IQ4_XS: q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1"); break;
+                    default: break;
+                }
             }
             if (q8k_kern != NULL) {
                 const uint32_t n_sbs    = (uint32_t)(K / 256);
@@ -2024,7 +2053,9 @@ enum ggml_status op_mul_mat_gate_up_glu_t16(
                     .n         = (uint32_t)N,
                     .ptr_a_up  = base_u,
                 };
-                const uint32_t mm_gx = (((uint32_t)M + 3u) / 4u) * 32u;
+                const uint32_t mm_gx = rep_g
+                    ? (((uint32_t)M / 16u) * 32u)
+                    : ((((uint32_t)M + 3u) / 4u) * 32u);
                 return dispatch_async(
                     bctx, q8k_kern,
                     mm_gx, (uint32_t)N, 1u,

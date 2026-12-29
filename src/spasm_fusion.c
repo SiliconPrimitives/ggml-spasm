@@ -5966,19 +5966,34 @@ static bool match_dense_gate_up_glu_t16_sink(
     }
     const int64_t K = w_gate->ne[0];
     if (is_cpu) {
+        const uint64_t base_g = tensor_va(w_gate);
+        const uint64_t base_u = merged ? (base_g + (uint64_t)M * (uint64_t)w_gate->nb[1]) : tensor_va(w_up);
+        const bool rep_g = spasm_repack_lookup_cpu(bctx->dev_ctx, base_g, w_gate->type, K, M, w_gate->nb[1]);
+        const bool rep_u = spasm_repack_lookup_cpu(bctx->dev_ctx, base_u, w_up->type,   K, M, w_up->nb[1]);
+        if (rep_g != rep_u) return false;
         bool ok_type = false;
         if ((K >= 256) && (K & 255) == 0) {
-            switch (w_gate->type) {
-                case GGML_TYPE_Q2_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
-                case GGML_TYPE_Q3_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
-                case GGML_TYPE_Q4_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
-                case GGML_TYPE_Q5_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
-                case GGML_TYPE_Q6_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
-                case GGML_TYPE_IQ4_XS: ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
-                default: break;
+            if (rep_g) {
+                switch (w_gate->type) {
+                    case GGML_TYPE_Q4_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_Q5_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_Q6_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_IQ4_XS: ok_type = SPASM_KD(bctx, "mm_q8_k_repack", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    default: break;
+                }
+            } else {
+                switch (w_gate->type) {
+                    case GGML_TYPE_Q2_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_Q3_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_Q4_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_Q5_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_Q6_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    case GGML_TYPE_IQ4_XS: ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                    default: break;
+                }
             }
         }
-        if (!ok_type && w_gate->type == GGML_TYPE_Q8_0 && (K >= 32) && (K & 31) == 0) {
+        if (!ok_type && !rep_g && w_gate->type == GGML_TYPE_Q8_0 && (K >= 32) && (K & 31) == 0) {
             ok_type = SPASM_KD(bctx, "mm_q8_1_vnni", "IS_TILED=0,IS_SWIGLU=1") != NULL;
         }
         if (!ok_type) return false;

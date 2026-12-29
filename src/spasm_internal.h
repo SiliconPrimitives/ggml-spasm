@@ -2295,12 +2295,19 @@ struct ka_mul_mat_id_gate_up_swiglu {
 
 #define SPASM_REPACK_MAX_ENTRIES 4096u
 
+enum spasm_repack_layout {
+    SPASM_REPACK_NONE    = 0,
+    SPASM_REPACK_T16     = 1, /* RDNA 3.5: 16-row x 16B coalesced GPU loads */
+    SPASM_REPACK_CPU_K16 = 2, /* CPU (AVX-512/AVX2/NEON/SVE): 16-row x 4B SIMD-lane transpose */
+};
+
 struct spasm_repack_entry {
     uint64_t       va;
     size_t         nbytes;
     int64_t        k;
     int64_t        m;
     enum ggml_type type;
+    uint8_t        layout;
 };
 
 struct spasm_ggml_device_ctx {
@@ -2657,6 +2664,7 @@ void spasm_kpool_note_write(struct spasm_ggml_backend_ctx * bctx, const struct g
 bool spasm_kpool_shadow_enabled(void);
 struct spasm_kslot * spasm_kslot_lookup(const struct spasm_ggml_backend_ctx * cbctx, const char * name, const char * defines);
 bool spasm_repack_lookup_t16(const struct spasm_ggml_device_ctx * dctx, uint64_t va, enum ggml_type type, int64_t k, int64_t m, size_t nb01);
+bool spasm_repack_lookup_cpu(const struct spasm_ggml_device_ctx * dctx, uint64_t va, enum ggml_type type, int64_t k, int64_t m, size_t nb01);
 
 /* src/spasm_mm.c */
 int binop_type_id(enum ggml_type t);

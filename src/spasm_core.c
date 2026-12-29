@@ -486,7 +486,10 @@ enum ggml_status dispatch_async(
 }
 
 /* ========================================================================= */
-/* Load-time Q4_K_T16 weight repacking (0% size overhead, bit-exact)         */
+/* Generic table-driven load-time weight repacking (0% overhead, bit-exact)  */
+/*   - RDNA 3.5 (`SPASM_REPACK_T16`): 16-row x 16B coalesced GPU loads       */
+/*   - CPU (`SPASM_REPACK_CPU_K16`): 16-row x 4B SIMD-lane transpose for     */
+/*     x86-64 AVX-512 (W=16), AVX2 (W=8), and ARM64 NEON/SVE (W=4)           */
 /* ========================================================================= */
 
 static int spasm_repack_mode(void) {
@@ -519,7 +522,8 @@ static void spasm_repack_insert(
     size_t nbytes,
     int64_t k,
     int64_t m,
-    enum ggml_type type
+    enum ggml_type type,
+    enum spasm_repack_layout layout
 ) {
     if (!dctx) return;
     spasm_repack_clear_range(dctx, va, va + (uint64_t)nbytes);
@@ -532,7 +536,7 @@ static void spasm_repack_insert(
         dctx->repack_cap = new_cap;
     }
     dctx->repack_entries[dctx->repack_count++] = (struct spasm_repack_entry){
-        .va = va, .nbytes = nbytes, .k = k, .m = m, .type = type
+        .va = va, .nbytes = nbytes, .k = k, .m = m, .type = type, .layout = (uint8_t)layout
     };
 }
 
@@ -551,13 +555,14 @@ static const struct spasm_repack_entry * spasm_repack_lookup_exact(
     return NULL;
 }
 
-bool spasm_repack_lookup_t16(
+static bool spasm_repack_lookup_layout(
     const struct spasm_ggml_device_ctx * dctx,
     uint64_t va,
     enum ggml_type type,
     int64_t k,
     int64_t m,
-    size_t nb01
+    size_t nb01,
+    enum spasm_repack_layout want_layout
 ) {
     if (!dctx || !dctx->repack_entries || dctx->repack_count == 0) {
         return false;
@@ -570,7 +575,7 @@ bool spasm_repack_lookup_t16(
     for (uint32_t i = 0; i < dctx->repack_count; i++) {
         const struct spasm_repack_entry * e = &dctx->repack_entries[i];
         if (va >= e->va && va < e->va + (uint64_t)e->nbytes) {
-            if (e->type != type || e->k != k) return false;
+            if (e->layout != (uint8_t)want_layout || e->type != type || e->k != k) return false;
             const uint64_t rel = va - e->va;
             if ((rel % (uint64_t)tile_row_bytes) != 0) return false;
             const size_t need = (size_t)m * nb01;
@@ -581,89 +586,153 @@ bool spasm_repack_lookup_t16(
     return false;
 }
 
-static void repack_t16_block(uint8_t * dblk, const uint8_t * sblk, enum ggml_type type, int r) {
-    switch (type) {
-        case GGML_TYPE_Q4_K:
-            for (int c = 0; c < 9; c++) {
-                memcpy(dblk + (size_t)c * 256u + (size_t)r * 16u, sblk + (size_t)c * 16u, 16u);
+bool spasm_repack_lookup_t16(
+    const struct spasm_ggml_device_ctx * dctx,
+    uint64_t va,
+    enum ggml_type type,
+    int64_t k,
+    int64_t m,
+    size_t nb01
+) {
+    return spasm_repack_lookup_layout(dctx, va, type, k, m, nb01, SPASM_REPACK_T16);
+}
+
+bool spasm_repack_lookup_cpu(
+    const struct spasm_ggml_device_ctx * dctx,
+    uint64_t va,
+    enum ggml_type type,
+    int64_t k,
+    int64_t m,
+    size_t nb01
+) {
+    return spasm_repack_lookup_layout(dctx, va, type, k, m, nb01, SPASM_REPACK_CPU_K16);
+}
+
+struct spasm_repack_field {
+    uint16_t src_off;
+    uint16_t dst_off;
+    uint16_t count;      /* number of elements per row */
+    uint16_t elem_bytes; /* 2, 4, 8, or 16 */
+};
+
+static int repack_get_fields(
+    enum spasm_repack_layout layout,
+    enum ggml_type type,
+    struct spasm_repack_field out[4]
+) {
+    if (layout == SPASM_REPACK_T16) {
+        switch (type) {
+            case GGML_TYPE_Q4_K:
+                out[0] = (struct spasm_repack_field){ 0, 0, 9, 16 };
+                return 1;
+            case GGML_TYPE_Q5_K:
+                out[0] = (struct spasm_repack_field){ 0, 0, 11, 16 };
+                return 1;
+            case GGML_TYPE_IQ4_XS:
+                out[0] = (struct spasm_repack_field){ 0, 0, 1, 8 };
+                out[1] = (struct spasm_repack_field){ 8, 128, 8, 16 };
+                return 2;
+            case GGML_TYPE_Q6_K:
+                out[0] = (struct spasm_repack_field){ 0, 0, 13, 16 };
+                out[1] = (struct spasm_repack_field){ 208, 3328, 1, 2 };
+                return 2;
+            case GGML_TYPE_Q8_0:
+                out[0] = (struct spasm_repack_field){ 0, 0, 1, 2 };
+                out[1] = (struct spasm_repack_field){ 2, 32, 1, 16 };
+                out[2] = (struct spasm_repack_field){ 18, 288, 1, 16 };
+                return 3;
+            default:
+                return 0;
+        }
+    } else if (layout == SPASM_REPACK_CPU_K16) {
+        switch (type) {
+            case GGML_TYPE_Q4_K:
+                out[0] = (struct spasm_repack_field){ 0, 0, 2, 2 };    /* d, dmin */
+                out[1] = (struct spasm_repack_field){ 4, 64, 35, 4 };  /* scales(3) + qs(32) */
+                return 2;
+            case GGML_TYPE_Q5_K:
+                out[0] = (struct spasm_repack_field){ 0, 0, 2, 2 };    /* d, dmin */
+                out[1] = (struct spasm_repack_field){ 4, 64, 43, 4 };  /* scales(3) + qh(8) + qs(32) */
+                return 2;
+            case GGML_TYPE_IQ4_XS:
+                out[0] = (struct spasm_repack_field){ 0, 0, 2, 2 };    /* d, scales_h */
+                out[1] = (struct spasm_repack_field){ 4, 64, 33, 4 };  /* scales_l(1) + qs(32) */
+                return 2;
+            case GGML_TYPE_Q6_K:
+                out[0] = (struct spasm_repack_field){ 208, 0, 1, 2 };  /* d */
+                out[1] = (struct spasm_repack_field){ 192, 32, 4, 4 }; /* scales(4) */
+                out[2] = (struct spasm_repack_field){ 128, 288, 16, 4 }; /* qh(16) */
+                out[3] = (struct spasm_repack_field){ 0, 1312, 32, 4 };  /* ql(32) */
+                return 4;
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
+
+static inline void apply_repack_fields(
+    uint8_t * packed_blk,
+    uint8_t * raw_blk,
+    const struct spasm_repack_field * fields,
+    int n_fields,
+    int r,
+    bool unrepack
+) {
+    for (int f = 0; f < n_fields; f++) {
+        const size_t eb = fields[f].elem_bytes;
+        const size_t cnt = fields[f].count;
+        const size_t p_stride = 16u * eb;
+        uint8_t * pp = packed_blk + fields[f].dst_off + (size_t)r * eb;
+        uint8_t * rp = raw_blk + fields[f].src_off;
+        if (!unrepack) {
+            for (size_t c = 0; c < cnt; c++) {
+                memcpy(pp + c * p_stride, rp + c * eb, eb);
             }
-            break;
-        case GGML_TYPE_Q5_K:
-            for (int c = 0; c < 11; c++) {
-                memcpy(dblk + (size_t)c * 256u + (size_t)r * 16u, sblk + (size_t)c * 16u, 16u);
+        } else {
+            for (size_t c = 0; c < cnt; c++) {
+                memcpy(rp + c * eb, pp + c * p_stride, eb);
             }
-            break;
-        case GGML_TYPE_IQ4_XS:
-            memcpy(dblk + (size_t)r * 8u, sblk, 8u);
-            for (int c = 0; c < 8; c++) {
-                memcpy(dblk + 128u + (size_t)c * 256u + (size_t)r * 16u, sblk + 8u + (size_t)c * 16u, 16u);
-            }
-            break;
-        case GGML_TYPE_Q6_K:
-            for (int c = 0; c < 13; c++) {
-                memcpy(dblk + (size_t)c * 256u + (size_t)r * 16u, sblk + (size_t)c * 16u, 16u);
-            }
-            memcpy(dblk + 3328u + (size_t)r * 2u, sblk + 208u, 2u);
-            break;
-        case GGML_TYPE_Q8_0:
-            memcpy(dblk + (size_t)r * 2u, sblk, 2u);
-            memcpy(dblk + 32u + (size_t)r * 16u, sblk + 2u, 16u);
-            memcpy(dblk + 288u + (size_t)r * 16u, sblk + 18u, 16u);
-            break;
-        default:
-            break;
+        }
     }
 }
 
-static void unrepack_t16_block(uint8_t * dblk, const uint8_t * sblk, enum ggml_type type, int r) {
-    switch (type) {
-        case GGML_TYPE_Q4_K:
-            for (int c = 0; c < 9; c++) {
-                memcpy(dblk + (size_t)c * 16u, sblk + (size_t)c * 256u + (size_t)r * 16u, 16u);
-            }
-            break;
-        case GGML_TYPE_Q5_K:
-            for (int c = 0; c < 11; c++) {
-                memcpy(dblk + (size_t)c * 16u, sblk + (size_t)c * 256u + (size_t)r * 16u, 16u);
-            }
-            break;
-        case GGML_TYPE_IQ4_XS:
-            memcpy(dblk, sblk + (size_t)r * 8u, 8u);
-            for (int c = 0; c < 8; c++) {
-                memcpy(dblk + 8u + (size_t)c * 16u, sblk + 128u + (size_t)c * 256u + (size_t)r * 16u, 16u);
-            }
-            break;
-        case GGML_TYPE_Q6_K:
-            for (int c = 0; c < 13; c++) {
-                memcpy(dblk + (size_t)c * 16u, sblk + (size_t)c * 256u + (size_t)r * 16u, 16u);
-            }
-            memcpy(dblk + 208u, sblk + 3328u + (size_t)r * 2u, 2u);
-            break;
-        case GGML_TYPE_Q8_0:
-            memcpy(dblk, sblk + (size_t)r * 2u, 2u);
-            memcpy(dblk + 2u, sblk + 32u + (size_t)r * 16u, 16u);
-            memcpy(dblk + 18u, sblk + 288u + (size_t)r * 16u, 16u);
-            break;
-        default:
-            break;
+static size_t repack_blk_bytes(enum spasm_repack_layout layout, enum ggml_type type, int64_t * out_blk_k) {
+    if (layout == SPASM_REPACK_T16) {
+        switch (type) {
+            case GGML_TYPE_Q4_K:   *out_blk_k = 256; return 144u;
+            case GGML_TYPE_Q5_K:   *out_blk_k = 256; return 176u;
+            case GGML_TYPE_IQ4_XS: *out_blk_k = 256; return 136u;
+            case GGML_TYPE_Q6_K:   *out_blk_k = 256; return 210u;
+            case GGML_TYPE_Q8_0:   *out_blk_k = 32;  return 34u;
+            default:               *out_blk_k = 0;   return 0u;
+        }
+    } else if (layout == SPASM_REPACK_CPU_K16) {
+        switch (type) {
+            case GGML_TYPE_Q4_K:   *out_blk_k = 256; return 144u;
+            case GGML_TYPE_Q5_K:   *out_blk_k = 256; return 176u;
+            case GGML_TYPE_IQ4_XS: *out_blk_k = 256; return 136u;
+            case GGML_TYPE_Q6_K:   *out_blk_k = 256; return 210u;
+            default:               *out_blk_k = 0;   return 0u;
+        }
     }
+    *out_blk_k = 0;
+    return 0u;
 }
 
-static size_t t16_blk_bytes(enum ggml_type type, int64_t * out_blk_k) {
-    switch (type) {
-        case GGML_TYPE_Q4_K:   *out_blk_k = 256; return 144u;
-        case GGML_TYPE_Q5_K:   *out_blk_k = 256; return 176u;
-        case GGML_TYPE_IQ4_XS: *out_blk_k = 256; return 136u;
-        case GGML_TYPE_Q6_K:   *out_blk_k = 256; return 210u;
-        case GGML_TYPE_Q8_0:   *out_blk_k = 32;  return 34u;
-        default:               *out_blk_k = 0;   return 0u;
-    }
-}
-
-static void repack_t16_host(uint8_t * dst, const uint8_t * src, enum ggml_type type, int64_t k, int64_t m) {
+static void repack_host(
+    uint8_t * dst,
+    const uint8_t * src,
+    enum spasm_repack_layout layout,
+    enum ggml_type type,
+    int64_t k,
+    int64_t m
+) {
     int64_t blk_k = 0;
-    const size_t blk_b = t16_blk_bytes(type, &blk_k);
-    if (blk_b == 0) return;
+    const size_t blk_b = repack_blk_bytes(layout, type, &blk_k);
+    struct spasm_repack_field fields[4];
+    const int n_fields = repack_get_fields(layout, type, fields);
+    if (blk_b == 0 || n_fields == 0) return;
     const int64_t n_blk = k / blk_k;
     const int64_t n_tm = m / 16;
     const size_t row_bytes = (size_t)n_blk * blk_b;
@@ -678,7 +747,8 @@ static void repack_t16_host(uint8_t * dst, const uint8_t * src, enum ggml_type t
             uint8_t * dst_tile = dst + (size_t)tm * tile_bytes;
             for (int64_t b = 0; b < n_blk; b++) {
                 for (int r = 0; r < 16; r++) {
-                    repack_t16_block(sb_buf, src_tile + (size_t)r * row_bytes + (size_t)b * blk_b, type, r);
+                    apply_repack_fields(sb_buf, (uint8_t *)(src_tile + (size_t)r * row_bytes + (size_t)b * blk_b),
+                                        fields, n_fields, r, false);
                 }
                 memcpy(dst_tile + (size_t)b * tile_blk_b, sb_buf, tile_blk_b);
             }
@@ -690,7 +760,8 @@ static void repack_t16_host(uint8_t * dst, const uint8_t * src, enum ggml_type t
         for (int r = 0; r < 16; r++) {
             const uint8_t * srow = src_tile + (size_t)r * row_bytes;
             for (int64_t b = 0; b < n_blk; b++) {
-                repack_t16_block(tile_buf + (size_t)b * tile_blk_b, srow + (size_t)b * blk_b, type, r);
+                apply_repack_fields(tile_buf + (size_t)b * tile_blk_b, (uint8_t *)(srow + (size_t)b * blk_b),
+                                    fields, n_fields, r, false);
             }
         }
         memcpy(dst + (size_t)tm * tile_bytes, tile_buf, tile_bytes);
@@ -700,10 +771,19 @@ static void repack_t16_host(uint8_t * dst, const uint8_t * src, enum ggml_type t
     }
 }
 
-static void unrepack_t16_host(uint8_t * dst, const uint8_t * src, enum ggml_type type, int64_t k, int64_t m) {
+static void unrepack_host(
+    uint8_t * dst,
+    const uint8_t * src,
+    enum spasm_repack_layout layout,
+    enum ggml_type type,
+    int64_t k,
+    int64_t m
+) {
     int64_t blk_k = 0;
-    const size_t blk_b = t16_blk_bytes(type, &blk_k);
-    if (blk_b == 0) return;
+    const size_t blk_b = repack_blk_bytes(layout, type, &blk_k);
+    struct spasm_repack_field fields[4];
+    const int n_fields = repack_get_fields(layout, type, fields);
+    if (blk_b == 0 || n_fields == 0) return;
     const int64_t n_blk = k / blk_k;
     const int64_t n_tm = m / 16;
     const size_t row_bytes = (size_t)n_blk * blk_b;
@@ -715,13 +795,14 @@ static void unrepack_t16_host(uint8_t * dst, const uint8_t * src, enum ggml_type
         for (int64_t b = 0; b < n_blk; b++) {
             const uint8_t * sblk = src_tile + (size_t)b * tile_blk_b;
             for (int r = 0; r < 16; r++) {
-                unrepack_t16_block(dst_tile + (size_t)r * row_bytes + (size_t)b * blk_b, sblk, type, r);
+                apply_repack_fields((uint8_t *)sblk, dst_tile + (size_t)r * row_bytes + (size_t)b * blk_b,
+                                    fields, n_fields, r, true);
             }
         }
     }
 }
 
-static bool can_repack_t16(
+static enum spasm_repack_layout select_repack_layout(
     const struct spasm_ggml_device_ctx * dctx,
     ggml_backend_buffer_t buffer,
     const struct ggml_tensor * tensor,
@@ -729,40 +810,48 @@ static bool can_repack_t16(
     size_t size
 ) {
     const int mode = spasm_repack_mode();
-    if (mode <= 0 || !dctx || !arch_is_rdna35(dctx->arch)) {
-        return false;
+    if (mode <= 0 || !dctx) {
+        return SPASM_REPACK_NONE;
+    }
+    enum spasm_repack_layout layout = SPASM_REPACK_NONE;
+    if (arch_is_rdna35(dctx->arch)) {
+        layout = SPASM_REPACK_T16;
+    } else if (!arch_is_rdna(dctx->arch)) {
+        layout = SPASM_REPACK_CPU_K16;
+    } else {
+        return SPASM_REPACK_NONE;
     }
     if (mode == 1 && buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
     if (!tensor || tensor->view_src != NULL || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
     int64_t blk_k = 0;
-    const size_t blk_b = t16_blk_bytes(tensor->type, &blk_k);
+    const size_t blk_b = repack_blk_bytes(layout, tensor->type, &blk_k);
     if (blk_b == 0) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
     const int64_t k = tensor->ne[0];
     const int64_t m = tensor->ne[1];
     const int64_t k_align = (tensor->type == GGML_TYPE_Q8_0) ? 64 : 256;
     if (k < k_align || (k % k_align) != 0 || m < 16 || (m % 16) != 0) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
     const size_t row_bytes = (size_t)(k / blk_k) * blk_b;
     if (tensor->nb[1] != row_bytes) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
     if (offset != 0 || size != (size_t)m * row_bytes) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
     if (tensor->name[0] != '\0' && strstr(tensor->name, "embd") != NULL) {
-        return false;
+        return SPASM_REPACK_NONE;
     }
-    if (tensor->type == GGML_TYPE_Q8_0 && m >= 65536) {
-        return false;
+    if (layout == SPASM_REPACK_T16 && tensor->type == GGML_TYPE_Q8_0 && m >= 65536) {
+        return SPASM_REPACK_NONE;
     }
-    return true;
+    return layout;
 }
 
 /* ========================================================================= */
@@ -821,18 +910,20 @@ static void spasm_buf_set_tensor(
     const int pmode = spasm_profile_mode();
     double pt0 = (pmode == 1) ? now_us() : 0.0;
 
-    if (can_repack_t16(dctx, buffer, tensor, offset, size)) {
+    const enum spasm_repack_layout rlayout = select_repack_layout(dctx, buffer, tensor, offset, size);
+    if (rlayout != SPASM_REPACK_NONE) {
         double rt0 = now_us();
         void * host_base = spasm_buffer_host_ptr(bctx->buf);
         if (host_base != NULL && buf_off + size <= bctx->size) {
-            repack_t16_host((uint8_t *)host_base + buf_off, (const uint8_t *)data,
-                            tensor->type, tensor->ne[0], tensor->ne[1]);
+            repack_host((uint8_t *)host_base + buf_off, (const uint8_t *)data,
+                        rlayout, tensor->type, tensor->ne[0], tensor->ne[1]);
             __atomic_thread_fence(__ATOMIC_RELEASE);
-            spasm_repack_insert(dctx, va, size, tensor->ne[0], tensor->ne[1], tensor->type);
+            spasm_repack_insert(dctx, va, size, tensor->ne[0], tensor->ne[1], tensor->type, rlayout);
             dctx->repack_total_bytes += size;
             dctx->repack_total_us += (now_us() - rt0);
             if (pmode >= 1) {
-                fprintf(stderr, "  repack_t16(%s) %s [%lldx%lld] size=%.2f MB total=%.1f ms (%u tensors)\n",
+                fprintf(stderr, "  repack_%s(%s) %s [%lldx%lld] size=%.2f MB total=%.1f ms (%u tensors)\n",
+                        (rlayout == SPASM_REPACK_T16) ? "t16" : "cpu_k16",
                         ggml_type_name(tensor->type), tensor->name,
                         (long long)tensor->ne[0], (long long)tensor->ne[1],
                         (double)size / 1e6, dctx->repack_total_us / 1000.0, dctx->repack_count);
@@ -841,7 +932,7 @@ static void spasm_buf_set_tensor(
         }
         uint8_t * tmp = (uint8_t *)malloc(size);
         if (tmp) {
-            repack_t16_host(tmp, (const uint8_t *)data, tensor->type, tensor->ne[0], tensor->ne[1]);
+            repack_host(tmp, (const uint8_t *)data, rlayout, tensor->type, tensor->ne[0], tensor->ne[1]);
             spasm_status st = spasm_buffer_upload(bctx->buf, buf_off, tmp, size);
             free(tmp);
             if (st != SPASM_OK) {
@@ -849,7 +940,7 @@ static void spasm_buf_set_tensor(
                         (int)st, spasm_last_error());
                 return;
             }
-            spasm_repack_insert(dctx, va, size, tensor->ne[0], tensor->ne[1], tensor->type);
+            spasm_repack_insert(dctx, va, size, tensor->ne[0], tensor->ne[1], tensor->type, rlayout);
             dctx->repack_total_bytes += size;
             dctx->repack_total_us += (now_us() - rt0);
             return;
@@ -975,7 +1066,7 @@ static void spasm_buf_get_tensor(
             if (tmp) {
                 spasm_status st = spasm_buffer_download(bctx->buf, buf_off, tmp, size);
                 if (st == SPASM_OK) {
-                    unrepack_t16_host((uint8_t *)data, tmp, re->type, re->k, re->m);
+                    unrepack_host((uint8_t *)data, tmp, (enum spasm_repack_layout)re->layout, re->type, re->k, re->m);
                 } else {
                     fprintf(stderr, "ggml-spasm: get_tensor (unrepack) failed (%d): %s\n",
                             (int)st, spasm_last_error());
