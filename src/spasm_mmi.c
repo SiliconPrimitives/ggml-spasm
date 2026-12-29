@@ -226,6 +226,154 @@ static struct spasm_kslot * select_portable_mmi_q8_1_kernel(
     }
 }
 
+static struct spasm_kslot * select_portable_mmi_q8_k_grp_kernel(
+    struct spasm_ggml_backend_ctx * bctx,
+    enum ggml_type t
+) {
+    switch (t) {
+        case GGML_TYPE_Q3_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q3_k");
+        case GGML_TYPE_Q4_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q4_k");
+        case GGML_TYPE_Q5_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q5_k");
+        case GGML_TYPE_Q6_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q6_k");
+        case GGML_TYPE_IQ4_XS: return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=iq4_xs");
+        default:               return NULL;
+    }
+}
+
+static struct spasm_kslot * select_portable_mmi_q8_1_grp_kernel(
+    struct spasm_ggml_backend_ctx * bctx,
+    enum ggml_type t
+) {
+    switch (t) {
+        case GGML_TYPE_Q8_0:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", "QUANT=q8_0");
+        case GGML_TYPE_NVFP4:  return SPASM_KD(bctx, "mm_q8_1_mmi_grp", "QUANT=nvfp4");
+        case GGML_TYPE_IQ4_NL: return SPASM_KD(bctx, "mm_q8_1_mmi_grp", "QUANT=iq4_nl");
+        default:               return NULL;
+    }
+}
+
+// Host-side CPU expert grouping: buckets active (tok, slot) pairs by expert_id into tiles of
+// 1..8 columns (20 u32s/tile) and zero-fills skipped slots (eid < 0 || eid >= n_experts).
+// Returns tile count (0 if all skipped), or -1 on allocation/bounds failure.
+static int build_cpu_mmi_expert_tiles(
+    const struct ggml_tensor * ids,
+    struct ggml_tensor * dst,
+    int64_t M,
+    int64_t n_experts,
+    int64_t b_ne1,
+    int64_t t0,
+    int64_t t_chunk,
+    uint32_t ** out_tiles_heap,
+    uint32_t * stack_tiles,
+    size_t stack_tiles_cap
+) {
+    const int64_t n_used = ids->ne[0];
+    const uint8_t * ids_base = (const uint8_t *)ids->data + (size_t)t0 * ids->nb[1];
+    uint8_t * dst_base       = (uint8_t *)dst->data       + (size_t)t0 * dst->nb[2];
+    const size_t row_bytes   = (size_t)M * sizeof(float);
+
+    uint32_t stack_counts[512];
+    uint32_t stack_heads[512];
+    uint32_t * counts = (n_experts <= 512) ? stack_counts : (uint32_t *)malloc((size_t)n_experts * sizeof(uint32_t));
+    uint32_t * heads  = (n_experts <= 512) ? stack_heads  : (uint32_t *)malloc((size_t)n_experts * sizeof(uint32_t));
+    if (!counts || !heads) {
+        if (n_experts > 512) { free(counts); free(heads); }
+        return -1;
+    }
+    memset(counts, 0, (size_t)n_experts * sizeof(uint32_t));
+
+    // Pass 1: count active pairs per expert and zero skipped output slices.
+    size_t n_active = 0;
+    for (int64_t tok = 0; tok < t_chunk; tok++) {
+        const uint8_t * ids_row = ids_base + (size_t)tok * ids->nb[1];
+        for (int64_t slot = 0; slot < n_used; slot++) {
+            const int32_t eid = *(const int32_t *)(ids_row + (size_t)slot * ids->nb[0]);
+            if (eid < 0 || eid >= n_experts) {
+                memset(dst_base + (size_t)tok * dst->nb[2] + (size_t)slot * dst->nb[1], 0, row_bytes);
+            } else {
+                counts[eid]++;
+                n_active++;
+            }
+        }
+    }
+
+    if (n_active == 0) {
+        if (n_experts > 512) { free(counts); free(heads); }
+        *out_tiles_heap = NULL;
+        return 0;
+    }
+
+    // Compute total tile count (each expert chunked into tiles of <= 8 columns).
+    size_t n_tiles = 0;
+    for (int64_t e = 0; e < n_experts; e++) {
+        if (counts[e] > 0) {
+            heads[e] = (uint32_t)n_tiles;
+            n_tiles += (counts[e] + 7u) / 8u;
+        }
+    }
+    if (n_tiles > 65535u) {
+        if (n_experts > 512) { free(counts); free(heads); }
+        return -1;
+    }
+
+    uint32_t * tiles = stack_tiles;
+    *out_tiles_heap = NULL;
+    if (n_tiles > stack_tiles_cap) {
+        tiles = (uint32_t *)malloc(n_tiles * 20u * sizeof(uint32_t));
+        if (!tiles) {
+            if (n_experts > 512) { free(counts); free(heads); }
+            return -1;
+        }
+        *out_tiles_heap = tiles;
+    }
+
+    // Initialize tile headers (eid, cnt=0) and reuse counts[] as per-expert fill cursor.
+    for (int64_t e = 0; e < n_experts; e++) {
+        const uint32_t c = counts[e];
+        if (c > 0) {
+            const uint32_t nt = (c + 7u) / 8u;
+            for (uint32_t ti = 0; ti < nt; ti++) {
+                uint32_t * td = tiles + (size_t)(heads[e] + ti) * 20u;
+                td[0] = (uint32_t)e;
+                td[1] = 0u;
+            }
+            counts[e] = 0u;
+        }
+    }
+
+    // Pass 2: scatter active (q8_col, dst_f32_off) entries into their expert tiles.
+    for (int64_t tok = 0; tok < t_chunk; tok++) {
+        const uint8_t * ids_row = ids_base + (size_t)tok * ids->nb[1];
+        for (int64_t slot = 0; slot < n_used; slot++) {
+            const int32_t eid = *(const int32_t *)(ids_row + (size_t)slot * ids->nb[0]);
+            if (eid < 0 || eid >= n_experts) continue;
+            const uint32_t idx  = counts[eid]++;
+            const uint32_t ti   = heads[eid] + (idx >> 3);
+            const uint32_t lane = idx & 7u;
+            uint32_t * td = tiles + (size_t)ti * 20u;
+            const uint32_t q8_col = (uint32_t)(tok * b_ne1 + (b_ne1 > 1 ? slot : 0));
+            const uint64_t byte_off = (uint64_t)tok * dst->nb[2] + (uint64_t)slot * dst->nb[1];
+            td[1] = lane + 1u;
+            td[2u + lane]  = q8_col;
+            td[10u + lane] = (uint32_t)(byte_off >> 2);
+        }
+    }
+
+    // Pad unused lanes j >= cnt with lane 0's q8_col so vector loads stay strictly in-bounds.
+    for (size_t ti = 0; ti < n_tiles; ti++) {
+        uint32_t * td = tiles + ti * 20u;
+        const uint32_t cnt = td[1];
+        const uint32_t pad_col = td[2];
+        for (uint32_t j = cnt; j < 8u; j++) {
+            td[2u + j]  = pad_col;
+            td[10u + j] = td[10];
+        }
+    }
+
+    if (n_experts > 512) { free(counts); free(heads); }
+    return (int)n_tiles;
+}
+
 static enum ggml_status op_mul_mat_id_portable(
     struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_tensor * as,
@@ -233,15 +381,235 @@ static enum ggml_status op_mul_mat_id_portable(
     const struct ggml_tensor * ids,
     struct ggml_tensor * dst
 ) {
-    const int64_t K      = as->ne[0];
-    const int64_t M      = as->ne[1];
-    const int64_t n_used = ids->ne[0];
-    const int64_t n_tok  = ids->ne[1];
+    const int64_t K         = as->ne[0];
+    const int64_t M         = as->ne[1];
+    const int64_t n_experts = as->ne[2];
+    const int64_t n_used    = ids->ne[0];
+    const int64_t n_tok     = ids->ne[1];
     const uint64_t base_a   = tensor_va(as);
     const uint64_t base_b   = tensor_va(b);
     const uint64_t base_ids = tensor_va(ids);
     const uint64_t base_c   = tensor_va(dst);
 
+    // CPU Expert-Grouped VNNI Fast Path (both Q8_K and Q8_1):
+    // Reads host `ids` directly (CpuQueue is synchronous), buckets active pairs by expert into
+    // 1..8-column tiles so each expert weight row is unpacked ONCE per tile, and caches quantized B
+    // across `ffn_gate_exps` -> `ffn_up_exps`!
+    const bool can_cpu_grp =
+        n_experts >= 1 && n_experts <= 4096 &&
+        b->nb[0] == sizeof(float) &&
+        dst->nb[0] == sizeof(float) &&
+        (dst->nb[1] & 3u) == 0u &&
+        (dst->nb[2] & 3u) == 0u &&
+        as->nb[1] <= (size_t)UINT32_MAX &&
+        as->nb[2] <= (size_t)UINT32_MAX &&
+        b->nb[1]  <= (size_t)UINT32_MAX &&
+        b->nb[2]  <= (size_t)UINT32_MAX;
+
+    if (can_cpu_grp) {
+        struct spasm_kslot * q8k_grp = ((K & 255) == 0) ? select_portable_mmi_q8_k_grp_kernel(bctx, as->type) : NULL;
+        struct spasm_kslot * q81_grp = NULL;
+        if (q8k_grp == NULL && ((K & 31) == 0) && (as->type != GGML_TYPE_NVFP4 || (K & 63) == 0)) {
+            q81_grp = select_portable_mmi_q8_1_grp_kernel(bctx, as->type);
+        }
+        if (q8k_grp != NULL || q81_grp != NULL) {
+            const uint64_t max_dst_off = ((uint64_t)(n_tok - 1) * dst->nb[2] + (uint64_t)(n_used - 1) * dst->nb[1]) / 4u + (uint64_t)M;
+            if (max_dst_off <= (uint64_t)UINT32_MAX) {
+                const uint32_t mm_gx = (((uint32_t)M + 3u) / 4u) * 32u;
+                bctx->graph_skip_replay_capture = true;
+                const bool can_cache = (n_tok <= 65535);
+                const uint8_t want_mode = (q8k_grp != NULL) ? 1u : 0u;
+                uint32_t stack_tiles[512 * 20];
+
+                for (int64_t t0 = 0; t0 < n_tok; t0 += 65535) {
+                    const uint32_t t_chunk = (uint32_t)((n_tok - t0 > 65535) ? 65535 : (n_tok - t0));
+                    uint32_t * heap_tiles = NULL;
+                    const int n_tiles = build_cpu_mmi_expert_tiles(
+                        ids, dst, M, n_experts, b->ne[1], t0, t_chunk,
+                        &heap_tiles, stack_tiles, 512u
+                    );
+                    if (n_tiles < 0) {
+                        goto fallback_ungrouped;
+                    }
+                    if (n_tiles == 0) {
+                        continue;
+                    }
+                    const uint32_t * tiles_ptr = heap_tiles ? heap_tiles : stack_tiles;
+                    const size_t total_cols = (size_t)t_chunk * (size_t)b->ne[1];
+                    const bool cache_hit = can_cache && bctx->q8_1_valid && bctx->q8_1_mode == want_mode &&
+                        bctx->q8_1_src_lo == base_b &&
+                        bctx->q8_1_k      == (uint32_t)K &&
+                        bctx->q8_1_n      == (uint32_t)b->ne[1] &&
+                        bctx->q8_1_ne12   == (uint32_t)n_tok &&
+                        bctx->q8_1_nb11   == (uint32_t)b->nb[1] &&
+                        bctx->q8_1_nb12   == (uint32_t)b->nb[2];
+
+                    if (q8k_grp != NULL) {
+                        const uint32_t n_sbs  = (uint32_t)(K / 256);
+                        const uint32_t q_gx   = n_sbs * 32u;
+                        const size_t qs_bytes = total_cols * (size_t)K;
+                        const size_t d_off    = (qs_bytes + 255u) & ~(size_t)255u;
+                        const size_t d_bytes  = total_cols * (size_t)n_sbs * 4u;
+                        const size_t bs_off   = (d_off + d_bytes + 255u) & ~(size_t)255u;
+                        const size_t bs_bytes = total_cols * (size_t)n_sbs * 64u;
+                        if (!ensure_q8_1_scratch(bctx, bs_off + bs_bytes)) {
+                            free(heap_tiles);
+                            return GGML_STATUS_ALLOC_FAILED;
+                        }
+                        const uint64_t ptr_qs = bctx->q8_1_scratch_va;
+                        const uint64_t ptr_d  = bctx->q8_1_scratch_va + (uint64_t)d_off;
+                        const uint64_t ptr_bs = bctx->q8_1_scratch_va + (uint64_t)bs_off;
+                        if (!cache_hit) {
+                            bctx->q8_1_valid = false;
+                            bctx->q8_1_mode  = 0u;
+                            bctx->moe_tiles_valid = false;
+                            struct ka_quantize_q8_k qka = {
+                                .ptr_src   = base_b + (uint64_t)t0 * b->nb[2],
+                                .ptr_qs    = ptr_qs,
+                                .ptr_d     = ptr_d,
+                                .ptr_bsums = ptr_bs,
+                                .n_sbs     = n_sbs,
+                                .nb11      = (uint32_t)b->nb[1],
+                                .nb12      = (uint32_t)b->nb[2],
+                                .n_cols    = (uint32_t)b->ne[1],
+                                .k_bytes   = (uint32_t)K,
+                                .pad       = 0u,
+                            };
+                            bctx->next_no_barrier = false;
+                            enum ggml_status st = dispatch_async(
+                                bctx, SPASM_K(bctx, "quantize_q8_k"),
+                                q_gx, (uint32_t)b->ne[1], t_chunk,
+                                32u, 1u, 1u,
+                                0u, &qka, sizeof(qka)
+                            );
+                            if (st != GGML_STATUS_SUCCESS) { free(heap_tiles); return st; }
+                            if (can_cache) {
+                                uint64_t span = (uint64_t)ggml_nbytes(b);
+                                if (b->ne[1] > 1) {
+                                    uint64_t s1 = (uint64_t)(b->ne[1] - 1) * (uint64_t)b->nb[1] + (uint64_t)K * 4u;
+                                    if (s1 > span) span = s1;
+                                }
+                                if (n_tok > 1) {
+                                    uint64_t s2 = (uint64_t)(n_tok - 1) * (uint64_t)b->nb[2] + (uint64_t)K * 4u;
+                                    if (s2 > span) span = s2;
+                                }
+                                bctx->q8_1_valid  = true;
+                                bctx->q8_1_mode   = 1u;
+                                bctx->q8_1_src_lo = base_b;
+                                bctx->q8_1_src_hi = base_b + span;
+                                bctx->q8_1_k      = (uint32_t)K;
+                                bctx->q8_1_n      = (uint32_t)b->ne[1];
+                                bctx->q8_1_ne12   = (uint32_t)n_tok;
+                                bctx->q8_1_nb11   = (uint32_t)b->nb[1];
+                                bctx->q8_1_nb12   = (uint32_t)b->nb[2];
+                            }
+                        }
+                        struct ka_mm_q8_k_mmi_grp mka = {
+                            .ptr_a     = base_a,
+                            .ptr_qs    = ptr_qs,
+                            .ptr_d     = ptr_d,
+                            .ptr_bsums = ptr_bs,
+                            .ptr_c     = base_c + (uint64_t)t0 * dst->nb[2],
+                            .ptr_tiles = (uint64_t)(uintptr_t)tiles_ptr,
+                            .k         = (uint32_t)K,
+                            .nb01      = (uint32_t)as->nb[1],
+                            .nb02      = (uint32_t)as->nb[2],
+                            .m         = (uint32_t)M,
+                        };
+                        enum ggml_status st = dispatch_async(
+                            bctx, q8k_grp,
+                            mm_gx, (uint32_t)n_tiles, 1u,
+                            32u, 1u, 1u,
+                            0u, &mka, sizeof(mka)
+                        );
+                        free(heap_tiles);
+                        if (st != GGML_STATUS_SUCCESS) return st;
+                    } else {
+                        const uint32_t n_blks = (uint32_t)(K / 32);
+                        const uint32_t q_gx   = ((n_blks + 31u) / 32u) * 128u;
+                        const size_t qs_bytes = total_cols * (size_t)K;
+                        const size_t ds_off   = (qs_bytes + 255u) & ~(size_t)255u;
+                        const size_t ds_bytes = total_cols * (size_t)n_blks * 8u;
+                        if (!ensure_q8_1_scratch(bctx, ds_off + ds_bytes)) {
+                            free(heap_tiles);
+                            return GGML_STATUS_ALLOC_FAILED;
+                        }
+                        const uint64_t ptr_qs = bctx->q8_1_scratch_va;
+                        const uint64_t ptr_ds = bctx->q8_1_scratch_va + (uint64_t)ds_off;
+                        if (!cache_hit) {
+                            bctx->q8_1_valid = false;
+                            bctx->q8_1_mode  = 0u;
+                            bctx->moe_tiles_valid = false;
+                            struct ka_quantize_q8_1 qka = {
+                                .ptr_src = base_b + (uint64_t)t0 * b->nb[2],
+                                .ptr_qs  = ptr_qs,
+                                .ptr_ds  = ptr_ds,
+                                .n_blks  = n_blks,
+                                .nb11    = (uint32_t)b->nb[1],
+                                .nb12    = (uint32_t)b->nb[2],
+                                .n_cols  = (uint32_t)b->ne[1],
+                                .k_bytes = (uint32_t)K,
+                                .pad     = 0u,
+                            };
+                            bctx->next_no_barrier = false;
+                            enum ggml_status st = dispatch_async(
+                                bctx, SPASM_K(bctx, "quantize_q8_1"),
+                                q_gx, (uint32_t)b->ne[1], t_chunk,
+                                128u, 1u, 1u,
+                                0u, &qka, sizeof(qka)
+                            );
+                            if (st != GGML_STATUS_SUCCESS) { free(heap_tiles); return st; }
+                            if (can_cache) {
+                                uint64_t span = (uint64_t)ggml_nbytes(b);
+                                if (b->ne[1] > 1) {
+                                    uint64_t s1 = (uint64_t)(b->ne[1] - 1) * (uint64_t)b->nb[1] + (uint64_t)K * 4u;
+                                    if (s1 > span) span = s1;
+                                }
+                                if (n_tok > 1) {
+                                    uint64_t s2 = (uint64_t)(n_tok - 1) * (uint64_t)b->nb[2] + (uint64_t)K * 4u;
+                                    if (s2 > span) span = s2;
+                                }
+                                bctx->q8_1_valid  = true;
+                                bctx->q8_1_mode   = 0u;
+                                bctx->q8_1_src_lo = base_b;
+                                bctx->q8_1_src_hi = base_b + span;
+                                bctx->q8_1_k      = (uint32_t)K;
+                                bctx->q8_1_n      = (uint32_t)b->ne[1];
+                                bctx->q8_1_ne12   = (uint32_t)n_tok;
+                                bctx->q8_1_nb11   = (uint32_t)b->nb[1];
+                                bctx->q8_1_nb12   = (uint32_t)b->nb[2];
+                            }
+                        }
+                        struct ka_mm_q8_1_mmi_grp mka = {
+                            .ptr_a     = base_a,
+                            .ptr_qs    = ptr_qs,
+                            .ptr_ds    = ptr_ds,
+                            .ptr_c     = base_c + (uint64_t)t0 * dst->nb[2],
+                            .ptr_tiles = (uint64_t)(uintptr_t)tiles_ptr,
+                            .k         = (uint32_t)K,
+                            .nb01      = (uint32_t)as->nb[1],
+                            .nb02      = (uint32_t)as->nb[2],
+                            .m         = (uint32_t)M,
+                            .pad0      = 0u,
+                            .pad1      = 0u,
+                        };
+                        enum ggml_status st = dispatch_async(
+                            bctx, q81_grp,
+                            mm_gx, (uint32_t)n_tiles, 1u,
+                            32u, 1u, 1u,
+                            0u, &mka, sizeof(mka)
+                        );
+                        free(heap_tiles);
+                        if (st != GGML_STATUS_SUCCESS) return st;
+                    }
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+        }
+    }
+
+fallback_ungrouped:
+    ;
     struct spasm_kslot * basic_kern = NULL;
     switch (as->type) {
         case GGML_TYPE_F32:  basic_kern = SPASM_KD(bctx, "mm_basic_w32", "MM_FMT=0,IS_ID=1"); break;

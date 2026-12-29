@@ -1738,5 +1738,95 @@
     "kernel": "common/mm_q8_1_tiled_vnni.spcl",
     "name": "mm_q8_1_tiled_vnni",
     "defines": "QUANT=nvfp4"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q3_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q3_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q4_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q4_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q5_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q5_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q6_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q6_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=iq4_xs,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=iq4_xs,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_mmi_grp.spcl",
+    "name": "mm_q8_k_mmi_grp",
+    "defines": "QUANT=q3_k"
+  },
+  {
+    "kernel": "common/mm_q8_k_mmi_grp.spcl",
+    "name": "mm_q8_k_mmi_grp",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mm_q8_k_mmi_grp.spcl",
+    "name": "mm_q8_k_mmi_grp",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mm_q8_k_mmi_grp.spcl",
+    "name": "mm_q8_k_mmi_grp",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mm_q8_k_mmi_grp.spcl",
+    "name": "mm_q8_k_mmi_grp",
+    "defines": "QUANT=iq4_xs"
+  },
+  {
+    "kernel": "common/mm_q8_1_mmi_grp.spcl",
+    "name": "mm_q8_1_mmi_grp",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mm_q8_1_mmi_grp.spcl",
+    "name": "mm_q8_1_mmi_grp",
+    "defines": "QUANT=nvfp4"
+  },
+  {
+    "kernel": "common/mm_q8_1_mmi_grp.spcl",
+    "name": "mm_q8_1_mmi_grp",
+    "defines": "QUANT=iq4_nl"
   }
 ]

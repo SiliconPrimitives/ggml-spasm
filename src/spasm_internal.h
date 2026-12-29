@@ -152,6 +152,62 @@ struct ka_mul_mat_q8_1 {
     uint64_t ptr_lut;
 };
 
+struct ka_quantize_q8_k {
+    uint64_t ptr_src;
+    uint64_t ptr_qs;
+    uint64_t ptr_d;
+    uint64_t ptr_bsums;
+    uint32_t n_sbs;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t n_cols;
+    uint32_t k_bytes;
+    uint32_t pad;
+};
+
+struct ka_mul_mat_q8_k {
+    uint64_t ptr_a;
+    uint64_t ptr_qs;
+    uint64_t ptr_d;
+    uint64_t ptr_bsums;
+    uint64_t ptr_c;
+    uint32_t k;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t r2_shift;
+    uint32_t m;
+    uint32_t n;
+};
+
+struct ka_mm_q8_k_mmi_grp {
+    uint64_t ptr_a;
+    uint64_t ptr_qs;
+    uint64_t ptr_d;
+    uint64_t ptr_bsums;
+    uint64_t ptr_c;
+    uint64_t ptr_tiles;
+    uint32_t k;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t m;
+};
+
+struct ka_mm_q8_1_mmi_grp {
+    uint64_t ptr_a;
+    uint64_t ptr_qs;
+    uint64_t ptr_ds;
+    uint64_t ptr_c;
+    uint64_t ptr_tiles;
+    uint32_t k;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t m;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 struct ka_unary {
     uint64_t ptr_src;
     uint64_t ptr_dst;
@@ -2408,6 +2464,7 @@ struct spasm_ggml_backend_ctx {
     uint64_t       dflash2_dyn_scratch_va;
     size_t         dflash2_dyn_scratch_size;
     bool           q8_1_valid;
+    uint8_t        q8_1_mode; /* 0 = Q8_1, 1 = Q8_K flat, 2 = Q8_K tile8-packed */
     uint64_t       q8_1_src_lo;
     uint64_t       q8_1_src_hi;
     uint32_t       q8_1_k;

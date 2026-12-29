@@ -103,11 +103,13 @@ kernel mm_q8_1_vnni(
     let base_c = byte_offset(ptr_c, mul_wide(head, nb2));
 
     let row0 = gid.x * 2;
-    let col0 = gid.y * 8;
+    let col_start = gid.y * 64;
+    let col_end = min(col_start + 64, n);
     let n_blks = k >> 5;
     let ds_stride = n_blks * 8;
-
-    if row0 + 2 <= m && col0 + 8 <= n {
+    let mut col0 = col_start;
+    while col0 < col_end {
+    if row0 + 2 <= m && col0 + 8 <= col_end {
         let pa0 = byte_offset(base_a, mul_wide(row0, nb01));
         let pa1 = byte_offset(pa0, nb01);
 
@@ -460,10 +462,11 @@ kernel mm_q8_1_vnni(
         pc = byte_offset(pc, nb1);
         store(pc + row0, reduce_sum(acc07));
         store(pc + (row0 + 1), reduce_sum(acc17));
+        col0 = col0 + 8;
     } else {
         let mut r = row0;
         let r_end = min(row0 + 2, m);
-        let c_end = min(col0 + 8, n);
+        let c_end = min(col0 + 8, col_end);
         while r < r_end {
             let pa = byte_offset(base_a, mul_wide(r, nb01));
             let mut c = col0;
@@ -477,5 +480,7 @@ kernel mm_q8_1_vnni(
             }
             r = r + 1;
         }
+        col0 = c_end;
+    }
     }
 }

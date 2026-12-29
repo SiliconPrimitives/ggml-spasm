@@ -1,7 +1,7 @@
 // Portable 4-Row/Wave MUL_MAT / MUL_MAT_ID K-quants x SoA Q8_1 -> F32 (mm_q8_1_k.spasm fallback)
 // Defines: QUANT = "q2_k" | "q3_k" | "q4_k" | "q5_k" | "q6_k", IS_MMI = 0 | 1
-// On W == 16 (AVX-512 VNNI), Q3_K / Q4_K / Q5_K / Q6_K run branchless direct-register 4-row
-// `dot4_u8_i8` (`vpdpbusd`) with zero shared-memory bounce and dual-pair 64B weight loads.
+// On W == 16 (AVX-512 VNNI), Q3_K / Q4_K / Q5_K / Q6_K keep the 256-elem Q8_1 superblock of B
+// resident in 12 ZMMs and stream 4 rows sequentially -> 4x B reuse with ~0 GPR & 0 ZMM spills!
 // Launch: grid = (ceil(M / 4) * 32, N_or_nused, ne12_or_ntok), wg = (32, 1, 1) on RDNA
 include "inc/dequant.spcl";
 include "inc/mm_q8_1_dot.spcl";
@@ -10,158 +10,136 @@ include "inc/vnni_quant.spcl";
 const QUANT: str = "q4_k";
 const IS_MMI: u32 = 0;
 
-fn dot_q45k_1row(pa_row: ptr<u8>, p_qs: ptr<u32>, p_ds: ptr<u32>, n_sbs: u32) -> f32 {
+// Accumulate one 256-elem Q4_K/Q5_K superblock at `pb` against 4 preloaded ZMMs of B.
+fn vnni_accum_q45k_sb(
+    pb: ptr<u8>,
+    vb0: vec<u32>, zdb0: vec<f32>, sv0: vec<f32>,
+    vb1: vec<u32>, zdb1: vec<f32>, sv1: vec<f32>,
+    vb2: vec<u32>, zdb2: vec<f32>, sv2: vec<f32>,
+    vb3: vec<u32>, zdb3: vec<f32>, sv3: vec<f32>,
+    acc_in: vec<f32>,
+) -> vec<f32> {
     let hi8 = lane_id() >= splat(8);
     let m0f = splat(0x0f0f0f0f);
     let m01 = splat(0x01010101);
-    let mut acc = splat(0.0);
-    for sb in 0..n_sbs {
-        let mut pb = pa_row + sb * 144;
-        if const QUANT == "q5_k" {
-            pb = pa_row + sb * 176;
-        }
-        let d = load(pb as ptr<f16>);
-        let dmin = load((pb + 2) as ptr<f16>);
-        let u0 = load_u32_2x16(pb + 4);
-        let u1 = load_u32_2x16(pb + 8);
-        let u2 = load_u32_2x16(pb + 12);
-        let sc_lo = u0 & 0x3f3f3f3f;
-        let mv_lo = u1 & 0x3f3f3f3f;
-        let sc_hi = (u2 & 0x0f0f0f0f) | ((u0 >> 2) & 0x30303030);
-        let mv_hi = ((u2 >> 4) & 0x0f0f0f0f) | ((u1 >> 2) & 0x30303030);
-        let mut qh_dup = splat(0);
-        if const QUANT == "q5_k" {
-            qh_dup = vnni_load32_dup(pb + 16);
-        }
-        @unroll for h in 0..2 {
-            let mut raw = splat(0);
-            if const QUANT == "q4_k" {
-                raw = vload((pb + 16 + h * 64) as ptr<u32>);
-            } else {
-                raw = vload((pb + 48 + h * 64) as ptr<u32>);
-            }
-            let q_lo = raw & m0f;
-            let q_hi = (raw >> splat(4)) & m0f;
-            let mut w0 = select(hi8, wave_shuffle_xor(q_hi, 8), q_lo);
-            let mut w1 = select(hi8, q_hi, wave_shuffle_xor(q_lo, 8));
-            if const QUANT == "q5_k" {
-                let sh0 = select(hi8, splat(h * 4 + 1), splat(h * 4));
-                let sh1 = select(hi8, splat(h * 4 + 3), splat(h * 4 + 2));
-                w0 = w0 | (((qh_dup >> sh0) & m01) << splat(4));
-                w1 = w1 | (((qh_dup >> sh1) & m01) << splat(4));
-            }
-            let mut sc_w = sc_lo;
-            let mut mv_w = mv_lo;
-            if const h == 1 {
-                sc_w = sc_hi;
-                mv_w = mv_hi;
-            }
-            let blk0 = sb * 8 + h * 4;
-            let pd0 = p_ds + blk0 * 2;
-            let d0_0 = bitcast_f32(load(pd0)); let d0_1 = bitcast_f32(load(pd0 + 2));
-            let s0_0 = vnni_q8_1_sum(load(pd0 + 1)) as f32; let s0_1 = vnni_q8_1_sum(load(pd0 + 3)) as f32;
-            let z_db0 = select(hi8, splat(d0_1), splat(d0_0));
-            let z_dbs0 = select(hi8, splat(d0_1 * s0_1 * (-0.125)), splat(d0_0 * s0_0 * (-0.125)));
-            acc = fma(dot4_u8_i8(w0, vload(p_qs + blk0 * 8), splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(sc_w, d) * z_db0, acc);
-            acc = fma(vnni_decode_pair_u8_vec(mv_w, dmin), z_dbs0, acc);
-
-            let blk1 = blk0 + 2;
-            let pd1 = p_ds + blk1 * 2;
-            let d1_0 = bitcast_f32(load(pd1)); let d1_1 = bitcast_f32(load(pd1 + 2));
-            let s1_0 = vnni_q8_1_sum(load(pd1 + 1)) as f32; let s1_1 = vnni_q8_1_sum(load(pd1 + 3)) as f32;
-            let z_db1 = select(hi8, splat(d1_1), splat(d1_0));
-            let z_dbs1 = select(hi8, splat(d1_1 * s1_1 * (-0.125)), splat(d1_0 * s1_0 * (-0.125)));
-            acc = fma(dot4_u8_i8(w1, vload(p_qs + blk1 * 8), splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(sc_w >> 16, d) * z_db1, acc);
-            acc = fma(vnni_decode_pair_u8_vec(mv_w >> 16, dmin), z_dbs1, acc);
-        }
+    let d = load(pb as ptr<f16>);
+    let dm = -load((pb + 2) as ptr<f16>);
+    let u0 = load((pb + 4) as ptr<u32>);
+    let u1 = load((pb + 8) as ptr<u32>);
+    let u2 = load((pb + 12) as ptr<u32>);
+    let sc0 = u0 & 0x3f3f3f3f;
+    let mv0 = u1 & 0x3f3f3f3f;
+    let sc1 = (u2 & 0x0f0f0f0f) | ((u0 >> 2) & 0x30303030);
+    let mv1 = ((u2 >> 4) & 0x0f0f0f0f) | ((u1 >> 2) & 0x30303030);
+    let mut qh_dup = splat(0);
+    if const QUANT == "q5_k" {
+        qh_dup = vnni_load32_dup(pb + 16);
     }
-    return reduce_sum(acc);
+
+    // Half 0 (elems 0..127)
+    let mut raw0 = splat(0);
+    if const QUANT == "q4_k" { raw0 = vload((pb + 16) as ptr<u32>); }
+    else { raw0 = vload((pb + 48) as ptr<u32>); }
+    let ql0 = raw0 & m0f;
+    let qh0 = (raw0 >> splat(4)) & m0f;
+    let mut w0 = select(hi8, wave_shuffle_xor(qh0, 8), ql0);
+    let mut w1 = select(hi8, qh0, wave_shuffle_xor(ql0, 8));
+    if const QUANT == "q5_k" {
+        w0 = w0 | (((qh_dup >> select(hi8, splat(1), splat(0))) & m01) << splat(4));
+        w1 = w1 | (((qh_dup >> select(hi8, splat(3), splat(2))) & m01) << splat(4));
+    }
+    let mut acc = fma(dot4_u8_i8(w0, vb0, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(sc0, d) * zdb0, acc_in);
+    acc = fma(vnni_decode_pair_u8_vec(mv0, dm), sv0, acc);
+    acc = fma(dot4_u8_i8(w1, vb1, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(sc0 >> 16, d) * zdb1, acc);
+    acc = fma(vnni_decode_pair_u8_vec(mv0 >> 16, dm), sv1, acc);
+
+    // Half 1 (elems 128..255)
+    let mut raw1 = splat(0);
+    if const QUANT == "q4_k" { raw1 = vload((pb + 80) as ptr<u32>); }
+    else { raw1 = vload((pb + 112) as ptr<u32>); }
+    let ql1 = raw1 & m0f;
+    let qh1 = (raw1 >> splat(4)) & m0f;
+    let mut w2 = select(hi8, wave_shuffle_xor(qh1, 8), ql1);
+    let mut w3 = select(hi8, qh1, wave_shuffle_xor(ql1, 8));
+    if const QUANT == "q5_k" {
+        w2 = w2 | (((qh_dup >> select(hi8, splat(5), splat(4))) & m01) << splat(4));
+        w3 = w3 | (((qh_dup >> select(hi8, splat(7), splat(6))) & m01) << splat(4));
+    }
+    acc = fma(dot4_u8_i8(w2, vb2, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(sc1, d) * zdb2, acc);
+    acc = fma(vnni_decode_pair_u8_vec(mv1, dm), sv2, acc);
+    acc = fma(dot4_u8_i8(w3, vb3, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(sc1 >> 16, d) * zdb3, acc);
+    acc = fma(vnni_decode_pair_u8_vec(mv1 >> 16, dm), sv3, acc);
+    return acc;
 }
 
-fn dot_q6k_1row(pa_row: ptr<u8>, p_qs: ptr<u32>, p_ds: ptr<u32>, n_sbs: u32) -> f32 {
+// Accumulate one 256-elem Q6_K superblock at `pb` against 4 preloaded ZMMs of B.
+fn vnni_accum_q6k_sb(
+    pb: ptr<u8>,
+    vb0: vec<u32>, zb0: vec<i32>, zdb0: vec<f32>,
+    vb1: vec<u32>, zb1: vec<i32>, zdb1: vec<f32>,
+    vb2: vec<u32>, zb2: vec<i32>, zdb2: vec<f32>,
+    vb3: vec<u32>, zb3: vec<i32>, zdb3: vec<f32>,
+    acc_in: vec<f32>,
+) -> vec<f32> {
     let hi8 = lane_id() >= splat(8);
     let m0f = splat(0x0f0f0f0f);
     let m03 = splat(0x03030303);
-    let v20 = splat(0x20202020);
     let sh01 = select(hi8, splat(2), splat(0));
     let sh23 = select(hi8, splat(6), splat(4));
-    let mut acc = splat(0.0);
-    for sb in 0..n_sbs {
-        let pb = pa_row + sb * 210;
-        let d = load((pb + 208) as ptr<f16>);
-        @unroll for h in 0..2 {
-            let ql_raw = vload((pb + h * 64) as ptr<u32>);
-            let qh_dup = vnni_load32_dup(pb + 128 + h * 32);
-            let w0 = (ql_raw & m0f) | (((qh_dup >> sh01) & m03) << splat(4));
-            let w1 = ((ql_raw >> splat(4)) & m0f) | (((qh_dup >> sh23) & m03) << splat(4));
+    let d = load((pb + 208) as ptr<f16>);
 
-            let blk0 = sb * 8 + h * 4;
-            let pd0 = p_ds + blk0 * 2;
-            let vb0 = vload(p_qs + blk0 * 8);
-            let zb0 = splat(0 as i32) - dot4_u8_i8(v20, vb0, splat(0 as i32));
-            let zdb0 = select(hi8, splat(bitcast_f32(load(pd0 + 2))), splat(bitcast_f32(load(pd0))));
-            let zdl0 = vnni_decode_q6k_scales_vec(load_u32_2x16(pb + 192 + h * 8), d);
-            acc = fma(dot4_u8_i8(w0, vb0, zb0) as vec<f32>, zdl0 * zdb0, acc);
+    let ql0 = vload(pb as ptr<u32>);
+    let qh0 = vnni_load32_dup(pb + 128);
+    let w0 = (ql0 & m0f) | (((qh0 >> sh01) & m03) << splat(4));
+    let w1 = ((ql0 >> splat(4)) & m0f) | (((qh0 >> sh23) & m03) << splat(4));
+    let mut acc = fma(dot4_u8_i8(w0, vb0, zb0) as vec<f32>, vnni_decode_q6k_scales_vec(load((pb + 192) as ptr<u32>), d) * zdb0, acc_in);
+    acc = fma(dot4_u8_i8(w1, vb1, zb1) as vec<f32>, vnni_decode_q6k_scales_vec(load((pb + 196) as ptr<u32>), d) * zdb1, acc);
 
-            let blk1 = blk0 + 2;
-            let pd1 = p_ds + blk1 * 2;
-            let vb1 = vload(p_qs + blk1 * 8);
-            let zb1 = splat(0 as i32) - dot4_u8_i8(v20, vb1, splat(0 as i32));
-            let zdb1 = select(hi8, splat(bitcast_f32(load(pd1 + 2))), splat(bitcast_f32(load(pd1))));
-            let zdl1 = vnni_decode_q6k_scales_vec(load_u32_2x16(pb + 196 + h * 8), d);
-            acc = fma(dot4_u8_i8(w1, vb1, zb1) as vec<f32>, zdl1 * zdb1, acc);
-        }
-    }
-    return reduce_sum(acc);
+    let ql1 = vload((pb + 64) as ptr<u32>);
+    let qh1 = vnni_load32_dup(pb + 160);
+    let w2 = (ql1 & m0f) | (((qh1 >> sh01) & m03) << splat(4));
+    let w3 = ((ql1 >> splat(4)) & m0f) | (((qh1 >> sh23) & m03) << splat(4));
+    acc = fma(dot4_u8_i8(w2, vb2, zb2) as vec<f32>, vnni_decode_q6k_scales_vec(load((pb + 200) as ptr<u32>), d) * zdb2, acc);
+    acc = fma(dot4_u8_i8(w3, vb3, zb3) as vec<f32>, vnni_decode_q6k_scales_vec(load((pb + 204) as ptr<u32>), d) * zdb3, acc);
+    return acc;
 }
 
-fn dot_q3k_1row(pa_row: ptr<u8>, p_qs: ptr<u32>, p_ds: ptr<u32>, n_sbs: u32) -> f32 {
+// Accumulate one 256-elem Q3_K superblock at `pb` against 4 preloaded ZMMs of B.
+fn vnni_accum_q3k_sb(
+    pb: ptr<u8>,
+    vb0: vec<u32>, zb0: vec<i32>, zdb0: vec<f32>,
+    vb1: vec<u32>, zb1: vec<i32>, zdb1: vec<f32>,
+    vb2: vec<u32>, zb2: vec<i32>, zdb2: vec<f32>,
+    vb3: vec<u32>, zb3: vec<i32>, zdb3: vec<f32>,
+    acc_in: vec<f32>,
+) -> vec<f32> {
     let hi8 = lane_id() >= splat(8);
     let m03 = splat(0x03030303);
     let m01 = splat(0x01010101);
-    let v04 = splat(0x04040404);
     let qsh0 = select(hi8, splat(2), splat(0));
     let qsh1 = select(hi8, splat(6), splat(4));
-    let mut acc = splat(0.0);
-    for sb in 0..n_sbs {
-        let pb = pa_row + sb * 110;
-        let d = load((pb + 108) as ptr<f16>);
-        let aux0 = load_u32_2x16(pb + 96);
-        let aux1 = load_u32_2x16(pb + 100);
-        let aux2 = load_u32_2x16(pb + 104);
-        let sc0 = (aux0 & 0x0f0f0f0f) | ((aux2 & 0x03030303) << 4);
-        let sc1 = (aux1 & 0x0f0f0f0f) | (((aux2 >> 2) & 0x03030303) << 4);
-        let sc2 = ((aux0 >> 4) & 0x0f0f0f0f) | (((aux2 >> 4) & 0x03030303) << 4);
-        let sc3 = ((aux1 >> 4) & 0x0f0f0f0f) | (((aux2 >> 6) & 0x03030303) << 4);
-        let hm_dup = vnni_load32_dup(pb);
-        @unroll for h in 0..2 {
-            let qs_dup = vnni_load32_dup(pb + 32 + h * 32);
-            let hsh0 = select(hi8, splat(h * 4 + 1), splat(h * 4));
-            let hsh1 = select(hi8, splat(h * 4 + 3), splat(h * 4 + 2));
-            let w0 = ((qs_dup >> qsh0) & m03) | (((hm_dup >> hsh0) & m01) << splat(2));
-            let w1 = ((qs_dup >> qsh1) & m03) | (((hm_dup >> hsh1) & m01) << splat(2));
-            let mut s_a = sc0;
-            let mut s_b = sc1;
-            if const h == 1 {
-                s_a = sc2;
-                s_b = sc3;
-            }
-            let blk0 = sb * 8 + h * 4;
-            let pd0 = p_ds + blk0 * 2;
-            let vb0 = vload(p_qs + blk0 * 8);
-            let zb0 = splat(0 as i32) - dot4_u8_i8(v04, vb0, splat(0 as i32));
-            let zdb0 = select(hi8, splat(bitcast_f32(load(pd0 + 2))), splat(bitcast_f32(load(pd0))));
-            acc = fma(dot4_u8_i8(w0, vb0, zb0) as vec<f32>, vnni_decode_q3k_scales_vec(s_a, d) * zdb0, acc);
+    let d = load((pb + 108) as ptr<f16>);
+    let a0 = load((pb + 96) as ptr<u32>);
+    let a1 = load((pb + 100) as ptr<u32>);
+    let a2 = load((pb + 104) as ptr<u32>);
+    let hm = vnni_load32_dup(pb);
 
-            let blk1 = blk0 + 2;
-            let pd1 = p_ds + blk1 * 2;
-            let vb1 = vload(p_qs + blk1 * 8);
-            let zb1 = splat(0 as i32) - dot4_u8_i8(v04, vb1, splat(0 as i32));
-            let zdb1 = select(hi8, splat(bitcast_f32(load(pd1 + 2))), splat(bitcast_f32(load(pd1))));
-            acc = fma(dot4_u8_i8(w1, vb1, zb1) as vec<f32>, vnni_decode_q3k_scales_vec(s_b, d) * zdb1, acc);
-        }
-    }
-    return reduce_sum(acc);
+    let qs0 = vnni_load32_dup(pb + 32);
+    let w0 = ((qs0 >> qsh0) & m03) | (((hm >> select(hi8, splat(1), splat(0))) & m01) << splat(2));
+    let w1 = ((qs0 >> qsh1) & m03) | (((hm >> select(hi8, splat(3), splat(2))) & m01) << splat(2));
+    let sc0 = (a0 & 0x0f0f0f0f) | ((a2 & 0x03030303) << 4);
+    let sc1 = (a1 & 0x0f0f0f0f) | (((a2 >> 2) & 0x03030303) << 4);
+    let mut acc = fma(dot4_u8_i8(w0, vb0, zb0) as vec<f32>, vnni_decode_q3k_scales_vec(sc0, d) * zdb0, acc_in);
+    acc = fma(dot4_u8_i8(w1, vb1, zb1) as vec<f32>, vnni_decode_q3k_scales_vec(sc1, d) * zdb1, acc);
+
+    let qs1 = vnni_load32_dup(pb + 64);
+    let w2 = ((qs1 >> qsh0) & m03) | (((hm >> select(hi8, splat(5), splat(4))) & m01) << splat(2));
+    let w3 = ((qs1 >> qsh1) & m03) | (((hm >> select(hi8, splat(7), splat(6))) & m01) << splat(2));
+    let sc2 = ((a0 >> 4) & 0x0f0f0f0f) | (((a2 >> 4) & 0x03030303) << 4);
+    let sc3 = ((a1 >> 4) & 0x0f0f0f0f) | (((a2 >> 6) & 0x03030303) << 4);
+    acc = fma(dot4_u8_i8(w2, vb2, zb2) as vec<f32>, vnni_decode_q3k_scales_vec(sc2, d) * zdb2, acc);
+    acc = fma(dot4_u8_i8(w3, vb3, zb3) as vec<f32>, vnni_decode_q3k_scales_vec(sc3, d) * zdb3, acc);
+    return acc;
 }
 
 @waves(1)
@@ -223,296 +201,73 @@ kernel mm_q8_1_k(
 
             if const (W == 16) && ((QUANT == "q3_k") || (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q6_k")) {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
+                let hi8 = lane_id() >= splat(8);
                 if row0 + 4 <= m {
                     let pa0 = byte_offset(pa_head, mul_wide(row0, nb01));
-                    let pa1 = byte_offset(pa0, nb01);
-                    let pa2 = byte_offset(pa1, nb01);
-                    let pa3 = byte_offset(pa2, nb01);
-                    let hi8 = lane_id() >= splat(8);
                     let mut acc0 = splat(0.0);
                     let mut acc1 = splat(0.0);
                     let mut acc2 = splat(0.0);
                     let mut acc3 = splat(0.0);
 
                     if const (QUANT == "q4_k") || (QUANT == "q5_k") {
-                        let m0f = splat(0x0f0f0f0f);
                         let m01 = splat(0x01010101);
+                        let mut stride_sb: u32 = 144;
+                        if const QUANT == "q5_k" { stride_sb = 176; }
                         for sb in 0..n_sbs {
-                            let mut stride_sb: u32 = 144;
-                            if const QUANT == "q5_k" { stride_sb = 176; }
-                            let off_sb = sb * stride_sb;
-                            let b0 = pa0 + off_sb;
-                            let b1 = pa1 + off_sb;
-                            let b2 = pa2 + off_sb;
-                            let b3 = pa3 + off_sb;
-                            @unroll for h in 0..2 {
-                                let blk0 = sb * 8 + h * 4;
-                                let pd0 = p_ds_col + blk0 * 2;
-                                let z_db0 = select(hi8, splat(bitcast_f32(load(pd0 + 2))), splat(bitcast_f32(load(pd0))));
-                                let vb0 = vload(p_qs_u32 + blk0 * 8);
-                                let s0_v = (dot4_u8_i8(m01, vb0, splat(0 as i32)) as vec<f32>) * z_db0;
+                            let pq = p_qs_u32 + sb * 64;
+                            let pd = p_ds_col + sb * 16;
+                            let vb0 = vload(pq);      let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));      let sv0 = (dot4_u8_i8(m01, vb0, splat(0 as i32)) as vec<f32>) * zdb0;
+                            let vb1 = vload(pq + 16); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));  let sv1 = (dot4_u8_i8(m01, vb1, splat(0 as i32)) as vec<f32>) * zdb1;
+                            let vb2 = vload(pq + 32); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));  let sv2 = (dot4_u8_i8(m01, vb2, splat(0 as i32)) as vec<f32>) * zdb2;
+                            let vb3 = vload(pq + 48); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12)))); let sv3 = (dot4_u8_i8(m01, vb3, splat(0 as i32)) as vec<f32>) * zdb3;
 
-                                let blk1 = blk0 + 2;
-                                let pd1 = p_ds_col + blk1 * 2;
-                                let z_db1 = select(hi8, splat(bitcast_f32(load(pd1 + 2))), splat(bitcast_f32(load(pd1))));
-                                let vb1 = vload(p_qs_u32 + blk1 * 8);
-                                let s1_v = (dot4_u8_i8(m01, vb1, splat(0 as i32)) as vec<f32>) * z_db1;
-
-                                let sh0 = select(hi8, splat(h * 4 + 1), splat(h * 4));
-                                let sh1 = select(hi8, splat(h * 4 + 3), splat(h * 4 + 2));
-
-                                // Row 0
-                                let r0_d = load(b0 as ptr<f16>); let r0_m = -load((b0 + 2) as ptr<f16>);
-                                let r0_u0 = load_u32_2x16(b0 + 4); let r0_u1 = load_u32_2x16(b0 + 8);
-                                let mut r0_sc = r0_u0 & 0x3f3f3f3f; let mut r0_mv = r0_u1 & 0x3f3f3f3f;
-                                if const h == 1 {
-                                    let r0_u2 = load_u32_2x16(b0 + 12);
-                                    r0_sc = (r0_u2 & 0x0f0f0f0f) | ((r0_u0 >> 2) & 0x30303030);
-                                    r0_mv = ((r0_u2 >> 4) & 0x0f0f0f0f) | ((r0_u1 >> 2) & 0x30303030);
-                                }
-                                let mut r0_raw = splat(0);
-                                if const QUANT == "q4_k" { r0_raw = vload((b0 + 16 + h * 64) as ptr<u32>); }
-                                else { r0_raw = vload((b0 + 48 + h * 64) as ptr<u32>); }
-                                let r0_ql = r0_raw & m0f; let r0_qh = (r0_raw >> splat(4)) & m0f;
-                                let mut r0_w0 = select(hi8, wave_shuffle_xor(r0_qh, 8), r0_ql);
-                                let mut r0_w1 = select(hi8, r0_qh, wave_shuffle_xor(r0_ql, 8));
-                                if const QUANT == "q5_k" {
-                                    let qh0 = vnni_load32_dup(b0 + 16);
-                                    r0_w0 = r0_w0 | (((qh0 >> sh0) & m01) << splat(4));
-                                    r0_w1 = r0_w1 | (((qh0 >> sh1) & m01) << splat(4));
-                                }
-                                acc0 = fma(dot4_u8_i8(r0_w0, vb0, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r0_sc, r0_d) * z_db0, acc0);
-                                acc0 = fma(vnni_decode_pair_u8_vec(r0_mv, r0_m), s0_v, acc0);
-                                acc0 = fma(dot4_u8_i8(r0_w1, vb1, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r0_sc >> 16, r0_d) * z_db1, acc0);
-                                acc0 = fma(vnni_decode_pair_u8_vec(r0_mv >> 16, r0_m), s1_v, acc0);
-
-                                // Row 1
-                                let r1_d = load(b1 as ptr<f16>); let r1_m = -load((b1 + 2) as ptr<f16>);
-                                let r1_u0 = load_u32_2x16(b1 + 4); let r1_u1 = load_u32_2x16(b1 + 8);
-                                let mut r1_sc = r1_u0 & 0x3f3f3f3f; let mut r1_mv = r1_u1 & 0x3f3f3f3f;
-                                if const h == 1 {
-                                    let r1_u2 = load_u32_2x16(b1 + 12);
-                                    r1_sc = (r1_u2 & 0x0f0f0f0f) | ((r1_u0 >> 2) & 0x30303030);
-                                    r1_mv = ((r1_u2 >> 4) & 0x0f0f0f0f) | ((r1_u1 >> 2) & 0x30303030);
-                                }
-                                let mut r1_raw = splat(0);
-                                if const QUANT == "q4_k" { r1_raw = vload((b1 + 16 + h * 64) as ptr<u32>); }
-                                else { r1_raw = vload((b1 + 48 + h * 64) as ptr<u32>); }
-                                let r1_ql = r1_raw & m0f; let r1_qh = (r1_raw >> splat(4)) & m0f;
-                                let mut r1_w0 = select(hi8, wave_shuffle_xor(r1_qh, 8), r1_ql);
-                                let mut r1_w1 = select(hi8, r1_qh, wave_shuffle_xor(r1_ql, 8));
-                                if const QUANT == "q5_k" {
-                                    let qh1 = vnni_load32_dup(b1 + 16);
-                                    r1_w0 = r1_w0 | (((qh1 >> sh0) & m01) << splat(4));
-                                    r1_w1 = r1_w1 | (((qh1 >> sh1) & m01) << splat(4));
-                                }
-                                acc1 = fma(dot4_u8_i8(r1_w0, vb0, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r1_sc, r1_d) * z_db0, acc1);
-                                acc1 = fma(vnni_decode_pair_u8_vec(r1_mv, r1_m), s0_v, acc1);
-                                acc1 = fma(dot4_u8_i8(r1_w1, vb1, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r1_sc >> 16, r1_d) * z_db1, acc1);
-                                acc1 = fma(vnni_decode_pair_u8_vec(r1_mv >> 16, r1_m), s1_v, acc1);
-
-                                // Row 2
-                                let r2_d = load(b2 as ptr<f16>); let r2_m = -load((b2 + 2) as ptr<f16>);
-                                let r2_u0 = load_u32_2x16(b2 + 4); let r2_u1 = load_u32_2x16(b2 + 8);
-                                let mut r2_sc = r2_u0 & 0x3f3f3f3f; let mut r2_mv = r2_u1 & 0x3f3f3f3f;
-                                if const h == 1 {
-                                    let r2_u2 = load_u32_2x16(b2 + 12);
-                                    r2_sc = (r2_u2 & 0x0f0f0f0f) | ((r2_u0 >> 2) & 0x30303030);
-                                    r2_mv = ((r2_u2 >> 4) & 0x0f0f0f0f) | ((r2_u1 >> 2) & 0x30303030);
-                                }
-                                let mut r2_raw = splat(0);
-                                if const QUANT == "q4_k" { r2_raw = vload((b2 + 16 + h * 64) as ptr<u32>); }
-                                else { r2_raw = vload((b2 + 48 + h * 64) as ptr<u32>); }
-                                let r2_ql = r2_raw & m0f; let r2_qh = (r2_raw >> splat(4)) & m0f;
-                                let mut r2_w0 = select(hi8, wave_shuffle_xor(r2_qh, 8), r2_ql);
-                                let mut r2_w1 = select(hi8, r2_qh, wave_shuffle_xor(r2_ql, 8));
-                                if const QUANT == "q5_k" {
-                                    let qh2 = vnni_load32_dup(b2 + 16);
-                                    r2_w0 = r2_w0 | (((qh2 >> sh0) & m01) << splat(4));
-                                    r2_w1 = r2_w1 | (((qh2 >> sh1) & m01) << splat(4));
-                                }
-                                acc2 = fma(dot4_u8_i8(r2_w0, vb0, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r2_sc, r2_d) * z_db0, acc2);
-                                acc2 = fma(vnni_decode_pair_u8_vec(r2_mv, r2_m), s0_v, acc2);
-                                acc2 = fma(dot4_u8_i8(r2_w1, vb1, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r2_sc >> 16, r2_d) * z_db1, acc2);
-                                acc2 = fma(vnni_decode_pair_u8_vec(r2_mv >> 16, r2_m), s1_v, acc2);
-
-                                // Row 3
-                                let r3_d = load(b3 as ptr<f16>); let r3_m = -load((b3 + 2) as ptr<f16>);
-                                let r3_u0 = load_u32_2x16(b3 + 4); let r3_u1 = load_u32_2x16(b3 + 8);
-                                let mut r3_sc = r3_u0 & 0x3f3f3f3f; let mut r3_mv = r3_u1 & 0x3f3f3f3f;
-                                if const h == 1 {
-                                    let r3_u2 = load_u32_2x16(b3 + 12);
-                                    r3_sc = (r3_u2 & 0x0f0f0f0f) | ((r3_u0 >> 2) & 0x30303030);
-                                    r3_mv = ((r3_u2 >> 4) & 0x0f0f0f0f) | ((r3_u1 >> 2) & 0x30303030);
-                                }
-                                let mut r3_raw = splat(0);
-                                if const QUANT == "q4_k" { r3_raw = vload((b3 + 16 + h * 64) as ptr<u32>); }
-                                else { r3_raw = vload((b3 + 48 + h * 64) as ptr<u32>); }
-                                let r3_ql = r3_raw & m0f; let r3_qh = (r3_raw >> splat(4)) & m0f;
-                                let mut r3_w0 = select(hi8, wave_shuffle_xor(r3_qh, 8), r3_ql);
-                                let mut r3_w1 = select(hi8, r3_qh, wave_shuffle_xor(r3_ql, 8));
-                                if const QUANT == "q5_k" {
-                                    let qh3 = vnni_load32_dup(b3 + 16);
-                                    r3_w0 = r3_w0 | (((qh3 >> sh0) & m01) << splat(4));
-                                    r3_w1 = r3_w1 | (((qh3 >> sh1) & m01) << splat(4));
-                                }
-                                acc3 = fma(dot4_u8_i8(r3_w0, vb0, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r3_sc, r3_d) * z_db0, acc3);
-                                acc3 = fma(vnni_decode_pair_u8_vec(r3_mv, r3_m), s0_v, acc3);
-                                acc3 = fma(dot4_u8_i8(r3_w1, vb1, splat(0 as i32)) as vec<f32>, vnni_decode_pair_u8_vec(r3_sc >> 16, r3_d) * z_db1, acc3);
-                                acc3 = fma(vnni_decode_pair_u8_vec(r3_mv >> 16, r3_m), s1_v, acc3);
-                            }
+                            let mut pb = pa0 + sb * stride_sb;
+                            acc0 = vnni_accum_q45k_sb(pb, vb0, zdb0, sv0, vb1, zdb1, sv1, vb2, zdb2, sv2, vb3, zdb3, sv3, acc0);
+                            pb = byte_offset(pb, nb01);
+                            acc1 = vnni_accum_q45k_sb(pb, vb0, zdb0, sv0, vb1, zdb1, sv1, vb2, zdb2, sv2, vb3, zdb3, sv3, acc1);
+                            pb = byte_offset(pb, nb01);
+                            acc2 = vnni_accum_q45k_sb(pb, vb0, zdb0, sv0, vb1, zdb1, sv1, vb2, zdb2, sv2, vb3, zdb3, sv3, acc2);
+                            pb = byte_offset(pb, nb01);
+                            acc3 = vnni_accum_q45k_sb(pb, vb0, zdb0, sv0, vb1, zdb1, sv1, vb2, zdb2, sv2, vb3, zdb3, sv3, acc3);
                         }
                     } else if const QUANT == "q6_k" {
-                        let m0f = splat(0x0f0f0f0f);
-                        let m03 = splat(0x03030303);
                         let v20 = splat(0x20202020);
-                        let sh01 = select(hi8, splat(2), splat(0));
-                        let sh23 = select(hi8, splat(6), splat(4));
                         for sb in 0..n_sbs {
-                            let off_sb = sb * 210;
-                            let b0 = pa0 + off_sb;
-                            let b1 = pa1 + off_sb;
-                            let b2 = pa2 + off_sb;
-                            let b3 = pa3 + off_sb;
-                            let d0 = load((b0 + 208) as ptr<f16>);
-                            let d1 = load((b1 + 208) as ptr<f16>);
-                            let d2 = load((b2 + 208) as ptr<f16>);
-                            let d3 = load((b3 + 208) as ptr<f16>);
-                            @unroll for h in 0..2 {
-                                let blk0 = sb * 8 + h * 4;
-                                let pd0 = p_ds_col + blk0 * 2;
-                                let vb0 = vload(p_qs_u32 + blk0 * 8);
-                                let zb0 = splat(0 as i32) - dot4_u8_i8(v20, vb0, splat(0 as i32));
-                                let zdb0 = select(hi8, splat(bitcast_f32(load(pd0 + 2))), splat(bitcast_f32(load(pd0))));
+                            let pq = p_qs_u32 + sb * 64;
+                            let pd = p_ds_col + sb * 16;
+                            let vb0 = vload(pq);      let zb0 = splat(0 as i32) - dot4_u8_i8(v20, vb0, splat(0 as i32)); let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));
+                            let vb1 = vload(pq + 16); let zb1 = splat(0 as i32) - dot4_u8_i8(v20, vb1, splat(0 as i32)); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));
+                            let vb2 = vload(pq + 32); let zb2 = splat(0 as i32) - dot4_u8_i8(v20, vb2, splat(0 as i32)); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));
+                            let vb3 = vload(pq + 48); let zb3 = splat(0 as i32) - dot4_u8_i8(v20, vb3, splat(0 as i32)); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12))));
 
-                                let blk1 = blk0 + 2;
-                                let pd1 = p_ds_col + blk1 * 2;
-                                let vb1 = vload(p_qs_u32 + blk1 * 8);
-                                let zb1 = splat(0 as i32) - dot4_u8_i8(v20, vb1, splat(0 as i32));
-                                let zdb1 = select(hi8, splat(bitcast_f32(load(pd1 + 2))), splat(bitcast_f32(load(pd1))));
-
-                                let ql_off = h * 64;
-                                let qh_off = 128 + h * 32;
-                                let sc_off = 192 + h * 8;
-
-                                let r0_ql = vload((b0 + ql_off) as ptr<u32>);
-                                let r0_qh = vnni_load32_dup(b0 + qh_off);
-                                let r0_w0 = (r0_ql & m0f) | (((r0_qh >> sh01) & m03) << splat(4));
-                                let r0_w1 = ((r0_ql >> splat(4)) & m0f) | (((r0_qh >> sh23) & m03) << splat(4));
-                                acc0 = fma(dot4_u8_i8(r0_w0, vb0, zb0) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b0 + sc_off), d0) * zdb0, acc0);
-                                acc0 = fma(dot4_u8_i8(r0_w1, vb1, zb1) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b0 + sc_off + 4), d0) * zdb1, acc0);
-
-                                let r1_ql = vload((b1 + ql_off) as ptr<u32>);
-                                let r1_qh = vnni_load32_dup(b1 + qh_off);
-                                let r1_w0 = (r1_ql & m0f) | (((r1_qh >> sh01) & m03) << splat(4));
-                                let r1_w1 = ((r1_ql >> splat(4)) & m0f) | (((r1_qh >> sh23) & m03) << splat(4));
-                                acc1 = fma(dot4_u8_i8(r1_w0, vb0, zb0) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b1 + sc_off), d1) * zdb0, acc1);
-                                acc1 = fma(dot4_u8_i8(r1_w1, vb1, zb1) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b1 + sc_off + 4), d1) * zdb1, acc1);
-
-                                let r2_ql = vload((b2 + ql_off) as ptr<u32>);
-                                let r2_qh = vnni_load32_dup(b2 + qh_off);
-                                let r2_w0 = (r2_ql & m0f) | (((r2_qh >> sh01) & m03) << splat(4));
-                                let r2_w1 = ((r2_ql >> splat(4)) & m0f) | (((r2_qh >> sh23) & m03) << splat(4));
-                                acc2 = fma(dot4_u8_i8(r2_w0, vb0, zb0) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b2 + sc_off), d2) * zdb0, acc2);
-                                acc2 = fma(dot4_u8_i8(r2_w1, vb1, zb1) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b2 + sc_off + 4), d2) * zdb1, acc2);
-
-                                let r3_ql = vload((b3 + ql_off) as ptr<u32>);
-                                let r3_qh = vnni_load32_dup(b3 + qh_off);
-                                let r3_w0 = (r3_ql & m0f) | (((r3_qh >> sh01) & m03) << splat(4));
-                                let r3_w1 = ((r3_ql >> splat(4)) & m0f) | (((r3_qh >> sh23) & m03) << splat(4));
-                                acc3 = fma(dot4_u8_i8(r3_w0, vb0, zb0) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b3 + sc_off), d3) * zdb0, acc3);
-                                acc3 = fma(dot4_u8_i8(r3_w1, vb1, zb1) as vec<f32>, vnni_decode_q6k_scales_vec(load_u32_2x16(b3 + sc_off + 4), d3) * zdb1, acc3);
-                            }
+                            let mut pb = pa0 + sb * 210;
+                            acc0 = vnni_accum_q6k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc0);
+                            pb = byte_offset(pb, nb01);
+                            acc1 = vnni_accum_q6k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc1);
+                            pb = byte_offset(pb, nb01);
+                            acc2 = vnni_accum_q6k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc2);
+                            pb = byte_offset(pb, nb01);
+                            acc3 = vnni_accum_q6k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc3);
                         }
                     } else {
                         // Q3_K
-                        let m03 = splat(0x03030303);
-                        let m01 = splat(0x01010101);
                         let v04 = splat(0x04040404);
-                        let qsh0 = select(hi8, splat(2), splat(0));
-                        let qsh1 = select(hi8, splat(6), splat(4));
                         for sb in 0..n_sbs {
-                            let off_sb = sb * 110;
-                            let b0 = pa0 + off_sb;
-                            let b1 = pa1 + off_sb;
-                            let b2 = pa2 + off_sb;
-                            let b3 = pa3 + off_sb;
-                            @unroll for h in 0..2 {
-                                let blk0 = sb * 8 + h * 4;
-                                let pd0 = p_ds_col + blk0 * 2;
-                                let vb0 = vload(p_qs_u32 + blk0 * 8);
-                                let zb0 = splat(0 as i32) - dot4_u8_i8(v04, vb0, splat(0 as i32));
-                                let zdb0 = select(hi8, splat(bitcast_f32(load(pd0 + 2))), splat(bitcast_f32(load(pd0))));
+                            let pq = p_qs_u32 + sb * 64;
+                            let pd = p_ds_col + sb * 16;
+                            let vb0 = vload(pq);      let zb0 = splat(0 as i32) - dot4_u8_i8(v04, vb0, splat(0 as i32)); let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));
+                            let vb1 = vload(pq + 16); let zb1 = splat(0 as i32) - dot4_u8_i8(v04, vb1, splat(0 as i32)); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));
+                            let vb2 = vload(pq + 32); let zb2 = splat(0 as i32) - dot4_u8_i8(v04, vb2, splat(0 as i32)); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));
+                            let vb3 = vload(pq + 48); let zb3 = splat(0 as i32) - dot4_u8_i8(v04, vb3, splat(0 as i32)); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12))));
 
-                                let blk1 = blk0 + 2;
-                                let pd1 = p_ds_col + blk1 * 2;
-                                let vb1 = vload(p_qs_u32 + blk1 * 8);
-                                let zb1 = splat(0 as i32) - dot4_u8_i8(v04, vb1, splat(0 as i32));
-                                let zdb1 = select(hi8, splat(bitcast_f32(load(pd1 + 2))), splat(bitcast_f32(load(pd1))));
-
-                                let hsh0 = select(hi8, splat(h * 4 + 1), splat(h * 4));
-                                let hsh1 = select(hi8, splat(h * 4 + 3), splat(h * 4 + 2));
-
-                                // Row 0
-                                let d0 = load((b0 + 108) as ptr<f16>);
-                                let a00 = load_u32_2x16(b0 + 96); let a01 = load_u32_2x16(b0 + 100); let a02 = load_u32_2x16(b0 + 104);
-                                let mut s0a = (a00 & 0x0f0f0f0f) | ((a02 & 0x03030303) << 4);
-                                let mut s0b = (a01 & 0x0f0f0f0f) | (((a02 >> 2) & 0x03030303) << 4);
-                                if const h == 1 {
-                                    s0a = ((a00 >> 4) & 0x0f0f0f0f) | (((a02 >> 4) & 0x03030303) << 4);
-                                    s0b = ((a01 >> 4) & 0x0f0f0f0f) | (((a02 >> 6) & 0x03030303) << 4);
-                                }
-                                let hm0 = vnni_load32_dup(b0); let qs0 = vnni_load32_dup(b0 + 32 + h * 32);
-                                let w0_0 = ((qs0 >> qsh0) & m03) | (((hm0 >> hsh0) & m01) << splat(2));
-                                let w0_1 = ((qs0 >> qsh1) & m03) | (((hm0 >> hsh1) & m01) << splat(2));
-                                acc0 = fma(dot4_u8_i8(w0_0, vb0, zb0) as vec<f32>, vnni_decode_q3k_scales_vec(s0a, d0) * zdb0, acc0);
-                                acc0 = fma(dot4_u8_i8(w0_1, vb1, zb1) as vec<f32>, vnni_decode_q3k_scales_vec(s0b, d0) * zdb1, acc0);
-
-                                // Row 1
-                                let d1 = load((b1 + 108) as ptr<f16>);
-                                let a10 = load_u32_2x16(b1 + 96); let a11 = load_u32_2x16(b1 + 100); let a12 = load_u32_2x16(b1 + 104);
-                                let mut s1a = (a10 & 0x0f0f0f0f) | ((a12 & 0x03030303) << 4);
-                                let mut s1b = (a11 & 0x0f0f0f0f) | (((a12 >> 2) & 0x03030303) << 4);
-                                if const h == 1 {
-                                    s1a = ((a10 >> 4) & 0x0f0f0f0f) | (((a12 >> 4) & 0x03030303) << 4);
-                                    s1b = ((a11 >> 4) & 0x0f0f0f0f) | (((a12 >> 6) & 0x03030303) << 4);
-                                }
-                                let hm1 = vnni_load32_dup(b1); let qs1 = vnni_load32_dup(b1 + 32 + h * 32);
-                                let w1_0 = ((qs1 >> qsh0) & m03) | (((hm1 >> hsh0) & m01) << splat(2));
-                                let w1_1 = ((qs1 >> qsh1) & m03) | (((hm1 >> hsh1) & m01) << splat(2));
-                                acc1 = fma(dot4_u8_i8(w1_0, vb0, zb0) as vec<f32>, vnni_decode_q3k_scales_vec(s1a, d1) * zdb0, acc1);
-                                acc1 = fma(dot4_u8_i8(w1_1, vb1, zb1) as vec<f32>, vnni_decode_q3k_scales_vec(s1b, d1) * zdb1, acc1);
-
-                                // Row 2
-                                let d2 = load((b2 + 108) as ptr<f16>);
-                                let a20 = load_u32_2x16(b2 + 96); let a21 = load_u32_2x16(b2 + 100); let a22 = load_u32_2x16(b2 + 104);
-                                let mut s2a = (a20 & 0x0f0f0f0f) | ((a22 & 0x03030303) << 4);
-                                let mut s2b = (a21 & 0x0f0f0f0f) | (((a22 >> 2) & 0x03030303) << 4);
-                                if const h == 1 {
-                                    s2a = ((a20 >> 4) & 0x0f0f0f0f) | (((a22 >> 4) & 0x03030303) << 4);
-                                    s2b = ((a21 >> 4) & 0x0f0f0f0f) | (((a22 >> 6) & 0x03030303) << 4);
-                                }
-                                let hm2 = vnni_load32_dup(b2); let qs2 = vnni_load32_dup(b2 + 32 + h * 32);
-                                let w2_0 = ((qs2 >> qsh0) & m03) | (((hm2 >> hsh0) & m01) << splat(2));
-                                let w2_1 = ((qs2 >> qsh1) & m03) | (((hm2 >> hsh1) & m01) << splat(2));
-                                acc2 = fma(dot4_u8_i8(w2_0, vb0, zb0) as vec<f32>, vnni_decode_q3k_scales_vec(s2a, d2) * zdb0, acc2);
-                                acc2 = fma(dot4_u8_i8(w2_1, vb1, zb1) as vec<f32>, vnni_decode_q3k_scales_vec(s2b, d2) * zdb1, acc2);
-
-                                // Row 3
-                                let d3 = load((b3 + 108) as ptr<f16>);
-                                let a30 = load_u32_2x16(b3 + 96); let a31 = load_u32_2x16(b3 + 100); let a32 = load_u32_2x16(b3 + 104);
-                                let mut s3a = (a30 & 0x0f0f0f0f) | ((a32 & 0x03030303) << 4);
-                                let mut s3b = (a31 & 0x0f0f0f0f) | (((a32 >> 2) & 0x03030303) << 4);
-                                if const h == 1 {
-                                    s3a = ((a30 >> 4) & 0x0f0f0f0f) | (((a32 >> 4) & 0x03030303) << 4);
-                                    s3b = ((a31 >> 4) & 0x0f0f0f0f) | (((a32 >> 6) & 0x03030303) << 4);
-                                }
-                                let hm3 = vnni_load32_dup(b3); let qs3 = vnni_load32_dup(b3 + 32 + h * 32);
-                                let w3_0 = ((qs3 >> qsh0) & m03) | (((hm3 >> hsh0) & m01) << splat(2));
-                                let w3_1 = ((qs3 >> qsh1) & m03) | (((hm3 >> hsh1) & m01) << splat(2));
-                                acc3 = fma(dot4_u8_i8(w3_0, vb0, zb0) as vec<f32>, vnni_decode_q3k_scales_vec(s3a, d3) * zdb0, acc3);
-                                acc3 = fma(dot4_u8_i8(w3_1, vb1, zb1) as vec<f32>, vnni_decode_q3k_scales_vec(s3b, d3) * zdb1, acc3);
-                            }
+                            let mut pb = pa0 + sb * 110;
+                            acc0 = vnni_accum_q3k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc0);
+                            pb = byte_offset(pb, nb01);
+                            acc1 = vnni_accum_q3k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc1);
+                            pb = byte_offset(pb, nb01);
+                            acc2 = vnni_accum_q3k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc2);
+                            pb = byte_offset(pb, nb01);
+                            acc3 = vnni_accum_q3k_sb(pb, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc3);
                         }
                     }
 
@@ -525,15 +280,44 @@ kernel mm_q8_1_k(
                         let row = row0 + r;
                         if row < m {
                             let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
-                            let mut sum: f32 = 0.0;
+                            let mut acc = splat(0.0);
                             if const (QUANT == "q4_k") || (QUANT == "q5_k") {
-                                sum = dot_q45k_1row(pa_row, p_qs_u32, p_ds_col, n_sbs);
+                                let m01 = splat(0x01010101);
+                                let mut stride_sb: u32 = 144;
+                                if const QUANT == "q5_k" { stride_sb = 176; }
+                                for sb in 0..n_sbs {
+                                    let pq = p_qs_u32 + sb * 64;
+                                    let pd = p_ds_col + sb * 16;
+                                    let vb0 = vload(pq);      let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));      let sv0 = (dot4_u8_i8(m01, vb0, splat(0 as i32)) as vec<f32>) * zdb0;
+                                    let vb1 = vload(pq + 16); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));  let sv1 = (dot4_u8_i8(m01, vb1, splat(0 as i32)) as vec<f32>) * zdb1;
+                                    let vb2 = vload(pq + 32); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));  let sv2 = (dot4_u8_i8(m01, vb2, splat(0 as i32)) as vec<f32>) * zdb2;
+                                    let vb3 = vload(pq + 48); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12)))); let sv3 = (dot4_u8_i8(m01, vb3, splat(0 as i32)) as vec<f32>) * zdb3;
+                                    acc = vnni_accum_q45k_sb(pa_row + sb * stride_sb, vb0, zdb0, sv0, vb1, zdb1, sv1, vb2, zdb2, sv2, vb3, zdb3, sv3, acc);
+                                }
                             } else if const QUANT == "q6_k" {
-                                sum = dot_q6k_1row(pa_row, p_qs_u32, p_ds_col, n_sbs);
+                                let v20 = splat(0x20202020);
+                                for sb in 0..n_sbs {
+                                    let pq = p_qs_u32 + sb * 64;
+                                    let pd = p_ds_col + sb * 16;
+                                    let vb0 = vload(pq);      let zb0 = splat(0 as i32) - dot4_u8_i8(v20, vb0, splat(0 as i32)); let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));
+                                    let vb1 = vload(pq + 16); let zb1 = splat(0 as i32) - dot4_u8_i8(v20, vb1, splat(0 as i32)); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));
+                                    let vb2 = vload(pq + 32); let zb2 = splat(0 as i32) - dot4_u8_i8(v20, vb2, splat(0 as i32)); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));
+                                    let vb3 = vload(pq + 48); let zb3 = splat(0 as i32) - dot4_u8_i8(v20, vb3, splat(0 as i32)); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12))));
+                                    acc = vnni_accum_q6k_sb(pa_row + sb * 210, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc);
+                                }
                             } else {
-                                sum = dot_q3k_1row(pa_row, p_qs_u32, p_ds_col, n_sbs);
+                                let v04 = splat(0x04040404);
+                                for sb in 0..n_sbs {
+                                    let pq = p_qs_u32 + sb * 64;
+                                    let pd = p_ds_col + sb * 16;
+                                    let vb0 = vload(pq);      let zb0 = splat(0 as i32) - dot4_u8_i8(v04, vb0, splat(0 as i32)); let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));
+                                    let vb1 = vload(pq + 16); let zb1 = splat(0 as i32) - dot4_u8_i8(v04, vb1, splat(0 as i32)); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));
+                                    let vb2 = vload(pq + 32); let zb2 = splat(0 as i32) - dot4_u8_i8(v04, vb2, splat(0 as i32)); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));
+                                    let vb3 = vload(pq + 48); let zb3 = splat(0 as i32) - dot4_u8_i8(v04, vb3, splat(0 as i32)); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12))));
+                                    acc = vnni_accum_q3k_sb(pa_row + sb * 110, vb0, zb0, zdb0, vb1, zb1, zdb1, vb2, zb2, zdb2, vb3, zb3, zdb3, acc);
+                                }
                             }
-                            store(pc + r, sum);
+                            store(pc + r, reduce_sum(acc));
                         }
                     }
                 }

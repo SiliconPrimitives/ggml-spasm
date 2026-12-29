@@ -1,0 +1,112 @@
+// Portable F32 -> Internal SoA Q8_K Pre-Quantizer (256-element superblocks)
+// pack_mode == 0 (or W != 16): flat layout
+//   ptr_qs    : [col * k_bytes + sb * 256]
+//   ptr_d     : [col * n_sbs + sb]
+//   ptr_bsums : [(col * n_sbs + sb) * 16]
+// pack_mode == 1 (W == 16): 8-column tile-packed layout for col < (n_cols & ~7)
+//   (eliminates 4KB L1D set-aliasing, TLB thrashing, and per-col pointer math in tiled GEMM!)
+//   ptr_qs    : [tile_col0 * k_bytes + sb * 2048 + p * 512 + c_in * 64 + q * 16]
+//   ptr_d     : [tile_col0 * n_sbs + sb * 8 + c_in]
+//   ptr_bsums : [(tile_col0 * n_sbs + sb * 8 + c_in) * 16]
+//   Tail columns col >= (n_cols & ~7) stay in flat layout right after the packed tiles.
+// Launch: grid = (n_sbs * 32, chunk_n, ne12), wg = (32, 1, 1)
+
+@waves(1)
+kernel quantize_q8_k(
+    ptr_src: ptr<f32>,
+    ptr_qs: ptr<i8>,
+    ptr_d: ptr<f32>,
+    ptr_bsums: ptr<i32>,
+    n_sbs: u32,
+    nb11: u32,
+    nb12: u32,
+    n_cols: u32,
+    k_bytes: u32,
+    pack_mode: u32,
+) {
+    let sb = gid.x;
+    if sb < n_sbs {
+        let col = gid.y;
+        let head = gid.z;
+        let p_in = byte_offset(ptr_src, mul_wide(col, nb11) + mul_wide(head, nb12)) + sb * 256;
+
+        let mut vmax = splat(0.0);
+        for c in 0..256 step W {
+            vmax = max(vmax, abs(vload(p_in + c)));
+        }
+        let amax = reduce_max(vmax);
+        let d = amax / 127.0;
+        let mut inv_d: f32 = 0.0;
+        if amax > 0.0 {
+            inv_d = 127.0 / amax;
+        }
+        let vinv = splat(inv_d);
+
+        if const W == 16 {
+            let n_full = n_cols & 0xfffffff8;
+            if (pack_mode != 0) && (col < n_full) {
+                let tile_col0 = head * n_cols + (col & 0xfffffff8);
+                let c_in = col & 7;
+                let p_qo_base = byte_offset(ptr_qs, mul_wide(tile_col0, k_bytes)) + sb * 2048 + c_in * 64;
+                let sb_off = tile_col0 * n_sbs + sb * 8 + c_in;
+                store(ptr_d + sb_off, d);
+                let p_bs = ptr_bsums + sb_off * 16;
+                for p in 0..4 {
+                    let p_qp = p_qo_base + p * 512;
+                    for q in 0..4 {
+                        let g = p * 4 + q;
+                        let sc = max(min(vload(p_in + g * 16) * vinv, splat(127.0)), splat(-127.0));
+                        let qf = select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5));
+                        let qi = trunc(qf) as vec<i32>;
+                        vstore(p_qp + q * 16, qi as vec<i8>);
+                        store(p_bs + g, reduce_sum(qi));
+                    }
+                }
+            } else {
+                let col_idx = head * n_cols + col;
+                let p_qo = byte_offset(ptr_qs, mul_wide(col_idx, k_bytes)) + sb * 256;
+                let sb_idx = col_idx * n_sbs + sb;
+                store(ptr_d + sb_idx, d);
+                let p_bs = ptr_bsums + sb_idx * 16;
+                for g in 0..16 {
+                    let sc = max(min(vload(p_in + g * 16) * vinv, splat(127.0)), splat(-127.0));
+                    let qf = select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5));
+                    let qi = trunc(qf) as vec<i32>;
+                    vstore(p_qo + g * 16, qi as vec<i8>);
+                    store(p_bs + g, reduce_sum(qi));
+                }
+            }
+        } else if const W == 8 {
+            let col_idx = head * n_cols + col;
+            let p_qo = byte_offset(ptr_qs, mul_wide(col_idx, k_bytes)) + sb * 256;
+            let sb_idx = col_idx * n_sbs + sb;
+            store(ptr_d + sb_idx, d);
+            let p_bs = ptr_bsums + sb_idx * 16;
+            for g in 0..16 {
+                let sc0 = max(min(vload(p_in + g * 16) * vinv, splat(127.0)), splat(-127.0));
+                let qi0 = trunc(select(sc0 < splat(0.0), sc0 - splat(0.5), sc0 + splat(0.5))) as vec<i32>;
+                vstore(p_qo + g * 16, qi0 as vec<i8>);
+
+                let sc1 = max(min(vload(p_in + g * 16 + 8) * vinv, splat(127.0)), splat(-127.0));
+                let qi1 = trunc(select(sc1 < splat(0.0), sc1 - splat(0.5), sc1 + splat(0.5))) as vec<i32>;
+                vstore(p_qo + g * 16 + 8, qi1 as vec<i8>);
+
+                store(p_bs + g, reduce_sum(qi0) + reduce_sum(qi1));
+            }
+        } else {
+            let col_idx = head * n_cols + col;
+            let p_qo = byte_offset(ptr_qs, mul_wide(col_idx, k_bytes)) + sb * 256;
+            let sb_idx = col_idx * n_sbs + sb;
+            store(ptr_d + sb_idx, d);
+            let p_bs = ptr_bsums + sb_idx * 16;
+            let lo16 = lane_id() < splat(16);
+            for g in 0..8 {
+                let sc = max(min(vload(p_in + g * 32) * vinv, splat(127.0)), splat(-127.0));
+                let qi = trunc(select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5))) as vec<i32>;
+                vstore(p_qo + g * 32, qi as vec<i8>);
+                store(p_bs + g * 2, reduce_sum(select(lo16, qi, splat(0 as i32))));
+                store(p_bs + g * 2 + 1, reduce_sum(select(lo16, splat(0 as i32), qi)));
+            }
+        }
+    }
+}

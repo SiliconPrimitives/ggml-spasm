@@ -105,19 +105,19 @@ kernel mm_q8_1_iq(
                         let off = b * 36;
 
                         let p0 = pa0 + off;
-                        let z_d0 = vnni_decode_ue4m3_vec(load_u32_2x16(p0));
+                        let z_d0 = vnni_decode_ue4m3_vec(load(p0 as ptr<u32>));
                         acc0 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(p0 + 4, tmp16, perm_nvfp4, fp4_lut), vb, bias12) as vec<f32>, z_d0 * z_db, acc0);
 
                         let p1 = pa1 + off;
-                        let z_d1 = vnni_decode_ue4m3_vec(load_u32_2x16(p1));
+                        let z_d1 = vnni_decode_ue4m3_vec(load(p1 as ptr<u32>));
                         acc1 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(p1 + 4, tmp16, perm_nvfp4, fp4_lut), vb, bias12) as vec<f32>, z_d1 * z_db, acc1);
 
                         let p2 = pa2 + off;
-                        let z_d2 = vnni_decode_ue4m3_vec(load_u32_2x16(p2));
+                        let z_d2 = vnni_decode_ue4m3_vec(load(p2 as ptr<u32>));
                         acc2 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(p2 + 4, tmp16, perm_nvfp4, fp4_lut), vb, bias12) as vec<f32>, z_d2 * z_db, acc2);
 
                         let p3 = pa3 + off;
-                        let z_d3 = vnni_decode_ue4m3_vec(load_u32_2x16(p3));
+                        let z_d3 = vnni_decode_ue4m3_vec(load(p3 as ptr<u32>));
                         acc3 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(p3 + 4, tmp16, perm_nvfp4, fp4_lut), vb, bias12) as vec<f32>, z_d3 * z_db, acc3);
                     }
                     store(pc, reduce_sum(acc0));
@@ -152,55 +152,43 @@ kernel mm_q8_1_iq(
                 let v80 = splat(0x80808080);
                 if row0 + 4 <= m {
                     let pa0 = byte_offset(pa_head, mul_wide(row0, nb01));
-                    let pa1 = byte_offset(pa0, nb01);
-                    let pa2 = byte_offset(pa1, nb01);
-                    let pa3 = byte_offset(pa2, nb01);
                     let mut acc0 = splat(0.0);
                     let mut acc1 = splat(0.0);
                     let mut acc2 = splat(0.0);
                     let mut acc3 = splat(0.0);
                     for sb in 0..n_sbs {
-                        let off_sb = sb * 136;
-                        let b0 = pa0 + off_sb;
-                        let b1 = pa1 + off_sb;
-                        let b2 = pa2 + off_sb;
-                        let b3 = pa3 + off_sb;
-                        let d0 = load(b0 as ptr<f16>); let sh0 = load((b0 + 2) as ptr<u16>) as u32;
-                        let d1 = load(b1 as ptr<f16>); let sh1 = load((b1 + 2) as ptr<u16>) as u32;
-                        let d2 = load(b2 as ptr<f16>); let sh2 = load((b2 + 2) as ptr<u16>) as u32;
-                        let d3 = load(b3 as ptr<f16>); let sh3 = load((b3 + 2) as ptr<u16>) as u32;
-                        @unroll for p in 0..4 {
-                            let blk = sb * 8 + p * 2;
-                            let pd = p_ds_col + blk * 2;
-                            let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
-                            let vb = vload(p_qs_u32 + blk * 8);
-                            let z_bias = splat(0 as i32) - dot4_u8_i8(v80, vb, splat(0 as i32));
-                            let q_off = 8 + p * 32;
-                            let p4 = p * 4;
+                        let pq = p_qs_u32 + sb * 64;
+                        let pd = p_ds_col + sb * 16;
+                        let vb0 = vload(pq);      let zb0 = splat(0 as i32) - dot4_u8_i8(v80, vb0, splat(0 as i32)); let zdb0 = select(hi8, splat(bitcast_f32(load(pd + 2))),  splat(bitcast_f32(load(pd))));
+                        let vb1 = vload(pq + 16); let zb1 = splat(0 as i32) - dot4_u8_i8(v80, vb1, splat(0 as i32)); let zdb1 = select(hi8, splat(bitcast_f32(load(pd + 6))),  splat(bitcast_f32(load(pd + 4))));
+                        let vb2 = vload(pq + 32); let zb2 = splat(0 as i32) - dot4_u8_i8(v80, vb2, splat(0 as i32)); let zdb2 = select(hi8, splat(bitcast_f32(load(pd + 10))), splat(bitcast_f32(load(pd + 8))));
+                        let vb3 = vload(pq + 48); let zb3 = splat(0 as i32) - dot4_u8_i8(v80, vb3, splat(0 as i32)); let zdb3 = select(hi8, splat(bitcast_f32(load(pd + 14))), splat(bitcast_f32(load(pd + 12))));
 
-                            let sc0b = load(b0 + 4 + p) as u32;
-                            let sc0_0 = (((sc0b & 15) | (((sh0 >> p4) & 3) << 4)) as i32) - (32 as i32);
-                            let sc0_1 = (((sc0b >> 4) | (((sh0 >> (p4 + 2)) & 3) << 4)) as i32) - (32 as i32);
-                            let z_dl0 = (select(hi8, splat(sc0_1), splat(sc0_0)) as vec<f32>) * splat(d0);
-                            acc0 = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(b0 + q_off, tmp16, perm_iq4xs, iq4_lut), vb, z_bias) as vec<f32>, z_dl0 * z_db, acc0);
-
-                            let sc1b = load(b1 + 4 + p) as u32;
-                            let sc1_0 = (((sc1b & 15) | (((sh1 >> p4) & 3) << 4)) as i32) - (32 as i32);
-                            let sc1_1 = (((sc1b >> 4) | (((sh1 >> (p4 + 2)) & 3) << 4)) as i32) - (32 as i32);
-                            let z_dl1 = (select(hi8, splat(sc1_1), splat(sc1_0)) as vec<f32>) * splat(d1);
-                            acc1 = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(b1 + q_off, tmp16, perm_iq4xs, iq4_lut), vb, z_bias) as vec<f32>, z_dl1 * z_db, acc1);
-
-                            let sc2b = load(b2 + 4 + p) as u32;
-                            let sc2_0 = (((sc2b & 15) | (((sh2 >> p4) & 3) << 4)) as i32) - (32 as i32);
-                            let sc2_1 = (((sc2b >> 4) | (((sh2 >> (p4 + 2)) & 3) << 4)) as i32) - (32 as i32);
-                            let z_dl2 = (select(hi8, splat(sc2_1), splat(sc2_0)) as vec<f32>) * splat(d2);
-                            acc2 = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(b2 + q_off, tmp16, perm_iq4xs, iq4_lut), vb, z_bias) as vec<f32>, z_dl2 * z_db, acc2);
-
-                            let sc3b = load(b3 + 4 + p) as u32;
-                            let sc3_0 = (((sc3b & 15) | (((sh3 >> p4) & 3) << 4)) as i32) - (32 as i32);
-                            let sc3_1 = (((sc3b >> 4) | (((sh3 >> (p4 + 2)) & 3) << 4)) as i32) - (32 as i32);
-                            let z_dl3 = (select(hi8, splat(sc3_1), splat(sc3_0)) as vec<f32>) * splat(d3);
-                            acc3 = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(b3 + q_off, tmp16, perm_iq4xs, iq4_lut), vb, z_bias) as vec<f32>, z_dl3 * z_db, acc3);
+                        // Row 0..3 sequentially: only 1 row's scalar scales live at a time -> ~0 GPR spills
+                        let mut pb = pa0 + sb * 136;
+                        let mut r: u32 = 0;
+                        while r < 4 {
+                            let d0 = load(pb as ptr<f16>);
+                            let sh0 = load((pb + 2) as ptr<u16>) as u32;
+                            let scl = load((pb + 4) as ptr<u32>);
+                            let s00 = (((scl & 15) | ((sh0 & 3) << 4)) as i32) - (32 as i32);
+                            let s01 = ((((scl >> 4) & 15) | (((sh0 >> 2) & 3) << 4)) as i32) - (32 as i32);
+                            let mut da = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(pb + 8, tmp16, perm_iq4xs, iq4_lut), vb0, zb0) as vec<f32>, (select(hi8, splat(s01), splat(s00)) as vec<f32>) * splat(d0) * zdb0, splat(0.0));
+                            let s10 = ((((scl >> 8) & 15) | (((sh0 >> 4) & 3) << 4)) as i32) - (32 as i32);
+                            let s11 = ((((scl >> 12) & 15) | (((sh0 >> 6) & 3) << 4)) as i32) - (32 as i32);
+                            da = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(pb + 40, tmp16, perm_iq4xs, iq4_lut), vb1, zb1) as vec<f32>, (select(hi8, splat(s11), splat(s10)) as vec<f32>) * splat(d0) * zdb1, da);
+                            let s20 = ((((scl >> 16) & 15) | (((sh0 >> 8) & 3) << 4)) as i32) - (32 as i32);
+                            let s21 = ((((scl >> 20) & 15) | (((sh0 >> 10) & 3) << 4)) as i32) - (32 as i32);
+                            da = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(pb + 72, tmp16, perm_iq4xs, iq4_lut), vb2, zb2) as vec<f32>, (select(hi8, splat(s21), splat(s20)) as vec<f32>) * splat(d0) * zdb2, da);
+                            let s30 = ((((scl >> 24) & 15) | (((sh0 >> 12) & 3) << 4)) as i32) - (32 as i32);
+                            let s31 = (((scl >> 28) | (((sh0 >> 14) & 3) << 4)) as i32) - (32 as i32);
+                            da = fma(dot4_u8_i8(vnni_unpack_iq4xs_64(pb + 104, tmp16, perm_iq4xs, iq4_lut), vb3, zb3) as vec<f32>, (select(hi8, splat(s31), splat(s30)) as vec<f32>) * splat(d0) * zdb3, da);
+                            if r == 0 { acc0 = acc0 + da; }
+                            else if r == 1 { acc1 = acc1 + da; }
+                            else if r == 2 { acc2 = acc2 + da; }
+                            else { acc3 = acc3 + da; }
+                            pb = byte_offset(pb, nb01);
+                            r = r + 1;
                         }
                     }
                     store(pc, reduce_sum(acc0));
