@@ -17,6 +17,11 @@ include "inc/vnni_quant.spcl";
 
 const QUANT: str = "q4_k";
 const IS_TILED: u32 = 1;
+const IS_SWIGLU: u32 = 0;
+
+fn swiglu_f32(g: f32, u: f32) -> f32 {
+    return (g / (1.0 + exp(0.0 - g))) * u;
+}
 
 fn dot_shared_q8_k(w_buf: shared<f32>, p_qs: ptr<i8>, d_b: f32, sb: u32) -> f32 {
     let qs_base = p_qs + sb * 256;
@@ -978,6 +983,7 @@ kernel mm_q8_k_vnni(
     r2_recip: u32,
     m: u32,
     n: u32,
+    ptr_a_up: ptr<u8>,
 ) {
     shared w_buf: [f32; 1024];
     shared lut16: [i32; 16];
@@ -989,6 +995,7 @@ kernel mm_q8_k_vnni(
     let head = gid.z;
     let head_a = gqa_head_a(head, r2_recip);
     let base_a = byte_offset(ptr_a, mul_wide(head_a, nb02));
+    let base_au = byte_offset(ptr_a_up, mul_wide(head_a, nb02));
     let base_c = byte_offset(ptr_c, mul_wide(head, nb2));
     let n_sbs = k >> 8;
     let d_stride = n_sbs * 4;
@@ -1144,7 +1151,14 @@ kernel mm_q8_k_vnni(
                 let row = row0 + r;
                 if row < m {
                     let pa = byte_offset(base_a, mul_wide(row, nb01));
-                    store(pc + r, dot_q8_k_1x1(pa, p_qs_col, p_d_col, p_bs_col, n_sbs, w_buf, lut16));
+                    let gv = dot_q8_k_1x1(pa, p_qs_col, p_d_col, p_bs_col, n_sbs, w_buf, lut16);
+                    if const IS_SWIGLU != 0 {
+                        let pau = byte_offset(base_au, mul_wide(row, nb01));
+                        let uv = dot_q8_k_1x1(pau, p_qs_col, p_d_col, p_bs_col, n_sbs, w_buf, lut16);
+                        store(pc + r, swiglu_f32(gv, uv));
+                    } else {
+                        store(pc + r, gv);
+                    }
                 }
             }
         }

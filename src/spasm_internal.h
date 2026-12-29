@@ -179,6 +179,7 @@ struct ka_mul_mat_q8_k {
     uint32_t r2_shift;
     uint32_t m;
     uint32_t n;
+    uint64_t ptr_a_up;
 };
 
 struct ka_mm_q8_k_mmi_grp {

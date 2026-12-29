@@ -1767,72 +1767,107 @@
   {
     "kernel": "common/mm_q8_1_vnni.spcl",
     "name": "mm_q8_1_vnni",
-    "defines": "IS_TILED=1"
+    "defines": "IS_TILED=1,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_1_vnni.spcl",
     "name": "mm_q8_1_vnni",
-    "defines": "IS_TILED=0"
+    "defines": "IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_vnni.spcl",
+    "name": "mm_q8_1_vnni",
+    "defines": "IS_TILED=0,IS_SWIGLU=1"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q2_k,IS_TILED=1"
+    "defines": "QUANT=q2_k,IS_TILED=1,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q2_k,IS_TILED=0"
+    "defines": "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q3_k,IS_TILED=1"
+    "defines": "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=1"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q3_k,IS_TILED=0"
+    "defines": "QUANT=q3_k,IS_TILED=1,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q4_k,IS_TILED=1"
+    "defines": "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q4_k,IS_TILED=0"
+    "defines": "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=1"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q5_k,IS_TILED=1"
+    "defines": "QUANT=q4_k,IS_TILED=1,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q5_k,IS_TILED=0"
+    "defines": "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q6_k,IS_TILED=1"
+    "defines": "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=q6_k,IS_TILED=0"
+    "defines": "QUANT=q5_k,IS_TILED=1,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=iq4_xs,IS_TILED=1"
+    "defines": "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=0"
   },
   {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
-    "defines": "QUANT=iq4_xs,IS_TILED=0"
+    "defines": "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q6_k,IS_TILED=1,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=iq4_xs,IS_TILED=1,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_vnni.spcl",
+    "name": "mm_q8_k_vnni",
+    "defines": "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1"
   },
   {
     "kernel": "common/mm_q8_k_mmi_grp.spcl",

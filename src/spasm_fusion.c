@@ -5833,7 +5833,7 @@ static bool match_inkling_mix_sink(
     return true;
 }
 
-/* Sink-driven Dense T16 Fused gate + up + SwiGLU/GeGLU -> Q8_1 matcher (zero max_dist, order-independent). */
+/* Sink-driven Dense Fused gate + up + SwiGLU/GeGLU matcher (RDNA T16 decode & CPU VNNI any-N). */
 static bool match_dense_gate_up_glu_t16_sink(
     const struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_cgraph * cgraph,
@@ -5847,16 +5847,36 @@ static bool match_dense_gate_up_glu_t16_sink(
     int out_skip_idxs[2],
     int * out_n_skip
 ) {
+    const bool is_cpu = !arch_is_rdna(bctx->dev_ctx->arch);
+    if (is_cpu) {
+        const char * e = getenv("SPASM_FUSE_DENSE_GU");
+        if (e && e[0] == '0') return false;
+    }
     if (!glu || glu->op != GGML_OP_GLU || glu->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(glu) || glu->ne[1] != 1 || glu->ne[2] != 1 || glu->ne[3] != 1) {
+        !ggml_is_contiguous(glu) || glu->ne[2] != 1 || glu->ne[3] != 1 ||
+        glu->nb[0] != sizeof(float) || glu->nb[1] > (size_t)UINT32_MAX) {
         return false;
+    }
+    if (is_cpu) {
+        /* Fuse dense gate+up+SwiGLU on CPU for decode (N < 8): saves 64 thread-pool barriers
+         * and shares B in registers/L1D. For prefill (N >= 8), intermediate gate/up fits in L3
+         * and sequential single-matrix DRAM streaming with q8_1_valid caching is faster. */
+        if (glu->ne[1] < 1 || glu->ne[1] >= 8) return false;
+        if (ggml_get_op_params_i32(glu, 1) != 0) return false; /* reject swapped GLU */
+    } else {
+        if (glu->ne[1] != 1) return false;
     }
     const enum ggml_glu_op gop = ggml_get_glu_op(glu);
     const uint32_t op_id = (gop == GGML_GLU_OP_GEGLU) ? 1u :
                            (gop == GGML_GLU_OP_SWIGLU) ? 2u : 0u;
-    if (op_id == 0u) return false;
+    if (op_id == 0u || (is_cpu && op_id != 2u)) return false;
     const int64_t M = glu->ne[0];
-    if (M < 32 || (M % 32) != 0 || (uint64_t)M * 2u > (uint64_t)UINT32_MAX) return false;
+    const int64_t N = glu->ne[1];
+    if (is_cpu) {
+        if (M < 1 || (uint64_t)M * 2u > (uint64_t)UINT32_MAX) return false;
+    } else {
+        if (M < 32 || (M % 32) != 0 || (uint64_t)M * 2u > (uint64_t)UINT32_MAX) return false;
+    }
 
     const struct ggml_tensor * w_gate = NULL;
     const struct ggml_tensor * w_up   = NULL;
@@ -5909,6 +5929,10 @@ static bool match_dense_gate_up_glu_t16_sink(
             m0 = gs->view_src;
             if (gs->view_offs != 0u || us->view_offs != (size_t)M * sizeof(float) ||
                 gs->ne[0] != M || us->ne[0] != M ||
+                gs->ne[1] != N || us->ne[1] != N ||
+                gs->ne[2] != 1 || us->ne[2] != 1 || gs->ne[3] != 1 || us->ne[3] != 1 ||
+                gs->nb[0] != sizeof(float) || us->nb[0] != sizeof(float) ||
+                gs->nb[1] != m0->nb[1] || us->nb[1] != m0->nb[1] ||
                 ref_table_get(bctx, m0) != 2u ||
                 ref_table_get(bctx, gs) != 1u || ref_table_get(bctx, us) != 1u) {
                 return false;
@@ -5919,7 +5943,7 @@ static bool match_dense_gate_up_glu_t16_sink(
             return false;
         }
         if ((m0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || m0->type != GGML_TYPE_F32 ||
-            m0->ne[0] != 2 * M || m0->ne[1] != 1 || m0->ne[2] != 1 || m0->ne[3] != 1 ||
+            m0->ne[0] != 2 * M || m0->ne[1] != N || m0->ne[2] != 1 || m0->ne[3] != 1 ||
             !ggml_is_contiguous(m0)) {
             return false;
         }
@@ -5928,6 +5952,7 @@ static bool match_dense_gate_up_glu_t16_sink(
         w_gate = m0->src[0];
         w_up   = m0->src[0];
         b      = m0->src[1];
+        if (!w_gate || w_gate->ne[1] != 2 * M) return false;
         skip[n_skip++] = m0_idx;
         forb[n_forb++] = m0;
         merged = true;
@@ -5935,25 +5960,45 @@ static bool match_dense_gate_up_glu_t16_sink(
 
     if (!w_gate || !b || b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float) ||
         w_gate->ne[2] != 1 || w_gate->ne[3] != 1 ||
-        b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+        b->ne[1] != N || b->ne[2] != 1 || b->ne[3] != 1 ||
+        b->nb[1] > (size_t)UINT32_MAX || w_gate->nb[1] > (size_t)UINT32_MAX) {
         return false;
     }
-    const bool ok_type =
-        (w_gate->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k") != NULL) ||
-        (w_gate->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k") != NULL) ||
-        (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs") != NULL);
-    if (!ok_type) return false;
     const int64_t K = w_gate->ne[0];
-    if (K < 256 || (K % 256) != 0 || w_gate->nb[1] > (size_t)UINT32_MAX) return false;
-
-    if (merged) {
-        if (!spasm_repack_lookup_t16(bctx->dev_ctx, tensor_va(w_gate), w_gate->type, K, 2 * M, w_gate->nb[1])) {
-            return false;
+    if (is_cpu) {
+        bool ok_type = false;
+        if ((K >= 256) && (K & 255) == 0) {
+            switch (w_gate->type) {
+                case GGML_TYPE_Q2_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q2_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                case GGML_TYPE_Q3_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q3_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                case GGML_TYPE_Q4_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q4_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                case GGML_TYPE_Q5_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q5_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                case GGML_TYPE_Q6_K:   ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=q6_k,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                case GGML_TYPE_IQ4_XS: ok_type = SPASM_KD(bctx, "mm_q8_k_vnni", "QUANT=iq4_xs,IS_TILED=0,IS_SWIGLU=1") != NULL; break;
+                default: break;
+            }
         }
+        if (!ok_type && w_gate->type == GGML_TYPE_Q8_0 && (K >= 32) && (K & 31) == 0) {
+            ok_type = SPASM_KD(bctx, "mm_q8_1_vnni", "IS_TILED=0,IS_SWIGLU=1") != NULL;
+        }
+        if (!ok_type) return false;
     } else {
-        if (!spasm_repack_lookup_t16(bctx->dev_ctx, tensor_va(w_gate), w_gate->type, K, M, w_gate->nb[1]) ||
-            !spasm_repack_lookup_t16(bctx->dev_ctx, tensor_va(w_up),   w_up->type,   K, M, w_up->nb[1])) {
-            return false;
+        const bool ok_type =
+            (w_gate->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k") != NULL) ||
+            (w_gate->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k") != NULL) ||
+            (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs") != NULL);
+        if (!ok_type) return false;
+        if (K < 256 || (K % 256) != 0) return false;
+
+        if (merged) {
+            if (!spasm_repack_lookup_t16(bctx->dev_ctx, tensor_va(w_gate), w_gate->type, K, 2 * M, w_gate->nb[1])) {
+                return false;
+            }
+        } else {
+            if (!spasm_repack_lookup_t16(bctx->dev_ctx, tensor_va(w_gate), w_gate->type, K, M, w_gate->nb[1]) ||
+                !spasm_repack_lookup_t16(bctx->dev_ctx, tensor_va(w_up),   w_up->type,   K, M, w_up->nb[1])) {
+                return false;
+            }
         }
     }
 
