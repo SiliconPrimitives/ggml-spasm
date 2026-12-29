@@ -1,8 +1,10 @@
 // Portable 4-Row/Wave MUL_MAT / MUL_MAT_ID legacy quants x SoA Q8_1 -> F32 (mm_q8_1_legacy.spasm fallback)
 // Defines: QUANT = "q1_0" | "q2_0" | "q4_0" | "q4_1" | "q5_0" | "q5_1" | "tq1_0" | "tq2_0", IS_MMI = 0 | 1
+// On W == 16 (AVX-512 VNNI), Q4_0, Q4_1, Q5_0, and Q5_1 run direct-register 4-row B-reuse `dot4_u8_i8`.
 // Launch: grid = (ceil(M / 4) * 32, N_or_nused, ne12_or_ntok), wg = (32, 1, 1) on RDNA
 include "inc/dequant.spcl";
 include "inc/mm_q8_1_dot.spcl";
+include "inc/vnni_quant.spcl";
 
 const QUANT: str = "q4_0";
 const IS_MMI: u32 = 0;
@@ -63,6 +65,206 @@ kernel mm_q8_1_legacy(
             let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
             let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
 
+            if const (W == 16) && ((QUANT == "q4_0") || (QUANT == "q5_0")) {
+                let p_qs_u32 = p_qs_col as ptr<u32>;
+                let n_blks = k >> 5;
+                let lo8 = lane_id() < splat(8);
+                let hi8 = lane_id() >= splat(8);
+                let mut v_bmul = splat(0x08080808);
+                if const QUANT == "q5_0" { v_bmul = splat(0x10101010); }
+                if row0 + 4 <= m {
+                    let pa0 = byte_offset(pa_head, mul_wide(row0, nb01));
+                    let mut a0 = splat(0.0); let mut a1 = splat(0.0); let mut a2 = splat(0.0); let mut a3 = splat(0.0);
+                    let mut blk: u32 = 0;
+                    while blk + 2 <= n_blks {
+                        let pd = p_ds_col + blk * 2;
+                        let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                        let vb = vload(p_qs_u32 + blk * 8);
+                        let zb = splat(0 as i32) - dot4_u8_i8(v_bmul, vb, splat(0 as i32));
+                        let mut pb = pa0 + blk * 18;
+                        if const QUANT == "q5_0" { pb = pa0 + blk * 22; }
+                        for r in 0..4 {
+                            let mut w = splat(0); let mut zd = splat(0.0);
+                            if const QUANT == "q4_0" {
+                                zd = select(hi8, splat(load((pb + 18) as ptr<f16>)), splat(load(pb as ptr<f16>)));
+                                w = vnni_unpack_nibbles_64(pb + 2, pb + 20);
+                            } else {
+                                zd = select(hi8, splat(load((pb + 22) as ptr<f16>)), splat(load(pb as ptr<f16>)));
+                                w = vnni_unpack_q5_0_64(pb);
+                            }
+                            let prod = (dot4_u8_i8(w, vb, zb) as vec<f32>) * (zd * z_db);
+                            if r == 0 { a0 = a0 + prod; }
+                            else if r == 1 { a1 = a1 + prod; }
+                            else if r == 2 { a2 = a2 + prod; }
+                            else { a3 = a3 + prod; }
+                            pb = byte_offset(pb, nb01);
+                        }
+                        blk = blk + 2;
+                    }
+                    if blk < n_blks {
+                        let db0 = bitcast_f32(load(p_ds_col + blk * 2));
+                        let vb = vload_masked(p_qs_u32 + blk * 8, lo8, 0);
+                        let zb = splat(0 as i32) - dot4_u8_i8(v_bmul, vb, splat(0 as i32));
+                        let mut pb = pa0 + blk * 18;
+                        if const QUANT == "q5_0" { pb = pa0 + blk * 22; }
+                        for r in 0..4 {
+                            let mut w = splat(0);
+                            if const QUANT == "q4_0" { w = vnni_unpack_nibbles_32(pb + 2); }
+                            else { w = vnni_unpack_nibbles_32(pb + 6) | vnni_unpack_q5_qh_64(load_u32_2x16(pb + 2), 0); }
+                            let prod = (dot4_u8_i8(w, vb, zb) as vec<f32>) * splat(load(pb as ptr<f16>) * db0);
+                            if r == 0 { a0 = a0 + prod; }
+                            else if r == 1 { a1 = a1 + prod; }
+                            else if r == 2 { a2 = a2 + prod; }
+                            else { a3 = a3 + prod; }
+                            pb = byte_offset(pb, nb01);
+                        }
+                    }
+                    store(pc, reduce_sum(a0)); store(pc + 1, reduce_sum(a1)); store(pc + 2, reduce_sum(a2)); store(pc + 3, reduce_sum(a3));
+                } else {
+                    for r in 0..4 {
+                        let row = row0 + r;
+                        if row < m {
+                            let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+                            let mut acc = splat(0.0);
+                            let mut blk: u32 = 0;
+                            while blk + 2 <= n_blks {
+                                let pd = p_ds_col + blk * 2;
+                                let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                                let vb = vload(p_qs_u32 + blk * 8);
+                                let zb = splat(0 as i32) - dot4_u8_i8(v_bmul, vb, splat(0 as i32));
+                                let mut w = splat(0); let mut zd = splat(0.0);
+                                if const QUANT == "q4_0" {
+                                    let p0 = pa_row + blk * 18;
+                                    zd = select(hi8, splat(load((p0 + 18) as ptr<f16>)), splat(load(p0 as ptr<f16>)));
+                                    w = vnni_unpack_nibbles_64(p0 + 2, p0 + 20);
+                                } else {
+                                    let p0 = pa_row + blk * 22;
+                                    zd = select(hi8, splat(load((p0 + 22) as ptr<f16>)), splat(load(p0 as ptr<f16>)));
+                                    w = vnni_unpack_q5_0_64(p0);
+                                }
+                                acc = fma(dot4_u8_i8(w, vb, zb) as vec<f32>, zd * z_db, acc);
+                                blk = blk + 2;
+                            }
+                            if blk < n_blks {
+                                let db0 = bitcast_f32(load(p_ds_col + blk * 2));
+                                let vb = vload_masked(p_qs_u32 + blk * 8, lo8, 0);
+                                let zb = splat(0 as i32) - dot4_u8_i8(v_bmul, vb, splat(0 as i32));
+                                let mut w = splat(0); let mut da0: f32 = 0.0;
+                                if const QUANT == "q4_0" {
+                                    let p0 = pa_row + blk * 18; da0 = load(p0 as ptr<f16>);
+                                    w = vnni_unpack_nibbles_32(p0 + 2);
+                                } else {
+                                    let p0 = pa_row + blk * 22; da0 = load(p0 as ptr<f16>);
+                                    w = vnni_unpack_nibbles_32(p0 + 6) | vnni_unpack_q5_qh_64(load_u32_2x16(p0 + 2), 0);
+                                }
+                                acc = fma(dot4_u8_i8(w, vb, zb) as vec<f32>, splat(da0 * db0), acc);
+                            }
+                            store(pc + r, reduce_sum(acc));
+                        }
+                    }
+                }
+            } else if const (W == 16) && ((QUANT == "q4_1") || (QUANT == "q5_1")) {
+                let p_qs_u32 = p_qs_col as ptr<u32>;
+                let n_blks = k >> 5;
+                let lo8 = lane_id() < splat(8);
+                let hi8 = lane_id() >= splat(8);
+                let m01 = splat(0x01010101);
+                if row0 + 4 <= m {
+                    let pa0 = byte_offset(pa_head, mul_wide(row0, nb01));
+                    let mut a0 = splat(0.0); let mut a1 = splat(0.0); let mut a2 = splat(0.0); let mut a3 = splat(0.0);
+                    let mut blk: u32 = 0;
+                    while blk + 2 <= n_blks {
+                        let pd = p_ds_col + blk * 2;
+                        let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                        let vb = vload(p_qs_u32 + blk * 8);
+                        let sum_vb = dot4_u8_i8(m01, vb, splat(0 as i32)) as vec<f32>;
+                        let mut pb = pa0 + blk * 20;
+                        if const QUANT == "q5_1" { pb = pa0 + blk * 24; }
+                        for r in 0..4 {
+                            let mut w = splat(0); let mut zd = splat(0.0); let mut zm = splat(0.0);
+                            if const QUANT == "q4_1" {
+                                zd = select(hi8, splat(load((pb + 20) as ptr<f16>)), splat(load(pb as ptr<f16>)));
+                                zm = select(hi8, splat(load((pb + 22) as ptr<f16>)), splat(load((pb + 2) as ptr<f16>)));
+                                w = vnni_unpack_nibbles_64(pb + 4, pb + 24);
+                            } else {
+                                zd = select(hi8, splat(load((pb + 24) as ptr<f16>)), splat(load(pb as ptr<f16>)));
+                                zm = select(hi8, splat(load((pb + 26) as ptr<f16>)), splat(load((pb + 2) as ptr<f16>)));
+                                w = vnni_unpack_q5_1_64(pb);
+                            }
+                            let prod = fma(dot4_u8_i8(w, vb, splat(0 as i32)) as vec<f32>, zd, sum_vb * zm) * z_db;
+                            if r == 0 { a0 = a0 + prod; }
+                            else if r == 1 { a1 = a1 + prod; }
+                            else if r == 2 { a2 = a2 + prod; }
+                            else { a3 = a3 + prod; }
+                            pb = byte_offset(pb, nb01);
+                        }
+                        blk = blk + 2;
+                    }
+                    if blk < n_blks {
+                        let db0 = splat(bitcast_f32(load(p_ds_col + blk * 2)));
+                        let vb = vload_masked(p_qs_u32 + blk * 8, lo8, 0);
+                        let sum_vb = dot4_u8_i8(m01, vb, splat(0 as i32)) as vec<f32>;
+                        let mut pb = pa0 + blk * 20;
+                        if const QUANT == "q5_1" { pb = pa0 + blk * 24; }
+                        for r in 0..4 {
+                            let da0 = splat(load(pb as ptr<f16>));
+                            let ma0 = splat(load((pb + 2) as ptr<f16>));
+                            let mut w = splat(0);
+                            if const QUANT == "q4_1" { w = vnni_unpack_nibbles_32(pb + 4); }
+                            else { w = vnni_unpack_nibbles_32(pb + 8) | vnni_unpack_q5_qh_64(load_u32_2x16(pb + 4), 0); }
+                            let prod = fma(dot4_u8_i8(w, vb, splat(0 as i32)) as vec<f32>, da0, sum_vb * ma0) * db0;
+                            if r == 0 { a0 = a0 + prod; }
+                            else if r == 1 { a1 = a1 + prod; }
+                            else if r == 2 { a2 = a2 + prod; }
+                            else { a3 = a3 + prod; }
+                            pb = byte_offset(pb, nb01);
+                        }
+                    }
+                    store(pc, reduce_sum(a0)); store(pc + 1, reduce_sum(a1)); store(pc + 2, reduce_sum(a2)); store(pc + 3, reduce_sum(a3));
+                } else {
+                    for r in 0..4 {
+                        let row = row0 + r;
+                        if row < m {
+                            let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+                            let mut acc = splat(0.0);
+                            let mut blk: u32 = 0;
+                            while blk + 2 <= n_blks {
+                                let pd = p_ds_col + blk * 2;
+                                let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                                let vb = vload(p_qs_u32 + blk * 8);
+                                let mut w = splat(0); let mut zd = splat(0.0); let mut zm = splat(0.0);
+                                if const QUANT == "q4_1" {
+                                    let p0 = pa_row + blk * 20;
+                                    zd = select(hi8, splat(load((p0 + 20) as ptr<f16>)), splat(load(p0 as ptr<f16>)));
+                                    zm = select(hi8, splat(load((p0 + 22) as ptr<f16>)), splat(load((p0 + 2) as ptr<f16>)));
+                                    w = vnni_unpack_nibbles_64(p0 + 4, p0 + 24);
+                                } else {
+                                    let p0 = pa_row + blk * 24;
+                                    zd = select(hi8, splat(load((p0 + 24) as ptr<f16>)), splat(load(p0 as ptr<f16>)));
+                                    zm = select(hi8, splat(load((p0 + 26) as ptr<f16>)), splat(load((p0 + 2) as ptr<f16>)));
+                                    w = vnni_unpack_q5_1_64(p0);
+                                }
+                                acc = fma(fma(dot4_u8_i8(w, vb, splat(0 as i32)) as vec<f32>, zd, (dot4_u8_i8(m01, vb, splat(0 as i32)) as vec<f32>) * zm), z_db, acc);
+                                blk = blk + 2;
+                            }
+                            if blk < n_blks {
+                                let db0 = splat(bitcast_f32(load(p_ds_col + blk * 2)));
+                                let vb = vload_masked(p_qs_u32 + blk * 8, lo8, 0);
+                                let mut w = splat(0); let mut da0: f32 = 0.0; let mut ma0: f32 = 0.0;
+                                if const QUANT == "q4_1" {
+                                    let p0 = pa_row + blk * 20; da0 = load(p0 as ptr<f16>); ma0 = load((p0 + 2) as ptr<f16>);
+                                    w = vnni_unpack_nibbles_32(p0 + 4);
+                                } else {
+                                    let p0 = pa_row + blk * 24; da0 = load(p0 as ptr<f16>); ma0 = load((p0 + 2) as ptr<f16>);
+                                    w = vnni_unpack_nibbles_32(p0 + 8) | vnni_unpack_q5_qh_64(load_u32_2x16(p0 + 4), 0);
+                                }
+                                acc = fma(fma(dot4_u8_i8(w, vb, splat(0 as i32)) as vec<f32>, splat(da0), (dot4_u8_i8(m01, vb, splat(0 as i32)) as vec<f32>) * splat(ma0)), db0, acc);
+                            }
+                            store(pc + r, reduce_sum(acc));
+                        }
+                    }
+                }
+            } else {
             for r in 0..4 {
                 let row = row0 + r;
                 if row < m {
@@ -119,6 +321,7 @@ kernel mm_q8_1_legacy(
                     }
                     store(pc + r, sum);
                 }
+            }
             }
         }
     }

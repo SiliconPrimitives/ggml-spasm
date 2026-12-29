@@ -6109,11 +6109,14 @@ static bool match_mmid_gate_up_swiglu_sink(
     const bool is_cpu    = !arch_is_rdna(bctx->dev_ctx->arch);
     if (is_cpu) {
         const bool ok_q8k = ((K & 255) == 0) && (
-            w_gate->type == GGML_TYPE_Q3_K || w_gate->type == GGML_TYPE_Q4_K ||
-            w_gate->type == GGML_TYPE_Q5_K || w_gate->type == GGML_TYPE_Q6_K ||
-            w_gate->type == GGML_TYPE_IQ4_XS);
+            w_gate->type == GGML_TYPE_Q2_K || w_gate->type == GGML_TYPE_Q3_K ||
+            w_gate->type == GGML_TYPE_Q4_K || w_gate->type == GGML_TYPE_Q5_K ||
+            w_gate->type == GGML_TYPE_Q6_K || w_gate->type == GGML_TYPE_IQ4_XS);
         const bool ok_q81 = ((K & 31) == 0) && (
             w_gate->type == GGML_TYPE_Q8_0 || w_gate->type == GGML_TYPE_IQ4_NL ||
+            w_gate->type == GGML_TYPE_Q4_0 || w_gate->type == GGML_TYPE_Q4_1 ||
+            w_gate->type == GGML_TYPE_Q5_0 || w_gate->type == GGML_TYPE_Q5_1 ||
+            w_gate->type == GGML_TYPE_MXFP4 ||
             (w_gate->type == GGML_TYPE_NVFP4 && (K & 63) == 0));
         if ((!ok_q8k && !ok_q81) ||
             w_gate->ne[2] < 1 || w_gate->ne[2] > 4096 ||

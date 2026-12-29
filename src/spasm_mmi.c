@@ -232,6 +232,7 @@ static struct spasm_kslot * select_portable_mmi_q8_k_grp_kernel(
     bool is_swiglu
 ) {
     switch (t) {
+        case GGML_TYPE_Q2_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q2_k,IS_SWIGLU=1"   : "QUANT=q2_k,IS_SWIGLU=0");
         case GGML_TYPE_Q3_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q3_k,IS_SWIGLU=1"   : "QUANT=q3_k,IS_SWIGLU=0");
         case GGML_TYPE_Q4_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q4_k,IS_SWIGLU=1"   : "QUANT=q4_k,IS_SWIGLU=0");
         case GGML_TYPE_Q5_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q5_k,IS_SWIGLU=1"   : "QUANT=q5_k,IS_SWIGLU=0");
@@ -250,6 +251,11 @@ static struct spasm_kslot * select_portable_mmi_q8_1_grp_kernel(
         case GGML_TYPE_Q8_0:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=q8_0,IS_SWIGLU=1"   : "QUANT=q8_0,IS_SWIGLU=0");
         case GGML_TYPE_NVFP4:  return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=nvfp4,IS_SWIGLU=1"  : "QUANT=nvfp4,IS_SWIGLU=0");
         case GGML_TYPE_IQ4_NL: return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=iq4_nl,IS_SWIGLU=1" : "QUANT=iq4_nl,IS_SWIGLU=0");
+        case GGML_TYPE_Q4_0:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=q4_0,IS_SWIGLU=1"   : "QUANT=q4_0,IS_SWIGLU=0");
+        case GGML_TYPE_Q4_1:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=q4_1,IS_SWIGLU=1"   : "QUANT=q4_1,IS_SWIGLU=0");
+        case GGML_TYPE_Q5_0:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=q5_0,IS_SWIGLU=1"   : "QUANT=q5_0,IS_SWIGLU=0");
+        case GGML_TYPE_Q5_1:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=q5_1,IS_SWIGLU=1"   : "QUANT=q5_1,IS_SWIGLU=0");
+        case GGML_TYPE_MXFP4:  return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=mxfp4,IS_SWIGLU=1"  : "QUANT=mxfp4,IS_SWIGLU=0");
         default:               return NULL;
     }
 }

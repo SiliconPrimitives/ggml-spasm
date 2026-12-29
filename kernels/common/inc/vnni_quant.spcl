@@ -83,19 +83,72 @@ fn vnni_unpack_iq4xs_64(
     return lut16_b8(iq4_lut, nib);
 }
 
-// Unpack 64 IQ4_NL weights (2 consecutive 18B blocks at p_a0, p_a0+18) into +128-biased u8 bytes.
-fn vnni_unpack_iq4nl_64(p_a0: ptr<u8>, iq4_lut: vec<u32>) -> vec<u32> {
+// Decode MXFP4 E8M0 scale byte (for 2x integer FP4 E2M1 LUT values).
+fn vnni_decode_e8m0(e: u32) -> f32 {
+    let mut d_s: f32 = 0.0;
+    if e < 2 {
+        d_s = bitcast_f32(0x00200000 << e);
+    } else {
+        d_s = bitcast_f32((e - 1) << 23);
+    }
+    return d_s;
+}
+
+// Unpack 64 4-bit nibbles from 2 consecutive 32-elem blocks (p_qs0[16], p_qs1[16]) into u8 bytes (0..15) on W=16.
+// Lanes 0..3 = qs0 lo nibs, 4..7 = qs0 hi nibs, 8..11 = qs1 lo nibs, 12..15 = qs1 hi nibs.
+fn vnni_unpack_nibbles_64(p_qs0: ptr<u8>, p_qs1: ptr<u8>) -> vec<u32> {
     let lo4 = lane_id() < splat(4);
     let hi4 = lane_id() >= splat(4);
     let hi8 = lane_id() >= splat(8);
     let is_hi = (lane_id() & splat(4)) != splat(0);
-    let raw0 = vload_masked((p_a0 + 2) as ptr<u32>, lo4, 0);
-    let raw1 = vload_masked((p_a0 + 20) as ptr<u32>, lo4, 0);
+    let raw0 = vload_masked(p_qs0 as ptr<u32>, lo4, 0);
+    let raw1 = vload_masked(p_qs1 as ptr<u32>, lo4, 0);
     let r0 = select(hi4, wave_shuffle_xor(raw0, 4), raw0);
     let r1 = select(hi4, wave_shuffle_xor(raw1, 4), raw1);
     let b_al = select(hi8, wave_shuffle_xor(r1, 8), r0);
-    let nib = select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
-    return lut16_b8(iq4_lut, nib);
+    return select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
+}
+
+// Unpack 32 4-bit nibbles from 1 32-elem block (p_qs0[16]) into lanes 0..7 on W=16.
+fn vnni_unpack_nibbles_32(p_qs0: ptr<u8>) -> vec<u32> {
+    let lo4 = lane_id() < splat(4);
+    let hi4 = lane_id() >= splat(4);
+    let r0 = vload_masked(p_qs0 as ptr<u32>, lo4, 0);
+    let b0 = select(hi4, wave_shuffle_xor(r0, 4), r0);
+    return select(hi4, b0 >> splat(4), b0) & splat(0x0f0f0f0f);
+}
+
+// Expand 2x 32-bit Q5 high-bit masks (qh0 -> lanes 0..7, qh1 -> lanes 8..15) into 0x00/0x10 per byte on W=16.
+fn vnni_unpack_q5_qh_64(qh0: u32, qh1: u32) -> vec<u32> {
+    let hi8 = lane_id() >= splat(8);
+    let qh_v = select(hi8, splat(qh1), splat(qh0));
+    let bit_off = (lane_id() & splat(7)) << splat(2);
+    let bits4 = (qh_v >> bit_off) & splat(15);
+    return (bits4 * splat(0x02040810)) & splat(0x10101010);
+}
+
+// Unpack 64 Q5_0 weights (2 consecutive 22B blocks at p0, p0+22) into unsigned u8 bytes (0..31) on W=16.
+fn vnni_unpack_q5_0_64(p0: ptr<u8>) -> vec<u32> {
+    let qh0 = load_u32_2x16(p0 + 2);
+    let qh1 = load_u32_2x16(p0 + 24);
+    return vnni_unpack_nibbles_64(p0 + 6, p0 + 28) | vnni_unpack_q5_qh_64(qh0, qh1);
+}
+
+// Unpack 64 Q5_1 weights (2 consecutive 24B blocks at p0, p0+24) into unsigned u8 bytes (0..31) on W=16.
+fn vnni_unpack_q5_1_64(p0: ptr<u8>) -> vec<u32> {
+    let qh0 = load_u32_2x16(p0 + 4);
+    let qh1 = load_u32_2x16(p0 + 28);
+    return vnni_unpack_nibbles_64(p0 + 8, p0 + 32) | vnni_unpack_q5_qh_64(qh0, qh1);
+}
+
+// Unpack 64 IQ4_NL weights (2 consecutive 18B blocks at p_a0, p_a0+18) into +128-biased u8 bytes.
+fn vnni_unpack_iq4nl_64(p_a0: ptr<u8>, iq4_lut: vec<u32>) -> vec<u32> {
+    return lut16_b8(iq4_lut, vnni_unpack_nibbles_64(p_a0 + 2, p_a0 + 20));
+}
+
+// Unpack 64 MXFP4 weights (2 consecutive 17B blocks at p_a0, p_a0+17) into +12-biased u8 bytes.
+fn vnni_unpack_mxfp4_64(p_a0: ptr<u8>, fp4_lut: vec<u32>) -> vec<u32> {
+    return lut16_b8(fp4_lut, vnni_unpack_nibbles_64(p_a0 + 1, p_a0 + 18));
 }
 
 // Unpack 64 NVFP4 weights (1 block = 64 elems) into +12-biased u8 bytes via vperm + lut16_b8 on W=16.

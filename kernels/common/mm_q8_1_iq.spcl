@@ -37,7 +37,7 @@ kernel mm_q8_1_iq(
     shared lut16: [i32; 16];
     shared tmp16: [u32; 16];
 
-    if const (W != 16) || ((QUANT != "iq4_xs") && (QUANT != "nvfp4") && (QUANT != "iq4_nl")) {
+    if const (W != 16) || ((QUANT != "iq4_xs") && (QUANT != "nvfp4") && (QUANT != "iq4_nl") && (QUANT != "mxfp4")) {
         if const (QUANT == "iq4_nl") || (QUANT == "iq4_xs") {
             init_iq4nl_lut(lut16);
         } else if const (QUANT == "mxfp4") || (QUANT == "nvfp4") {
@@ -333,6 +333,72 @@ kernel mm_q8_1_iq(
                                 let b0 = select(hi4, wave_shuffle_xor(r0, 4), r0);
                                 let w0 = lut16_b8(iq4_lut, select(hi4, b0 >> splat(4), b0) & splat(0x0f0f0f0f));
                                 acc = fma(dot4_u8_i8(w0, vb, z_bias) as vec<f32>, splat(load(p0 as ptr<f16>) * db0), acc);
+                            }
+                            store(pc + r, reduce_sum(acc));
+                        }
+                    }
+                }
+            } else if const (W == 16) && (QUANT == "mxfp4") {
+                let p_qs_u32 = p_qs_col as ptr<u32>;
+                let n_blks = k >> 5;
+                let lo8 = lane_id() < splat(8);
+                let hi8 = lane_id() >= splat(8);
+                let fp4_lut = vnni_pack_fp4_lut_u8();
+                let v0c = splat(0x0c0c0c0c);
+                if row0 + 4 <= m {
+                    let pa0 = byte_offset(pa_head, mul_wide(row0, nb01));
+                    let mut a0 = splat(0.0); let mut a1 = splat(0.0); let mut a2 = splat(0.0); let mut a3 = splat(0.0);
+                    let mut blk: u32 = 0;
+                    while blk + 2 <= n_blks {
+                        let pd = p_ds_col + blk * 2;
+                        let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                        let vb = vload(p_qs_u32 + blk * 8);
+                        let zb = splat(0 as i32) - dot4_u8_i8(v0c, vb, splat(0 as i32));
+                        let mut pb = pa0 + blk * 17;
+                        let zd0 = select(hi8, splat(vnni_decode_e8m0(load(pb + 17) as u32)), splat(vnni_decode_e8m0(load(pb) as u32)));
+                        a0 = fma(dot4_u8_i8(vnni_unpack_mxfp4_64(pb, fp4_lut), vb, zb) as vec<f32>, zd0 * z_db, a0); pb = byte_offset(pb, nb01);
+                        let zd1 = select(hi8, splat(vnni_decode_e8m0(load(pb + 17) as u32)), splat(vnni_decode_e8m0(load(pb) as u32)));
+                        a1 = fma(dot4_u8_i8(vnni_unpack_mxfp4_64(pb, fp4_lut), vb, zb) as vec<f32>, zd1 * z_db, a1); pb = byte_offset(pb, nb01);
+                        let zd2 = select(hi8, splat(vnni_decode_e8m0(load(pb + 17) as u32)), splat(vnni_decode_e8m0(load(pb) as u32)));
+                        a2 = fma(dot4_u8_i8(vnni_unpack_mxfp4_64(pb, fp4_lut), vb, zb) as vec<f32>, zd2 * z_db, a2); pb = byte_offset(pb, nb01);
+                        let zd3 = select(hi8, splat(vnni_decode_e8m0(load(pb + 17) as u32)), splat(vnni_decode_e8m0(load(pb) as u32)));
+                        a3 = fma(dot4_u8_i8(vnni_unpack_mxfp4_64(pb, fp4_lut), vb, zb) as vec<f32>, zd3 * z_db, a3);
+                        blk = blk + 2;
+                    }
+                    if blk < n_blks {
+                        let db0 = bitcast_f32(load(p_ds_col + blk * 2));
+                        let vb = vload_masked(p_qs_u32 + blk * 8, lo8, 0);
+                        let zb = splat(0 as i32) - dot4_u8_i8(v0c, vb, splat(0 as i32));
+                        let mut pb = pa0 + blk * 17;
+                        a0 = fma(dot4_u8_i8(lut16_b8(fp4_lut, vnni_unpack_nibbles_32(pb + 1)), vb, zb) as vec<f32>, splat(vnni_decode_e8m0(load(pb) as u32) * db0), a0); pb = byte_offset(pb, nb01);
+                        a1 = fma(dot4_u8_i8(lut16_b8(fp4_lut, vnni_unpack_nibbles_32(pb + 1)), vb, zb) as vec<f32>, splat(vnni_decode_e8m0(load(pb) as u32) * db0), a1); pb = byte_offset(pb, nb01);
+                        a2 = fma(dot4_u8_i8(lut16_b8(fp4_lut, vnni_unpack_nibbles_32(pb + 1)), vb, zb) as vec<f32>, splat(vnni_decode_e8m0(load(pb) as u32) * db0), a2); pb = byte_offset(pb, nb01);
+                        a3 = fma(dot4_u8_i8(lut16_b8(fp4_lut, vnni_unpack_nibbles_32(pb + 1)), vb, zb) as vec<f32>, splat(vnni_decode_e8m0(load(pb) as u32) * db0), a3);
+                    }
+                    store(pc, reduce_sum(a0)); store(pc + 1, reduce_sum(a1)); store(pc + 2, reduce_sum(a2)); store(pc + 3, reduce_sum(a3));
+                } else {
+                    for r in 0..4 {
+                        let row = row0 + r;
+                        if row < m {
+                            let pa_row = byte_offset(pa_head, mul_wide(row, nb01));
+                            let mut acc = splat(0.0);
+                            let mut blk: u32 = 0;
+                            while blk + 2 <= n_blks {
+                                let p0 = pa_row + blk * 17;
+                                let pd = p_ds_col + blk * 2;
+                                let z_db = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                                let vb = vload(p_qs_u32 + blk * 8);
+                                let zb = splat(0 as i32) - dot4_u8_i8(v0c, vb, splat(0 as i32));
+                                let zd = select(hi8, splat(vnni_decode_e8m0(load(p0 + 17) as u32)), splat(vnni_decode_e8m0(load(p0) as u32)));
+                                acc = fma(dot4_u8_i8(vnni_unpack_mxfp4_64(p0, fp4_lut), vb, zb) as vec<f32>, zd * z_db, acc);
+                                blk = blk + 2;
+                            }
+                            if blk < n_blks {
+                                let p0 = pa_row + blk * 17;
+                                let db0 = bitcast_f32(load(p_ds_col + blk * 2));
+                                let vb = vload_masked(p_qs_u32 + blk * 8, lo8, 0);
+                                let zb = splat(0 as i32) - dot4_u8_i8(v0c, vb, splat(0 as i32));
+                                acc = fma(dot4_u8_i8(lut16_b8(fp4_lut, vnni_unpack_nibbles_32(p0 + 1)), vb, zb) as vec<f32>, splat(vnni_decode_e8m0(load(p0) as u32) * db0), acc);
                             }
                             store(pc + r, reduce_sum(acc));
                         }

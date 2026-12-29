@@ -85,6 +85,7 @@ static struct spasm_kslot * select_portable_q8_1_kernel(
     enum ggml_type t
 ) {
     switch (t) {
+        case GGML_TYPE_Q4_0:    return SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q4_0,IS_MMI=0");
         case GGML_TYPE_Q4_1:    return SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q4_1,IS_MMI=0");
         case GGML_TYPE_Q5_0:    return SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q5_0,IS_MMI=0");
         case GGML_TYPE_Q5_1:    return SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q5_1,IS_MMI=0");
@@ -145,6 +146,7 @@ static enum ggml_status op_mul_mat_portable(
         const bool is_tiled = (N >= 8);
         struct spasm_kslot * q8k_kern = NULL;
         switch (src0->type) {
+            case GGML_TYPE_Q2_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q2_k,IS_TILED=1"   : "QUANT=q2_k,IS_TILED=0"); break;
             case GGML_TYPE_Q3_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q3_k,IS_TILED=1"   : "QUANT=q3_k,IS_TILED=0"); break;
             case GGML_TYPE_Q4_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q4_k,IS_TILED=1"   : "QUANT=q4_k,IS_TILED=0"); break;
             case GGML_TYPE_Q5_K:   q8k_kern = SPASM_KD(bctx, "mm_q8_k_vnni", is_tiled ? "QUANT=q5_k,IS_TILED=1"   : "QUANT=q5_k,IS_TILED=0"); break;
@@ -271,6 +273,11 @@ static enum ggml_status op_mul_mat_portable(
             case GGML_TYPE_IQ4_XS: if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_xs"); break;
             case GGML_TYPE_IQ4_NL: if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_nl"); break;
             case GGML_TYPE_NVFP4:  if ((K & 63)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=nvfp4"); break;
+            case GGML_TYPE_Q4_0:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_0"); break;
+            case GGML_TYPE_Q4_1:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_1"); break;
+            case GGML_TYPE_Q5_0:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_0"); break;
+            case GGML_TYPE_Q5_1:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_1"); break;
+            case GGML_TYPE_MXFP4:  if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=mxfp4"); break;
             default: break;
         }
         if (vnni_kern != NULL) {
@@ -379,7 +386,7 @@ static enum ggml_status op_mul_mat_portable(
         case GGML_TYPE_F32:  basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=0,TILE_MODE=1" : "MM_FMT=0,TILE_MODE=0"); break;
         case GGML_TYPE_F16:  basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=1,TILE_MODE=1" : "MM_FMT=1,TILE_MODE=0"); break;
         case GGML_TYPE_BF16: basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=2,TILE_MODE=1" : "MM_FMT=2,TILE_MODE=0"); break;
-        case GGML_TYPE_Q4_0: basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=3,TILE_MODE=1" : "MM_FMT=3,TILE_MODE=0"); break;
+        case GGML_TYPE_Q4_0: if (!can_3d_base || (K & 31) != 0) basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=3,TILE_MODE=1" : "MM_FMT=3,TILE_MODE=0"); break;
         case GGML_TYPE_Q8_0: basic_kern = SPASM_KD(bctx, "mm_basic_tiled", use_ntile ? "MM_FMT=4,TILE_MODE=1" : "MM_FMT=4,TILE_MODE=0"); break;
         default: break;
     }
