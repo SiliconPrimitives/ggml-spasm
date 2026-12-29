@@ -258,32 +258,40 @@ static enum ggml_status op_mul_mat_portable(
         }
     }
 
-    // Quantized prefill (N >= 8): quantize B once to SoA Q8_1 (4x smaller, L2-resident, cached across
-    // Q/K/V and gate/up) and run 2D-tiled VNNI (`dot4_u8_i8` / `lut16_b8`).
-    // Q8_0 uses BM=2 x BN=8 (`mm_q8_1_vnni`); K-quants / IQ4 / NVFP4 use zero-spill BM=1 x BN=8 (`mm_q8_1_tiled_vnni`).
-    if (can_3d_base && N >= 8) {
+    // Quantized Q8_1 VNNI:
+    // - Q8_0: all N >= 1 (IS_TILED=1 BM=2xBN=8 tile8-packed for N >= 8, IS_TILED=0 2-row VNNI decode for N < 8).
+    // - Other 32/64-elem quants: N >= 8 tiled VNNI (`mm_q8_1_tiled_vnni`, BN=16/8).
+    if (can_3d_base && (N >= 8 || src0->type == GGML_TYPE_Q8_0)) {
         struct spasm_kslot * vnni_kern = NULL;
         bool vnni_bm2 = false;
+        const bool is_q8_0_decode = (src0->type == GGML_TYPE_Q8_0 && N < 8);
         switch (src0->type) {
-            case GGML_TYPE_Q8_0:   if ((K & 31)  == 0) { vnni_kern = SPASM_K(bctx, "mm_q8_1_vnni"); vnni_bm2 = true; } break;
-            case GGML_TYPE_Q3_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q3_k"); break;
-            case GGML_TYPE_Q4_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_k"); break;
-            case GGML_TYPE_Q5_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_k"); break;
-            case GGML_TYPE_Q6_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q6_k"); break;
-            case GGML_TYPE_IQ4_XS: if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_xs"); break;
-            case GGML_TYPE_IQ4_NL: if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_nl"); break;
-            case GGML_TYPE_NVFP4:  if ((K & 63)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=nvfp4"); break;
-            case GGML_TYPE_Q4_0:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_0"); break;
-            case GGML_TYPE_Q4_1:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_1"); break;
-            case GGML_TYPE_Q5_0:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_0"); break;
-            case GGML_TYPE_Q5_1:   if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_1"); break;
-            case GGML_TYPE_MXFP4:  if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=mxfp4"); break;
+            case GGML_TYPE_Q8_0:
+                if ((K & 31) == 0) {
+                    vnni_kern = SPASM_KD(bctx, "mm_q8_1_vnni", is_q8_0_decode ? "IS_TILED=0" : "IS_TILED=1");
+                    vnni_bm2  = !is_q8_0_decode;
+                }
+                break;
+            case GGML_TYPE_Q3_K:   if (N >= 8 && (K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q3_k"); break;
+            case GGML_TYPE_Q4_K:   if (N >= 8 && (K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_k"); break;
+            case GGML_TYPE_Q5_K:   if (N >= 8 && (K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_k"); break;
+            case GGML_TYPE_Q6_K:   if (N >= 8 && (K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q6_k"); break;
+            case GGML_TYPE_IQ4_XS: if (N >= 8 && (K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_xs"); break;
+            case GGML_TYPE_IQ4_NL: if (N >= 8 && (K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_nl"); break;
+            case GGML_TYPE_NVFP4:  if (N >= 8 && (K & 63)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=nvfp4"); break;
+            case GGML_TYPE_Q4_0:   if (N >= 8 && (K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_0"); break;
+            case GGML_TYPE_Q4_1:   if (N >= 8 && (K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_1"); break;
+            case GGML_TYPE_Q5_0:   if (N >= 8 && (K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_0"); break;
+            case GGML_TYPE_Q5_1:   if (N >= 8 && (K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_1"); break;
+            case GGML_TYPE_MXFP4:  if (N >= 8 && (K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=mxfp4"); break;
             default: break;
         }
         if (vnni_kern != NULL) {
             const uint32_t n_blks = (uint32_t)(K / 32);
             const uint32_t q_gx   = ((n_blks + 31u) / 32u) * 128u;
-            const uint32_t mm_gx  = vnni_bm2 ? ((((uint32_t)M + 1u) / 2u) * 32u) : ((uint32_t)M * 32u);
+            const uint32_t mm_gx  = is_q8_0_decode
+                ? ((((uint32_t)M + 3u) / 4u) * 32u)
+                : (vnni_bm2 ? ((((uint32_t)M + 1u) / 2u) * 32u) : ((uint32_t)M * 32u));
             const bool can_cache  = (src1->ne[3] == 1 && N <= 65535);
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
@@ -366,7 +374,7 @@ static enum ggml_status op_mul_mat_portable(
                         .n        = (uint32_t)chunk_n,
                         .ptr_lut  = 0u,
                     };
-                    const uint32_t mm_gy = ((uint32_t)chunk_n + 63u) / 64u;
+                    const uint32_t mm_gy = is_q8_0_decode ? (uint32_t)chunk_n : (((uint32_t)chunk_n + 63u) / 64u);
                     enum ggml_status st = dispatch_async(
                         bctx, vnni_kern,
                         mm_gx, mm_gy, (uint32_t)src1->ne[2],

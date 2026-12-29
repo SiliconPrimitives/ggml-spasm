@@ -1765,6 +1765,16 @@
     "defines": "QUANT=mxfp4"
   },
   {
+    "kernel": "common/mm_q8_1_vnni.spcl",
+    "name": "mm_q8_1_vnni",
+    "defines": "IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_vnni.spcl",
+    "name": "mm_q8_1_vnni",
+    "defines": "IS_TILED=0"
+  },
+  {
     "kernel": "common/mm_q8_k_vnni.spcl",
     "name": "mm_q8_k_vnni",
     "defines": "QUANT=q2_k,IS_TILED=1"
