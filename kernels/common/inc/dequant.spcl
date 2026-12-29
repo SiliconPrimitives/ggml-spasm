@@ -719,7 +719,7 @@ fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
 // SoA Q8_1 (p_qs: i8[32], p_ds: u32[2] = { f32 d, i16 sum_lo16 | (i16 sum_hi16 << 16) })
 fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>, p_ds: ptr<u32>) {
     let mut amax: f32 = 0.0;
-    for c in 0..32 step W {
+    @unroll for c in 0..32 step W {
         amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
     }
     let d = amax / 127.0;
@@ -727,22 +727,35 @@ fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>,
     if amax > 0.0 {
         inv_d = 127.0 / amax;
     }
+    let vinv = splat(inv_d);
     let mut sum_lo: i32 = 0 as i32;
     let mut sum_hi: i32 = 0 as i32;
-    for j in 0..32 {
-        let v = sload(src, src_off + j);
-        let sc = max(min(v * inv_d, 127.0), -127.0);
-        let mut qf = sc + 0.5;
-        if sc < 0.0 {
-            qf = sc - 0.5;
+    if const W <= 16 {
+        @unroll for c in 0..16 step W {
+            let sc = max(min(svload(src, src_off + c) * vinv, splat(127.0)), splat(-127.0));
+            let neg = sc < splat(0.0);
+            let qf = select(neg, sc - splat(0.5), sc + splat(0.5));
+            let qi = trunc(qf) as vec<i32>;
+            vstore(p_qs + c, qi as vec<i8>);
+            sum_lo = sum_lo + reduce_sum(qi);
         }
-        let qi = trunc(qf) as i32;
-        store(p_qs + j, qi as i8);
-        if j < 16 {
-            sum_lo = sum_lo + qi;
-        } else {
-            sum_hi = sum_hi + qi;
+        @unroll for c in 16..32 step W {
+            let sc = max(min(svload(src, src_off + c) * vinv, splat(127.0)), splat(-127.0));
+            let neg = sc < splat(0.0);
+            let qf = select(neg, sc - splat(0.5), sc + splat(0.5));
+            let qi = trunc(qf) as vec<i32>;
+            vstore(p_qs + c, qi as vec<i8>);
+            sum_hi = sum_hi + reduce_sum(qi);
         }
+    } else {
+        let sc = max(min(svload(src, src_off) * vinv, splat(127.0)), splat(-127.0));
+        let neg = sc < splat(0.0);
+        let qf = select(neg, sc - splat(0.5), sc + splat(0.5));
+        let qi = trunc(qf) as vec<i32>;
+        vstore(p_qs, qi as vec<i8>);
+        let m_lo = lane_id() < splat(16);
+        sum_lo = reduce_sum(select(m_lo, qi, splat(0 as i32)));
+        sum_hi = reduce_sum(select(m_lo, splat(0 as i32), qi));
     }
     let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
     store(p_ds, bitcast_u32(d));

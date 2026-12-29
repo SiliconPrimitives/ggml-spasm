@@ -1,6 +1,5 @@
 // Portable F32 -> Internal SoA Q8_1 Pre-Quantizer (quantize_q8_1.spasm fallback)
 // Launch: grid = (ceil(n_blks / 32) * 128, N, ne12), wg = (128, 1, 1) on RDNA
-include "inc/dequant.spcl";
 
 @waves(4)
 kernel quantize_q8_1(
@@ -14,8 +13,6 @@ kernel quantize_q8_1(
     k_bytes: u32,
     pad: u32,
 ) {
-    shared tmp: [f32; 128];
-
     let col = gid.y;
     let head = gid.z;
     let p_src = byte_offset(ptr_src, mul_wide(col, nb11) + mul_wide(head, nb12));
@@ -24,7 +21,6 @@ kernel quantize_q8_1(
     let p_ds_row = byte_offset(ptr_ds, mul_wide(col_idx, n_blks * 8));
 
     let wid = wave_id();
-    let s_off = wid * 32;
     let blk_base = gid.x * 32;
 
     let mut lb = wid;
@@ -32,10 +28,82 @@ kernel quantize_q8_1(
         let blk = blk_base + lb;
         if blk < n_blks {
             let p_in = p_src + blk * 32;
-            for c in 0..32 step W {
-                svstore(tmp, s_off + c, vload(p_in + c));
+            let p_qo = p_qs_row + blk * 32;
+            let p_do = p_ds_row + blk * 2;
+            if const W == 16 {
+                let v0 = vload(p_in);
+                let v1 = vload(p_in + 16);
+                let amax = reduce_max(max(abs(v0), abs(v1)));
+                let d = amax / 127.0;
+                let mut inv_d: f32 = 0.0;
+                if amax > 0.0 {
+                    inv_d = 127.0 / amax;
+                }
+                let vinv = splat(inv_d);
+                let sc0 = max(min(v0 * vinv, splat(127.0)), splat(-127.0));
+                let qf0 = select(sc0 < splat(0.0), sc0 - splat(0.5), sc0 + splat(0.5));
+                let qi0 = trunc(qf0) as vec<i32>;
+                vstore(p_qo, qi0 as vec<i8>);
+                let sum_lo = reduce_sum(qi0);
+
+                let sc1 = max(min(v1 * vinv, splat(127.0)), splat(-127.0));
+                let qf1 = select(sc1 < splat(0.0), sc1 - splat(0.5), sc1 + splat(0.5));
+                let qi1 = trunc(qf1) as vec<i32>;
+                vstore(p_qo + 16, qi1 as vec<i8>);
+                let sum_hi = reduce_sum(qi1);
+
+                let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                store(p_do, bitcast_u32(d));
+                store(p_do + 1, packed);
+            } else if const W == 32 {
+                let v = vload(p_in);
+                let amax = reduce_max(abs(v));
+                let d = amax / 127.0;
+                let mut inv_d: f32 = 0.0;
+                if amax > 0.0 {
+                    inv_d = 127.0 / amax;
+                }
+                let sc = max(min(v * splat(inv_d), splat(127.0)), splat(-127.0));
+                let qf = select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5));
+                let qi = trunc(qf) as vec<i32>;
+                vstore(p_qo, qi as vec<i8>);
+                let m_lo = lane_id() < splat(16);
+                let sum_lo = reduce_sum(select(m_lo, qi, splat(0 as i32)));
+                let sum_hi = reduce_sum(select(m_lo, splat(0 as i32), qi));
+                let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                store(p_do, bitcast_u32(d));
+                store(p_do + 1, packed);
+            } else {
+                let mut amax: f32 = 0.0;
+                @unroll for c in 0..32 step W {
+                    amax = max(amax, reduce_max(abs(vload(p_in + c))));
+                }
+                let d = amax / 127.0;
+                let mut inv_d: f32 = 0.0;
+                if amax > 0.0 {
+                    inv_d = 127.0 / amax;
+                }
+                let vinv = splat(inv_d);
+                let mut sum_lo: i32 = 0 as i32;
+                let mut sum_hi: i32 = 0 as i32;
+                @unroll for c in 0..16 step W {
+                    let sc = max(min(vload(p_in + c) * vinv, splat(127.0)), splat(-127.0));
+                    let qf = select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5));
+                    let qi = trunc(qf) as vec<i32>;
+                    vstore(p_qo + c, qi as vec<i8>);
+                    sum_lo = sum_lo + reduce_sum(qi);
+                }
+                @unroll for c in 16..32 step W {
+                    let sc = max(min(vload(p_in + c) * vinv, splat(127.0)), splat(-127.0));
+                    let qf = select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5));
+                    let qi = trunc(qf) as vec<i32>;
+                    vstore(p_qo + c, qi as vec<i8>);
+                    sum_hi = sum_hi + reduce_sum(qi);
+                }
+                let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                store(p_do, bitcast_u32(d));
+                store(p_do + 1, packed);
             }
-            quant_q8_1_soa_blk_from_shared(tmp, s_off, p_qs_row + blk * 32, p_ds_row + blk * 2);
         }
         lb = lb + NUM_WAVES;
     }

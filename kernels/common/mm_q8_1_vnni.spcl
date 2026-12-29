@@ -1,0 +1,481 @@
+// Portable 3D-Batched Tiled Q8_0 x SoA-Q8_1 MUL_MAT using `dot4_u8_i8` / `dot4_i8_i8`
+// (AVX-512 VNNI `vpdpbusd` on x86_64_avx512, non-saturating `vpmaddubsw`/`vpmaddwd` on AVX2,
+// `v_dot4_i32_i8` on RDNA).
+//
+// Tiles BM=2 rows of A x BN=8 columns of B per workgroup (16 vector accumulators, 1024 INT8 MACs
+// per 2-block iteration on W=16, 8x reuse of L3/DRAM weights A and 2x reuse of L2-resident Q8_1 B,
+// zero ZMM and zero GPR inner-loop spills on AVX-512!).
+// Uses the exact `XOR 0x80` bias trick with Q8_1's precomputed block sum `sum_b`:
+//   sum_{k=0..31} a_k * b_k = sum_{k=0..31} (a_k ^ 0x80) * b_k - 128 * sum_b
+// Distributing `-16 * sum_b` across all 8 `i32` lanes per 32-element block folds the bias
+// directly into `dot4_u8_i8`'s initial `acc` operand with zero extra accumulators!
+//
+// Launch: grid = (ceil(M / 2) * 32, ceil(N / 8), ne12), wg = (32, 1, 1)
+include "inc/mm_q8_1_dot.spcl";
+
+fn q8_1_sum(packed: u32) -> i32 {
+    let lo = ((packed << 16) as i32) >> 16;
+    let hi = (packed as i32) >> 16;
+    return lo + hi;
+}
+
+fn dot_q8_0_q8_1_1x1(pa: ptr<u8>, p_qs: ptr<u32>, p_ds: ptr<u32>, n_blks: u32) -> f32 {
+    let mut acc = splat(0.0);
+    if const W == 16 {
+        let hi_mask = lane_id() >= splat(8);
+        let lo_mask = lane_id() < splat(8);
+        let v_flip = splat(0x80808080);
+        let mut blk: u32 = 0;
+        while blk + 2 <= n_blks {
+            let p_a = pa + blk * 34;
+            let va = select(hi_mask, vload((p_a + 4) as ptr<u32>), vload((p_a + 2) as ptr<u32>)) ^ v_flip;
+            let z_da = select(hi_mask, splat(load((p_a + 34) as ptr<f16>)), splat(load(p_a as ptr<f16>)));
+
+            let p_d = p_ds + blk * 2;
+            let s0 = q8_1_sum(load(p_d + 1));
+            let s1 = q8_1_sum(load(p_d + 3));
+            let z_bias = select(hi_mask, splat((0 as i32) - (s1 << 4)), splat((0 as i32) - (s0 << 4)));
+            let z_db = select(hi_mask, splat(bitcast_f32(load(p_d + 2))), splat(bitcast_f32(load(p_d))));
+
+            let d_i32 = dot4_u8_i8(va, vload(p_qs + blk * 8), z_bias);
+            acc = fma(d_i32 as vec<f32>, z_da * z_db, acc);
+            blk = blk + 2;
+        }
+        if blk < n_blks {
+            let p_a = pa + blk * 34;
+            let da0 = load(p_a as ptr<f16>);
+            let va = vload_masked((p_a + 2) as ptr<u32>, lo_mask, 0) ^ v_flip;
+            let vb = vload_masked(p_qs + blk * 8, lo_mask, 0);
+            let p_d = p_ds + blk * 2;
+            let s0 = q8_1_sum(load(p_d + 1));
+            let db0 = bitcast_f32(load(p_d));
+            let z_bias = select(lo_mask, splat((0 as i32) - (s0 << 4)), splat(0 as i32));
+            let d_i32 = dot4_u8_i8(va, vb, z_bias);
+            acc = fma(d_i32 as vec<f32>, splat(da0 * db0), acc);
+        }
+    } else if const W == 8 {
+        let v_flip = splat(0x80808080);
+        for blk in 0..n_blks {
+            let p_a = pa + blk * 34;
+            let da0 = load(p_a as ptr<f16>);
+            let va = vload((p_a + 2) as ptr<u32>) ^ v_flip;
+            let p_d = p_ds + blk * 2;
+            let s0 = q8_1_sum(load(p_d + 1));
+            let db0 = bitcast_f32(load(p_d));
+            let z_bias = splat((0 as i32) - (s0 << 4));
+            let d_i32 = dot4_u8_i8(va, vload(p_qs + blk * 8), z_bias);
+            acc = fma(d_i32 as vec<f32>, splat(da0 * db0), acc);
+        }
+    } else {
+        let lo_mask = lane_id() < splat(8);
+        for blk in 0..n_blks {
+            let p_a = pa + blk * 34;
+            let da0 = load(p_a as ptr<f16>);
+            let va = vload_masked((p_a + 2) as ptr<u32>, lo_mask, 0);
+            let vb = vload_masked(p_qs + blk * 8, lo_mask, 0);
+            let db0 = bitcast_f32(load(p_ds + blk * 2));
+            let d_i32 = dot4_i8_i8(va, vb, splat(0 as i32));
+            acc = fma(d_i32 as vec<f32>, splat(da0 * db0), acc);
+        }
+    }
+    return reduce_sum(acc);
+}
+
+@waves(1)
+kernel mm_q8_1_vnni(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_recip: u32,
+    m: u32,
+    n: u32,
+    ptr_lut: ptr<u8>,
+) {
+    let head = gid.z;
+    let head_a = gqa_head_a(head, r2_recip);
+    let base_a = byte_offset(ptr_a, mul_wide(head_a, nb02));
+    let base_c = byte_offset(ptr_c, mul_wide(head, nb2));
+
+    let row0 = gid.x * 2;
+    let col0 = gid.y * 8;
+    let n_blks = k >> 5;
+    let ds_stride = n_blks * 8;
+
+    if row0 + 2 <= m && col0 + 8 <= n {
+        let pa0 = byte_offset(base_a, mul_wide(row0, nb01));
+        let pa1 = byte_offset(pa0, nb01);
+
+        let col_idx0 = head * n + col0;
+        let p_qs0 = byte_offset(ptr_qs, mul_wide(col_idx0, k)) as ptr<u32>;
+        let p_ds0 = byte_offset(ptr_ds, mul_wide(col_idx0, ds_stride));
+
+        let mut acc00 = splat(0.0);
+        let mut acc01 = splat(0.0);
+        let mut acc02 = splat(0.0);
+        let mut acc03 = splat(0.0);
+        let mut acc04 = splat(0.0);
+        let mut acc05 = splat(0.0);
+        let mut acc06 = splat(0.0);
+        let mut acc07 = splat(0.0);
+
+        let mut acc10 = splat(0.0);
+        let mut acc11 = splat(0.0);
+        let mut acc12 = splat(0.0);
+        let mut acc13 = splat(0.0);
+        let mut acc14 = splat(0.0);
+        let mut acc15 = splat(0.0);
+        let mut acc16 = splat(0.0);
+        let mut acc17 = splat(0.0);
+
+        if const W == 16 {
+            let hi_mask = lane_id() >= splat(8);
+            let lo_mask = lane_id() < splat(8);
+            let v_flip = splat(0x80808080);
+
+            let mut blk: u32 = 0;
+            while blk + 2 <= n_blks {
+                let a_off = blk * 34;
+                let a0 = pa0 + a_off;
+                let va0 = select(hi_mask, vload((a0 + 4) as ptr<u32>), vload((a0 + 2) as ptr<u32>)) ^ v_flip;
+                let z_da0 = select(hi_mask, splat(load((a0 + 34) as ptr<f16>)), splat(load(a0 as ptr<f16>)));
+
+                let a1 = pa1 + a_off;
+                let va1 = select(hi_mask, vload((a1 + 4) as ptr<u32>), vload((a1 + 2) as ptr<u32>)) ^ v_flip;
+                let z_da1 = select(hi_mask, splat(load((a1 + 34) as ptr<f16>)), splat(load(a1 as ptr<f16>)));
+
+                let mut pq = p_qs0 + blk * 8;
+                let mut pd = p_ds0 + blk * 2;
+
+                // Col 0
+                let vb0 = vload(pq);
+                let s0_0 = q8_1_sum(load(pd + 1));
+                let s0_1 = q8_1_sum(load(pd + 3));
+                let zb0 = select(hi_mask, splat((0 as i32) - (s0_1 << 4)), splat((0 as i32) - (s0_0 << 4)));
+                let zdb0 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc00 = fma(dot4_u8_i8(va0, vb0, zb0) as vec<f32>, z_da0 * zdb0, acc00);
+                acc10 = fma(dot4_u8_i8(va1, vb0, zb0) as vec<f32>, z_da1 * zdb0, acc10);
+
+                // Col 1
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb1 = vload(pq);
+                let s1_0 = q8_1_sum(load(pd + 1));
+                let s1_1 = q8_1_sum(load(pd + 3));
+                let zb1 = select(hi_mask, splat((0 as i32) - (s1_1 << 4)), splat((0 as i32) - (s1_0 << 4)));
+                let zdb1 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc01 = fma(dot4_u8_i8(va0, vb1, zb1) as vec<f32>, z_da0 * zdb1, acc01);
+                acc11 = fma(dot4_u8_i8(va1, vb1, zb1) as vec<f32>, z_da1 * zdb1, acc11);
+
+                // Col 2
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb2 = vload(pq);
+                let s2_0 = q8_1_sum(load(pd + 1));
+                let s2_1 = q8_1_sum(load(pd + 3));
+                let zb2 = select(hi_mask, splat((0 as i32) - (s2_1 << 4)), splat((0 as i32) - (s2_0 << 4)));
+                let zdb2 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc02 = fma(dot4_u8_i8(va0, vb2, zb2) as vec<f32>, z_da0 * zdb2, acc02);
+                acc12 = fma(dot4_u8_i8(va1, vb2, zb2) as vec<f32>, z_da1 * zdb2, acc12);
+
+                // Col 3
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb3 = vload(pq);
+                let s3_0 = q8_1_sum(load(pd + 1));
+                let s3_1 = q8_1_sum(load(pd + 3));
+                let zb3 = select(hi_mask, splat((0 as i32) - (s3_1 << 4)), splat((0 as i32) - (s3_0 << 4)));
+                let zdb3 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc03 = fma(dot4_u8_i8(va0, vb3, zb3) as vec<f32>, z_da0 * zdb3, acc03);
+                acc13 = fma(dot4_u8_i8(va1, vb3, zb3) as vec<f32>, z_da1 * zdb3, acc13);
+
+                // Col 4
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb4 = vload(pq);
+                let s4_0 = q8_1_sum(load(pd + 1));
+                let s4_1 = q8_1_sum(load(pd + 3));
+                let zb4 = select(hi_mask, splat((0 as i32) - (s4_1 << 4)), splat((0 as i32) - (s4_0 << 4)));
+                let zdb4 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc04 = fma(dot4_u8_i8(va0, vb4, zb4) as vec<f32>, z_da0 * zdb4, acc04);
+                acc14 = fma(dot4_u8_i8(va1, vb4, zb4) as vec<f32>, z_da1 * zdb4, acc14);
+
+                // Col 5
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb5 = vload(pq);
+                let s5_0 = q8_1_sum(load(pd + 1));
+                let s5_1 = q8_1_sum(load(pd + 3));
+                let zb5 = select(hi_mask, splat((0 as i32) - (s5_1 << 4)), splat((0 as i32) - (s5_0 << 4)));
+                let zdb5 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc05 = fma(dot4_u8_i8(va0, vb5, zb5) as vec<f32>, z_da0 * zdb5, acc05);
+                acc15 = fma(dot4_u8_i8(va1, vb5, zb5) as vec<f32>, z_da1 * zdb5, acc15);
+
+                // Col 6
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb6 = vload(pq);
+                let s6_0 = q8_1_sum(load(pd + 1));
+                let s6_1 = q8_1_sum(load(pd + 3));
+                let zb6 = select(hi_mask, splat((0 as i32) - (s6_1 << 4)), splat((0 as i32) - (s6_0 << 4)));
+                let zdb6 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc06 = fma(dot4_u8_i8(va0, vb6, zb6) as vec<f32>, z_da0 * zdb6, acc06);
+                acc16 = fma(dot4_u8_i8(va1, vb6, zb6) as vec<f32>, z_da1 * zdb6, acc16);
+
+                // Col 7
+                pq = byte_offset(pq, k);
+                pd = byte_offset(pd, ds_stride);
+                let vb7 = vload(pq);
+                let s7_0 = q8_1_sum(load(pd + 1));
+                let s7_1 = q8_1_sum(load(pd + 3));
+                let zb7 = select(hi_mask, splat((0 as i32) - (s7_1 << 4)), splat((0 as i32) - (s7_0 << 4)));
+                let zdb7 = select(hi_mask, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+                acc07 = fma(dot4_u8_i8(va0, vb7, zb7) as vec<f32>, z_da0 * zdb7, acc07);
+                acc17 = fma(dot4_u8_i8(va1, vb7, zb7) as vec<f32>, z_da1 * zdb7, acc17);
+
+                blk = blk + 2;
+            }
+            if blk < n_blks {
+                let a_off = blk * 34;
+                let a0 = pa0 + a_off;
+                let da0 = load(a0 as ptr<f16>);
+                let va0 = vload_masked((a0 + 2) as ptr<u32>, lo_mask, 0) ^ v_flip;
+                let a1 = pa1 + a_off;
+                let da1 = load(a1 as ptr<f16>);
+                let va1 = vload_masked((a1 + 2) as ptr<u32>, lo_mask, 0) ^ v_flip;
+
+                let mut pq = p_qs0 + blk * 8;
+                let mut pd = p_ds0 + blk * 2;
+                let vb0 = vload_masked(pq, lo_mask, 0);
+                let db0 = bitcast_f32(load(pd));
+                let zb0 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc00 = fma(dot4_u8_i8(va0, vb0, zb0) as vec<f32>, splat(da0 * db0), acc00);
+                acc10 = fma(dot4_u8_i8(va1, vb0, zb0) as vec<f32>, splat(da1 * db0), acc10);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb1 = vload_masked(pq, lo_mask, 0);
+                let db1 = bitcast_f32(load(pd));
+                let zb1 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc01 = fma(dot4_u8_i8(va0, vb1, zb1) as vec<f32>, splat(da0 * db1), acc01);
+                acc11 = fma(dot4_u8_i8(va1, vb1, zb1) as vec<f32>, splat(da1 * db1), acc11);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb2 = vload_masked(pq, lo_mask, 0);
+                let db2 = bitcast_f32(load(pd));
+                let zb2 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc02 = fma(dot4_u8_i8(va0, vb2, zb2) as vec<f32>, splat(da0 * db2), acc02);
+                acc12 = fma(dot4_u8_i8(va1, vb2, zb2) as vec<f32>, splat(da1 * db2), acc12);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb3 = vload_masked(pq, lo_mask, 0);
+                let db3 = bitcast_f32(load(pd));
+                let zb3 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc03 = fma(dot4_u8_i8(va0, vb3, zb3) as vec<f32>, splat(da0 * db3), acc03);
+                acc13 = fma(dot4_u8_i8(va1, vb3, zb3) as vec<f32>, splat(da1 * db3), acc13);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb4 = vload_masked(pq, lo_mask, 0);
+                let db4 = bitcast_f32(load(pd));
+                let zb4 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc04 = fma(dot4_u8_i8(va0, vb4, zb4) as vec<f32>, splat(da0 * db4), acc04);
+                acc14 = fma(dot4_u8_i8(va1, vb4, zb4) as vec<f32>, splat(da1 * db4), acc14);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb5 = vload_masked(pq, lo_mask, 0);
+                let db5 = bitcast_f32(load(pd));
+                let zb5 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc05 = fma(dot4_u8_i8(va0, vb5, zb5) as vec<f32>, splat(da0 * db5), acc05);
+                acc15 = fma(dot4_u8_i8(va1, vb5, zb5) as vec<f32>, splat(da1 * db5), acc15);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb6 = vload_masked(pq, lo_mask, 0);
+                let db6 = bitcast_f32(load(pd));
+                let zb6 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc06 = fma(dot4_u8_i8(va0, vb6, zb6) as vec<f32>, splat(da0 * db6), acc06);
+                acc16 = fma(dot4_u8_i8(va1, vb6, zb6) as vec<f32>, splat(da1 * db6), acc16);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb7 = vload_masked(pq, lo_mask, 0);
+                let db7 = bitcast_f32(load(pd));
+                let zb7 = select(lo_mask, splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4)), splat(0 as i32));
+                acc07 = fma(dot4_u8_i8(va0, vb7, zb7) as vec<f32>, splat(da0 * db7), acc07);
+                acc17 = fma(dot4_u8_i8(va1, vb7, zb7) as vec<f32>, splat(da1 * db7), acc17);
+            }
+        } else if const W == 8 {
+            let v_flip = splat(0x80808080);
+            for blk in 0..n_blks {
+                let a_off = blk * 34;
+                let a0 = pa0 + a_off;
+                let da0 = load(a0 as ptr<f16>);
+                let va0 = vload((a0 + 2) as ptr<u32>) ^ v_flip;
+                let a1 = pa1 + a_off;
+                let da1 = load(a1 as ptr<f16>);
+                let va1 = vload((a1 + 2) as ptr<u32>) ^ v_flip;
+
+                let mut pq = p_qs0 + blk * 8;
+                let mut pd = p_ds0 + blk * 2;
+                let vb0 = vload(pq);
+                let db0 = bitcast_f32(load(pd));
+                let zb0 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc00 = fma(dot4_u8_i8(va0, vb0, zb0) as vec<f32>, splat(da0 * db0), acc00);
+                acc10 = fma(dot4_u8_i8(va1, vb0, zb0) as vec<f32>, splat(da1 * db0), acc10);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb1 = vload(pq);
+                let db1 = bitcast_f32(load(pd));
+                let zb1 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc01 = fma(dot4_u8_i8(va0, vb1, zb1) as vec<f32>, splat(da0 * db1), acc01);
+                acc11 = fma(dot4_u8_i8(va1, vb1, zb1) as vec<f32>, splat(da1 * db1), acc11);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb2 = vload(pq);
+                let db2 = bitcast_f32(load(pd));
+                let zb2 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc02 = fma(dot4_u8_i8(va0, vb2, zb2) as vec<f32>, splat(da0 * db2), acc02);
+                acc12 = fma(dot4_u8_i8(va1, vb2, zb2) as vec<f32>, splat(da1 * db2), acc12);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb3 = vload(pq);
+                let db3 = bitcast_f32(load(pd));
+                let zb3 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc03 = fma(dot4_u8_i8(va0, vb3, zb3) as vec<f32>, splat(da0 * db3), acc03);
+                acc13 = fma(dot4_u8_i8(va1, vb3, zb3) as vec<f32>, splat(da1 * db3), acc13);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb4 = vload(pq);
+                let db4 = bitcast_f32(load(pd));
+                let zb4 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc04 = fma(dot4_u8_i8(va0, vb4, zb4) as vec<f32>, splat(da0 * db4), acc04);
+                acc14 = fma(dot4_u8_i8(va1, vb4, zb4) as vec<f32>, splat(da1 * db4), acc14);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb5 = vload(pq);
+                let db5 = bitcast_f32(load(pd));
+                let zb5 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc05 = fma(dot4_u8_i8(va0, vb5, zb5) as vec<f32>, splat(da0 * db5), acc05);
+                acc15 = fma(dot4_u8_i8(va1, vb5, zb5) as vec<f32>, splat(da1 * db5), acc15);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb6 = vload(pq);
+                let db6 = bitcast_f32(load(pd));
+                let zb6 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc06 = fma(dot4_u8_i8(va0, vb6, zb6) as vec<f32>, splat(da0 * db6), acc06);
+                acc16 = fma(dot4_u8_i8(va1, vb6, zb6) as vec<f32>, splat(da1 * db6), acc16);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb7 = vload(pq);
+                let db7 = bitcast_f32(load(pd));
+                let zb7 = splat((0 as i32) - (q8_1_sum(load(pd + 1)) << 4));
+                acc07 = fma(dot4_u8_i8(va0, vb7, zb7) as vec<f32>, splat(da0 * db7), acc07);
+                acc17 = fma(dot4_u8_i8(va1, vb7, zb7) as vec<f32>, splat(da1 * db7), acc17);
+            }
+        } else {
+            let lo_mask = lane_id() < splat(8);
+            for blk in 0..n_blks {
+                let a_off = blk * 34;
+                let a0 = pa0 + a_off;
+                let da0 = load(a0 as ptr<f16>);
+                let va0 = vload_masked((a0 + 2) as ptr<u32>, lo_mask, 0);
+                let a1 = pa1 + a_off;
+                let da1 = load(a1 as ptr<f16>);
+                let va1 = vload_masked((a1 + 2) as ptr<u32>, lo_mask, 0);
+
+                let mut pq = p_qs0 + blk * 8;
+                let mut pd = p_ds0 + blk * 2;
+                let vb0 = vload_masked(pq, lo_mask, 0);
+                let db0 = bitcast_f32(load(pd));
+                acc00 = fma(dot4_i8_i8(va0, vb0, splat(0 as i32)) as vec<f32>, splat(da0 * db0), acc00);
+                acc10 = fma(dot4_i8_i8(va1, vb0, splat(0 as i32)) as vec<f32>, splat(da1 * db0), acc10);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb1 = vload_masked(pq, lo_mask, 0);
+                let db1 = bitcast_f32(load(pd));
+                acc01 = fma(dot4_i8_i8(va0, vb1, splat(0 as i32)) as vec<f32>, splat(da0 * db1), acc01);
+                acc11 = fma(dot4_i8_i8(va1, vb1, splat(0 as i32)) as vec<f32>, splat(da1 * db1), acc11);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb2 = vload_masked(pq, lo_mask, 0);
+                let db2 = bitcast_f32(load(pd));
+                acc02 = fma(dot4_i8_i8(va0, vb2, splat(0 as i32)) as vec<f32>, splat(da0 * db2), acc02);
+                acc12 = fma(dot4_i8_i8(va1, vb2, splat(0 as i32)) as vec<f32>, splat(da1 * db2), acc12);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb3 = vload_masked(pq, lo_mask, 0);
+                let db3 = bitcast_f32(load(pd));
+                acc03 = fma(dot4_i8_i8(va0, vb3, splat(0 as i32)) as vec<f32>, splat(da0 * db3), acc03);
+                acc13 = fma(dot4_i8_i8(va1, vb3, splat(0 as i32)) as vec<f32>, splat(da1 * db3), acc13);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb4 = vload_masked(pq, lo_mask, 0);
+                let db4 = bitcast_f32(load(pd));
+                acc04 = fma(dot4_i8_i8(va0, vb4, splat(0 as i32)) as vec<f32>, splat(da0 * db4), acc04);
+                acc14 = fma(dot4_i8_i8(va1, vb4, splat(0 as i32)) as vec<f32>, splat(da1 * db4), acc14);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb5 = vload_masked(pq, lo_mask, 0);
+                let db5 = bitcast_f32(load(pd));
+                acc05 = fma(dot4_i8_i8(va0, vb5, splat(0 as i32)) as vec<f32>, splat(da0 * db5), acc05);
+                acc15 = fma(dot4_i8_i8(va1, vb5, splat(0 as i32)) as vec<f32>, splat(da1 * db5), acc15);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb6 = vload_masked(pq, lo_mask, 0);
+                let db6 = bitcast_f32(load(pd));
+                acc06 = fma(dot4_i8_i8(va0, vb6, splat(0 as i32)) as vec<f32>, splat(da0 * db6), acc06);
+                acc16 = fma(dot4_i8_i8(va1, vb6, splat(0 as i32)) as vec<f32>, splat(da1 * db6), acc16);
+
+                pq = byte_offset(pq, k); pd = byte_offset(pd, ds_stride);
+                let vb7 = vload_masked(pq, lo_mask, 0);
+                let db7 = bitcast_f32(load(pd));
+                acc07 = fma(dot4_i8_i8(va0, vb7, splat(0 as i32)) as vec<f32>, splat(da0 * db7), acc07);
+                acc17 = fma(dot4_i8_i8(va1, vb7, splat(0 as i32)) as vec<f32>, splat(da1 * db7), acc17);
+            }
+        }
+
+        let mut pc = byte_offset(base_c, mul_wide(col0, nb1));
+        store(pc + row0, reduce_sum(acc00));
+        store(pc + (row0 + 1), reduce_sum(acc10));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc01));
+        store(pc + (row0 + 1), reduce_sum(acc11));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc02));
+        store(pc + (row0 + 1), reduce_sum(acc12));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc03));
+        store(pc + (row0 + 1), reduce_sum(acc13));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc04));
+        store(pc + (row0 + 1), reduce_sum(acc14));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc05));
+        store(pc + (row0 + 1), reduce_sum(acc15));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc06));
+        store(pc + (row0 + 1), reduce_sum(acc16));
+        pc = byte_offset(pc, nb1);
+        store(pc + row0, reduce_sum(acc07));
+        store(pc + (row0 + 1), reduce_sum(acc17));
+    } else {
+        let mut r = row0;
+        let r_end = min(row0 + 2, m);
+        let c_end = min(col0 + 8, n);
+        while r < r_end {
+            let pa = byte_offset(base_a, mul_wide(r, nb01));
+            let mut c = col0;
+            while c < c_end {
+                let c_idx = head * n + c;
+                let pq = byte_offset(ptr_qs, mul_wide(c_idx, k)) as ptr<u32>;
+                let pd = byte_offset(ptr_ds, mul_wide(c_idx, ds_stride));
+                let pc = byte_offset(base_c, mul_wide(c, nb1));
+                store(pc + r, dot_q8_0_q8_1_1x1(pa, pq, pd, n_blks));
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+    }
+}
