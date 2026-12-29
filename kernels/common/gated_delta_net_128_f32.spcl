@@ -129,6 +129,156 @@ kernel gated_delta_net_128_f32(
         vstore4(st_out + 128, s10, s11, s12, s13);
         vstore4(st_out + 256, s20, s21, s22, s23);
         vstore4(st_out + 384, s30, s31, s32, s33);
+    } else if const W == 16 {
+        // AVX-512 register-resident 2-row loop: 2 x 8 ZMMs = 16 ZMMs for state (0 stack traffic, 2x q/k/g/beta reuse!)
+        let j_base = gid.x << 4;
+        let st_off = mul_wide(h, 65536);
+        let mut r: u32 = 0;
+        while r < 16 {
+            let j0 = j_base + r;
+            let st_in0 = byte_offset(byte_offset(ptr_state_in, st_off), j0 << 9);
+            let st_in1 = st_in0 + 128;
+            let st_out0 = byte_offset(byte_offset(ptr_state_out, st_off), j0 << 9);
+            let st_out1 = st_out0 + 128;
+
+            let mut s00 = vload(st_in0 +   0); let mut s01 = vload(st_in0 +  16);
+            let mut s02 = vload(st_in0 +  32); let mut s03 = vload(st_in0 +  48);
+            let mut s04 = vload(st_in0 +  64); let mut s05 = vload(st_in0 +  80);
+            let mut s06 = vload(st_in0 +  96); let mut s07 = vload(st_in0 + 112);
+
+            let mut s10 = vload(st_in1 +   0); let mut s11 = vload(st_in1 +  16);
+            let mut s12 = vload(st_in1 +  32); let mut s13 = vload(st_in1 +  48);
+            let mut s14 = vload(st_in1 +  64); let mut s15 = vload(st_in1 +  80);
+            let mut s16 = vload(st_in1 +  96); let mut s17 = vload(st_in1 + 112);
+
+            let mut pq = q_base;
+            let mut pk = k_base;
+            let mut pv = v_base + j0;
+            let mut pg = g_base;
+            let mut pb = b_base;
+            let mut pa = byte_offset(ptr_attn_out, (h << 9) + (j0 << 2));
+
+            if !is_kda {
+                for t in 0..n_tokens {
+                    let v0 = load(pv + 0);
+                    let v1 = load(pv + 1);
+                    let beta = load(pb);
+                    let eg = splat(exp(load(pg)));
+
+                    s00 = s00 * eg; s01 = s01 * eg; s02 = s02 * eg; s03 = s03 * eg;
+                    s04 = s04 * eg; s05 = s05 * eg; s06 = s06 * eg; s07 = s07 * eg;
+                    s10 = s10 * eg; s11 = s11 * eg; s12 = s12 * eg; s13 = s13 * eg;
+                    s14 = s14 * eg; s15 = s15 * eg; s16 = s16 * eg; s17 = s17 * eg;
+
+                    let k0 = vload(pk +   0); let mut dk0 = s00 * k0;       let mut dk1 = s10 * k0;
+                    let k1 = vload(pk +  16); dk0 = fma(s01, k1, dk0);      dk1 = fma(s11, k1, dk1);
+                    let k2 = vload(pk +  32); dk0 = fma(s02, k2, dk0);      dk1 = fma(s12, k2, dk1);
+                    let k3 = vload(pk +  48); dk0 = fma(s03, k3, dk0);      dk1 = fma(s13, k3, dk1);
+                    let k4 = vload(pk +  64); dk0 = fma(s04, k4, dk0);      dk1 = fma(s14, k4, dk1);
+                    let k5 = vload(pk +  80); dk0 = fma(s05, k5, dk0);      dk1 = fma(s15, k5, dk1);
+                    let k6 = vload(pk +  96); dk0 = fma(s06, k6, dk0);      dk1 = fma(s16, k6, dk1);
+                    let k7 = vload(pk + 112); dk0 = fma(s07, k7, dk0);      dk1 = fma(s17, k7, dk1);
+
+                    let d0 = splat((v0 - reduce_sum(dk0)) * beta);
+                    let d1 = splat((v1 - reduce_sum(dk1)) * beta);
+
+                    s00 = fma(k0, d0, s00); s10 = fma(k0, d1, s10);
+                    s01 = fma(k1, d0, s01); s11 = fma(k1, d1, s11);
+                    s02 = fma(k2, d0, s02); s12 = fma(k2, d1, s12);
+                    s03 = fma(k3, d0, s03); s13 = fma(k3, d1, s13);
+                    s04 = fma(k4, d0, s04); s14 = fma(k4, d1, s14);
+                    s05 = fma(k5, d0, s05); s15 = fma(k5, d1, s15);
+                    s06 = fma(k6, d0, s06); s16 = fma(k6, d1, s16);
+                    s07 = fma(k7, d0, s07); s17 = fma(k7, d1, s17);
+
+                    let q0 = vload(pq +   0); let mut dq0 = s00 * q0;       let mut dq1 = s10 * q0;
+                    let q1 = vload(pq +  16); dq0 = fma(s01, q1, dq0);      dq1 = fma(s11, q1, dq1);
+                    let q2 = vload(pq +  32); dq0 = fma(s02, q2, dq0);      dq1 = fma(s12, q2, dq1);
+                    let q3 = vload(pq +  48); dq0 = fma(s03, q3, dq0);      dq1 = fma(s13, q3, dq1);
+                    let q4 = vload(pq +  64); dq0 = fma(s04, q4, dq0);      dq1 = fma(s14, q4, dq1);
+                    let q5 = vload(pq +  80); dq0 = fma(s05, q5, dq0);      dq1 = fma(s15, q5, dq1);
+                    let q6 = vload(pq +  96); dq0 = fma(s06, q6, dq0);      dq1 = fma(s16, q6, dq1);
+                    let q7 = vload(pq + 112); dq0 = fma(s07, q7, dq0);      dq1 = fma(s17, q7, dq1);
+
+                    store(pa + 0, reduce_sum(dq0) * scale);
+                    store(pa + 1, reduce_sum(dq1) * scale);
+
+                    pq = byte_offset(pq, nbq2);
+                    pk = byte_offset(pk, nbk2);
+                    pv = byte_offset(pv, nbv2);
+                    pg = byte_offset(pg, nbg2);
+                    pb = byte_offset(pb, nbb2);
+                    pa = byte_offset(pa, attn_tok_stride);
+                }
+            } else {
+                for t in 0..n_tokens {
+                    let v0 = load(pv + 0);
+                    let v1 = load(pv + 1);
+                    let beta = load(pb);
+
+                    let eg0 = exp(vload(pg +   0)); s00 = s00 * eg0; s10 = s10 * eg0;
+                    let eg1 = exp(vload(pg +  16)); s01 = s01 * eg1; s11 = s11 * eg1;
+                    let eg2 = exp(vload(pg +  32)); s02 = s02 * eg2; s12 = s12 * eg2;
+                    let eg3 = exp(vload(pg +  48)); s03 = s03 * eg3; s13 = s13 * eg3;
+                    let eg4 = exp(vload(pg +  64)); s04 = s04 * eg4; s14 = s14 * eg4;
+                    let eg5 = exp(vload(pg +  80)); s05 = s05 * eg5; s15 = s15 * eg5;
+                    let eg6 = exp(vload(pg +  96)); s06 = s06 * eg6; s16 = s16 * eg6;
+                    let eg7 = exp(vload(pg + 112)); s07 = s07 * eg7; s17 = s17 * eg7;
+
+                    let k0 = vload(pk +   0); let mut dk0 = s00 * k0;       let mut dk1 = s10 * k0;
+                    let k1 = vload(pk +  16); dk0 = fma(s01, k1, dk0);      dk1 = fma(s11, k1, dk1);
+                    let k2 = vload(pk +  32); dk0 = fma(s02, k2, dk0);      dk1 = fma(s12, k2, dk1);
+                    let k3 = vload(pk +  48); dk0 = fma(s03, k3, dk0);      dk1 = fma(s13, k3, dk1);
+                    let k4 = vload(pk +  64); dk0 = fma(s04, k4, dk0);      dk1 = fma(s14, k4, dk1);
+                    let k5 = vload(pk +  80); dk0 = fma(s05, k5, dk0);      dk1 = fma(s15, k5, dk1);
+                    let k6 = vload(pk +  96); dk0 = fma(s06, k6, dk0);      dk1 = fma(s16, k6, dk1);
+                    let k7 = vload(pk + 112); dk0 = fma(s07, k7, dk0);      dk1 = fma(s17, k7, dk1);
+
+                    let d0 = splat((v0 - reduce_sum(dk0)) * beta);
+                    let d1 = splat((v1 - reduce_sum(dk1)) * beta);
+
+                    s00 = fma(k0, d0, s00); s10 = fma(k0, d1, s10);
+                    s01 = fma(k1, d0, s01); s11 = fma(k1, d1, s11);
+                    s02 = fma(k2, d0, s02); s12 = fma(k2, d1, s12);
+                    s03 = fma(k3, d0, s03); s13 = fma(k3, d1, s13);
+                    s04 = fma(k4, d0, s04); s14 = fma(k4, d1, s14);
+                    s05 = fma(k5, d0, s05); s15 = fma(k5, d1, s15);
+                    s06 = fma(k6, d0, s06); s16 = fma(k6, d1, s16);
+                    s07 = fma(k7, d0, s07); s17 = fma(k7, d1, s17);
+
+                    let q0 = vload(pq +   0); let mut dq0 = s00 * q0;       let mut dq1 = s10 * q0;
+                    let q1 = vload(pq +  16); dq0 = fma(s01, q1, dq0);      dq1 = fma(s11, q1, dq1);
+                    let q2 = vload(pq +  32); dq0 = fma(s02, q2, dq0);      dq1 = fma(s12, q2, dq1);
+                    let q3 = vload(pq +  48); dq0 = fma(s03, q3, dq0);      dq1 = fma(s13, q3, dq1);
+                    let q4 = vload(pq +  64); dq0 = fma(s04, q4, dq0);      dq1 = fma(s14, q4, dq1);
+                    let q5 = vload(pq +  80); dq0 = fma(s05, q5, dq0);      dq1 = fma(s15, q5, dq1);
+                    let q6 = vload(pq +  96); dq0 = fma(s06, q6, dq0);      dq1 = fma(s16, q6, dq1);
+                    let q7 = vload(pq + 112); dq0 = fma(s07, q7, dq0);      dq1 = fma(s17, q7, dq1);
+
+                    store(pa + 0, reduce_sum(dq0) * scale);
+                    store(pa + 1, reduce_sum(dq1) * scale);
+
+                    pq = byte_offset(pq, nbq2);
+                    pk = byte_offset(pk, nbk2);
+                    pv = byte_offset(pv, nbv2);
+                    pg = byte_offset(pg, nbg2);
+                    pb = byte_offset(pb, nbb2);
+                    pa = byte_offset(pa, attn_tok_stride);
+                }
+            }
+
+            vstore(st_out0 +   0, s00); vstore(st_out0 +  16, s01);
+            vstore(st_out0 +  32, s02); vstore(st_out0 +  48, s03);
+            vstore(st_out0 +  64, s04); vstore(st_out0 +  80, s05);
+            vstore(st_out0 +  96, s06); vstore(st_out0 + 112, s07);
+
+            vstore(st_out1 +   0, s10); vstore(st_out1 +  16, s11);
+            vstore(st_out1 +  32, s12); vstore(st_out1 +  48, s13);
+            vstore(st_out1 +  64, s14); vstore(st_out1 +  80, s15);
+            vstore(st_out1 +  96, s16); vstore(st_out1 + 112, s17);
+
+            r = r + 2;
+        }
     } else {
         shared st: [f32; 128];
         let j_base = gid.x << 4;

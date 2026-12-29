@@ -157,7 +157,7 @@ static enum ggml_status op_mul_mat_portable(
         if (q8k_kern != NULL) {
             const uint32_t n_sbs = (uint32_t)(K / 256);
             const uint32_t q_gx  = n_sbs * 32u;
-            const uint32_t mm_gx = is_tiled ? ((uint32_t)M * 32u) : ((((uint32_t)M + 3u) / 4u) * 32u);
+            const uint32_t mm_gx = (((uint32_t)M + 3u) / 4u) * 32u;
             const bool can_cache = (src1->ne[3] == 1 && N <= 65535);
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
