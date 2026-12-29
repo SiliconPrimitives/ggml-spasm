@@ -160,10 +160,12 @@ fn dot_q8_k_1x1(
                 acc = fma(s, splat(d * db), acc);
             }
         } else {
-            // IQ4_XS: 2x 64B unmasked vload -> 2x lut16_b8 per half (0 tmp16 stack traffic!)
+            // IQ4_XS: 2x 64B unmasked vload -> 2x lut16_b8 + 2x vperm per half!
             let iq4_lut = vnni_pack_iq4nl_lut_u8();
             let m0f = splat(0x0f0f0f0f);
             let is_hi4 = (lane_id() & splat(4)) != splat(0);
+            let p_lo = ((lane_id() >> splat(3)) << splat(2)) | (lane_id() & splat(3));
+            let p_hi = p_lo | splat(8);
             let idx8 = lane_id() >> splat(1);
             for sb in 0..n_sbs {
                 let pb = pa_row + sb * 136;
@@ -176,8 +178,8 @@ fn dot_q8_k_1x1(
                 let raw0 = vload((pb + 8) as ptr<u32>);
                 let vl0 = lut16_b8(iq4_lut, raw0 & m0f);
                 let vh0 = lut16_b8(iq4_lut, (raw0 >> splat(4)) & m0f);
-                let w0 = select(is_hi4, select(hi8, wave_shuffle_xor(vh0, 8), wave_shuffle_xor(vh0, 4)), select(hi8, wave_shuffle_xor(wave_shuffle_xor(vl0, 4), 8), vl0));
-                let w1 = select(is_hi4, select(hi8, vh0, wave_shuffle_xor(wave_shuffle_xor(vh0, 4), 8)), select(hi8, wave_shuffle_xor(vl0, 4), wave_shuffle_xor(vl0, 8)));
+                let w0 = select(is_hi4, vperm(vh0, p_lo), vperm(vl0, p_lo));
+                let w1 = select(is_hi4, vperm(vh0, p_hi), vperm(vl0, p_hi));
                 let s00 = (((scl & 15) | ((sh & 3) << 4)) as i32) - (32 as i32);
                 let s01 = ((((scl >> 4) & 15) | (((sh >> 2) & 3) << 4)) as i32) - (32 as i32);
                 let mut s = (dot4_u8_i8(w0, vload(pq), splat(0 as i32)) as vec<f32>) * (select(hi8, splat(s01), splat(s00)) as vec<f32>);
@@ -188,8 +190,8 @@ fn dot_q8_k_1x1(
                 let raw1 = vload((pb + 72) as ptr<u32>);
                 let vl1 = lut16_b8(iq4_lut, raw1 & m0f);
                 let vh1 = lut16_b8(iq4_lut, (raw1 >> splat(4)) & m0f);
-                let w2 = select(is_hi4, select(hi8, wave_shuffle_xor(vh1, 8), wave_shuffle_xor(vh1, 4)), select(hi8, wave_shuffle_xor(wave_shuffle_xor(vl1, 4), 8), vl1));
-                let w3 = select(is_hi4, select(hi8, vh1, wave_shuffle_xor(wave_shuffle_xor(vh1, 4), 8)), select(hi8, wave_shuffle_xor(vl1, 4), wave_shuffle_xor(vl1, 8)));
+                let w2 = select(is_hi4, vperm(vh1, p_lo), vperm(vl1, p_lo));
+                let w3 = select(is_hi4, vperm(vh1, p_hi), vperm(vl1, p_hi));
                 let s20 = ((((scl >> 16) & 15) | (((sh >> 8) & 3) << 4)) as i32) - (32 as i32);
                 let s21 = ((((scl >> 20) & 15) | (((sh >> 10) & 3) << 4)) as i32) - (32 as i32);
                 s = fma(dot4_u8_i8(w2, vload(pq + 32), splat(0 as i32)) as vec<f32>, select(hi8, splat(s21), splat(s20)) as vec<f32>, s);
@@ -511,10 +513,12 @@ kernel mm_q8_k_vnni(
                             svstore(w_buf, 240, fma(fma(z_sc16_b, vload(pbs1 + 112) as vec<f32>, s15), splat(d * load(pd1 + 7)), svload(w_buf, 240)));
                         }
                     } else {
-                        // IQ4_XS: 1x unmasked 64B vload + 2x lut16_b8 per half (0 tmp16 stack stalls!)
+                        // IQ4_XS: 1x unmasked 64B vload + 2x lut16_b8 + 2x vperm per half!
                         let iq4_lut = vnni_pack_iq4nl_lut_u8();
                         let m0f = splat(0x0f0f0f0f);
                         let is_hi4 = (lane_id() & splat(4)) != splat(0);
+                        let p_lo = ((lane_id() >> splat(3)) << splat(2)) | (lane_id() & splat(3));
+                        let p_hi = p_lo | splat(8);
                         let idx8 = lane_id() >> splat(1);
                         for sb in 0..n_sbs {
                             let pb = pa + sb * 136;
@@ -530,8 +534,8 @@ kernel mm_q8_k_vnni(
                                 let raw = vload((pb + 8 + h * 64) as ptr<u32>);
                                 let vl = lut16_b8(iq4_lut, raw & m0f);
                                 let vh = lut16_b8(iq4_lut, (raw >> splat(4)) & m0f);
-                                let w0 = select(is_hi4, select(hi8, wave_shuffle_xor(vh, 8), wave_shuffle_xor(vh, 4)), select(hi8, wave_shuffle_xor(wave_shuffle_xor(vl, 4), 8), vl));
-                                let w1 = select(is_hi4, select(hi8, vh, wave_shuffle_xor(wave_shuffle_xor(vh, 4), 8)), select(hi8, wave_shuffle_xor(vl, 4), wave_shuffle_xor(vl, 8)));
+                                let w0 = select(is_hi4, vperm(vh, p_lo), vperm(vl, p_lo));
+                                let w1 = select(is_hi4, vperm(vh, p_hi), vperm(vl, p_hi));
 
                                 let p0 = h * 2;
                                 let scb0 = load(pb + 4 + p0) as u32;

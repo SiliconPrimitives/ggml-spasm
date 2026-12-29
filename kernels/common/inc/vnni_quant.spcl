@@ -67,7 +67,8 @@ fn vnni_load32_dup(p: ptr<u8>) -> vec<u32> {
     return select(hi8, wave_shuffle_xor(v, 8), v);
 }
 
-// Unpack 64 IQ4_XS weights (sub-blocks 2*p, 2*p+1) into +128-biased u8 bytes via lut16_b8 on W=16.
+// Unpack 64 IQ4_XS weights (sub-blocks 2*p, 2*p+1) into +128-biased u8 bytes via vperm + lut16_b8 on W=16.
+// Register-only (0 stack traffic / 0 store-forwarding stalls): 1x vpermd + 1x vpshufb!
 fn vnni_unpack_iq4xs_64(
     p_qs_pair: ptr<u8>,
     tmp16: shared<u32>,
@@ -76,8 +77,8 @@ fn vnni_unpack_iq4xs_64(
 ) -> vec<u32> {
     let lo8 = lane_id() < splat(8);
     let is_hi = (lane_id() & splat(4)) != splat(0);
-    svstore(tmp16, 0, vload_masked(p_qs_pair as ptr<u32>, lo8, 0));
-    let b_al = svload_at(tmp16, perm_iq4xs);
+    let raw = vload_masked(p_qs_pair as ptr<u32>, lo8, 0);
+    let b_al = vperm(raw, perm_iq4xs);
     let nib = select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
     return lut16_b8(iq4_lut, nib);
 }
@@ -97,7 +98,8 @@ fn vnni_unpack_iq4nl_64(p_a0: ptr<u8>, iq4_lut: vec<u32>) -> vec<u32> {
     return lut16_b8(iq4_lut, nib);
 }
 
-// Unpack 64 NVFP4 weights (1 block = 64 elems) into +12-biased u8 bytes via lut16_b8 on W=16.
+// Unpack 64 NVFP4 weights (1 block = 64 elems) into +12-biased u8 bytes via vperm + lut16_b8 on W=16.
+// Register-only (0 stack traffic / 0 store-forwarding stalls): 1x vpermd + 1x vpshufb!
 fn vnni_unpack_nvfp4_64(
     p_qs: ptr<u8>,
     tmp16: shared<u32>,
@@ -106,8 +108,8 @@ fn vnni_unpack_nvfp4_64(
 ) -> vec<u32> {
     let lo8 = lane_id() < splat(8);
     let is_hi = (lane_id() & splat(2)) != splat(0);
-    svstore(tmp16, 0, vload_masked(p_qs as ptr<u32>, lo8, 0));
-    let b_al = svload_at(tmp16, perm_nvfp4);
+    let raw = vload_masked(p_qs as ptr<u32>, lo8, 0);
+    let b_al = vperm(raw, perm_nvfp4);
     let nib = select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
     return lut16_b8(fp4_lut, nib);
 }

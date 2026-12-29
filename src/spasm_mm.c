@@ -291,7 +291,9 @@ static enum ggml_status op_mul_mat_portable(
                     }
                     const uint64_t ptr_qs = bctx->q8_1_scratch_va;
                     const uint64_t ptr_ds = bctx->q8_1_scratch_va + (uint64_t)ds_off;
-                    const bool cache_hit  = can_cache && bctx->q8_1_valid && bctx->q8_1_mode == 0u &&
+                    const bool pack_q8_1  = vnni_bm2 && ((K & 63) == 0);
+                    const uint8_t want_m  = pack_q8_1 ? 3u : 0u;
+                    const bool cache_hit  = can_cache && bctx->q8_1_valid && bctx->q8_1_mode == want_m &&
                         bctx->q8_1_src_lo == base_b &&
                         bctx->q8_1_k      == (uint32_t)K &&
                         bctx->q8_1_n      == (uint32_t)N &&
@@ -310,7 +312,7 @@ static enum ggml_status op_mul_mat_portable(
                             .nb12    = (uint32_t)src1->nb[2],
                             .n_cols  = (uint32_t)chunk_n,
                             .k_bytes = (uint32_t)K,
-                            .pad     = 0u,
+                            .pad     = pack_q8_1 ? 1u : 0u,
                         };
                         bctx->next_no_barrier = false;
                         enum ggml_status st = dispatch_async(
@@ -331,7 +333,7 @@ static enum ggml_status op_mul_mat_portable(
                                 if (s2 > span) span = s2;
                             }
                             bctx->q8_1_valid  = true;
-                            bctx->q8_1_mode   = 0u;
+                            bctx->q8_1_mode   = want_m;
                             bctx->q8_1_src_lo = base_b;
                             bctx->q8_1_src_hi = base_b + span;
                             bctx->q8_1_k      = (uint32_t)K;

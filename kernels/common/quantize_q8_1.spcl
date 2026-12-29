@@ -11,7 +11,7 @@ kernel quantize_q8_1(
     nb12: u32,
     n_cols: u32,
     k_bytes: u32,
-    pad: u32,
+    pack_mode: u32,
 ) {
     let col = gid.y;
     let head = gid.z;
@@ -22,15 +22,26 @@ kernel quantize_q8_1(
 
     let wid = wave_id();
     let blk_base = gid.x * 32;
+    let use_pack = (pack_mode != 0) && ((n_blks & 1) == 0) && (col < (n_cols & 0xfffffff8));
+    let tile_col0 = head * n_cols + (col & 0xfffffff8);
+    let c_in = col & 7;
+    let p_qs_tile = byte_offset(ptr_qs, mul_wide(tile_col0, k_bytes));
+    let p_ds_tile = byte_offset(ptr_ds, mul_wide(tile_col0, n_blks * 8));
 
     let mut lb = wid;
     while lb < 32 {
         let blk = blk_base + lb;
         if blk < n_blks {
             let p_in = p_src + blk * 32;
-            let p_qo = p_qs_row + blk * 32;
-            let p_do = p_ds_row + blk * 2;
             if const W == 16 {
+                let mut p_qo = p_qs_row + blk * 32;
+                let mut p_do = p_ds_row + blk * 2;
+                if use_pack {
+                    let blk2 = blk >> 1;
+                    let sub = blk & 1;
+                    p_qo = p_qs_tile + (blk2 * 512 + c_in * 64 + sub * 32);
+                    p_do = p_ds_tile + (blk2 * 32 + c_in * 4 + sub * 2);
+                }
                 let v0 = vload(p_in);
                 let v1 = vload(p_in + 16);
                 let amax = reduce_max(max(abs(v0), abs(v1)));
@@ -56,6 +67,8 @@ kernel quantize_q8_1(
                 store(p_do, bitcast_u32(d));
                 store(p_do + 1, packed);
             } else if const W == 32 {
+                let p_qo = p_qs_row + blk * 32;
+                let p_do = p_ds_row + blk * 2;
                 let v = vload(p_in);
                 let amax = reduce_max(abs(v));
                 let d = amax / 127.0;
@@ -74,6 +87,8 @@ kernel quantize_q8_1(
                 store(p_do, bitcast_u32(d));
                 store(p_do + 1, packed);
             } else {
+                let p_qo = p_qs_row + blk * 32;
+                let p_do = p_ds_row + blk * 2;
                 let mut amax: f32 = 0.0;
                 @unroll for c in 0..32 step W {
                     amax = max(amax, reduce_max(abs(vload(p_in + c))));
