@@ -2187,7 +2187,7 @@ static bool can_fuse_mul_mat_id_add_id(
     if (M <= 0 || n_used <= 0 || n_tok <= 0 || n_tok > 65535) {
         return false;
     }
-    const bool ok_wmma32 = (select_mmid_wmma32_kernel(bctx, as, b, ids, mmid_node, NULL) != NULL);
+    const bool ok_wmma32 = (select_mmid_wmma32_kernel(bctx, mmid_node, as, b, ids, mmid_node, NULL) != NULL);
     const bool ok_mxfp4_dec = (as->type == GGML_TYPE_MXFP4 &&
                                !(n_tok >= 8 || (n_tok >= 4 && (n_tok * n_used) * 2 >= n_mats)));
     if (!ok_wmma32 && !ok_mxfp4_dec) {

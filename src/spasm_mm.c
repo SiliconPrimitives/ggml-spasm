@@ -825,11 +825,11 @@ enum ggml_status op_mul_mat_ex(
         (src0->type == GGML_TYPE_Q4_0 && K >= 1024 && (K % 1024) == 0) ||
         (src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0);
     const enum ggml_prec src1_prec = ggml_prec_get_src(mm_node, 1);
-    const bool no_f16_src1 = (src0->type == GGML_TYPE_F16 &&
-        (src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16));
+    const bool no_f16_src1 = (src1_prec == GGML_PREC_F32) ||
+        (src1_prec == GGML_PREC_BF16 && src0->type != GGML_TYPE_BF16);
 
     /* RDNA 3.5 zero-LDS 32x16 BF16 WMMA for small N (2..12), large K >= 1024 */
-    if (bctx->has_wmma_mm && bias == NULL && src0->type == GGML_TYPE_BF16 &&
+    if (bctx->has_wmma_mm && bias == NULL && !no_f16_src1 && src0->type == GGML_TYPE_BF16 &&
         SPASM_K35(bctx, "mul_mat_bf16_wmma_16x16_rdna35") != NULL &&
         N >= 2 && N <= 12 && K >= 1024 && (K % 16) == 0 && can_3d &&
         src0->nb[1] <= (size_t)(UINT32_MAX / 16u) &&

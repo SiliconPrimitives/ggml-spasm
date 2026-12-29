@@ -2,6 +2,7 @@
 
 struct spasm_kslot * select_mmid_wmma32_kernel(
     const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * mmid_node,
     const struct ggml_tensor * as,
     const struct ggml_tensor * b,
     const struct ggml_tensor * ids,
@@ -10,6 +11,12 @@ struct spasm_kslot * select_mmid_wmma32_kernel(
 ) {
     if (!bctx->has_wmma_mm) {
         return NULL;
+    }
+    if (mmid_node && mmid_node->op == GGML_OP_MUL_MAT_ID) {
+        const enum ggml_prec src1_prec = ggml_prec_get_src(mmid_node, 1);
+        if (src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16) {
+            return NULL;
+        }
     }
 
     const int64_t K      = as->ne[0];
@@ -133,7 +140,7 @@ struct spasm_kslot * select_mmid_f32_decode_kernel(
         return NULL;
     }
     /* Prefer wmma32 / grp8 when batch is large enough for expert bucketing */
-    if (select_mmid_wmma32_kernel(bctx, as, b, ids, dst, NULL) != NULL) {
+    if (select_mmid_wmma32_kernel(bctx, dst, as, b, ids, dst, NULL) != NULL) {
         return NULL;
     }
     const int64_t total_pairs = n_tok * n_used;
@@ -800,7 +807,7 @@ enum ggml_status op_mul_mat_id_ex(
 
     /* Expert-grouped FP16 WMMA prefill path (no quantize_q8_1 needed) */
     int64_t wmma_max_tiles = 0;
-    struct spasm_kslot * wmma32_kern = select_mmid_wmma32_kernel(bctx, as, b, ids, dst, &wmma_max_tiles);
+    struct spasm_kslot * wmma32_kern = select_mmid_wmma32_kernel(bctx, mmid_node, as, b, ids, dst, &wmma_max_tiles);
     if (wmma32_kern != NULL) {
         const int64_t n_mats = as->ne[2];
         const int64_t total_pairs = n_tok * n_used;

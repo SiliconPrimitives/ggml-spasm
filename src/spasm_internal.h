@@ -2679,7 +2679,7 @@ enum ggml_status op_mul_mat_id(struct spasm_ggml_backend_ctx * bctx, struct ggml
 enum ggml_status op_mul_mat_id_ex(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * mmid_node, struct ggml_tensor * dst, const struct ggml_tensor * bias, const struct ggml_tensor * scale, bool * out_wscale_folded);
 enum ggml_status op_mul_mat_id_gate_up_swiglu(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * b, const struct ggml_tensor * ids, struct ggml_tensor * dst, bool merged_gate_up);
 struct spasm_kslot * select_mmid_f32_decode_kernel(const struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * as, const struct ggml_tensor * b, const struct ggml_tensor * ids, const struct ggml_tensor * dst);
-struct spasm_kslot * select_mmid_wmma32_kernel(const struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * as, const struct ggml_tensor * b, const struct ggml_tensor * ids, const struct ggml_tensor * dst, int64_t * out_max_tiles);
+struct spasm_kslot * select_mmid_wmma32_kernel(const struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * mmid_node, const struct ggml_tensor * as, const struct ggml_tensor * b, const struct ggml_tensor * ids, const struct ggml_tensor * dst, int64_t * out_max_tiles);
 
 /* src/spasm_fa.c */
 enum ggml_status op_attn_qkv_prep(struct spasm_ggml_backend_ctx * bctx, const struct spasm_qkv_prep_plan * p);
