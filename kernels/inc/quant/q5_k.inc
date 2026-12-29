@@ -17,7 +17,7 @@
 ; ---- Core shared primitives ----
 
 .macro _Q5K_UNPACK4 qbase, hbase, is_hi, hshift, tmp
-    .for _k, 0, 4
+    .for _k, 0, (ARCH_IS_RDNA35 ? 4 : 2)
         .if \is_hi
     v_lshrrev_b32      v$(52+_k), 4, v$(\qbase+_k)
     v_and_b32          v$(52+_k), s$(q_m0f), v$(52+_k)
@@ -46,15 +46,15 @@
 
 .macro Q_LOAD_SUPERBLOCK
     global_load_b128   v[24:27], v74, s[16:17], offset:0
-    global_load_b128   v[$(q_qh):$(q_qh+3)], v74, s[16:17], offset:$(16*MC_OFF_MUL)
-    global_load_b128   v[$(q_qh+4):$(q_qh+7)], v74, s[16:17], offset:$(32*MC_OFF_MUL)
-    global_load_b128   v[28:31], v74, s[16:17], offset:$(48*MC_OFF_MUL)
-    global_load_b128   v[32:35], v74, s[16:17], offset:$(64*MC_OFF_MUL)
+    MC_LOAD_Q16        q_qh, v74, s[16:17], (16*MC_OFF_MUL)
+    MC_LOAD_Q16        (q_qh+4), v74, s[16:17], (32*MC_OFF_MUL)
+    MC_LOAD_Q16        28, v74, s[16:17], (48*MC_OFF_MUL)
+    MC_LOAD_Q16        32, v74, s[16:17], (64*MC_OFF_MUL)
 .endm
 
 .macro _Q5K_MC16_WMMA qbase, hbase, xbase, is_hi, hshift, acc
     _Q5K_UNPACK4 \qbase, \hbase, \is_hi, \hshift, 88
-    v_wmma_i32_16x16x16_i8 v[56:63], v[$(\xbase):$(\xbase+3)], v[52:55], \acc
+    MC_WMMA_I8         56, \xbase, 52, \acc
 .endm
 
 .macro _Q5K_SCALE idx
@@ -74,14 +74,14 @@
     _Q5K_MC16_WMMA _qb, q_qh, 44, 0, _hs, 0
     _Q5K_MC16_WMMA (_qb+4), (q_qh+4), 48, 0, _hs, v[56:63]
         .if \grp == 0
-    global_load_b128   v[$(_nb):$(_nb+3)], v74, s[16:17], offset:$(_aoff)
-    global_load_b128   v[$(_nb+4):$(_nb+7)], v74, s[16:17], offset:$(_aoff + 16*MC_OFF_MUL)
+    MC_LOAD_Q16        _nb, v74, s[16:17], _aoff
+    MC_LOAD_Q16        (_nb+4), v74, s[16:17], (_aoff + 16*MC_OFF_MUL)
     MC16_LOAD_X 44, _xoff, \is_fast
         .else
     s_cmp_eq_u32       s42, 0
     s_cbranch_scc0     \lbl()_nopf0
-    global_load_b128   v[$(_nb):$(_nb+3)], v74, s[16:17], offset:$(_aoff)
-    global_load_b128   v[$(_nb+4):$(_nb+7)], v74, s[16:17], offset:$(_aoff + 16*MC_OFF_MUL)
+    MC_LOAD_Q16        _nb, v74, s[16:17], _aoff
+    MC_LOAD_Q16        (_nb+4), v74, s[16:17], (_aoff + 16*MC_OFF_MUL)
     MC16_LOAD_X 44, _xoff, \is_fast
 \lbl()_nopf0:
         .endif
@@ -124,10 +124,10 @@
 
 .macro MC32_Q_LOAD_SUPERBLOCK
     global_load_b128   v[16:19],             v$(v_a), s[16:17], offset:0
-    global_load_b128   v[$(q_qh):$(q_qh+3)], v$(v_a), s[16:17], offset:256
-    global_load_b128   v[$(q_qh+4):$(q_qh+7)], v$(v_a), s[16:17], offset:512
-    global_load_b128   v[20:23],             v$(v_a), s[16:17], offset:768
-    global_load_b128   v[24:27],             v$(v_a), s[16:17], offset:1024
+    MC_LOAD_Q16        q_qh, v$(v_a), s[16:17], 256
+    MC_LOAD_Q16        (q_qh+4), v$(v_a), s[16:17], 512
+    MC_LOAD_Q16        20, v$(v_a), s[16:17], 768
+    MC_LOAD_Q16        24, v$(v_a), s[16:17], 1024
 .endm
 
 .macro MC32_Q_PREPARE_SUPERBLOCK
@@ -139,8 +139,8 @@
 
 .macro _Q5K_MC32_WMMA qbase, hbase, x_lo, x_hi, is_hi, hshift, acc_lo, acc_hi
     _Q5K_UNPACK4 \qbase, \hbase, \is_hi, \hshift, v_t0
-    v_wmma_i32_16x16x16_i8 v[56:63], v[$(\x_lo):$(\x_lo+3)], v[52:55], \acc_lo
-    v_wmma_i32_16x16x16_i8 v[64:71], v[$(\x_hi):$(\x_hi+3)], v[52:55], \acc_hi
+    MC_WMMA_I8         56, \x_lo, 52, \acc_lo
+    MC_WMMA_I8         64, \x_hi, 52, \acc_hi
 .endm
 
 .macro MC32_Q_PROCESS_HALF half, g
@@ -152,8 +152,8 @@
     _Q5K_MC32_WMMA (_qb+4), (q_qh+4), 40, 48, \half, _sb, v[56:63], v[64:71]
     .if \half == 0
         .if \g < 3
-    global_load_b128   v[$(_nb):$(_nb+3)], v$(v_a), s[16:17], offset:$(1280 + \g*512)
-    global_load_b128   v[$(_nb+4):$(_nb+7)], v$(v_a), s[16:17], offset:$(1536 + \g*512)
+    MC_LOAD_Q16        _nb, v$(v_a), s[16:17], (1280 + \g*512)
+    MC_LOAD_Q16        (_nb+4), v$(v_a), s[16:17], (1536 + \g*512)
         .endif
     MC32_LOAD_X v_xl, v_xh, (32 + \g*64)
     .else
@@ -207,7 +207,7 @@
     global_load_b128   v[28:31], v6,  s[18:19], offset:0
     global_load_b128   v[32:35], v6,  s[18:19], offset:32
     global_load_b128   v[36:39], v7,  s[20:21], offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     T16_Q45K_UNPACK_SCALES
     .for _d, 0, 4
     v_lshrrev_b32      v$(64 + _d), v60, v$(64 + _d)
@@ -247,7 +247,7 @@
     global_load_b128   v[52:55], v6,  s[20:21], offset:160
     global_load_b128   v[56:59], v7,  s[22:23], offset:32
     _Q5K_T16_LOAD_A    16, 47, 60
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_bfe_i32          v37, v37, v9, 16
     v_bfe_i32          v39, v39, v9, 16
     v_bfe_i32          v57, v57, v9, 16
@@ -308,6 +308,6 @@
   .endif
     GLU_T16_Q45K_APPLY_H1 \acc
   .if \next_s > 0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
   .endif
 .endm

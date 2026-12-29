@@ -9,6 +9,8 @@
 .endif
 
 ; Reserve fixed algorithm register ranges so both algorithm & quant trait can .valloc/.salloc.
+.include "arch/ops.inc"
+
 .vreserve 0, 88
 .sreserve 0, 44
 .sreserve 48, 16
@@ -16,6 +18,9 @@
 .valloc v_lm, 1
 .valloc v_hf, 1
 .valloc v_a,  1
+.if !ARCH_IS_RDNA35
+.valloc v_a_q, 1
+.endif
 .valloc v_xl, 1
 .valloc v_xh, 1
 .valloc v_ds, 4
@@ -26,7 +31,6 @@
 .include "inc/mm_mc_rdna35_common.inc"
 .include "inc/quant/$(MC_QUANT).inc"
 
-.arch gfx1150
 .wg_dims 3
 .lds $(4096 + Q_LDS_BASE)
 
@@ -41,7 +45,7 @@ k_loop:
     global_load_b128   v[80:83], v$(v_ds+2), s[20:21], offset:0
     global_load_b128   v[84:87], v$(v_ds+3), s[20:21], offset:0
     MC32_LOAD_X v_xl, v_xh, 0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     MC32_Q_PREPARE_SUPERBLOCK
 .if Q_HAS_MIN
     MC32_PRECOMPUTE_DS_SUM v_t0, v_t1
@@ -49,10 +53,10 @@ k_loop:
 
     .for _g, 0, 4
         .if _g > 0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
         .endif
     MC32_Q_PROCESS_HALF 0, _g
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     MC32_Q_PROCESS_HALF 1, _g
     .endr
 

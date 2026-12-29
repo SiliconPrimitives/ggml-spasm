@@ -1,17 +1,18 @@
+.include "arch/ops.inc"
 ; RDNA 3.5 (gfx1150) 32-Row x 16-Col Zero-LDS BF16 WMMA MUL_MAT BF16 x F32 -> F32
-; 2 independent Wave32s/WG (wg_x=64), 0 LDS, 0 s_barrier, 54 VGPRs (max occupancy).
+; 2 independent Wave32s/WG (wg_x=64), 0 LDS, 0 ARCH_BARRIER, 54 VGPRs (max occupancy).
 ; Requires K >= 16 and K % 16 == 0 (kernarg k = K / 16).
 ; Launch: grid = (((M + 31) / 32) * 64, (N + 15) / 16, ne12), wg = (64, 1, 1)
 
 .macro GFX11_ADD64_MUL ptr_lo, ptr_hi, idx, stride
     s_mul_i32          s4, \idx, \stride
     s_mul_hi_u32       s5, \idx, \stride
-    s_add_u32          \ptr_lo, \ptr_lo, s4
-    s_addc_u32         \ptr_hi, \ptr_hi, s5
+    ARCH_S_ADD_U32          \ptr_lo, \ptr_lo, s4
+    ARCH_S_ADDC_U32         \ptr_hi, \ptr_hi, s5
 .endm
 
 .macro BF16_CVT_PACK
-.for i, 0, 8
+.for i, 0, (ARCH_IS_RDNA35 ? 8 : 4)
     v_add_nc_u32       v$(32+i*2), 0x7fff, v$(32+i*2)
     v_add_nc_u32       v$(33+i*2), 0x7fff, v$(33+i*2)
     v_perm_b32         v$(8+i), v$(33+i*2), v$(32+i*2), s32
@@ -20,14 +21,16 @@
 
 .macro BF16_LOAD_AB a_base, is_masked
     global_load_b128   v[$(\a_base):$(\a_base+3)], v50, s[16:17], offset:0
+.if ARCH_IS_RDNA35
     global_load_b128   v[$(\a_base+4):$(\a_base+7)], v50, s[16:17], offset:16
+.endif
 .if \is_masked
-.for i, 0, 8
+.for i, 0, (ARCH_IS_RDNA35 ? 8 : 4)
     v_dual_mov_b32     v$(32+i*2), 0 :: v_dual_mov_b32 v$(33+i*2), 0
 .endfor
     s_and_saveexec_b32 s4, s38
 .endif
-.for i, 0, 4
+.for i, 0, (ARCH_IS_RDNA35 ? 4 : 2)
     global_load_b128   v[$(32+i*4):$(35+i*4)], v51, s[18:19], offset:$(i*16)
 .endfor
 .if \is_masked
@@ -35,64 +38,70 @@
 .endif
 .endm
 
+.macro BF16_WMMA_STEP a_base
+.if ARCH_IS_RDNA35
+    v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[$(\a_base):$(\a_base+7)], v[0:7]
+.else
+    v_wmma_f32_16x16x16_bf16 v[0:7], v[8:11], v[$(\a_base):$(\a_base+3)], v[0:7]
+.endif
+.endm
+
 .macro BF16_WMMA_PATH lbl_init, lbl_loop, lbl_last0, lbl_last1, is_masked
 \lbl_init:
     BF16_LOAD_AB       16, \is_masked
-    s_add_u32          s16, s16, 32
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s18, s18, 64
-    s_addc_u32         s19, s19, 0
-    s_sub_u32          s40, s40, 1
+    ARCH_S_ADD_U32          s16, s16, 32
+    ARCH_S_ADDC_U32         s17, s17, 0
+    ARCH_S_ADD_U32          s18, s18, 64
+    ARCH_S_ADDC_U32         s19, s19, 0
+    ARCH_S_SUB_U32          s40, s40, 1
     s_cmp_eq_u32       s40, 0
     s_cbranch_scc1     \lbl_last0
 
 \lbl_loop:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     BF16_CVT_PACK
     BF16_LOAD_AB       24, \is_masked
-    v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[16:23], v[0:7]
-    s_add_u32          s16, s16, 32
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s18, s18, 64
-    s_addc_u32         s19, s19, 0
-    s_sub_u32          s40, s40, 1
+    BF16_WMMA_STEP     16
+    ARCH_S_ADD_U32          s16, s16, 32
+    ARCH_S_ADDC_U32         s17, s17, 0
+    ARCH_S_ADD_U32          s18, s18, 64
+    ARCH_S_ADDC_U32         s19, s19, 0
+    ARCH_S_SUB_U32          s40, s40, 1
     s_cmp_eq_u32       s40, 0
     s_cbranch_scc1     \lbl_last1
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     BF16_CVT_PACK
     BF16_LOAD_AB       16, \is_masked
-    v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[24:31], v[0:7]
-    s_add_u32          s16, s16, 32
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s18, s18, 64
-    s_addc_u32         s19, s19, 0
-    s_sub_u32          s40, s40, 1
+    BF16_WMMA_STEP     24
+    ARCH_S_ADD_U32          s16, s16, 32
+    ARCH_S_ADDC_U32         s17, s17, 0
+    ARCH_S_ADD_U32          s18, s18, 64
+    ARCH_S_ADDC_U32         s19, s19, 0
+    ARCH_S_SUB_U32          s40, s40, 1
     s_cmp_gt_u32       s40, 0
     s_cbranch_scc1     \lbl_loop
 \lbl_last0:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     BF16_CVT_PACK
-    v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[16:23], v[0:7]
+    BF16_WMMA_STEP     16
     s_branch           store_out
 \lbl_last1:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     BF16_CVT_PACK
-    v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[24:31], v[0:7]
+    BF16_WMMA_STEP     24
 .if \is_masked
     s_branch           store_out
 .endif
 .endm
 
-.arch gfx1150
 .wg_dims 3
 .lds 0
 
-    s_mov_b32          s36, s2                      ; wgid_x
-    s_mov_b32          s11, s3                      ; wgid_y
-    s_mov_b32          s12, s4                      ; wgid_z (head)
+    s_mov_b32          s36, $(ARCH_WGID_X)          ; wgid_x
+    ARCH_WGID_YZ       s11, s12                     ; wgid_y, wgid_z (head)
 
     s_load_b512        s[16:31], s[0:1], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     v_and_b32          v52, 31, v0                  ; lane (0..31)
     v_and_b32          v48, 15, v52                 ; lane_m (0..15)
@@ -102,17 +111,21 @@
 
     s_lshl_b32         s36, s36, 5
     s_lshl_b32         s4,  s33, 4
-    s_add_u32          s36, s36, s4                 ; row0
+    ARCH_S_ADD_U32          s36, s36, s4                 ; row0
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
 
     s_lshl_b32         s11, s11, 4                  ; col0 = wgid_y * 16
     s_cmp_ge_u32       s11, s31
     s_cbranch_scc1     done
-    s_sub_u32          s37, s31, s11
+    ARCH_S_SUB_U32          s37, s31, s11
     s_min_u32          s37, s37, 16                 ; n_cols (1..16)
-    s_add_u32          s39, s37, 1
+.if ARCH_IS_RDNA35
+    ARCH_S_ADD_U32     s39, s37, 1
     s_lshr_b32         s39, s39, 1                  ; nv = (n_cols + 1) >> 1
+.else
+    s_min_u32          s39, s37, 8                  ; nv = min(n_cols, 8)
+.endif
 
     s_mov_b32          s13, s12
     s_cmp_eq_u32       s29, 0
@@ -127,11 +140,11 @@ head_a_done:
     GFX11_ADD64_MUL    s20, s21, s11, s27
     GFX11_ADD64_MUL    s20, s21, s12, s28
     s_lshl_b32         s4,  s36, 2
-    s_add_u32          s20, s20, s4
-    s_addc_u32         s21, s21, 0
+    ARCH_S_ADD_U32          s20, s20, s4
+    ARCH_S_ADDC_U32         s21, s21, 0
 
-    s_sub_u32          s4,  s30, s36
-    s_sub_u32          s4,  s4,  1
+    ARCH_S_SUB_U32          s4,  s30, s36
+    ARCH_S_SUB_U32          s4,  s4,  1
     v_min_u32          v52, s4,  v48
     v_mul_lo_u32       v50, v52, s23                ; v_a_off
 
@@ -140,6 +153,12 @@ head_a_done:
     v_mov_b32          v52, 0
     v_cndmask_b32      v52, v52, v48, vcc_lo
     v_mul_lo_u32       v51, v52, s25                ; v_b_off
+.if !ARCH_IS_RDNA35
+    v_lshlrev_b32      v52, 4, v49                  ; half * 16 (8 bf16)
+    v_add_nc_u32       v50, v50, v52
+    v_lshlrev_b32      v52, 5, v49                  ; half * 32 (8 f32)
+    v_add_nc_u32       v51, v51, v52
+.endif
 
     s_mov_b32          s32, 0x07060302
     s_mov_b32          s40, s22                     ; n_k16
@@ -158,11 +177,22 @@ store_out:
     v_cmp_gt_u32       vcc_lo, s30, v52             ; row < M
     s_mov_b32          s38, vcc_lo                  ; row_valid
     v_lshlrev_b32      v50, 2, v48                  ; lane_m * 4
+.if ARCH_IS_RDNA35
     v_mul_lo_u32       v53, v49, s27                ; half * nb1
     v_add_nc_u32       v50, v50, v53
     s_lshl_b32         s6,  s27, 1                  ; 2 * nb1
+.else
+    v_lshlrev_b32      v53, 3, v49                  ; half * 8
+    v_mul_lo_u32       v53, v53, s27                ; (half * 8) * nb1
+    v_add_nc_u32       v50, v50, v53
+    s_mov_b32          s6,  s27                     ; nb1
+.endif
 .for j, 0, 8
+.if ARCH_IS_RDNA35
     v_add_nc_u32       v52, $(j*2), v49
+.else
+    v_lshl_or_b32      v52, v49, 3, $(j)
+.endif
     v_cmp_gt_u32       vcc_lo, s37, v52
     s_and_b32          s4,  vcc_lo, s38
     s_and_saveexec_b32 s5,  s4
@@ -171,11 +201,11 @@ store_out:
 .if j < 7
     s_cmp_ge_u32       $(j+1), s39
     s_cbranch_scc1     store_done
-    s_add_u32          s20, s20, s6
-    s_addc_u32         s21, s21, 0
+    ARCH_S_ADD_U32          s20, s20, s6
+    ARCH_S_ADDC_U32         s21, s21, 0
 .endif
 .endfor
 store_done:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm

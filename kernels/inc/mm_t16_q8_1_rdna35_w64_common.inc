@@ -1,7 +1,4 @@
 ; Shared macros for RDNA 3.5 / RDNA 4 Wave64 T16 (16-row repacked) x Q8_1 -> F32 kernels
-.ifndef ARCH_IS_RDNA35
-.include "arch/ops.inc"
-.endif
 
 .macro T16_PRECOMPUTE_COL_PTRS
     ARCH_S_ADD_U32          s52, s18, s24

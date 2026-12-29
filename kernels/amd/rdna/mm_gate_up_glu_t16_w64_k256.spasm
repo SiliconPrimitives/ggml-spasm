@@ -9,7 +9,7 @@
     .error "mm_gate_up_glu_t16_w64_k256_rdna35.inc: caller must define .setstr MC_QUANT"
 .endif
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wgp_mode
 .wg_dims 1

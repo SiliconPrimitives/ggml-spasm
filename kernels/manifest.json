@@ -35,97 +35,97 @@
     "defines": "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_gate_up_glu_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_gate_up_glu_t16_w64_k256.spasm",
     "name": "mm_gate_up_glu_t16_w64_k256",
     "defines": "MC_QUANT=iq4_xs"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_gate_up_glu_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_gate_up_glu_t16_w64_k256.spasm",
     "name": "mm_gate_up_glu_t16_w64_k256",
     "defines": "MC_QUANT=q4_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_gate_up_glu_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_gate_up_glu_t16_w64_k256.spasm",
     "name": "mm_gate_up_glu_t16_w64_k256",
     "defines": "MC_QUANT=q5_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=iq4_xs,MC_T16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=iq4_xs,MC_T16=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=q4_k,MC_T16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=q4_k,MC_T16=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=q5_k,MC_T16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=q5_k,MC_T16=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=q6_k,MC_T16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc16_k256.spasm",
+    "kernel": "amd/rdna/mm_mc16_k256.spasm",
     "name": "mm_mc16_k256",
     "defines": "MC_QUANT=q6_k,MC_T16=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc32_k256.spasm",
+    "kernel": "amd/rdna/mm_mc32_k256.spasm",
     "name": "mm_mc32_k256",
     "defines": "MC_QUANT=iq4_xs"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc32_k256.spasm",
+    "kernel": "amd/rdna/mm_mc32_k256.spasm",
     "name": "mm_mc32_k256",
     "defines": "MC_QUANT=q4_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc32_k256.spasm",
+    "kernel": "amd/rdna/mm_mc32_k256.spasm",
     "name": "mm_mc32_k256",
     "defines": "MC_QUANT=q5_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_mc32_k256.spasm",
+    "kernel": "amd/rdna/mm_mc32_k256.spasm",
     "name": "mm_mc32_k256",
     "defines": "MC_QUANT=q6_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_t16_w64_k256.spasm",
     "name": "mm_t16_w64_k256",
     "defines": "MC_QUANT=iq4_xs"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_t16_w64_k256.spasm",
     "name": "mm_t16_w64_k256",
     "defines": "MC_QUANT=q4_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_t16_w64_k256.spasm",
     "name": "mm_t16_w64_k256",
     "defines": "MC_QUANT=q5_k"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_t16_w64_k256.spasm",
+    "kernel": "amd/rdna/mm_t16_w64_k256.spasm",
     "name": "mm_t16_w64_k256",
     "defines": "MC_QUANT=q6_k"
   },

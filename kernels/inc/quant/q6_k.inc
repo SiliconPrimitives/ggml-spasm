@@ -14,7 +14,7 @@
 ; ---- Core shared primitives ----
 
 .macro _Q6K_UNPACK4 qbase, hbase, is_hi, hshift, t0, t1
-    .for _k, 0, 4
+    .for _k, 0, (ARCH_IS_RDNA35 ? 4 : 2)
         .if \is_hi
     v_lshrrev_b32      v$(52+_k), 4, v$(\qbase+_k)
     v_and_b32          v$(52+_k), s$(q_m0f), v$(52+_k)
@@ -57,17 +57,17 @@
     .else
     global_load_u16    v$(q_d), v74, s[16:17], offset:208
     .endif
-    global_load_b128   v[28:31], v74, s[16:17], offset:0
-    global_load_b128   v[32:35], v74, s[16:17], offset:$(16*MC_OFF_MUL)
-    global_load_b128   v[36:39], v74, s[16:17], offset:$(32*MC_OFF_MUL)
-    global_load_b128   v[40:43], v74, s[16:17], offset:$(48*MC_OFF_MUL)
-    global_load_b128   v[$(q_qh):$(q_qh+3)], v74, s[16:17], offset:$(128*MC_OFF_MUL)
-    global_load_b128   v[$(q_qh+4):$(q_qh+7)], v74, s[16:17], offset:$(144*MC_OFF_MUL)
+    MC_LOAD_Q16        28, v74, s[16:17], 0
+    MC_LOAD_Q16        32, v74, s[16:17], (16*MC_OFF_MUL)
+    MC_LOAD_Q16        36, v74, s[16:17], (32*MC_OFF_MUL)
+    MC_LOAD_Q16        40, v74, s[16:17], (48*MC_OFF_MUL)
+    MC_LOAD_Q16        q_qh, v74, s[16:17], (128*MC_OFF_MUL)
+    MC_LOAD_Q16        (q_qh+4), v74, s[16:17], (144*MC_OFF_MUL)
 .endm
 
 .macro _Q6K_MC16_WMMA qbase, hbase, xbase, is_hi, hshift
     _Q6K_UNPACK4 \qbase, \hbase, \is_hi, \hshift, 88, 89
-    v_wmma_i32_16x16x16_i8 v[56:63], v[$(\xbase):$(\xbase+3)], v[52:55], 0
+    MC_WMMA_I8         56, \xbase, 52, 0
 .endm
 
 .macro Q_PROCESS_HALF half, grp, nv_regs, is_fast, lbl
@@ -89,12 +89,12 @@
     s_cmp_eq_u32       s42, 0
     s_cbranch_scc0     \lbl()_nopf$(\half)
         .if \half == 1
-    global_load_b128   v[28:31], v74, s[16:17], offset:$(64*MC_OFF_MUL)
-    global_load_b128   v[32:35], v74, s[16:17], offset:$(80*MC_OFF_MUL)
-    global_load_b128   v[36:39], v74, s[16:17], offset:$(96*MC_OFF_MUL)
-    global_load_b128   v[40:43], v74, s[16:17], offset:$(112*MC_OFF_MUL)
-    global_load_b128   v[$(q_qh):$(q_qh+3)], v74, s[16:17], offset:$(160*MC_OFF_MUL)
-    global_load_b128   v[$(q_qh+4):$(q_qh+7)], v74, s[16:17], offset:$(176*MC_OFF_MUL)
+    MC_LOAD_Q16        28, v74, s[16:17], (64*MC_OFF_MUL)
+    MC_LOAD_Q16        32, v74, s[16:17], (80*MC_OFF_MUL)
+    MC_LOAD_Q16        36, v74, s[16:17], (96*MC_OFF_MUL)
+    MC_LOAD_Q16        40, v74, s[16:17], (112*MC_OFF_MUL)
+    MC_LOAD_Q16        q_qh, v74, s[16:17], (160*MC_OFF_MUL)
+    MC_LOAD_Q16        (q_qh+4), v74, s[16:17], (176*MC_OFF_MUL)
         .endif
     MC16_LOAD_X _x0, _xoff, \is_fast
 \lbl()_nopf$(\half):
@@ -128,12 +128,12 @@
 .macro MC32_Q_LOAD_SUPERBLOCK
     global_load_b128   v[16:19],             v$(v_a),    s[16:17], offset:3072
     global_load_u16    v$(q_da),             v$(q_doff), s[16:17], offset:3328
-    global_load_b128   v[20:23],             v$(v_a),    s[16:17], offset:0
-    global_load_b128   v[24:27],             v$(v_a),    s[16:17], offset:256
-    global_load_b128   v[28:31],             v$(v_a),    s[16:17], offset:512
-    global_load_b128   v[32:35],             v$(v_a),    s[16:17], offset:768
-    global_load_b128   v[$(q_qh):$(q_qh+3)], v$(v_a),    s[16:17], offset:2048
-    global_load_b128   v[$(q_qh+4):$(q_qh+7)], v$(v_a),  s[16:17], offset:2304
+    MC_LOAD_Q16        20, v$(v_a), s[16:17], 0
+    MC_LOAD_Q16        24, v$(v_a), s[16:17], 256
+    MC_LOAD_Q16        28, v$(v_a), s[16:17], 512
+    MC_LOAD_Q16        32, v$(v_a), s[16:17], 768
+    MC_LOAD_Q16        q_qh, v$(v_a), s[16:17], 2048
+    MC_LOAD_Q16        (q_qh+4), v$(v_a), s[16:17], 2304
 .endm
 
 .macro MC32_Q_PREPARE_SUPERBLOCK
@@ -142,8 +142,8 @@
 
 .macro _Q6K_MC32_WMMA qbase, hbase, x_lo, x_hi, is_hi, hshift
     _Q6K_UNPACK4 \qbase, \hbase, \is_hi, \hshift, v_t0, v_t1
-    v_wmma_i32_16x16x16_i8 v[56:63], v[$(\x_lo):$(\x_lo+3)], v[52:55], 0
-    v_wmma_i32_16x16x16_i8 v[64:71], v[$(\x_hi):$(\x_hi+3)], v[52:55], 0
+    MC_WMMA_I8         56, \x_lo, 52, 0
+    MC_WMMA_I8         64, \x_hi, 52, 0
 .endm
 
 .macro _Q6K_MC32_CVT_SCALE sc_v, bit_off, dual_op
@@ -190,12 +190,12 @@
     MC32_LOAD_X v_xl, v_xh, (32 + \g*64)
     .else
         .if \g == 1
-    global_load_b128   v[20:23],             v$(v_a), s[16:17], offset:1024
-    global_load_b128   v[24:27],             v$(v_a), s[16:17], offset:1280
-    global_load_b128   v[28:31],             v$(v_a), s[16:17], offset:1536
-    global_load_b128   v[32:35],             v$(v_a), s[16:17], offset:1792
-    global_load_b128   v[$(q_qh):$(q_qh+3)], v$(v_a), s[16:17], offset:2560
-    global_load_b128   v[$(q_qh+4):$(q_qh+7)], v$(v_a), s[16:17], offset:2816
+    MC_LOAD_Q16        20, v$(v_a), s[16:17], 1024
+    MC_LOAD_Q16        24, v$(v_a), s[16:17], 1280
+    MC_LOAD_Q16        28, v$(v_a), s[16:17], 1536
+    MC_LOAD_Q16        32, v$(v_a), s[16:17], 1792
+    MC_LOAD_Q16        q_qh, v$(v_a), s[16:17], 2560
+    MC_LOAD_Q16        (q_qh+4), v$(v_a), s[16:17], 2816
         .endif
         .if \g < 3
     MC32_LOAD_X v_xl, v_xh, (64 + \g*64)
@@ -246,7 +246,7 @@
     global_load_b128   v[28:31], v6,  s[18:19], offset:0
     global_load_b128   v[32:35], v6,  s[18:19], offset:32
     global_load_b128   v[36:39], v7,  s[20:21], offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_cvt_f32_f16      v43, v43
     v_cndmask_b32_e64  v16, v16, v18, s[48:49]
     v_cndmask_b32_e64  v17, v17, v19, s[48:49]
@@ -293,7 +293,7 @@
     global_load_b128   v[28:31], v6, s[\qs_s:$(\qs_s + 1)], offset:0
     global_load_b128   v[32:35], v6, s[\qs_s:$(\qs_s + 1)], offset:32
     global_load_b128   v[36:39], v7, s[\ds_s:$(\ds_s + 1)], offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
   .endif
     T16_DOT4_4         v10, 52, 28
     T16_DOT4_4         v11, 56, 32
@@ -306,7 +306,7 @@
     v_fmac_f32         v\c, v12, v10
     v_fmac_f32         v\c, v13, v11
     global_load_b128   v[36:39], v7, s[\ds_s:$(\ds_s + 1)], offset:16
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     T16_DOT4_4         v10, 20, 28
     T16_DOT4_4         v11, 24, 32
     v_cvt_f32_i32      v10, v10

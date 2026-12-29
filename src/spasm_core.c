@@ -814,12 +814,10 @@ static enum spasm_repack_layout select_repack_layout(
         return SPASM_REPACK_NONE;
     }
     enum spasm_repack_layout layout = SPASM_REPACK_NONE;
-    if (arch_is_rdna35(dctx->arch)) {
+    if (arch_is_rdna(dctx->arch)) {
         layout = SPASM_REPACK_T16;
-    } else if (!arch_is_rdna(dctx->arch)) {
-        layout = SPASM_REPACK_CPU_K16;
     } else {
-        return SPASM_REPACK_NONE;
+        layout = SPASM_REPACK_CPU_K16;
     }
     if (mode == 1 && buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return SPASM_REPACK_NONE;

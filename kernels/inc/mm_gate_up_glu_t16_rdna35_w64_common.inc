@@ -1,10 +1,10 @@
 ; Shared macros for RDNA 3.5 (gfx1150) Wave64 Zero-LDS Fused Dense T16 gate+up+SwiGLU/GeGLU -> Q8_1 (N=1)
 
 .macro GLU_T16_PROLOGUE
-    s_mov_b32          s36, s2
+    s_mov_b32          s36, $(ARCH_WGID_X)
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b128        s[32:35], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_lshl_b32         s37, s36, 5
     s_cmp_ge_u32       s37, s32
@@ -12,42 +12,42 @@
 
     s_mul_i32          s14, s37, s31
     s_mul_hi_u32       s15, s37, s31
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32          s16, s16, s14
+    ARCH_S_ADDC_U32         s17, s17, s15
+    ARCH_S_ADD_U32          s18, s18, s14
+    ARCH_S_ADDC_U32         s19, s19, s15
 
     s_lshl_b32         s14, s31, 4
     s_lshr_b32         s15, s31, 28
-    s_add_u32          s44, s16, s14
-    s_addc_u32         s45, s17, s15
-    s_add_u32          s46, s18, s14
-    s_addc_u32         s47, s19, s15
+    ARCH_S_ADD_U32          s44, s16, s14
+    ARCH_S_ADDC_U32         s45, s17, s15
+    ARCH_S_ADD_U32          s46, s18, s14
+    ARCH_S_ADDC_U32         s47, s19, s15
 
     s_lshl_b32         s14, s37, 2
-    s_add_u32          s24, s24, s14
-    s_addc_u32         s25, s25, 0
-    s_add_u32          s26, s26, s37
-    s_addc_u32         s27, s27, 0
+    ARCH_S_ADD_U32          s24, s24, s14
+    ARCH_S_ADDC_U32         s25, s25, 0
+    ARCH_S_ADD_U32          s26, s26, s37
+    ARCH_S_ADDC_U32         s27, s27, 0
     s_lshl_b32         s14, s36, 3
-    s_add_u32          s28, s28, s14
-    s_addc_u32         s29, s29, 0
+    ARCH_S_ADD_U32          s28, s28, s14
+    ARCH_S_ADDC_U32         s29, s29, 0
 .endm
 
 .macro GLU_T16_K_STEP sb_step
-    s_add_u32          s16, s16, \sb_step
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s18, s18, \sb_step
-    s_addc_u32         s19, s19, 0
-    s_add_u32          s44, s44, \sb_step
-    s_addc_u32         s45, s45, 0
-    s_add_u32          s46, s46, \sb_step
-    s_addc_u32         s47, s47, 0
-    s_add_u32          s20, s20, 256
-    s_addc_u32         s21, s21, 0
-    s_add_u32          s22, s22, 64
-    s_addc_u32         s23, s23, 0
-    s_sub_u32          s41, s41, 1
+    ARCH_S_ADD_U32          s16, s16, \sb_step
+    ARCH_S_ADDC_U32         s17, s17, 0
+    ARCH_S_ADD_U32          s18, s18, \sb_step
+    ARCH_S_ADDC_U32         s19, s19, 0
+    ARCH_S_ADD_U32          s44, s44, \sb_step
+    ARCH_S_ADDC_U32         s45, s45, 0
+    ARCH_S_ADD_U32          s46, s46, \sb_step
+    ARCH_S_ADDC_U32         s47, s47, 0
+    ARCH_S_ADD_U32          s20, s20, 256
+    ARCH_S_ADDC_U32         s21, s21, 0
+    ARCH_S_ADD_U32          s22, s22, 64
+    ARCH_S_ADDC_U32         s23, s23, 0
+    ARCH_S_SUB_U32          s41, s41, 1
     s_cmp_gt_u32       s41, 0
     s_cbranch_scc1     k_loop
 .endm
@@ -70,7 +70,7 @@
     v_add_f32          v14, 1.0, v14
     v_mul_f32          v14, 0.5, v14
     v_mul_f32          v14, \g, v14
-    v_max_f32          v16, 0, \g
+    ARCH_V_MAX_F32          v16, 0, \g
     v_cmp_lt_f32       vcc, s53, v12
     v_cndmask_b32      \g, v14, v16, vcc
     v_mul_f32          \g, \g, \u
@@ -90,7 +90,7 @@ reduce_glu_q8:
     .for _c, 0, 4
     ds_bpermute_b32    v$(12 + _c), v10, v$(_c)
     .endfor
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     .for _c, 0, 4
     v_add_f32          v$(_c), v$(_c), v$(12 + _c)
     .endfor
@@ -141,8 +141,12 @@ store_f32_and_q8:
     s_mov_b32          s52, 0x05040100
     v_mov_b32          v16, 0xc2fe0000
 
-    v_max_f32          v12, |v0|, |v2|
+    ARCH_V_MAX_F32          v12, |v0|, |v2|
+.if ARCH_IS_RDNA35
     GLU_T16_DPP16      v_max_f32_dpp, v12
+.else
+    GLU_T16_DPP16      v_max_num_f32_dpp, v12
+.endif
 
     v_mul_f32          v13, s50, v12
     v_rcp_f32          v14, v12
@@ -152,8 +156,8 @@ store_f32_and_q8:
 
     v_mul_f32          v0, v0, v14
     v_mul_f32          v2, v2, v14
-    v_med3_f32         v0, v0, v16, s51
-    v_med3_f32         v2, v2, v16, s51
+    ARCH_V_MED3_F32         v0, v0, v16, s51
+    ARCH_V_MED3_F32         v2, v2, v16, s51
     v_rndne_f32        v0, v0
     v_rndne_f32        v2, v2
     v_cvt_i32_f32      v0, v0
@@ -170,7 +174,7 @@ store_f32_and_q8:
     v_mov_b32          v10, 0
     global_store_b64   v10, v[13:14], s[28:29], offset:0
     s_mov_b64          exec, -1
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_STORE    0
 done:
     s_endpgm
 .endm

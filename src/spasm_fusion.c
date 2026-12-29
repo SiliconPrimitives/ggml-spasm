@@ -5999,9 +5999,9 @@ static bool match_dense_gate_up_glu_t16_sink(
         if (!ok_type) return false;
     } else {
         const bool ok_type =
-            (w_gate->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k") != NULL) ||
-            (w_gate->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k") != NULL) ||
-            (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs") != NULL);
+            (w_gate->type == GGML_TYPE_Q4_K   && SPASM_KD(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k") != NULL) ||
+            (w_gate->type == GGML_TYPE_Q5_K   && SPASM_KD(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k") != NULL) ||
+            (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_KD(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs") != NULL);
         if (!ok_type) return false;
         if (K < 256 || (K % 256) != 0) return false;
 

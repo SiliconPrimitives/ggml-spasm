@@ -41,7 +41,7 @@
     ds_load_u16        v$(\d5), v$(\t1)
     ds_load_u16        v$(\d6), v$(\t2)
     ds_load_u16        v$(\d7), v$(\t3)
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     v_perm_b32         v$(\t0), v$(\d1), v$(\d0), s$(q_lut1)
     v_perm_b32         v$(\t1), v$(\d3), v$(\d2), s$(q_lut1)
     v_perm_b32         v$(\dst_lo), v$(\t1), v$(\t0), s$(q_lut2)
@@ -76,8 +76,8 @@
     .else
     global_load_b64    v[24:25], v74, s[16:17], offset:0
     .endif
-    global_load_b128   v[28:31], v74, s[16:17], offset:$(8*MC_OFF_MUL)
-    global_load_b128   v[32:35], v74, s[16:17], offset:$(24*MC_OFF_MUL)
+    MC_LOAD_Q16        28, v74, s[16:17], (8*MC_OFF_MUL)
+    MC_LOAD_Q16        32, v74, s[16:17], (24*MC_OFF_MUL)
 .endm
 
 .macro Q_PROCESS_HALF half, grp, nv_regs, is_fast, lbl
@@ -89,19 +89,21 @@
     .set _xoff, (\grp * 64 + \half * 32 + 64)
     .set _aoff, ((40 + \grp * 32) * MC_OFF_MUL)
     _IQ4XS_LUT_PAIR _q0, (_q0+1), 52, 16, 88, 89, 90, 91, 20, 21, 22, 23, 26, 27, 78, 79
+.if ARCH_IS_RDNA35
     _IQ4XS_LUT_PAIR (_q0+2), (_q0+3), 54, 18, 88, 89, 90, 91, 20, 21, 22, 23, 26, 27, 78, 79
-    v_wmma_i32_16x16x16_i8 v[56:63], v[$(_x0):$(_x0+3)], v[52:55], 0
-    v_wmma_i32_16x16x16_i8 v[56:63], v[$(_x0+4):$(_x0+7)], v[16:19], v[56:63]
+.endif
+    MC_WMMA_I8         56, _x0, 52, 0
+    MC_WMMA_I8         56, (_x0+4), 16, v[56:63]
     .if \half == 0
         .if \grp == 0
-    global_load_b128   v[$(_nb):$(_nb+3)], v74, s[16:17], offset:$(_aoff)
-    global_load_b128   v[$(_nb+4):$(_nb+7)], v74, s[16:17], offset:$(_aoff + 16*MC_OFF_MUL)
+    MC_LOAD_Q16        _nb, v74, s[16:17], _aoff
+    MC_LOAD_Q16        (_nb+4), v74, s[16:17], (_aoff + 16*MC_OFF_MUL)
     MC16_LOAD_X 44, _xoff, \is_fast
         .else
     s_cmp_eq_u32       s42, 0
     s_cbranch_scc0     \lbl()_nopf0
-    global_load_b128   v[$(_nb):$(_nb+3)], v74, s[16:17], offset:$(_aoff)
-    global_load_b128   v[$(_nb+4):$(_nb+7)], v74, s[16:17], offset:$(_aoff + 16*MC_OFF_MUL)
+    MC_LOAD_Q16        _nb, v74, s[16:17], _aoff
+    MC_LOAD_Q16        (_nb+4), v74, s[16:17], (_aoff + 16*MC_OFF_MUL)
     MC16_LOAD_X 44, _xoff, \is_fast
 \lbl()_nopf0:
         .endif
@@ -144,8 +146,8 @@
 
 .macro MC32_Q_LOAD_SUPERBLOCK
     global_load_b64    v[16:17], v19,      s[16:17], offset:0
-    global_load_b128   v[20:23], v$(v_a),  s[16:17], offset:128
-    global_load_b128   v[24:27], v$(v_a),  s[16:17], offset:384
+    MC_LOAD_Q16        20, v$(v_a), s[16:17], 128
+    MC_LOAD_Q16        24, v$(v_a), s[16:17], 384
 .endm
 
 .macro MC32_Q_PREPARE_SUPERBLOCK
@@ -154,11 +156,13 @@
 
 .macro _IQ4XS_MC32_WMMA qbase
     _IQ4XS_LUT_PAIR \qbase, (\qbase+1), 52, q_b2, v_t0, v_t1, v_t2, q_t3, q_lut, (q_lut+1), (q_lut+2), (q_lut+3), (q_lut+4), (q_lut+5), (q_lut+6), (q_lut+7)
+.if ARCH_IS_RDNA35
     _IQ4XS_LUT_PAIR (\qbase+2), (\qbase+3), 54, (q_b2+2), v_t0, v_t1, v_t2, q_t3, q_lut, (q_lut+1), (q_lut+2), (q_lut+3), (q_lut+4), (q_lut+5), (q_lut+6), (q_lut+7)
-    v_wmma_i32_16x16x16_i8 v[56:63], v[36:39], v[52:55], 0
-    v_wmma_i32_16x16x16_i8 v[64:71], v[44:47], v[52:55], 0
-    v_wmma_i32_16x16x16_i8 v[56:63], v[40:43], v[$(q_b2):$(q_b2+3)], v[56:63]
-    v_wmma_i32_16x16x16_i8 v[64:71], v[48:51], v[$(q_b2):$(q_b2+3)], v[64:71]
+.endif
+    MC_WMMA_I8         56, 36, 52, 0
+    MC_WMMA_I8         64, 44, 52, 0
+    MC_WMMA_I8         56, 40, q_b2, v[56:63]
+    MC_WMMA_I8         64, 48, q_b2, v[64:71]
 .endm
 
 .macro MC32_Q_PROCESS_HALF half, g
@@ -169,8 +173,8 @@
     _IQ4XS_MC32_WMMA (_qb + \half * 4)
     .if \half == 0
         .if \g < 3
-    global_load_b128   v[$(_nb):$(_nb+3)], v$(v_a), s[16:17], offset:$(640 + \g*512)
-    global_load_b128   v[$(_nb+4):$(_nb+7)], v$(v_a), s[16:17], offset:$(896 + \g*512)
+    MC_LOAD_Q16        _nb, v$(v_a), s[16:17], (640 + \g*512)
+    MC_LOAD_Q16        (_nb+4), v$(v_a), s[16:17], (896 + \g*512)
         .endif
     MC32_LOAD_X v_xl, v_xh, (32 + \g*64)
     .else
@@ -252,7 +256,7 @@
     global_load_b128   v[28:31], v6, s[18:19], offset:0
     global_load_b128   v[32:35], v6, s[18:19], offset:16
     global_load_b32    v36,      v7, s[20:21], offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     _IQ4XS_T16_UNPACK_SCALES
     .for _d, 0, 4
     _IQ4XS_REG_LUT_NIB v$(20 + _d), v$(50 + _d)
@@ -271,7 +275,7 @@
     global_load_b128   v[28:31], v6, s[\qs_s:$(\qs_s + 1)], offset:0
     global_load_b128   v[32:35], v6, s[\qs_s:$(\qs_s + 1)], offset:16
     global_load_b32    v36,      v7, s[\ds_s:$(\ds_s + 1)], offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
   .endif
     T16_DOT4_4         v10, 50, 28, 1
     T16_DOT4_4         v10, 54, 32, 0
@@ -281,7 +285,7 @@
     v_mul_f32          v11, v46, v36
     v_fmac_f32         v\c, v11, v10
     global_load_b32    v36,      v7, s[\ds_s:$(\ds_s + 1)], offset:32
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     T16_DOT4_4         v10, 20, 28, 1
     T16_DOT4_4         v10, 24, 32, 0
     v_cvt_f32_i32      v10, v10
@@ -301,7 +305,7 @@
     global_load_b128   v[54:57], v6, s[20:21], offset:144
     global_load_b32    v58,      v7, s[22:23], offset:32
     _IQ4XS_T16_LOAD_A  16
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 .endm
 
 .macro _IQ4XS_GLU_LUT_DOT src, x_lo, x_hi, init_zero=0
@@ -342,6 +346,6 @@
     v_mul_f32          v11, v47, v58
     v_fmac_f32         \acc, v11, v10
   .if \next_s > 0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
   .endif
 .endm

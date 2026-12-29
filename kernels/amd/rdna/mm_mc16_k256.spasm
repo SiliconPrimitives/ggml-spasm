@@ -15,7 +15,12 @@
 .set MC_OFF_MUL, (MC_T16 ? 16 : 1)
 
 ; Reserve algorithm-owned registers so the quant trait can .valloc/.salloc freely.
+.include "arch/ops.inc"
+
 .vreserve 0, 92
+.if !ARCH_IS_RDNA35
+.valloc v_a_q, 1
+.endif
 .sreserve 0, 44
 .sreserve 48, 24
 
@@ -24,7 +29,6 @@
 
 .set MC_SB_BYTES, (Q_SB_RAW_BYTES * MC_OFF_MUL)
 
-.arch gfx1150
 .wg_dims 3
 .lds Q_LDS_BYTES
 
@@ -40,7 +44,7 @@
     MC16_LOAD_X 80, 32, \is_fast
     MC16_ZERO_SUBACC \nv_regs, Q_HAS_MIN
 .if Q_HAS_MIN
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
     MC16_PRECOMPUTE_DS_SUM \nv_regs
 .endif
 
@@ -53,20 +57,20 @@
 .rbody
     .for _grp, 0, 2
         .if _grp > 0 || !Q_HAS_MIN
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
         .endif
     Q_PROCESS_HALF 0, _grp, \nv_regs, \is_fast, \lbl
     MC16_ACCUM_PERMLANE_DYN \nv_regs, 64, 68, _grp, Q_ACCUM_SRC, Q_HAS_MIN
 
         .if _grp == 0
-    s_waitcnt          vmcnt($(Q_HI_WAIT))
+    ARCH_WAIT_LOAD     $(Q_HI_WAIT)
         .else
     s_cmp_eq_u32       s42, 0
     s_cbranch_scc0     \lbl()_wait0
-    s_waitcnt          vmcnt($(Q_HI_WAIT))
+    ARCH_WAIT_LOAD     $(Q_HI_WAIT)
     s_branch           \lbl()_wait_dn
 \lbl()_wait0:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 \lbl()_wait_dn:
         .endif
     Q_PROCESS_HALF 1, _grp, \nv_regs, \is_fast, \lbl
@@ -74,29 +78,29 @@
     .endr
 .rstep
 .if Q_A_HALF_STEP > 0
-    s_add_u32          s16, s16, $(Q_A_HALF_STEP)
-    s_addc_u32         s17, s17, 0
+    ARCH_S_ADD_U32          s16, s16, $(Q_A_HALF_STEP)
+    ARCH_S_ADDC_U32         s17, s17, 0
 .endif
-    s_add_u32          s18, s18, 128
-    s_addc_u32         s19, s19, 0
+    ARCH_S_ADD_U32          s18, s18, 128
+    ARCH_S_ADDC_U32         s19, s19, 0
     s_mov_b64          s[64:65], s[50:51]
     s_mov_b64          s[66:67], s[54:55]
     s_mov_b64          s[68:69], s[58:59]
     s_mov_b64          s[70:71], s[62:63]
     Q_HALF_STEP
 .if Q_HAS_MIN
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
 .endif
 .endrfor
 
     MC16_FINALIZE_SB \nv_regs, v$(Q_D_REG), Q_HAS_MIN
-    s_add_u32          s41, s41, 2
-    s_add_u32          s16, s16, $(2*MC_SB_BYTES - Q_A_HALF_STEP)
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s18, s18, 384
-    s_addc_u32         s19, s19, 0
-    s_add_u32          s20, s20, 128
-    s_addc_u32         s21, s21, 0
+    ARCH_S_ADD_U32          s41, s41, 2
+    ARCH_S_ADD_U32          s16, s16, $(2*MC_SB_BYTES - Q_A_HALF_STEP)
+    ARCH_S_ADDC_U32         s17, s17, 0
+    ARCH_S_ADD_U32          s18, s18, 384
+    ARCH_S_ADDC_U32         s19, s19, 0
+    ARCH_S_ADD_U32          s20, s20, 128
+    ARCH_S_ADDC_U32         s21, s21, 0
     s_cmp_lt_u32       s41, s40
     s_cbranch_scc1     \lbl
     .if \is_last == 0

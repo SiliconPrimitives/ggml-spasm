@@ -830,7 +830,7 @@ enum ggml_status op_mul_mat_ex(
 
     /* RDNA 3.5 zero-LDS 32x16 BF16 WMMA for small N (2..12), large K >= 1024 */
     if (bctx->has_wmma_mm && bias == NULL && !no_f16_src1 && src0->type == GGML_TYPE_BF16 &&
-        SPASM_K35(bctx, "mul_mat_bf16_wmma_16x16_rdna35") != NULL &&
+        SPASM_K(bctx, "mul_mat_bf16_wmma_16x16") != NULL &&
         N >= 2 && N <= 12 && K >= 1024 && (K % 16) == 0 && can_3d &&
         src0->nb[1] <= (size_t)(UINT32_MAX / 16u) &&
         src1->nb[1] <= (size_t)(UINT32_MAX / 16u) &&
@@ -855,7 +855,7 @@ enum ggml_status op_mul_mat_ex(
                 .n        = (uint32_t)N,
             };
             enum ggml_status st = dispatch_async(
-                bctx, SPASM_K35(bctx, "mul_mat_bf16_wmma_16x16_rdna35"),
+                bctx, SPASM_K(bctx, "mul_mat_bf16_wmma_16x16"),
                 gx, gy, (uint32_t)src1->ne[2],
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
@@ -869,26 +869,26 @@ enum ggml_status op_mul_mat_ex(
 
     const bool is_t16 = (
         bias == NULL && can_3d &&
-        SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q4_k") != NULL &&
+        SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q4_k") != NULL &&
         spasm_repack_lookup_t16(bctx->dev_ctx, base_a, src0->type, K, M, src0->nb[1])
     );
 
     const bool prefer_mc_r35_n16 = (N == 16) && (
         (K >= 256 && (K % 256) == 0 && (
-            (src0->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0") != NULL) ||
-            (src0->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0") != NULL) ||
-            (src0->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0") != NULL) ||
-            (src0->type == GGML_TYPE_Q6_K   && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0") != NULL) ||
+            (src0->type == GGML_TYPE_Q4_K   && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0") != NULL) ||
+            (src0->type == GGML_TYPE_Q5_K   && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0") != NULL) ||
+            (src0->type == GGML_TYPE_IQ4_XS && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0") != NULL) ||
+            (src0->type == GGML_TYPE_Q6_K   && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0") != NULL) ||
             (src0->type == GGML_TYPE_Q4_K   && bctx->has_wmma_rdna4))) ||
-        (is_t16 && src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0 && SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc_rdna35") != NULL)
+        (is_t16 && src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0 && SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc") != NULL)
     );
     const bool prefer_mc_r35_n32 = is_t16 && (N >= 17 && N <= 32) && (
         (K >= 256 && (K % 256) == 0 && (
-            (src0->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q4_k") != NULL) ||
-            (src0->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q5_k") != NULL) ||
-            (src0->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs") != NULL) ||
-            (src0->type == GGML_TYPE_Q6_K   && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") != NULL))) ||
-        (src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0 && SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc32_rdna35") != NULL)
+            (src0->type == GGML_TYPE_Q4_K   && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q4_k") != NULL) ||
+            (src0->type == GGML_TYPE_Q5_K   && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q5_k") != NULL) ||
+            (src0->type == GGML_TYPE_IQ4_XS && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs") != NULL) ||
+            (src0->type == GGML_TYPE_Q6_K   && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") != NULL))) ||
+        (src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0 && SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc32") != NULL)
     );
     const bool use_wmma_small_n = (N >= 2 && !has_multi_col_q8_1 && M >= 64);
     if (bctx->has_wmma_mm && bias == NULL && !no_f16_src1 &&
@@ -1384,15 +1384,15 @@ enum ggml_status op_mul_mat_ex(
         } else if (src0->type == GGML_TYPE_Q5_K) {
             if (is_t16) {
                 q8_1_kern = (N == 1)
-                    ? SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q5_k")
-                    : ((N >= 17 && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q5_k") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q5_k")
-                        : SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=1"));
+                    ? SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q5_k")
+                    : ((N >= 17 && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q5_k") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q5_k")
+                        : SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=1"));
             } else {
                 q8_1_kern = (N >= 2 && K >= 256 && (K % 256) == 0)
-                    ? ((N >= 9 && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0")
-                        : (bctx->has_wmma_rdna4 ? SPASM_KR4(bctx, "mul_mat_q5_k_q8_1_mc") : SPASM_K(bctx, "mul_mat_q5_k_q8_1_v8")))
+                    ? (((N >= 9 || bctx->has_wmma_rdna4) && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0")
+                        : SPASM_K(bctx, "mul_mat_q5_k_q8_1_v8"))
                     : ((N == 1 && K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_q5_k_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
                         ? SPASM_K(bctx, "mul_mat_q5_k_w64")
                         : SPASM_K(bctx, "mul_mat_q5_k_q8_1"));
@@ -1412,17 +1412,17 @@ enum ggml_status op_mul_mat_ex(
         } else if (src0->type == GGML_TYPE_IQ4_XS) {
             if (is_t16) {
                 q8_1_kern = (N == 1)
-                    ? SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=iq4_xs")
+                    ? SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=iq4_xs")
                     : ((N <= 8)
                         ? SPASM_KD(bctx, "mm_iq4_xs_q8_1_v8", "MM_T16=1")
-                        : ((N >= 17 && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs") != NULL)
-                            ? SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs")
-                            : SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=1")));
+                        : ((N >= 17 && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs") != NULL)
+                            ? SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs")
+                            : SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=1")));
             } else {
                 q8_1_kern = (N >= 2 && K >= 256 && (K % 256) == 0)
-                    ? ((N >= 9 && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0")
-                        : (bctx->has_wmma_rdna4 ? SPASM_KR4(bctx, "mul_mat_iq4_xs_q8_1_mc") : SPASM_KD(bctx, "mm_iq4_xs_q8_1_v8", "MM_T16=0")))
+                    ? (((N >= 9 || bctx->has_wmma_rdna4) && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0")
+                        : SPASM_KD(bctx, "mm_iq4_xs_q8_1_v8", "MM_T16=0"))
                     : ((N == 1 && K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_iq4_xs_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
                         ? SPASM_K(bctx, "mul_mat_iq4_xs_w64")
                         : SPASM_K(bctx, "mul_mat_iq4_xs_q8_1"));
@@ -1478,45 +1478,45 @@ enum ggml_status op_mul_mat_ex(
         if (src0->type == GGML_TYPE_Q4_K) {
             if (is_t16) {
                 q8_1_kern = (N <= 2)
-                    ? SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q4_k")
-                    : ((N >= 17 && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q4_k") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q4_k")
-                        : SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=1"));
+                    ? SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q4_k")
+                    : ((N >= 17 && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q4_k") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q4_k")
+                        : SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=1"));
             } else {
                 q8_1_kern = (N == 1 && K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_q4_k_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
                     ? SPASM_K(bctx, "mul_mat_q4_k_w64")
-                    : ((N >= 5 && K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0")
+                    : ((N >= 5 && K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0")
                         : ((N >= 2 && K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_q4_k_q8_1_w64") != NULL)
                             ? SPASM_K(bctx, "mul_mat_q4_k_q8_1_w64")
                             : ((N == 1 || K < 256 || (K % 256) != 0)
                                 ? SPASM_KD(bctx, "mm_q8_1_k", "QUANT=q4_k,IS_MMI=0")
-                                : (bctx->has_wmma_rdna4 ? SPASM_KR4(bctx, "mul_mat_q4_k_q8_1_mc") : SPASM_K(bctx, "mul_mat_q4_k_q8_1")))));
+                                : SPASM_K(bctx, "mul_mat_q4_k_q8_1"))));
             }
         } else if (src0->type == GGML_TYPE_Q6_K && (is_t16 || N <= 16 || !bctx->has_wmma_mm)) {
             if (is_t16) {
                 q8_1_kern = (N <= 4)
-                    ? SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q6_k")
-                    : ((N >= 17 && SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q6_k")
-                        : SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=1"));
+                    ? SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q6_k")
+                    : ((N >= 17 && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q6_k")
+                        : SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=1"));
             } else {
                 q8_1_kern = (N == 1 && K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_q6_k_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
                     ? SPASM_K(bctx, "mul_mat_q6_k_w64")
-                    : ((N >= 9 && K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0") != NULL)
-                        ? SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0")
+                    : ((N >= 9 && K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0") != NULL)
+                        ? SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0")
                         : ((N == 1 || K < 256 || (K % 256) != 0) ? SPASM_KD(bctx, "mm_q8_1_k", "QUANT=q6_k,IS_MMI=0") : SPASM_K(bctx, "mul_mat_q6_k_q8_1")));
             }
         } else if (src0->type == GGML_TYPE_Q4_0 && (N <= 15 || !bctx->has_wmma_mm) && K >= 1024 && (K % 1024) == 0) {
             q8_1_kern = (N == 1) ? SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q4_0,IS_MMI=0") : SPASM_K(bctx, "mul_mat_q4_0_q8_1");
         } else if (src0->type == GGML_TYPE_Q8_0 && is_t16) {
             q8_1_kern = (N <= 4)
-                ? ((M <= 1024 && K >= 256 && (K % 256) == 0 && SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_r4_rdna35_w64") != NULL)
-                    ? SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_r4_rdna35_w64")
-                    : SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_rdna35_w64"))
-                : ((N >= 17 && SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc32_rdna35") != NULL)
-                    ? SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc32_rdna35")
-                    : SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc_rdna35"));
+                ? ((M <= 1024 && K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_r4_w64") != NULL)
+                    ? SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_r4_w64")
+                    : SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_w64"))
+                : ((N >= 17 && SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc32") != NULL)
+                    ? SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc32")
+                    : SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc"));
         } else if (src0->type == GGML_TYPE_Q8_0 && bias == NULL && SPASM_K(bctx, "mul_mat_q8_0_q8_1_smallk_w64") != NULL &&
                    (N <= 15 || !bctx->has_wmma_mm) && (K == 256 || K == 512)) {
             q8_1_kern = SPASM_K(bctx, "mul_mat_q8_0_q8_1_smallk_w64");
@@ -1635,38 +1635,34 @@ enum ggml_status op_mul_mat_ex(
                     .n        = (uint32_t)N,
                     .ptr_lut  = iq_lut_va_for_type(bctx->dev_ctx, src0->type),
                 };
-                const bool is_wmma_i8_16x16 = bctx->has_wmma_rdna4 && (
-                    q8_1_kern == SPASM_KR4(bctx, "mul_mat_q4_k_q8_1_mc") ||
-                    q8_1_kern == SPASM_KR4(bctx, "mul_mat_q5_k_q8_1_mc") ||
-                    q8_1_kern == SPASM_KR4(bctx, "mul_mat_iq4_xs_q8_1_mc")
-                );
+                const bool is_wmma_i8_16x16 = false;
                 const bool is_wmma_i8_32x16_r35 = (
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=1") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=1") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=1") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=1") ||
-                    q8_1_kern == SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc_rdna35")
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=0") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q4_k,MC_T16=1") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=0") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q5_k,MC_T16=1") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=0") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=iq4_xs,MC_T16=1") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=0") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc16_k256", "MC_QUANT=q6_k,MC_T16=1") ||
+                    q8_1_kern == SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc")
                 );
                 const bool is_wmma_i8_32x32_r35 = (
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q4_k") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q5_k") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") ||
-                    q8_1_kern == SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_mc32_rdna35")
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q4_k") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q5_k") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=iq4_xs") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") ||
+                    q8_1_kern == SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc32")
                 );
                 const bool is_q4k_t16_w64 = (
-                    q8_1_kern == SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q4_k") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q5_k") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=iq4_xs") ||
-                    q8_1_kern == SPASM_K35D(bctx, "mm_t16_w64_k256", "MC_QUANT=q6_k") ||
-                    q8_1_kern == SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_rdna35_w64")
+                    q8_1_kern == SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q4_k") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q5_k") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=iq4_xs") ||
+                    q8_1_kern == SPASM_KD(bctx, "mm_t16_w64_k256", "MC_QUANT=q6_k") ||
+                    q8_1_kern == SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_w64")
                 );
                 const bool is_t16_r4_w64 = (
-                    q8_1_kern == SPASM_K35(bctx, "mul_mat_q8_0_t16_q8_1_r4_rdna35_w64")
+                    q8_1_kern == SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_r4_w64")
                 );
                 const bool is_wg128_2row = (q8_1_kern == SPASM_K(bctx, "mul_mat_iq4_xs_q8_1"));
                 const bool is_wg256_v8_m3 = (
@@ -2145,11 +2141,11 @@ enum ggml_status op_mul_mat_gate_up_glu_t16(
 
     struct spasm_kslot * kern = NULL;
     if (w_gate->type == GGML_TYPE_Q4_K) {
-        kern = SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k");
+        kern = SPASM_KD(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q4_k");
     } else if (w_gate->type == GGML_TYPE_Q5_K) {
-        kern = SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k");
+        kern = SPASM_KD(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=q5_k");
     } else if (w_gate->type == GGML_TYPE_IQ4_XS) {
-        kern = SPASM_K35D(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs");
+        kern = SPASM_KD(bctx, "mm_gate_up_glu_t16_w64_k256", "MC_QUANT=iq4_xs");
     }
     if (!kern) {
         return GGML_STATUS_FAILED;
