@@ -17,41 +17,41 @@
 ;   [0x34] nb1_b  : u32 (s17)
 ;   [0x38] nb1_c  : u32 (s18)
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wg_dims 2
 
-    s_mov_b32          s20, s2             ; wgid_x
-    s_mov_b32          s21, s3             ; row = wgid_y
+    s_mov_b32          s20, $(ARCH_WGID_X) ; wgid_x
+    ARCH_WGID_Y        s21                 ; row = wgid_y
     s_load_b512        s[4:19], s[0:1], 0x00
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     ; Row pointer offsets (row = s21)
     s_mul_i32          s22, s21, s16       ; lo(row * nb1_a)
     s_mul_hi_u32       s23, s21, s16       ; hi(row * nb1_a)
-    s_add_u32          s4,  s4,  s22
-    s_addc_u32         s5,  s5,  s23
+    ARCH_S_ADD_U32     s4,  s4,  s22
+    ARCH_S_ADDC_U32    s5,  s5,  s23
 
     s_mul_i32          s22, s21, s17       ; lo(row * nb1_b)
     s_mul_hi_u32       s23, s21, s17       ; hi(row * nb1_b)
-    s_add_u32          s6,  s6,  s22
-    s_addc_u32         s7,  s7,  s23
+    ARCH_S_ADD_U32     s6,  s6,  s22
+    ARCH_S_ADDC_U32    s7,  s7,  s23
 
     s_mul_i32          s22, s21, s18       ; lo(row * nb1_c)
     s_mul_hi_u32       s23, s21, s18       ; hi(row * nb1_c)
-    s_add_u32          s8,  s8,  s22
-    s_addc_u32         s9,  s9,  s23
+    ARCH_S_ADD_U32     s8,  s8,  s22
+    ARCH_S_ADDC_U32    s9,  s9,  s23
 
     s_mul_i32          s22, s21, s14       ; lo(row * nc)
     s_mul_hi_u32       s23, s21, s14       ; hi(row * nc)
-    s_add_u32          s10, s10, s22
-    s_addc_u32         s11, s11, s23
+    ARCH_S_ADD_U32     s10, s10, s22
+    ARCH_S_ADDC_U32    s11, s11, s23
 
     s_lshr_b32         s16, s14, 2         ; n_vec4 = nc / 4 == (nc/32)*8
     s_mul_i32          s22, s21, s16       ; lo(row * ds_row_bytes)
     s_mul_hi_u32       s23, s21, s16       ; hi(row * ds_row_bytes)
-    s_add_u32          s12, s12, s22
-    s_addc_u32         s13, s13, s23
+    ARCH_S_ADD_U32     s12, s12, s22
+    ARCH_S_ADDC_U32    s13, s13, s23
 
     s_lshl_b32         s20, s20, 6         ; wgid_x * 64
     v_add_nc_u32       v2,  s20, v0        ; idx = wgid_x * 64 + lane
@@ -65,7 +65,7 @@
     s_clause           0x1
     global_load_b128   v[4:7],  v3, s[4:5] offset:0
     global_load_b128   v[8:11], v3, s[6:7] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 
     s_cmp_ge_u32       s15, 2
     s_cbranch_scc1     do_sig_family
@@ -95,7 +95,7 @@
     v_add_f32          v14, 1.0, v14
     v_mul_f32          v14, 0.5, v14
     v_mul_f32          v14, v4, v14
-    v_max_f32          v16, 0, v4
+    ARCH_V_MAX_F32     v16, 0, v4
     v_cmp_lt_f32       vcc, s27, v12
     v_cndmask_b32      v4,  v14, v16, vcc
     v_mul_f32          v4,  v4, v8
@@ -118,7 +118,7 @@
     v_add_f32          v14, 1.0, v14
     v_mul_f32          v14, 0.5, v14
     v_mul_f32          v14, v5, v14
-    v_max_f32          v16, 0, v5
+    ARCH_V_MAX_F32     v16, 0, v5
     v_cmp_lt_f32       vcc, s27, v12
     v_cndmask_b32      v5,  v14, v16, vcc
     v_mul_f32          v5,  v5, v9
@@ -141,7 +141,7 @@
     v_add_f32          v14, 1.0, v14
     v_mul_f32          v14, 0.5, v14
     v_mul_f32          v14, v6, v14
-    v_max_f32          v16, 0, v6
+    ARCH_V_MAX_F32     v16, 0, v6
     v_cmp_lt_f32       vcc, s27, v12
     v_cndmask_b32      v6,  v14, v16, vcc
     v_mul_f32          v6,  v6, v10
@@ -164,7 +164,7 @@
     v_add_f32          v14, 1.0, v14
     v_mul_f32          v14, 0.5, v14
     v_mul_f32          v14, v7, v14
-    v_max_f32          v16, 0, v7
+    ARCH_V_MAX_F32     v16, 0, v7
     v_cmp_lt_f32       vcc, s27, v12
     v_cndmask_b32      v7,  v14, v16, vcc
     v_mul_f32          v7,  v7, v11
@@ -172,7 +172,7 @@
 
 load_silu_only:
     global_load_b128   v[4:7],  v3, s[4:5] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 
 do_sig_family:
     s_mov_b32          s24, 0xbfb8aa3b     ; -log2(e)
@@ -225,11 +225,11 @@ store_and_q8:
     s_mov_b32          s35, 0x01010101     ; sub == 0 mask hi
     v_mov_b32          v16, 0xc2fe0000     ; -127.0f
 
-    v_max3_f32         v12, |v4|, |v5|, |v6|
-    v_max_f32          v12, v12,  |v7|
-    v_max_f32_dpp      v12, v12, v12 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_max_f32_dpp      v12, v12, v12 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_max_f32_dpp      v12, v12, v12 row_half_mirror row_mask:0xf bank_mask:0xf
+    ARCH_V_MAX3_F32    v12, |v4|, |v5|, |v6|
+    ARCH_V_MAX_F32     v12, v12,  |v7|
+    ARCH_V_MAX_F32_DPP v12, v12, v12, quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    ARCH_V_MAX_F32_DPP v12, v12, v12, quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    ARCH_V_MAX_F32_DPP v12, v12, v12, row_half_mirror row_mask:0xf bank_mask:0xf
 
     v_mul_f32          v13, s28, v12       ; d = amax / 127.0f
     v_rcp_f32          v14, v12
@@ -241,10 +241,10 @@ store_and_q8:
     v_mul_f32          v5, v5, v14
     v_mul_f32          v6, v6, v14
     v_mul_f32          v7, v7, v14
-    v_med3_f32         v4, v4, v16, s29
-    v_med3_f32         v5, v5, v16, s29
-    v_med3_f32         v6, v6, v16, s29
-    v_med3_f32         v7, v7, v16, s29
+    ARCH_V_MED3_F32    v4, v4, v16, s29
+    ARCH_V_MED3_F32    v5, v5, v16, s29
+    ARCH_V_MED3_F32    v6, v6, v16, s29
+    ARCH_V_MED3_F32    v7, v7, v16, s29
     v_rndne_f32        v4, v4
     v_rndne_f32        v5, v5
     v_rndne_f32        v6, v6

@@ -455,7 +455,7 @@ static bool can_fuse_rms_add_rms(
     const struct ggml_tensor ** out_w2,
     int * out_last_idx
 ) {
-    if (!SPASM_K35(bctx, "rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64")) {
+    if (!SPASM_K(bctx, "rms_norm_mul_add_rms_norm_mul_q8_1_w64")) {
         return false;
     }
     const struct ggml_tensor * x = rms1_node->src[0];
@@ -577,7 +577,7 @@ static enum ggml_status op_rms_add_rms_q8_1_r35(
         .pad         = {0u, 0u},
     };
     enum ggml_status st = dispatch_async(
-        bctx, SPASM_K35(bctx, "rms_norm_mul_add_rms_norm_mul_q8_1_rdna35_w64"),
+        bctx, SPASM_K(bctx, "rms_norm_mul_add_rms_norm_mul_q8_1_w64"),
         256u, nrows, 1u,
         256u, 1u, 1u,
         0u, &ka, sizeof(ka)
@@ -795,7 +795,7 @@ static enum ggml_status op_unary_mul(
     }
     /* RDNA 3.5 decode/speculative fast path: vectorized b128 silu/sigmoid*b + fused Q8_1
      * (eliminates 40 quantize_q8_1 dispatches + barriers on Qwen4 ssm_out & attn_out!). */
-    if (SPASM_K35(bctx, "glu_q8_1_rdna35_w64") != NULL &&
+    if (SPASM_K(bctx, "glu_q8_1_w64") != NULL &&
         add_other == NULL && (mode == 0u || mode == 1u) &&
         dst->ne[3] == 1 &&
         n >= 64 && (n % 32) == 0 && n <= 65536 &&
@@ -827,7 +827,7 @@ static enum ggml_status op_unary_mul(
             const uint32_t n_vec4 = nc / 4u;
             const uint32_t grid_x = ((n_vec4 + 63u) / 64u) * 64u;
             enum ggml_status st = dispatch_async(
-                bctx, SPASM_K35(bctx, "glu_q8_1_rdna35_w64"),
+                bctx, SPASM_K(bctx, "glu_q8_1_w64"),
                 grid_x, 1u, 1u,
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
@@ -3550,7 +3550,7 @@ static bool can_fuse_get_rows_lightning_indexer(
     const struct ggml_tensor * gr,
     int * out_li_idx
 ) {
-    if (!SPASM_K35(bctx, "lightning_indexer_rdna35_vec") || !gr || (gr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+    if (!SPASM_K(bctx, "lightning_indexer_vec") || !gr || (gr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
         return false;
     }
     const struct ggml_tensor * k_src = gr->src[0];
@@ -8547,7 +8547,7 @@ enum ggml_status spasm_backend_graph_compute(
                 const bool all_f32 = (node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32);
                 const int64_t glu_total_rows = node->ne[1] * node->ne[2];
                 const bool can_glu_q8_r35 =
-                    SPASM_K35(bctx, "glu_q8_1_rdna35_w64") != NULL &&
+                    SPASM_K(bctx, "glu_q8_1_w64") != NULL &&
                     all_f32 &&
                     (gop == GGML_GLU_OP_GEGLU || gop == GGML_GLU_OP_SWIGLU) &&
                     node->ne[0] >= 256 && (node->ne[0] % 32) == 0 &&

@@ -6,7 +6,7 @@
 ; Launch: grid = (256, nrows, 1), wg = (256, 1, 1)  (4 Wave64s per row, 16 B LDS)
 ; Kernarg (s[0:1], 96 bytes, ka_rms_add_rms_q8_1)
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wgp_mode
 .wg_dims 2
@@ -31,12 +31,12 @@
     v_mov_b32          v5, s4
     ds_store_b32       v4, v5
     s_mov_b64          exec, s[48:49]
-    s_waitcnt          lgkmcnt(0)
-    s_barrier
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     v_mov_b32          v2, 0
     ds_load_b128       v[4:7], v2 offset:0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     v_add_f32          v4, v4, v5
     v_add_f32          v6, v6, v7
     v_add_f32          \dst_v, v4, v6
@@ -45,40 +45,41 @@
     v_rsq_f32          \dst_v, \dst_v
 .endm
 
+    ARCH_WGID_Y        s3
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b256        s[32:39], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     ; Row pointer offsets (row = s3 = wgid_y, contiguous rows -> nb1 = ne00 * 4)
     s_lshl_b32         s11, s34, 2
     s_mul_i32          s6, s3, s11
     s_mul_hi_u32       s7, s3, s11
-    s_add_u32          s16, s16, s6
-    s_addc_u32         s17, s17, s7
-    s_add_u32          s20, s20, s6
-    s_addc_u32         s21, s21, s7
-    s_add_u32          s22, s22, s6
-    s_addc_u32         s23, s23, s7
-    s_add_u32          s26, s26, s6
-    s_addc_u32         s27, s27, s7
+    ARCH_S_ADD_U32     s16, s16, s6
+    ARCH_S_ADDC_U32    s17, s17, s7
+    ARCH_S_ADD_U32     s20, s20, s6
+    ARCH_S_ADDC_U32    s21, s21, s7
+    ARCH_S_ADD_U32     s22, s22, s6
+    ARCH_S_ADDC_U32    s23, s23, s7
+    ARCH_S_ADD_U32     s26, s26, s6
+    ARCH_S_ADDC_U32    s27, s27, s7
 
     s_mul_i32          s6, s3, s34
     s_mul_hi_u32       s7, s3, s34
-    s_add_u32          s30, s30, s6
-    s_addc_u32         s31, s31, s7
+    ARCH_S_ADD_U32     s30, s30, s6
+    ARCH_S_ADDC_U32    s31, s31, s7
 
     s_lshr_b32         s10, s34, 2         ; n_vec4 = ne00 / 4
     s_mul_i32          s6, s3, s10
     s_mul_hi_u32       s7, s3, s10
-    s_add_u32          s32, s32, s6
-    s_addc_u32         s33, s33, s7
+    ARCH_S_ADD_U32     s32, s32, s6
+    ARCH_S_ADDC_U32    s33, s33, s7
 
     s_mov_b32          s38, 0x3f800000
     s_or_b32           s39, s28, s29
     s_cmp_eq_u32       s39, 0
     s_cbranch_scc1     no_scale
     s_load_b32         s38, s[28:29], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 no_scale:
 
     v_mov_b32          v1, 0               ; sum_sq1 = 0.0f
@@ -96,7 +97,7 @@ no_scale:
         s_mov_b64      exec, s[48:49]
     .endfor
 p1_loads_done:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 
     .for _c, 0, 8
         .set _vb, $(20 + _c * 4)
@@ -127,7 +128,7 @@ p1_sum_done:
         s_clause       0x1
         global_load_b128 v[4:7],  v3, s[18:19] offset:0
         global_load_b128 v[8:11], v3, s[20:21] offset:0
-        s_waitcnt      vmcnt(0)
+        ARCH_WAIT_LOAD     0
         .for _i, 0, 4
             v_mul_f32  v$(_vb + _i), v$(_vb + _i), v17
         .endfor
@@ -168,7 +169,7 @@ p2_done:
         s_cbranch_execz p3_skip_$(_c)
         v_lshlrev_b32  v3, 4, v2
         global_load_b128 v[8:11], v3, s[24:25] offset:0
-        s_waitcnt      vmcnt(0)
+        ARCH_WAIT_LOAD     0
         .for _i, 0, 4
             v_mul_f32  v$(4 + _i), v$(_vb + _i), v1
         .endfor
@@ -176,11 +177,11 @@ p2_done:
             v_mul_f32  v$(4 + _i), v$(4 + _i), v$(8 + _i)
         .endfor
         global_store_b128 v3, v[4:7], s[26:27] offset:0
-        v_max3_f32     v12, |v4|, |v5|, |v6|
-        v_max_f32      v12, v12,  |v7|
-        v_max_f32_dpp  v12, v12, v12 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-        v_max_f32_dpp  v12, v12, v12 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-        v_max_f32_dpp  v12, v12, v12 row_half_mirror row_mask:0xf bank_mask:0xf
+        ARCH_V_MAX3_F32    v12, |v4|, |v5|, |v6|
+        ARCH_V_MAX_F32     v12, v12,  |v7|
+        ARCH_V_MAX_F32_DPP v12, v12, v12, quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+        ARCH_V_MAX_F32_DPP v12, v12, v12, quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+        ARCH_V_MAX_F32_DPP v12, v12, v12, row_half_mirror row_mask:0xf bank_mask:0xf
         v_mul_f32      v13, s40, v12
         v_rcp_f32      v14, v12
         v_mul_f32      v14, s41, v14
@@ -190,7 +191,7 @@ p2_done:
             v_mul_f32  v$(_i), v$(_i), v14
         .endfor
         .for _i, 4, 8
-            v_med3_f32 v$(_i), v$(_i), v16, s41
+            ARCH_V_MED3_F32    v$(_i), v$(_i), v16, s41
         .endfor
         .for _i, 4, 8
             v_rndne_f32 v$(_i), v$(_i)

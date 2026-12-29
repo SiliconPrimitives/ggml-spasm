@@ -442,12 +442,12 @@ enum ggml_status dispatch_cpy_like_3d(
         s_nb0 <= (uint64_t)UINT32_MAX && s_nb2 <= (uint64_t)UINT32_MAX &&
         d_nb1 <= (uint64_t)UINT32_MAX && d_nb2 <= (uint64_t)UINT32_MAX) {
         const bool use_r35_w64 = (
-            SPASM_K35(bctx, "cpy_f32_transpose2d_rdna35_w64") != NULL &&
+            SPASM_K(bctx, "cpy_f32_transpose2d_w64") != NULL &&
             (ne0 % 4) == 0 && (ne1 % 4) == 0 &&
             (s_nb0 % 4) == 0 && (d_nb1 % 4) == 0
         );
         struct spasm_kslot * tr_kern = use_r35_w64
-            ? SPASM_K35(bctx, "cpy_f32_transpose2d_rdna35_w64")
+            ? SPASM_K(bctx, "cpy_f32_transpose2d_w64")
             : SPASM_K(bctx, "cpy_f32_transpose2d");
         const uint32_t wg_x = use_r35_w64 ? 64u : 256u;
         const uint32_t gx = (uint32_t)(((ne0 + 31) / 32) * (int64_t)wg_x);
@@ -676,7 +676,7 @@ enum ggml_status op_unary_ext(
 
     /* RDNA 3.5 decode/speculative fast path: vectorized b128 SILU + fused Q8_1
      * (handles both contiguous and 2D-strided views like Qwen4 hc_lo -> w_up!). */
-    if (SPASM_K35(bctx, "glu_q8_1_rdna35_w64") != NULL &&
+    if (SPASM_K(bctx, "glu_q8_1_w64") != NULL &&
         op_id == 10u && flags == 0u &&
         src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         dst->ne[0] >= 32 && (dst->ne[0] % 32) == 0 &&
@@ -712,7 +712,7 @@ enum ggml_status op_unary_ext(
             const uint32_t n_vec4 = nc / 4u;
             const uint32_t grid_x = ((n_vec4 + 63u) / 64u) * 64u;
             enum ggml_status st = dispatch_async(
-                bctx, SPASM_K35(bctx, "glu_q8_1_rdna35_w64"),
+                bctx, SPASM_K(bctx, "glu_q8_1_w64"),
                 grid_x, nrows, 1u,
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
@@ -2138,7 +2138,7 @@ enum ggml_status op_rms_norm_mul(
     /* RDNA 3.5 decode/speculative fast path: emit SoA Q8_1 directly into q8_1_scratch
      * (handles both 2D [K, N] and 3D grouped RMSNorm [K, hc, nt] like Qwen4 hc_norm!). */
     const int64_t total_rows_r35 = src0->ne[1] * src0->ne[2];
-    if (SPASM_K35D(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=0") != NULL &&
+    if (SPASM_KD(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=0") != NULL &&
         can_2d &&
         total_rows_r35 >= 1 && total_rows_r35 <= 64 && src0->ne[3] == 1 &&
         ne00 >= 256u && (ne00 % 32u) == 0u &&
@@ -2175,7 +2175,7 @@ enum ggml_status op_rms_norm_mul(
                     .nrows    = nrows,
                 };
                 enum ggml_status st = dispatch_async(
-                    bctx, SPASM_K35D(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=0"),
+                    bctx, SPASM_KD(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=0"),
                     256u, nrows, (uint32_t)src0->ne[2],
                     256u, 1u, 1u,
                     0u, &ka, sizeof(ka)
@@ -2293,7 +2293,7 @@ enum ggml_status op_add_rms_norm_mul(
 
     /* RDNA 3.5 decode/speculative fast path: emit SoA Q8_1 directly into q8_1_scratch so
      * subsequent MUL_MAT / MUL_MAT_ID skips the separate quantize_q8_1 dispatch + GPU barrier. */
-    if (SPASM_K35D(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=1") != NULL &&
+    if (SPASM_KD(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=1") != NULL &&
         !bctx->next_no_barrier &&
         nrows >= 1u && nrows <= 16u && add_node->ne[2] == 1 && add_node->ne[3] == 1 &&
         ne00 >= 256u && (ne00 % 32u) == 0u) {
@@ -2322,7 +2322,7 @@ enum ggml_status op_add_rms_norm_mul(
                 .pad2         = {0u, 0u},
             };
             enum ggml_status st = dispatch_async(
-                bctx, SPASM_K35D(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=1"),
+                bctx, SPASM_KD(bctx, "rms_norm_mul_q8_1_w64", "IS_ADD=1"),
                 256u, nrows, 1u,
                 256u, 1u, 1u,
                 0u, &ka, sizeof(ka)
@@ -2951,7 +2951,7 @@ enum ggml_status op_glu_q8_1_r35(
     const uint32_t n_vec4 = nc / 4u;
     const uint32_t grid_x = ((n_vec4 + 63u) / 64u) * 64u;
     enum ggml_status st = dispatch_async(
-        bctx, SPASM_K35(bctx, "glu_q8_1_rdna35_w64"),
+        bctx, SPASM_K(bctx, "glu_q8_1_w64"),
         grid_x, total_rows, 1u,
         64u, 1u, 1u,
         0u, &ka, sizeof(ka)
@@ -5306,7 +5306,7 @@ enum ggml_status op_dsv4_hc_pre_f32(
 
     /* RDNA 3.5 decode/speculative fast path: vectorized b128 DSV4_HC_PRE + fused Q8_1!
      * Eliminates 80 quantize_q8_1 dispatches + 80 full GPU barriers per step on Qwen4-35B-A3B. */
-    if (SPASM_K35(bctx, "dsv4_hc_pre_q8_1_rdna35_w64") != NULL &&
+    if (SPASM_K(bctx, "dsv4_hc_pre_q8_1_w64") != NULL &&
         n_embd >= 256 && (n_embd % 32) == 0 &&
         n_tokens >= 1 && n_tokens <= 16 &&
         x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
@@ -5342,7 +5342,7 @@ enum ggml_status op_dsv4_hc_pre_f32(
             const uint32_t n_vec4 = (uint32_t)(n_embd / 4);
             const uint32_t grid_x = ((n_vec4 + 63u) / 64u) * 64u;
             enum ggml_status st = dispatch_async(
-                bctx, SPASM_K35(bctx, "dsv4_hc_pre_q8_1_rdna35_w64"),
+                bctx, SPASM_K(bctx, "dsv4_hc_pre_q8_1_w64"),
                 grid_x, (uint32_t)n_tokens, 1u,
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)

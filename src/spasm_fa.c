@@ -1853,7 +1853,7 @@ enum ggml_status op_lightning_indexer_ex(
     const uint64_t base_d = tensor_va(dst);
 
     /* Compact contiguous shadow cache for strided/pooled indexed K (eliminates DRAM channel-0 banking collapse) */
-    if (is_indexed && SPASM_K35(bctx, "lightning_indexer_rdna35_vec") != NULL &&
+    if (is_indexed && SPASM_K(bctx, "lightning_indexer_vec") != NULL &&
         n_embd == 128 && n_head >= 1 && n_head <= 4 && n_tokens >= 1 && n_tokens <= 3 && n_stream == 1 &&
         n_kv >= 4096 && n_kv <= (int64_t)UINT32_MAX &&
         (eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_Q8_0)) {
@@ -1951,7 +1951,7 @@ enum ggml_status op_lightning_indexer_ex(
     }
 
     /* RDNA 3.5 native Wave64 Zero-LDS decode/verify path (n_embd == 128, n_head <= 4, F32/F16/BF16/Q8_0/Q4_0, contiguous or indexed) */
-    if (SPASM_K35(bctx, "lightning_indexer_rdna35_vec") != NULL &&
+    if (SPASM_K(bctx, "lightning_indexer_vec") != NULL &&
         n_embd == 128 && n_head >= 1 && n_head <= 4 &&
         (eff_k_type == GGML_TYPE_F32 || eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_BF16 ||
          eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) &&
@@ -1991,7 +1991,7 @@ enum ggml_status op_lightning_indexer_ex(
                     .n_k_rows = is_indexed ? (uint32_t)k_override->ne[1] : (uint32_t)n_kv,
                     .pad1     = 0u,
                 };
-                enum ggml_status st = dispatch_async(bctx, SPASM_K35(bctx, "lightning_indexer_rdna35_vec"), gx, (uint32_t)chunk, (uint32_t)n_stream, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+                enum ggml_status st = dispatch_async(bctx, SPASM_K(bctx, "lightning_indexer_vec"), gx, (uint32_t)chunk, (uint32_t)n_stream, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
             return GGML_STATUS_SUCCESS;
@@ -2029,7 +2029,7 @@ enum ggml_status op_lightning_indexer_ex(
                     .n_k_rows = is_indexed ? (uint32_t)k_override->ne[1] : (uint32_t)n_kv,
                     .pad1     = 0u,
                 };
-                enum ggml_status st = dispatch_async(bctx, SPASM_K35(bctx, "lightning_indexer_rdna35_vec"), gx, (uint32_t)chunk, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
+                enum ggml_status st = dispatch_async(bctx, SPASM_K(bctx, "lightning_indexer_vec"), gx, (uint32_t)chunk, 1u, 64u, 1u, 1u, 0u, &ka, sizeof(ka));
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
         }

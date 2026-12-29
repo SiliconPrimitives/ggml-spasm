@@ -9,21 +9,21 @@
 ;   [0x00] ptr_q..ptr_dst (5x u64), [0x28] n_embd/n_head/k_type/m_s_mod,
 ;   [0x38..0x60] nbq1..nbd3, [0x64] n_kv, [0x68] n_tokens, [0x70] ptr_ids
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wg_dims 3
 
 .macro LI_ADD_MUL64 p_lo, p_hi, idx, stride
     s_mul_i32          s34, \idx, \stride
     s_mul_hi_u32       s35, \idx, \stride
-    s_add_u32          \p_lo, \p_lo, s34
-    s_addc_u32         \p_hi, \p_hi, s35
+    ARCH_S_ADD_U32     \p_lo, \p_lo, s34
+    ARCH_S_ADDC_U32    \p_hi, \p_hi, s35
 .endm
 
 .macro LI_PREF_IDS lo, hi
     s_load_b128        s[\lo:\hi], s[50:51], 0x0
-    s_add_u32          s50, s50, 16
-    s_addc_u32         s51, s51, 0
+    ARCH_S_ADD_U32     s50, s50, 16
+    ARCH_S_ADDC_U32    s51, s51, 0
 .endm
 
 .macro LI_MUX_4ROWS s0, is_q=0
@@ -55,14 +55,14 @@
         v_add_f32_dpp  v$(_v), v$(_v), v$(_v) row_mirror
     .endfor
     .for _v, 44, 48
-        v_max_f32      v$(_v), 0, v$(_v)
+        ARCH_V_MAX_F32     v$(_v), 0, v$(_v)
     .endfor
     v_mul_f32          v44, s40, v44
     v_fma_f32          v44, s41, v45, v44
     v_fma_f32          v44, s42, v46, v44
     v_fma_f32          v44, s43, v47, v44
     .if \wait_vm0
-        s_waitcnt      vmcnt(0)
+        ARCH_WAIT_LOAD     0
     .endif
     s_and_saveexec_b64 s[48:49], s[46:47]
     v_cvt_f32_f16      v45, \m_reg
@@ -120,16 +120,16 @@
     global_load_u16    \d_reg,          v4, s[6:7] offset:0
     global_load_b64    v[\qs_lo:\qs_hi], v5, s[6:7] offset:0
     global_load_u16    \m_reg,          v6, s[10:11] offset:\m_off
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
 .endm
 
 .macro LI_GEN_TAIL_STEP loop_lbl
-    s_add_u32          s10, s10, 8
-    s_addc_u32         s11, s11, 0
-    s_add_u32          s12, s12, 16
-    s_addc_u32         s13, s13, 0
-    s_sub_u32          s33, s33, 4
+    ARCH_S_ADD_U32     s10, s10, 8
+    ARCH_S_ADDC_U32    s11, s11, 0
+    ARCH_S_ADD_U32     s12, s12, 16
+    ARCH_S_ADDC_U32    s13, s13, 0
+    ARCH_S_SUB_U32     s33, s33, 4
     s_cmp_gt_i32       s33, 0
     s_cbranch_scc1     \loop_lbl
 .endm
@@ -144,7 +144,7 @@
     s_cbranch_scc1     \pfx()_contig_load
     s_cmp_ge_u32       s33, 4
     s_cbranch_scc0     \pfx()_idx_tail
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     LI_MUX_4ROWS       56, 0
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     global_load_u16    v5,       v6, s[10:11] offset:0
@@ -154,7 +154,7 @@
     s_branch           \pfx()_load_done
 \pfx()_idx_tail:
     global_load_b32    v4, v7, s[50:51] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_mul_lo_u32       v4, v4, s21
     v_add_nc_u32       v4, v4, v1
     global_load_b128   v[40:43], v4, s[6:7] offset:0
@@ -163,10 +163,10 @@
 \pfx()_contig_load:
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     global_load_u16    v5,       v6, s[10:11] offset:0
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
 \pfx()_load_done:
-    s_waitcnt          vmcnt(1)
+    ARCH_WAIT_LOAD     1
 .endm
 
 .macro LI_Q_PATH pfx, is_q4
@@ -178,32 +178,32 @@ loop_\pfx():
 
     LI_Q_CPIPE_LOAD    v42, 40, 41, v43, 0
     LI_Q_CPIPE_LOAD    v50, 48, 49, v51, 8
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32     s10, s10, 16
+    ARCH_S_ADDC_U32    s11, s11, 0
     s_mov_b32          s33, 3
 
 \pfx()_cpipe_loop:
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     LI_Q_DOT4          \is_q4, v42, 40, v52
     LI_REDUCE_STORE_4H v43, 0, 0
     LI_Q_CPIPE_LOAD    v42, 40, 41, v43, 0
 
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     LI_Q_DOT4          \is_q4, v50, 48, v52
     LI_REDUCE_STORE_4H v51, 16, 0
     LI_Q_CPIPE_LOAD    v50, 48, 49, v51, 8
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
-    s_add_u32          s12, s12, 32
-    s_addc_u32         s13, s13, 0
-    s_sub_u32          s33, s33, 1
+    ARCH_S_ADD_U32     s10, s10, 16
+    ARCH_S_ADDC_U32    s11, s11, 0
+    ARCH_S_ADD_U32     s12, s12, 32
+    ARCH_S_ADDC_U32    s13, s13, 0
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_gt_i32       s33, 0
     s_cbranch_scc1     \pfx()_cpipe_loop
 
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     LI_Q_DOT4          \is_q4, v42, 40, v52
     LI_REDUCE_STORE_4H v43, 0, 0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     LI_Q_DOT4          \is_q4, v50, 48, v52
     LI_REDUCE_STORE_4H v51, 16, 0
     s_branch           done
@@ -218,7 +218,7 @@ loop_\pfx()_gen:
     s_cbranch_scc1     \pfx()_contig_load
     s_cmp_ge_u32       s33, 4
     s_cbranch_scc0     \pfx()_idx_tail
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     LI_MUX_4ROWS       56, 1
     s_clause           0x1
     global_load_u16    v0,       v4, s[6:7] offset:0
@@ -230,7 +230,7 @@ loop_\pfx()_gen:
     s_branch           \pfx()_load_done
 \pfx()_idx_tail:
     global_load_b32    v4, v7, s[50:51] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_mul_lo_u32       v4, v4, s21
     v_add_nc_u32       v5, v4, v3
     v_add_nc_u32       v4, v4, v1
@@ -244,25 +244,24 @@ loop_\pfx()_gen:
     global_load_u16    v0,       v4, s[6:7] offset:0
     global_load_b64    v[40:41], v5, s[6:7] offset:0
     global_load_u16    v43,      v6, s[10:11] offset:0
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
 \pfx()_load_done:
-    s_waitcnt          vmcnt(1)
+    ARCH_WAIT_LOAD     1
     LI_Q_DOT4          \is_q4, v0, 40, v42
     LI_REDUCE_STORE_4H v43, 0, 1
     LI_GEN_TAIL_STEP   loop_\pfx()_gen
     s_branch           done
 .endm
 
-    s_lshl_b32         s30, s2, 5          ; ik_base = wgid_x * 32
-    s_mov_b32          s31, s3             ; t = wgid_y
-    s_mov_b32          s32, s4             ; s = wgid_z
+    s_lshl_b32         s30, $(ARCH_WGID_X), 5 ; ik_base = wgid_x * 32
+    ARCH_WGID_YZ       s31, s32               ; t = wgid_y, s = wgid_z
 
     s_load_b512        s[4:19],  s[0:1], 0x00
     s_load_b256        s[20:27], s[0:1], 0x40
     s_load_b64         s[28:29], s[0:1], 0x60
     s_load_b64         s[50:51], s[0:1], 0x70 ; ptr_ids (0 if contiguous)
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     ; Bounds check ik_base < n_kv (s29)
     s_cmp_ge_u32       s30, s29
@@ -282,8 +281,8 @@ loop_\pfx()_gen:
 k_ptr_indexed:
     s_lshl_b32         s34, s30, 2
     s_lshr_b32         s35, s30, 30
-    s_add_u32          s50, s50, s34
-    s_addc_u32         s51, s51, s35
+    ARCH_S_ADD_U32     s50, s50, s34
+    ARCH_S_ADDC_U32    s51, s51, s35
 k_ptr_stream:
     LI_ADD_MUL64       s6, s7, s32, s22
 
@@ -294,8 +293,8 @@ k_ptr_stream:
     ; ptr_m (s[10:11]) += ik_base * 2 + t * nbm1 (s25) + (m_s_mod ? 0 : s * nbm3 (s26))
     s_lshl_b32         s34, s30, 1
     s_lshr_b32         s35, s30, 31
-    s_add_u32          s10, s10, s34
-    s_addc_u32         s11, s11, s35
+    ARCH_S_ADD_U32     s10, s10, s34
+    ARCH_S_ADDC_U32    s11, s11, s35
     LI_ADD_MUL64       s10, s11, s31, s25
     s_cmp_eq_u32       s17, 0
     s_cbranch_scc0     m_s_done
@@ -305,8 +304,8 @@ m_s_done:
     ; ptr_dst (s[12:13]) += ik_base * 4 + t * nbd1 (s27) + s * nbd3 (s28)
     s_lshl_b32         s34, s30, 2
     s_lshr_b32         s35, s30, 30
-    s_add_u32          s12, s12, s34
-    s_addc_u32         s13, s13, s35
+    ARCH_S_ADD_U32     s12, s12, s34
+    ARCH_S_ADDC_U32    s13, s13, s35
     LI_ADD_MUL64       s12, s13, s31, s27
     LI_ADD_MUL64       s12, s13, s32, s28
 
@@ -338,8 +337,8 @@ w_loaded:
         .set _vb, $(8 + _h * 8)
         s_cmp_gt_u32   s15, $(_h)
         s_cbranch_scc0 q_zero_$(_h)
-        s_add_u32      s4, s4, s18
-        s_addc_u32     s5, s5, 0
+        ARCH_S_ADD_U32     s4, s4, s18
+        ARCH_S_ADDC_U32    s5, s5, 0
         s_clause       0x1
         global_load_b128 v[$(_vb):$(_vb + 3)],     v3, s[4:5] offset:0
         global_load_b128 v[$(_vb + 4):$(_vb + 7)], v3, s[4:5] offset:16
@@ -399,7 +398,7 @@ koff_q4:
 koff_done:
 
     ; Loop setup: rem = min(32, n_kv - ik_base) -> s33
-    s_sub_u32          s33, s29, s30
+    ARCH_S_SUB_U32     s33, s29, s30
     s_min_u32          s33, s33, 32
     s_lshl_b32         s44, s21, 2         ; 4 * nbk2
     s_mov_b32          s46, 0x00010001
@@ -418,7 +417,8 @@ koff_done:
     s_cbranch_scc0     skip_id_pref0
     LI_PREF_IDS        56, 59
 skip_id_pref0:
-    s_waitcnt          vmcnt(0) lgkmcnt(0)
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_KM       0
 
     ; Dispatch to type-specialized loop
     s_cmp_eq_u32       s16, 1
@@ -446,29 +446,29 @@ loop_f16:
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     global_load_u16    v5,       v6, s[10:11] offset:0
 
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     LI_PREF_IDS        56, 59
     LI_MUX_4ROWS       68, 0
     global_load_b128   v[48:51], v4, s[6:7] offset:0
     global_load_u16    v52,      v6, s[10:11] offset:8
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32     s10, s10, 16
+    ARCH_S_ADDC_U32    s11, s11, 0
     s_mov_b32          s33, 3
 
 f16_pipe_loop:
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
     LI_F16_DOT4        40
     LI_REDUCE_STORE_4H v5, 0, 0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     LI_PREF_IDS        68, 71
     LI_MUX_4ROWS       56, 0
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     global_load_u16    v5,       v6, s[10:11] offset:0
 
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
     LI_F16_DOT4        48
     LI_REDUCE_STORE_4H v52, 16, 0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     s_cmp_gt_u32       s33, 1
     s_cbranch_scc0     f16_no_pref_a
     LI_PREF_IDS        56, 59
@@ -476,19 +476,19 @@ f16_no_pref_a:
     LI_MUX_4ROWS       68, 0
     global_load_b128   v[48:51], v4, s[6:7] offset:0
     global_load_u16    v52,      v6, s[10:11] offset:8
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
-    s_add_u32          s12, s12, 32
-    s_addc_u32         s13, s13, 0
-    s_sub_u32          s33, s33, 1
+    ARCH_S_ADD_U32     s10, s10, 16
+    ARCH_S_ADDC_U32    s11, s11, 0
+    ARCH_S_ADD_U32     s12, s12, 32
+    ARCH_S_ADDC_U32    s13, s13, 0
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_gt_i32       s33, 0
     s_cbranch_scc1     f16_pipe_loop
 
 f16_pipe_epilogue:
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
     LI_F16_DOT4        40
     LI_REDUCE_STORE_4H v5, 0, 0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     LI_F16_DOT4        48
     LI_REDUCE_STORE_4H v52, 16, 0
     s_branch           done
@@ -496,37 +496,37 @@ f16_pipe_epilogue:
 loop_f16_contig_pipe:
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     global_load_u16    v5,       v6, s[10:11] offset:0
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
     global_load_b128   v[48:51], v4, s[6:7] offset:0
     global_load_u16    v52,      v6, s[10:11] offset:8
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
+    ARCH_S_ADD_U32     s10, s10, 16
+    ARCH_S_ADDC_U32    s11, s11, 0
     s_mov_b32          s33, 3
 
 f16_cpipe_loop:
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
     LI_F16_DOT4        40
     LI_REDUCE_STORE_4H v5, 0, 0
     global_load_b128   v[40:43], v4, s[6:7] offset:0
     global_load_u16    v5,       v6, s[10:11] offset:0
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
 
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
     LI_F16_DOT4        48
     LI_REDUCE_STORE_4H v52, 16, 0
     global_load_b128   v[48:51], v4, s[6:7] offset:0
     global_load_u16    v52,      v6, s[10:11] offset:8
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
-    s_add_u32          s12, s12, 32
-    s_addc_u32         s13, s13, 0
-    s_sub_u32          s33, s33, 1
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
+    ARCH_S_ADD_U32     s10, s10, 16
+    ARCH_S_ADDC_U32    s11, s11, 0
+    ARCH_S_ADD_U32     s12, s12, 32
+    ARCH_S_ADDC_U32    s13, s13, 0
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_gt_i32       s33, 0
     s_cbranch_scc1     f16_cpipe_loop
     s_branch           f16_pipe_epilogue
@@ -557,7 +557,7 @@ f32_active_ok:
     s_cbranch_scc1     f32_contig_load1
     s_cmp_ge_u32       s33, 4
     s_cbranch_scc0     f32_idx_tail
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     LI_MUX_4ROWS       56, 0
     s_cmp_ge_u32       s33, 8
     s_cbranch_scc0     f32_contig_load1
@@ -565,12 +565,12 @@ f32_active_ok:
     s_branch           f32_contig_load1
 f32_idx_tail:
     global_load_b32    v4, v7, s[50:51] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_mul_lo_u32       v4, v4, s21
     v_add_nc_u32       v4, v4, v1
 f32_contig_load1:
     global_load_b128   v[40:43], v4, s[6:7] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     .for _h, 0, 4
         .set _acc, $(44 + _h)
         .set _q0,  $(8 + _h * 8)
@@ -583,10 +583,10 @@ f32_contig_load1:
     global_load_u16    v5,       v6, s[10:11] offset:0
     s_cmp_eq_u32       s52, 0
     s_cbranch_scc0     f32_load2_done
-    s_add_u32          s6, s6, s44
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, s44
+    ARCH_S_ADDC_U32    s7, s7, 0
 f32_load2_done:
-    s_waitcnt          vmcnt(1)
+    ARCH_WAIT_LOAD     1
     .for _h, 0, 4
         .set _acc, $(44 + _h)
         .set _q0,  $(12 + _h * 8)

@@ -6,25 +6,24 @@
 ; Launch: grid = (ceil(ne0 / 32) * 64, ceil(ne1 / 32), ne2), wg = (64, 1, 1)
 ; Kernarg (s[0:1], 48 bytes): ka_cpy_transpose2d
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wg_dims 3
 .lds 4224
 
-    s_mov_b32          s6, s4              ; i2 = wgid_z (read s4 BEFORE overwriting!)
-    s_mov_b32          s5, s3              ; by = wgid_y
-    s_mov_b32          s4, s2              ; bx = wgid_x
+    ARCH_WGID_YZ       s5, s6              ; by = wgid_y, i2 = wgid_z
+    s_mov_b32          s4, $(ARCH_WGID_X)  ; bx = wgid_x
 
     s_load_b256        s[16:23], s[0:1], 0x0
     s_load_b64         s[24:25], s[0:1], 0x20
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     ; s[16:17]=ptr_src, s[18:19]=ptr_dst, s20=ne0, s21=ne1, s22=s_nb0, s23=s_nb2, s24=d_nb1, s25=d_nb2
 
     ; Bijective diagonal tile swizzle: bx' = (bx + by) % gx_tiles
-    s_add_u32          s7, s20, 31
+    ARCH_S_ADD_U32     s7, s20, 31
     s_lshr_b32         s7, s7, 5           ; gx_tiles >= 1
-    s_add_u32          s8, s4, s5
+    ARCH_S_ADD_U32     s8, s4, s5
     v_cvt_f32_u32      v2, s8
     v_cvt_f32_u32      v3, s7
     v_rcp_f32          v3, v3
@@ -34,12 +33,12 @@
     s_mul_i32          s10, s9, s7
     s_cmp_lt_u32       s8, s10
     s_cbranch_scc0     swiz_fix1
-    s_sub_u32          s10, s10, s7
+    ARCH_S_SUB_U32     s10, s10, s7
 swiz_fix1:
-    s_sub_u32          s4, s8, s10
+    ARCH_S_SUB_U32     s4, s8, s10
     s_cmp_ge_u32       s4, s7
     s_cbranch_scc0     swiz_done
-    s_sub_u32          s4, s4, s7
+    ARCH_S_SUB_U32     s4, s4, s7
 swiz_done:
 
     s_lshl_b32         s4, s4, 5           ; x0 = bx' * 32
@@ -53,14 +52,14 @@ swiz_done:
     v_mul_hi_u32       v3, v1, s23
     v_readfirstlane_b32 s7, v2
     v_readfirstlane_b32 s8, v3
-    s_add_u32          s16, s16, s7
-    s_addc_u32         s17, s17, s8
+    ARCH_S_ADD_U32     s16, s16, s7
+    ARCH_S_ADDC_U32    s17, s17, s8
     v_mul_lo_u32       v2, v1, s25
     v_mul_hi_u32       v3, v1, s25
     v_readfirstlane_b32 s7, v2
     v_readfirstlane_b32 s8, v3
-    s_add_u32          s18, s18, s7
-    s_addc_u32         s19, s19, s8
+    ARCH_S_ADD_U32     s18, s18, s7
+    ARCH_S_ADDC_U32    s19, s19, s8
 slice_off_done:
 
     ; Lane decomposition (v0 in 0..63):
@@ -129,7 +128,7 @@ slice_off_done:
     v_lshlrev_b32      v3, 4, v1
     v_add_nc_u32       v5, v5, v3
 
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 
     ; Write 32x32 tile into padded [32][33] LDS
     ds_store_b32       v5, v12 offset:0
@@ -150,7 +149,7 @@ slice_off_done:
     ds_store_b32       v5, v27 offset:3180
 
     ; Single Wave64 -> ZERO s_barrier needed! Only wait for LDS stores!
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
 
     ; --- Step 2: Transposed LDS read -> 4x batched global_store_b128 ---
     ; LDS load base: (tx4 * 4 * 33 + ty) * 4 = tx4 * 528 + ty * 4
@@ -205,7 +204,7 @@ slice_off_done:
     v_cmp_gt_u32       vcc, s21, v6
     s_and_b64          s[34:35], vcc, s[8:9]
 
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
 
     s_and_saveexec_b64 s[36:37], s[28:29]
     global_store_b128  v[7:8], v[12:15], off

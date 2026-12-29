@@ -735,12 +735,12 @@
     "defines": "TILE_SHIFT=6"
   },
   {
-    "kernel": "amd/rdna/rdna35/rms_norm_mul_q8_1_w64.spasm",
+    "kernel": "amd/rdna/rms_norm_mul_q8_1_w64.spasm",
     "name": "rms_norm_mul_q8_1_w64",
     "defines": "IS_ADD=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/rms_norm_mul_q8_1_w64.spasm",
+    "kernel": "amd/rdna/rms_norm_mul_q8_1_w64.spasm",
     "name": "rms_norm_mul_q8_1_w64",
     "defines": "IS_ADD=0"
   },
