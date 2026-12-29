@@ -228,26 +228,28 @@ static struct spasm_kslot * select_portable_mmi_q8_1_kernel(
 
 static struct spasm_kslot * select_portable_mmi_q8_k_grp_kernel(
     struct spasm_ggml_backend_ctx * bctx,
-    enum ggml_type t
+    enum ggml_type t,
+    bool is_swiglu
 ) {
     switch (t) {
-        case GGML_TYPE_Q3_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q3_k");
-        case GGML_TYPE_Q4_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q4_k");
-        case GGML_TYPE_Q5_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q5_k");
-        case GGML_TYPE_Q6_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=q6_k");
-        case GGML_TYPE_IQ4_XS: return SPASM_KD(bctx, "mm_q8_k_mmi_grp", "QUANT=iq4_xs");
+        case GGML_TYPE_Q3_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q3_k,IS_SWIGLU=1"   : "QUANT=q3_k,IS_SWIGLU=0");
+        case GGML_TYPE_Q4_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q4_k,IS_SWIGLU=1"   : "QUANT=q4_k,IS_SWIGLU=0");
+        case GGML_TYPE_Q5_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q5_k,IS_SWIGLU=1"   : "QUANT=q5_k,IS_SWIGLU=0");
+        case GGML_TYPE_Q6_K:   return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=q6_k,IS_SWIGLU=1"   : "QUANT=q6_k,IS_SWIGLU=0");
+        case GGML_TYPE_IQ4_XS: return SPASM_KD(bctx, "mm_q8_k_mmi_grp", is_swiglu ? "QUANT=iq4_xs,IS_SWIGLU=1" : "QUANT=iq4_xs,IS_SWIGLU=0");
         default:               return NULL;
     }
 }
 
 static struct spasm_kslot * select_portable_mmi_q8_1_grp_kernel(
     struct spasm_ggml_backend_ctx * bctx,
-    enum ggml_type t
+    enum ggml_type t,
+    bool is_swiglu
 ) {
     switch (t) {
-        case GGML_TYPE_Q8_0:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", "QUANT=q8_0");
-        case GGML_TYPE_NVFP4:  return SPASM_KD(bctx, "mm_q8_1_mmi_grp", "QUANT=nvfp4");
-        case GGML_TYPE_IQ4_NL: return SPASM_KD(bctx, "mm_q8_1_mmi_grp", "QUANT=iq4_nl");
+        case GGML_TYPE_Q8_0:   return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=q8_0,IS_SWIGLU=1"   : "QUANT=q8_0,IS_SWIGLU=0");
+        case GGML_TYPE_NVFP4:  return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=nvfp4,IS_SWIGLU=1"  : "QUANT=nvfp4,IS_SWIGLU=0");
+        case GGML_TYPE_IQ4_NL: return SPASM_KD(bctx, "mm_q8_1_mmi_grp", is_swiglu ? "QUANT=iq4_nl,IS_SWIGLU=1" : "QUANT=iq4_nl,IS_SWIGLU=0");
         default:               return NULL;
     }
 }
@@ -407,10 +409,10 @@ static enum ggml_status op_mul_mat_id_portable(
         b->nb[2]  <= (size_t)UINT32_MAX;
 
     if (can_cpu_grp) {
-        struct spasm_kslot * q8k_grp = ((K & 255) == 0) ? select_portable_mmi_q8_k_grp_kernel(bctx, as->type) : NULL;
+        struct spasm_kslot * q8k_grp = ((K & 255) == 0) ? select_portable_mmi_q8_k_grp_kernel(bctx, as->type, false) : NULL;
         struct spasm_kslot * q81_grp = NULL;
         if (q8k_grp == NULL && ((K & 31) == 0) && (as->type != GGML_TYPE_NVFP4 || (K & 63) == 0)) {
-            q81_grp = select_portable_mmi_q8_1_grp_kernel(bctx, as->type);
+            q81_grp = select_portable_mmi_q8_1_grp_kernel(bctx, as->type, false);
         }
         if (q8k_grp != NULL || q81_grp != NULL) {
             const uint64_t max_dst_off = ((uint64_t)(n_tok - 1) * dst->nb[2] + (uint64_t)(n_used - 1) * dst->nb[1]) / 4u + (uint64_t)M;
@@ -515,6 +517,7 @@ static enum ggml_status op_mul_mat_id_portable(
                             .nb01      = (uint32_t)as->nb[1],
                             .nb02      = (uint32_t)as->nb[2],
                             .m         = (uint32_t)M,
+                            .ptr_a_up  = 0u,
                         };
                         enum ggml_status st = dispatch_async(
                             bctx, q8k_grp,
@@ -590,8 +593,7 @@ static enum ggml_status op_mul_mat_id_portable(
                             .nb01      = (uint32_t)as->nb[1],
                             .nb02      = (uint32_t)as->nb[2],
                             .m         = (uint32_t)M,
-                            .pad0      = 0u,
-                            .pad1      = 0u,
+                            .ptr_a_up  = 0u,
                         };
                         enum ggml_status st = dispatch_async(
                             bctx, q81_grp,
@@ -1464,6 +1466,210 @@ enum ggml_status op_mul_mat_id_gate_up_swiglu(
     struct ggml_tensor * dst,
     bool merged_gate_up
 ) {
+    if (!arch_is_rdna(bctx->dev_ctx->arch)) {
+        const int64_t K         = w_gate->ne[0];
+        const int64_t M         = dst->ne[0];
+        const int64_t n_experts = w_gate->ne[2];
+        const int64_t n_tok     = ids->ne[1];
+        struct spasm_kslot * q8k_grp = ((K & 255) == 0) ? select_portable_mmi_q8_k_grp_kernel(bctx, w_gate->type, true) : NULL;
+        struct spasm_kslot * q81_grp = NULL;
+        if (q8k_grp == NULL && ((K & 31) == 0) && (w_gate->type != GGML_TYPE_NVFP4 || (K & 63) == 0)) {
+            q81_grp = select_portable_mmi_q8_1_grp_kernel(bctx, w_gate->type, true);
+        }
+        if (q8k_grp == NULL && q81_grp == NULL) {
+            return GGML_STATUS_FAILED;
+        }
+        const uint64_t base_g = tensor_va(w_gate);
+        const uint64_t base_u = merged_gate_up ? (base_g + (uint64_t)M * (uint64_t)w_gate->nb[1]) : tensor_va(w_up);
+        const uint64_t base_b = tensor_va(b);
+        const uint64_t base_c = tensor_va(dst);
+        const uint32_t mm_gx  = (((uint32_t)M + 3u) / 4u) * 32u;
+        const bool can_cache  = (n_tok <= 65535);
+        const uint8_t want_mode = (q8k_grp != NULL) ? 1u : 0u;
+        uint32_t stack_tiles[512 * 20];
+        bctx->graph_skip_replay_capture = true;
+
+        for (int64_t t0 = 0; t0 < n_tok; t0 += 65535) {
+            const uint32_t t_chunk = (uint32_t)((n_tok - t0 > 65535) ? 65535 : (n_tok - t0));
+            uint32_t * heap_tiles = NULL;
+            const int n_tiles = build_cpu_mmi_expert_tiles(
+                ids, dst, M, n_experts, b->ne[1], t0, t_chunk,
+                &heap_tiles, stack_tiles, 512u
+            );
+            if (n_tiles < 0) return GGML_STATUS_ALLOC_FAILED;
+            if (n_tiles == 0) continue;
+            const uint32_t * tiles_ptr = heap_tiles ? heap_tiles : stack_tiles;
+            const size_t total_cols = (size_t)t_chunk * (size_t)b->ne[1];
+            const bool cache_hit = can_cache && bctx->q8_1_valid && bctx->q8_1_mode == want_mode &&
+                bctx->q8_1_src_lo == base_b &&
+                bctx->q8_1_k      == (uint32_t)K &&
+                bctx->q8_1_n      == (uint32_t)b->ne[1] &&
+                bctx->q8_1_ne12   == (uint32_t)n_tok &&
+                bctx->q8_1_nb11   == (uint32_t)b->nb[1] &&
+                bctx->q8_1_nb12   == (uint32_t)b->nb[2];
+
+            if (q8k_grp != NULL) {
+                const uint32_t n_sbs  = (uint32_t)(K / 256);
+                const uint32_t q_gx   = n_sbs * 32u;
+                const size_t qs_bytes = total_cols * (size_t)K;
+                const size_t d_off    = (qs_bytes + 255u) & ~(size_t)255u;
+                const size_t d_bytes  = total_cols * (size_t)n_sbs * 4u;
+                const size_t bs_off   = (d_off + d_bytes + 255u) & ~(size_t)255u;
+                const size_t bs_bytes = total_cols * (size_t)n_sbs * 64u;
+                if (!ensure_q8_1_scratch(bctx, bs_off + bs_bytes)) {
+                    free(heap_tiles);
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
+                const uint64_t ptr_qs = bctx->q8_1_scratch_va;
+                const uint64_t ptr_d  = bctx->q8_1_scratch_va + (uint64_t)d_off;
+                const uint64_t ptr_bs = bctx->q8_1_scratch_va + (uint64_t)bs_off;
+                if (!cache_hit) {
+                    bctx->q8_1_valid = false;
+                    bctx->q8_1_mode  = 0u;
+                    bctx->moe_tiles_valid = false;
+                    struct ka_quantize_q8_k qka = {
+                        .ptr_src   = base_b + (uint64_t)t0 * b->nb[2],
+                        .ptr_qs    = ptr_qs,
+                        .ptr_d     = ptr_d,
+                        .ptr_bsums = ptr_bs,
+                        .n_sbs     = n_sbs,
+                        .nb11      = (uint32_t)b->nb[1],
+                        .nb12      = (uint32_t)b->nb[2],
+                        .n_cols    = (uint32_t)b->ne[1],
+                        .k_bytes   = (uint32_t)K,
+                        .pad       = 0u,
+                    };
+                    bctx->next_no_barrier = false;
+                    enum ggml_status st = dispatch_async(
+                        bctx, SPASM_K(bctx, "quantize_q8_k"),
+                        q_gx, (uint32_t)b->ne[1], t_chunk,
+                        32u, 1u, 1u,
+                        0u, &qka, sizeof(qka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) { free(heap_tiles); return st; }
+                    if (can_cache) {
+                        uint64_t span = (uint64_t)ggml_nbytes(b);
+                        if (b->ne[1] > 1) {
+                            uint64_t s1 = (uint64_t)(b->ne[1] - 1) * (uint64_t)b->nb[1] + (uint64_t)K * 4u;
+                            if (s1 > span) span = s1;
+                        }
+                        if (n_tok > 1) {
+                            uint64_t s2 = (uint64_t)(n_tok - 1) * (uint64_t)b->nb[2] + (uint64_t)K * 4u;
+                            if (s2 > span) span = s2;
+                        }
+                        bctx->q8_1_valid  = true;
+                        bctx->q8_1_mode   = 1u;
+                        bctx->q8_1_src_lo = base_b;
+                        bctx->q8_1_src_hi = base_b + span;
+                        bctx->q8_1_k      = (uint32_t)K;
+                        bctx->q8_1_n      = (uint32_t)b->ne[1];
+                        bctx->q8_1_ne12   = (uint32_t)n_tok;
+                        bctx->q8_1_nb11   = (uint32_t)b->nb[1];
+                        bctx->q8_1_nb12   = (uint32_t)b->nb[2];
+                    }
+                }
+                struct ka_mm_q8_k_mmi_grp mka = {
+                    .ptr_a     = base_g,
+                    .ptr_qs    = ptr_qs,
+                    .ptr_d     = ptr_d,
+                    .ptr_bsums = ptr_bs,
+                    .ptr_c     = base_c + (uint64_t)t0 * dst->nb[2],
+                    .ptr_tiles = (uint64_t)(uintptr_t)tiles_ptr,
+                    .k         = (uint32_t)K,
+                    .nb01      = (uint32_t)w_gate->nb[1],
+                    .nb02      = (uint32_t)w_gate->nb[2],
+                    .m         = (uint32_t)M,
+                    .ptr_a_up  = base_u,
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, q8k_grp,
+                    mm_gx, (uint32_t)n_tiles, 1u,
+                    32u, 1u, 1u,
+                    0u, &mka, sizeof(mka)
+                );
+                free(heap_tiles);
+                if (st != GGML_STATUS_SUCCESS) return st;
+            } else {
+                const uint32_t n_blks = (uint32_t)(K / 32);
+                const uint32_t q_gx   = ((n_blks + 31u) / 32u) * 128u;
+                const size_t qs_bytes = total_cols * (size_t)K;
+                const size_t ds_off   = (qs_bytes + 255u) & ~(size_t)255u;
+                const size_t ds_bytes = total_cols * (size_t)n_blks * 8u;
+                if (!ensure_q8_1_scratch(bctx, ds_off + ds_bytes)) {
+                    free(heap_tiles);
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
+                const uint64_t ptr_qs = bctx->q8_1_scratch_va;
+                const uint64_t ptr_ds = bctx->q8_1_scratch_va + (uint64_t)ds_off;
+                if (!cache_hit) {
+                    bctx->q8_1_valid = false;
+                    bctx->q8_1_mode  = 0u;
+                    bctx->moe_tiles_valid = false;
+                    struct ka_quantize_q8_1 qka = {
+                        .ptr_src = base_b + (uint64_t)t0 * b->nb[2],
+                        .ptr_qs  = ptr_qs,
+                        .ptr_ds  = ptr_ds,
+                        .n_blks  = n_blks,
+                        .nb11    = (uint32_t)b->nb[1],
+                        .nb12    = (uint32_t)b->nb[2],
+                        .n_cols  = (uint32_t)b->ne[1],
+                        .k_bytes = (uint32_t)K,
+                        .pad     = 0u,
+                    };
+                    bctx->next_no_barrier = false;
+                    enum ggml_status st = dispatch_async(
+                        bctx, SPASM_K(bctx, "quantize_q8_1"),
+                        q_gx, (uint32_t)b->ne[1], t_chunk,
+                        128u, 1u, 1u,
+                        0u, &qka, sizeof(qka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) { free(heap_tiles); return st; }
+                    if (can_cache) {
+                        uint64_t span = (uint64_t)ggml_nbytes(b);
+                        if (b->ne[1] > 1) {
+                            uint64_t s1 = (uint64_t)(b->ne[1] - 1) * (uint64_t)b->nb[1] + (uint64_t)K * 4u;
+                            if (s1 > span) span = s1;
+                        }
+                        if (n_tok > 1) {
+                            uint64_t s2 = (uint64_t)(n_tok - 1) * (uint64_t)b->nb[2] + (uint64_t)K * 4u;
+                            if (s2 > span) span = s2;
+                        }
+                        bctx->q8_1_valid  = true;
+                        bctx->q8_1_mode   = 0u;
+                        bctx->q8_1_src_lo = base_b;
+                        bctx->q8_1_src_hi = base_b + span;
+                        bctx->q8_1_k      = (uint32_t)K;
+                        bctx->q8_1_n      = (uint32_t)b->ne[1];
+                        bctx->q8_1_ne12   = (uint32_t)n_tok;
+                        bctx->q8_1_nb11   = (uint32_t)b->nb[1];
+                        bctx->q8_1_nb12   = (uint32_t)b->nb[2];
+                    }
+                }
+                struct ka_mm_q8_1_mmi_grp mka = {
+                    .ptr_a     = base_g,
+                    .ptr_qs    = ptr_qs,
+                    .ptr_ds    = ptr_ds,
+                    .ptr_c     = base_c + (uint64_t)t0 * dst->nb[2],
+                    .ptr_tiles = (uint64_t)(uintptr_t)tiles_ptr,
+                    .k         = (uint32_t)K,
+                    .nb01      = (uint32_t)w_gate->nb[1],
+                    .nb02      = (uint32_t)w_gate->nb[2],
+                    .m         = (uint32_t)M,
+                    .ptr_a_up  = base_u,
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, q81_grp,
+                    mm_gx, (uint32_t)n_tiles, 1u,
+                    32u, 1u, 1u,
+                    0u, &mka, sizeof(mka)
+                );
+                free(heap_tiles);
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
     struct spasm_kslot * kern = NULL;
     if (w_gate->type == GGML_TYPE_Q4_K) {
         kern = SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1");

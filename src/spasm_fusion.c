@@ -6008,6 +6008,7 @@ static bool match_mmid_gate_up_swiglu_sink(
     }
     if (!env_fuse_moe_gu || !glu || glu->op != GGML_OP_GLU ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+        ggml_get_op_params_i32(glu, 1) != 0 ||
         glu->type != GGML_TYPE_F32 || glu->ne[3] != 1 ||
         glu->nb[0] != sizeof(float) ||
         glu->nb[1] > (size_t)UINT32_MAX || glu->nb[2] > (size_t)UINT32_MAX) {
@@ -6102,20 +6103,41 @@ static bool match_mmid_gate_up_swiglu_sink(
     if (!w_gate || !b || !ids || b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float)) {
         return false;
     }
-    const bool ok_type =
-        (w_gate->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1") != NULL) ||
-        (w_gate->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=1") != NULL) ||
-        (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=1") != NULL);
-    if (!ok_type) return false;
-    const int64_t K        = w_gate->ne[0];
-    const int64_t n_used   = ids->ne[0];
-    const int64_t n_tok    = ids->ne[1];
-    const int64_t max_ntok = (w_gate->type == GGML_TYPE_IQ4_XS) ? 3 : 1;
-    if (K < 256 || (K % 256) != 0 || n_used <= 0 || n_tok <= 0 || n_tok > max_ntok ||
-        w_gate->nb[1] > (size_t)UINT32_MAX || w_gate->nb[2] > (size_t)UINT32_MAX ||
-        b->nb[1] > (size_t)UINT32_MAX || b->nb[2] > (size_t)UINT32_MAX ||
-        ids->nb[0] > (size_t)UINT32_MAX || ids->nb[1] > (size_t)UINT32_MAX) {
-        return false;
+    const int64_t K      = w_gate->ne[0];
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    const bool is_cpu    = !arch_is_rdna(bctx->dev_ctx->arch);
+    if (is_cpu) {
+        const bool ok_q8k = ((K & 255) == 0) && (
+            w_gate->type == GGML_TYPE_Q3_K || w_gate->type == GGML_TYPE_Q4_K ||
+            w_gate->type == GGML_TYPE_Q5_K || w_gate->type == GGML_TYPE_Q6_K ||
+            w_gate->type == GGML_TYPE_IQ4_XS);
+        const bool ok_q81 = ((K & 31) == 0) && (
+            w_gate->type == GGML_TYPE_Q8_0 || w_gate->type == GGML_TYPE_IQ4_NL ||
+            (w_gate->type == GGML_TYPE_NVFP4 && (K & 63) == 0));
+        if ((!ok_q8k && !ok_q81) ||
+            w_gate->ne[2] < 1 || w_gate->ne[2] > 4096 ||
+            n_used <= 0 || n_tok <= 0 || n_tok > 65535 ||
+            (glu->nb[1] & 3u) != 0u || (glu->nb[2] & 3u) != 0u ||
+            w_gate->nb[1] != w_up->nb[1] || w_gate->nb[2] != w_up->nb[2] ||
+            w_gate->nb[1] > (size_t)UINT32_MAX || w_gate->nb[2] > (size_t)UINT32_MAX ||
+            b->nb[1] > (size_t)UINT32_MAX || b->nb[2] > (size_t)UINT32_MAX ||
+            ids->nb[0] > (size_t)UINT32_MAX || ids->nb[1] > (size_t)UINT32_MAX) {
+            return false;
+        }
+    } else {
+        const bool ok_type =
+            (w_gate->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1") != NULL) ||
+            (w_gate->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=1") != NULL) ||
+            (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=1") != NULL);
+        if (!ok_type) return false;
+        const int64_t max_ntok = (w_gate->type == GGML_TYPE_IQ4_XS) ? 3 : 1;
+        if (K < 256 || (K % 256) != 0 || n_used <= 0 || n_tok <= 0 || n_tok > max_ntok ||
+            w_gate->nb[1] > (size_t)UINT32_MAX || w_gate->nb[2] > (size_t)UINT32_MAX ||
+            b->nb[1] > (size_t)UINT32_MAX || b->nb[2] > (size_t)UINT32_MAX ||
+            ids->nb[0] > (size_t)UINT32_MAX || ids->nb[1] > (size_t)UINT32_MAX) {
+            return false;
+        }
     }
 
     /* b is quantized into q8_1_scratch first; reject overlap only with weights or ids. */
@@ -6134,13 +6156,15 @@ static bool match_mmid_gate_up_swiglu_sink(
         return false;
     }
 
-    int cons_idx = find_compute_consumer(cgraph, sink_idx, n_nodes, 32, glu, true);
-    if (cons_idx >= 0) {
-        const struct ggml_tensor * cons = ggml_graph_node((struct ggml_cgraph *)cgraph, cons_idx);
-        if (cons->op == GGML_OP_MUL_MAT_ID && cons->src[0] && cons->src[1] && cons->src[2] &&
-            (cons->src[1] == glu || cons->src[1]->view_src == glu)) {
-            if (select_mmid_f32_decode_kernel(bctx, cons->src[0], cons->src[1], cons->src[2], cons) == NULL) {
-                return false;
+    if (!is_cpu) {
+        int cons_idx = find_compute_consumer(cgraph, sink_idx, n_nodes, 32, glu, true);
+        if (cons_idx >= 0) {
+            const struct ggml_tensor * cons = ggml_graph_node((struct ggml_cgraph *)cgraph, cons_idx);
+            if (cons->op == GGML_OP_MUL_MAT_ID && cons->src[0] && cons->src[1] && cons->src[2] &&
+                (cons->src[1] == glu || cons->src[1]->view_src == glu)) {
+                if (select_mmid_f32_decode_kernel(bctx, cons->src[0], cons->src[1], cons->src[2], cons) == NULL) {
+                    return false;
+                }
             }
         }
     }

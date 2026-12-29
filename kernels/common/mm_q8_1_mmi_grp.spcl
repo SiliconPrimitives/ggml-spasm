@@ -16,6 +16,116 @@ include "inc/mm_q8_1_dot.spcl";
 include "inc/vnni_quant.spcl";
 
 const QUANT: str = "nvfp4";
+const IS_SWIGLU: u32 = 0;
+
+fn swiglu_f32(g: f32, u: f32) -> f32 {
+    return (g / (1.0 + exp(0.0 - g))) * u;
+}
+
+// Compute 4 contiguous rows x 1 column keeping B (`vb`, `zb`, `zdb`) in registers across all 4 rows!
+fn dot_q8_1_mmi_4x1(
+    pa0: ptr<u8>,
+    nb01: u32,
+    p_qs_col: ptr<i8>,
+    p_ds_col: ptr<u32>,
+    k: u32,
+    tmp16: shared<u32>,
+    out4: shared<f32>,
+) {
+    let p_qs = p_qs_col as ptr<u32>;
+    let hi8 = lane_id() >= splat(8);
+    let lo8 = lane_id() < splat(8);
+    let mut a0 = splat(0.0); let mut a1 = splat(0.0); let mut a2 = splat(0.0); let mut a3 = splat(0.0);
+    if const QUANT == "nvfp4" {
+        let n_blks64 = k >> 6;
+        let perm_nvfp4 = ((lane_id() >> splat(2)) << splat(1)) | (lane_id() & splat(1));
+        let fp4_lut = vnni_pack_fp4_lut_u8();
+        let v0c = splat(0x0c0c0c0c);
+        for b in 0..n_blks64 {
+            let vb = vload(p_qs + b * 16);
+            let zb = splat(0 as i32) - dot4_u8_i8(v0c, vb, splat(0 as i32));
+            let pd = p_ds_col + b * 4;
+            let zdb = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+            let mut pb = pa0 + b * 36;
+            a0 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(pb + 4, tmp16, perm_nvfp4, fp4_lut), vb, zb) as vec<f32>, vnni_decode_ue4m3_vec(load(pb as ptr<u32>)) * zdb, a0);
+            pb = byte_offset(pb, nb01);
+            a1 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(pb + 4, tmp16, perm_nvfp4, fp4_lut), vb, zb) as vec<f32>, vnni_decode_ue4m3_vec(load(pb as ptr<u32>)) * zdb, a1);
+            pb = byte_offset(pb, nb01);
+            a2 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(pb + 4, tmp16, perm_nvfp4, fp4_lut), vb, zb) as vec<f32>, vnni_decode_ue4m3_vec(load(pb as ptr<u32>)) * zdb, a2);
+            pb = byte_offset(pb, nb01);
+            a3 = fma(dot4_u8_i8(vnni_unpack_nvfp4_64(pb + 4, tmp16, perm_nvfp4, fp4_lut), vb, zb) as vec<f32>, vnni_decode_ue4m3_vec(load(pb as ptr<u32>)) * zdb, a3);
+        }
+    } else if const QUANT == "q8_0" {
+        let n_blks = k >> 5;
+        let v80 = splat(0x80808080);
+        let mut blk: u32 = 0;
+        while blk + 2 <= n_blks {
+            let vb = vload(p_qs + blk * 8);
+            let zb = splat(0 as i32) - dot4_u8_i8(v80, vb, splat(0 as i32));
+            let pd = p_ds_col + blk * 2;
+            let zdb = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+            let mut pb = pa0 + blk * 34;
+            let w0 = select(hi8, vload((pb + 4) as ptr<u32>), vload((pb + 2) as ptr<u32>)) ^ v80;
+            a0 = fma(dot4_u8_i8(w0, vb, zb) as vec<f32>, select(hi8, splat(load((pb + 34) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a0);
+            pb = byte_offset(pb, nb01);
+            let w1 = select(hi8, vload((pb + 4) as ptr<u32>), vload((pb + 2) as ptr<u32>)) ^ v80;
+            a1 = fma(dot4_u8_i8(w1, vb, zb) as vec<f32>, select(hi8, splat(load((pb + 34) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a1);
+            pb = byte_offset(pb, nb01);
+            let w2 = select(hi8, vload((pb + 4) as ptr<u32>), vload((pb + 2) as ptr<u32>)) ^ v80;
+            a2 = fma(dot4_u8_i8(w2, vb, zb) as vec<f32>, select(hi8, splat(load((pb + 34) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a2);
+            pb = byte_offset(pb, nb01);
+            let w3 = select(hi8, vload((pb + 4) as ptr<u32>), vload((pb + 2) as ptr<u32>)) ^ v80;
+            a3 = fma(dot4_u8_i8(w3, vb, zb) as vec<f32>, select(hi8, splat(load((pb + 34) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a3);
+            blk = blk + 2;
+        }
+        if blk < n_blks {
+            let vb = vload_masked(p_qs + blk * 8, lo8, 0);
+            let zb = splat(0 as i32) - dot4_u8_i8(v80, vb, splat(0 as i32));
+            let db0 = bitcast_f32(load(p_ds_col + blk * 2));
+            let mut pb = pa0 + blk * 34;
+            a0 = fma(dot4_u8_i8(vload_masked((pb + 2) as ptr<u32>, lo8, 0) ^ v80, vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a0); pb = byte_offset(pb, nb01);
+            a1 = fma(dot4_u8_i8(vload_masked((pb + 2) as ptr<u32>, lo8, 0) ^ v80, vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a1); pb = byte_offset(pb, nb01);
+            a2 = fma(dot4_u8_i8(vload_masked((pb + 2) as ptr<u32>, lo8, 0) ^ v80, vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a2); pb = byte_offset(pb, nb01);
+            a3 = fma(dot4_u8_i8(vload_masked((pb + 2) as ptr<u32>, lo8, 0) ^ v80, vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a3);
+        }
+    } else {
+        let n_blks = k >> 5;
+        let iq4_lut = vnni_pack_iq4nl_lut_u8();
+        let v80 = splat(0x80808080);
+        let mut blk: u32 = 0;
+        while blk + 2 <= n_blks {
+            let vb = vload(p_qs + blk * 8);
+            let zb = splat(0 as i32) - dot4_u8_i8(v80, vb, splat(0 as i32));
+            let pd = p_ds_col + blk * 2;
+            let zdb = select(hi8, splat(bitcast_f32(load(pd + 2))), splat(bitcast_f32(load(pd))));
+            let mut pb = pa0 + blk * 18;
+            a0 = fma(dot4_u8_i8(vnni_unpack_iq4nl_64(pb, iq4_lut), vb, zb) as vec<f32>, select(hi8, splat(load((pb + 18) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a0); pb = byte_offset(pb, nb01);
+            a1 = fma(dot4_u8_i8(vnni_unpack_iq4nl_64(pb, iq4_lut), vb, zb) as vec<f32>, select(hi8, splat(load((pb + 18) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a1); pb = byte_offset(pb, nb01);
+            a2 = fma(dot4_u8_i8(vnni_unpack_iq4nl_64(pb, iq4_lut), vb, zb) as vec<f32>, select(hi8, splat(load((pb + 18) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a2); pb = byte_offset(pb, nb01);
+            a3 = fma(dot4_u8_i8(vnni_unpack_iq4nl_64(pb, iq4_lut), vb, zb) as vec<f32>, select(hi8, splat(load((pb + 18) as ptr<f16>)), splat(load(pb as ptr<f16>))) * zdb, a3);
+            blk = blk + 2;
+        }
+        if blk < n_blks {
+            let lo4 = lane_id() < splat(4); let hi4 = lane_id() >= splat(4);
+            let vb = vload_masked(p_qs + blk * 8, lo8, 0);
+            let zb = splat(0 as i32) - dot4_u8_i8(v80, vb, splat(0 as i32));
+            let db0 = bitcast_f32(load(p_ds_col + blk * 2));
+            let mut pb = pa0 + blk * 18;
+            let r0 = vload_masked((pb + 2) as ptr<u32>, lo4, 0); let b0 = select(hi4, wave_shuffle_xor(r0, 4), r0);
+            a0 = fma(dot4_u8_i8(lut16_b8(iq4_lut, select(hi4, b0 >> splat(4), b0) & splat(0x0f0f0f0f)), vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a0); pb = byte_offset(pb, nb01);
+            let r1 = vload_masked((pb + 2) as ptr<u32>, lo4, 0); let b1 = select(hi4, wave_shuffle_xor(r1, 4), r1);
+            a1 = fma(dot4_u8_i8(lut16_b8(iq4_lut, select(hi4, b1 >> splat(4), b1) & splat(0x0f0f0f0f)), vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a1); pb = byte_offset(pb, nb01);
+            let r2 = vload_masked((pb + 2) as ptr<u32>, lo4, 0); let b2 = select(hi4, wave_shuffle_xor(r2, 4), r2);
+            a2 = fma(dot4_u8_i8(lut16_b8(iq4_lut, select(hi4, b2 >> splat(4), b2) & splat(0x0f0f0f0f)), vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a2); pb = byte_offset(pb, nb01);
+            let r3 = vload_masked((pb + 2) as ptr<u32>, lo4, 0); let b3 = select(hi4, wave_shuffle_xor(r3, 4), r3);
+            a3 = fma(dot4_u8_i8(lut16_b8(iq4_lut, select(hi4, b3 >> splat(4), b3) & splat(0x0f0f0f0f)), vb, zb) as vec<f32>, splat(load(pb as ptr<f16>) * db0), a3);
+        }
+    }
+    sstore(out4, 0, reduce_sum(a0));
+    sstore(out4, 1, reduce_sum(a1));
+    sstore(out4, 2, reduce_sum(a2));
+    sstore(out4, 3, reduce_sum(a3));
+}
 
 fn vnni_q8_1_bias_step(w: vec<u32>, z_dl: vec<f32>, v_bmul: vec<u32>, pq: ptr<u32>, pd: ptr<u32>, acc: vec<f32>) -> vec<f32> {
     let hi8 = lane_id() >= splat(8);
@@ -134,12 +244,11 @@ fn q8_1_row_multi(
     pa_row: ptr<u8>,
     ptr_qs: ptr<i8>,
     ptr_ds: ptr<u32>,
-    ptr_c: ptr<f32>,
     p_t: ptr<u32>,
     k: u32,
-    row: u32,
     cnt: u32,
     tmp16: shared<u32>,
+    out8: shared<f32>,
 ) {
     let hi8 = lane_id() >= splat(8);
     let lo8 = lane_id() < splat(8);
@@ -203,8 +312,8 @@ fn q8_1_row_multi(
                 let vb1 = vload_masked(pq1 + blk * 8, lo8, 0); a1 = fma(dot4_u8_i8(w, vb1, splat(0 as i32) - dot4_u8_i8(v80, vb1, splat(0 as i32))) as vec<f32>, splat(da0 * bitcast_f32(load(pd1 + blk * 2))), a1);
             }
         }
-        store(ptr_c + load(p_t + 10) + row, reduce_sum(a0));
-        store(ptr_c + load(p_t + 11) + row, reduce_sum(a1));
+        sstore(out8, 0, reduce_sum(a0));
+        sstore(out8, 1, reduce_sum(a1));
     } else if cnt <= 4 {
         let c0 = load(p_t + 2); let c1 = load(p_t + 3); let c2 = load(p_t + 4); let c3 = load(p_t + 5);
         let pq0 = byte_offset(ptr_qs, mul_wide(c0, k)) as ptr<u32>;
@@ -276,10 +385,10 @@ fn q8_1_row_multi(
                 let vb3 = vload_masked(pq3 + blk * 8, lo8, 0); a3 = fma(dot4_u8_i8(w, vb3, splat(0 as i32) - dot4_u8_i8(v80, vb3, splat(0 as i32))) as vec<f32>, splat(da0 * bitcast_f32(load(pd3 + blk * 2))), a3);
             }
         }
-        store(ptr_c + load(p_t + 10) + row, reduce_sum(a0));
-        store(ptr_c + load(p_t + 11) + row, reduce_sum(a1));
-        store(ptr_c + load(p_t + 12) + row, reduce_sum(a2));
-        if cnt >= 4 { store(ptr_c + load(p_t + 13) + row, reduce_sum(a3)); }
+        sstore(out8, 0, reduce_sum(a0));
+        sstore(out8, 1, reduce_sum(a1));
+        sstore(out8, 2, reduce_sum(a2));
+        if cnt >= 4 { sstore(out8, 3, reduce_sum(a3)); }
     } else {
         // cnt = 5..8: 8 register accumulators, 1 DRAM pass over expert weight row!
         let mut a0 = splat(0.0); let mut a1 = splat(0.0); let mut a2 = splat(0.0); let mut a3 = splat(0.0);
@@ -369,14 +478,14 @@ fn q8_1_row_multi(
                 let c7 = load(p_t + 9); let vb7 = vload_masked(byte_offset(ptr_qs, mul_wide(c7, k) + qoff) as ptr<u32>, lo8, 0); a7 = fma(dot4_u8_i8(w, vb7, splat(0 as i32) - dot4_u8_i8(v80, vb7, splat(0 as i32))) as vec<f32>, splat(da0 * bitcast_f32(load(byte_offset(ptr_ds, mul_wide(c7, ds_stride) + doff)))), a7);
             }
         }
-        store(ptr_c + load(p_t + 10) + row, reduce_sum(a0));
-        store(ptr_c + load(p_t + 11) + row, reduce_sum(a1));
-        store(ptr_c + load(p_t + 12) + row, reduce_sum(a2));
-        store(ptr_c + load(p_t + 13) + row, reduce_sum(a3));
-        store(ptr_c + load(p_t + 14) + row, reduce_sum(a4));
-        if cnt > 5 { store(ptr_c + load(p_t + 15) + row, reduce_sum(a5)); }
-        if cnt > 6 { store(ptr_c + load(p_t + 16) + row, reduce_sum(a6)); }
-        if cnt > 7 { store(ptr_c + load(p_t + 17) + row, reduce_sum(a7)); }
+        sstore(out8, 0, reduce_sum(a0));
+        sstore(out8, 1, reduce_sum(a1));
+        sstore(out8, 2, reduce_sum(a2));
+        sstore(out8, 3, reduce_sum(a3));
+        sstore(out8, 4, reduce_sum(a4));
+        if cnt > 5 { sstore(out8, 5, reduce_sum(a5)); }
+        if cnt > 6 { sstore(out8, 6, reduce_sum(a6)); }
+        if cnt > 7 { sstore(out8, 7, reduce_sum(a7)); }
     }
 }
 
@@ -391,12 +500,13 @@ kernel mm_q8_1_mmi_grp(
     nb01: u32,
     nb02: u32,
     m: u32,
-    pad0: u32,
-    pad1: u32,
+    ptr_a_up: ptr<u8>,
 ) {
     shared w_buf: [f32; 256];
     shared lut16: [i32; 16];
     shared tmp16: [u32; 16];
+    shared g8: [f32; 8];
+    shared u8_buf: [f32; 8];
 
     if const W != 16 {
         if const QUANT == "iq4_nl" {
@@ -412,6 +522,7 @@ kernel mm_q8_1_mmi_grp(
         let eid = load(p_t);
         let cnt = load(p_t + 1);
         let pa_exp = byte_offset(ptr_a, mul_wide(eid, nb02));
+        let pa_up_exp = byte_offset(ptr_a_up, mul_wide(eid, nb02));
         let ds_stride = (k >> 5) * 8;
 
         if const W == 16 {
@@ -421,11 +532,34 @@ kernel mm_q8_1_mmi_grp(
                 let p_qs = byte_offset(ptr_qs, mul_wide(c0, k));
                 let p_ds = byte_offset(ptr_ds, mul_wide(c0, ds_stride));
                 let pc = ptr_c + d0 + row0;
-                for r in 0..4 {
-                    let row = row0 + r;
-                    if row < m {
-                        let pa = byte_offset(pa_exp, mul_wide(row, nb01));
-                        store(pc + r, dot_q8_1_mmi_1x1(pa, p_qs, p_ds, k, w_buf, lut16, tmp16));
+                if row0 + 4 <= m {
+                    let pa0 = byte_offset(pa_exp, mul_wide(row0, nb01));
+                    dot_q8_1_mmi_4x1(pa0, nb01, p_qs, p_ds, k, tmp16, g8);
+                    if const IS_SWIGLU != 0 {
+                        let pau0 = byte_offset(pa_up_exp, mul_wide(row0, nb01));
+                        dot_q8_1_mmi_4x1(pau0, nb01, p_qs, p_ds, k, tmp16, u8_buf);
+                        for r in 0..4 {
+                            store(pc + r, swiglu_f32(sload(g8, r), sload(u8_buf, r)));
+                        }
+                    } else {
+                        for r in 0..4 {
+                            store(pc + r, sload(g8, r));
+                        }
+                    }
+                } else {
+                    for r in 0..4 {
+                        let row = row0 + r;
+                        if row < m {
+                            let pa = byte_offset(pa_exp, mul_wide(row, nb01));
+                            let gv = dot_q8_1_mmi_1x1(pa, p_qs, p_ds, k, w_buf, lut16, tmp16);
+                            if const IS_SWIGLU != 0 {
+                                let pau = byte_offset(pa_up_exp, mul_wide(row, nb01));
+                                let uv = dot_q8_1_mmi_1x1(pau, p_qs, p_ds, k, w_buf, lut16, tmp16);
+                                store(pc + r, swiglu_f32(gv, uv));
+                            } else {
+                                store(pc + r, gv);
+                            }
+                        }
                     }
                 }
             } else {
@@ -433,7 +567,22 @@ kernel mm_q8_1_mmi_grp(
                     let row = row0 + r;
                     if row < m {
                         let pa = byte_offset(pa_exp, mul_wide(row, nb01));
-                        q8_1_row_multi(pa, ptr_qs, ptr_ds, ptr_c, p_t, k, row, cnt, tmp16);
+                        q8_1_row_multi(pa, ptr_qs, ptr_ds, p_t, k, cnt, tmp16, g8);
+                        if const IS_SWIGLU != 0 {
+                            let pau = byte_offset(pa_up_exp, mul_wide(row, nb01));
+                            q8_1_row_multi(pau, ptr_qs, ptr_ds, p_t, k, cnt, tmp16, u8_buf);
+                            let mut j: u32 = 0;
+                            while j < cnt {
+                                store(ptr_c + load(p_t + 10 + j) + row, swiglu_f32(sload(g8, j), sload(u8_buf, j)));
+                                j = j + 1;
+                            }
+                        } else {
+                            let mut j: u32 = 0;
+                            while j < cnt {
+                                store(ptr_c + load(p_t + 10 + j) + row, sload(g8, j));
+                                j = j + 1;
+                            }
+                        }
                     }
                 }
             }
@@ -442,13 +591,20 @@ kernel mm_q8_1_mmi_grp(
                 let row = row0 + r;
                 if row < m {
                     let pa = byte_offset(pa_exp, mul_wide(row, nb01));
+                    let pau = byte_offset(pa_up_exp, mul_wide(row, nb01));
                     let mut j: u32 = 0;
                     while j < cnt {
                         let cj = load(p_t + 2 + j);
                         let dj = load(p_t + 10 + j);
                         let p_qs = byte_offset(ptr_qs, mul_wide(cj, k));
                         let p_ds = byte_offset(ptr_ds, mul_wide(cj, ds_stride));
-                        store(ptr_c + dj + row, dot_q8_1_mmi_1x1(pa, p_qs, p_ds, k, w_buf, lut16, tmp16));
+                        let gv = dot_q8_1_mmi_1x1(pa, p_qs, p_ds, k, w_buf, lut16, tmp16);
+                        if const IS_SWIGLU != 0 {
+                            let uv = dot_q8_1_mmi_1x1(pau, p_qs, p_ds, k, w_buf, lut16, tmp16);
+                            store(ptr_c + dj + row, swiglu_f32(gv, uv));
+                        } else {
+                            store(ptr_c + dj + row, gv);
+                        }
                         j = j + 1;
                     }
                 }

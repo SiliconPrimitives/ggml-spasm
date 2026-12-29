@@ -192,6 +192,7 @@ struct ka_mm_q8_k_mmi_grp {
     uint32_t nb01;
     uint32_t nb02;
     uint32_t m;
+    uint64_t ptr_a_up;
 };
 
 struct ka_mm_q8_1_mmi_grp {
@@ -204,8 +205,7 @@ struct ka_mm_q8_1_mmi_grp {
     uint32_t nb01;
     uint32_t nb02;
     uint32_t m;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint64_t ptr_a_up;
 };
 
 struct ka_unary {
