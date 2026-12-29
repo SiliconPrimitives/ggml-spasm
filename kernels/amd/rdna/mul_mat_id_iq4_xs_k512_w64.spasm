@@ -1,0 +1,131 @@
+; RDNA 3.5 (gfx1150) Wave64 Direct-F32 2-Row/Wave 40-VGPR Max-Occupancy MUL_MAT_ID IQ4_XS (K % 512 == 0)
+.include "arch/ops.inc"
+.wave64
+.wg_dims 3
+
+.include "inc/mmi_k512_rdna35_w64_common.inc"
+
+.macro IQ4XS_DECODE_NIB src, tmp_s
+    v_and_b32          v32, s34, \src
+    v_and_b32          v33, s35, \src
+    v_perm_b32         v34, v11, v10, v32
+    v_perm_b32         v35, v13, v12, v32
+    v_lshrrev_b32      v33, 3,   v33
+    v_lshlrev_b32      \tmp_s, 8, v33
+    v_sub_nc_u32       v33, \tmp_s, v33
+    v_bfi_b32          v32, v33, v35, v34
+    v_cvt_f32_ubyte0   v33, v32
+    v_cvt_f32_ubyte1   v34, v32
+    v_cvt_f32_ubyte2   v35, v32
+    v_cvt_f32_ubyte3   v32, v32
+.endm
+
+.macro IQ4XS_IB_STEP qreg, xlo, xhi, wait_lo, wait_hi, tmp_hi, screg, is_first
+    IQ4XS_DECODE_NIB   \qreg, v36
+    ARCH_WAIT_LOAD     \wait_lo
+    v_mul_f32          v36, v33, v$(\xlo + 0)
+    v_fma_f32          v36, v34, v$(\xlo + 1), v36
+    v_fma_f32          v36, v35, v$(\xlo + 2), v36
+    v_fma_f32          v36, v32, v$(\xlo + 3), v36
+    v_add_f32          v$(\xlo + 0), v$(\xlo + 0), v$(\xlo + 1)
+    v_add_f32          v$(\xlo + 2), v$(\xlo + 2), v$(\xlo + 3)
+    v_add_f32          v37, v$(\xlo + 0), v$(\xlo + 2)
+
+    v_lshrrev_b32      \qreg, 4, \qreg
+    IQ4XS_DECODE_NIB   \qreg, \tmp_hi
+    ARCH_WAIT_LOAD     \wait_hi
+    v_fma_f32          v36, v33, v$(\xhi + 0), v36
+    v_fma_f32          v36, v34, v$(\xhi + 1), v36
+    v_fma_f32          v36, v35, v$(\xhi + 2), v36
+    v_fma_f32          v36, v32, v$(\xhi + 3), v36
+    v_add_f32          v$(\xhi + 0), v$(\xhi + 0), v$(\xhi + 1)
+    v_add_f32          v$(\xhi + 2), v$(\xhi + 2), v$(\xhi + 3)
+    v_add_f32          v$(\xhi + 0), v$(\xhi + 0), v$(\xhi + 2)
+    v_add_f32          v37, v37, v$(\xhi + 0)
+    v_fma_f32          v36, s51, v37, v36
+.if \is_first == 1
+    v_mul_f32          v38, v36, \screg
+.else
+    v_fma_f32          v38, v36, \screg, v38
+.endif
+.endm
+
+    K512_PROLOGUE
+
+    ; Lane mapping: half_w = lane>>5, sb = (lane>>4)&1, sb_pair = (lane>>2)&3, l4 = lane&3
+    v_lshrrev_b32      v6,  5, v0
+    v_bfe_u32          v7,  v0, 4, 1
+    v_bfe_u32          v8,  v0, 2, 2
+    v_and_b32          v9,  3, v0
+    v_lshlrev_b32      v4,  3, v8
+    v_lshlrev_b32      v5,  2, v8
+    v_add_nc_u32       v5,  16, v5
+    v_mul_lo_u32       v1,  v6, s53
+    v_mul_lo_u32       v10, v7, 136
+    v_add_nc_u32       v1,  v1, v10
+    v_lshlrev_b32      v2,  5, v8
+    v_lshlrev_b32      v11, 2, v9
+    v_add_nc_u32       v2,  v2, v11
+    v_add_nc_u32       v2,  8,  v2
+    v_add_nc_u32       v2,  v1, v2
+    v_lshlrev_b32      v3,  10, v7
+    v_lshlrev_b32      v10, 8,  v8
+    v_add_nc_u32       v3,  v3, v10
+    v_lshlrev_b32      v10, 4,  v9
+    v_add_nc_u32       v3,  v3, v10
+
+    K512_WAIT_AND_PTR_A
+
+    ; Pre-biased (+128) unsigned kvalues_iq4nl LUT
+    v_mov_b32          v10, 0x3f2d1801
+    v_mov_b32          v11, 0x766a5d4f
+    v_mov_b32          v12, 0xa6998d81
+    v_mov_b32          v13, 0xf1d9c5b5
+    s_mov_b32          s34, 0x07070707
+    s_mov_b32          s35, 0x08080808
+    s_mov_b32          s48, 0x0f0f0f0f
+    s_mov_b32          s49, 0x000000ff
+    s_mov_b32          s51, 0xc3000000
+    s_lshr_b32         s33, s24, 9
+    v_mov_b32          v0,  0
+
+k_loop:
+    s_clause           0x2
+    global_load_b64    v[6:7],   v1, s[16:17] offset:0
+    global_load_b32    v8,       v2, s[16:17] offset:0
+    global_load_b32    v9,       v2, s[16:17] offset:16
+    s_clause           0x3
+    global_load_b128   v[16:19], v3, s[18:19] offset:0
+    global_load_b128   v[20:23], v3, s[18:19] offset:64
+    global_load_b128   v[24:27], v3, s[18:19] offset:128
+    global_load_b128   v[28:31], v3, s[18:19] offset:192
+
+    ARCH_WAIT_LOAD     4
+    v_lshrrev_b32      v32, v4, v7
+    v_lshrrev_b32      v33, v5, v6
+    v_and_b32          v14, 15, v32
+    v_and_b32          v34, 3,  v33
+    v_lshl_or_b32      v14, v34, 4, v14
+    v_add_nc_i32       v14, -32, v14
+    v_cvt_f32_i32      v14, v14
+    v_bfe_u32          v15, v32, 4, 4
+    v_bfe_u32          v34, v33, 2, 2
+    v_lshl_or_b32      v15, v34, 4, v15
+    v_add_nc_i32       v15, -32, v15
+    v_cvt_f32_i32      v15, v15
+
+    IQ4XS_IB_STEP      v8, 16, 20, 3, 2, v38, v14, 1
+    IQ4XS_IB_STEP      v9, 24, 28, 1, 0, v39, v15, 0
+
+    v_fma_mix_f32      v0,  v6,  v38, v0  op_sel:[0,0,0] op_sel_hi:[1,0,0]
+
+    ARCH_S_SUB_U32     s33, s33, 1
+    s_cmp_eq_u32       s33, 0
+    s_cbranch_scc1     reduce
+    ARCH_S_ADD_U32     s16, s16, 272
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s18, s18, 2048
+    ARCH_S_ADDC_U32    s19, s19, 0
+    s_branch           k_loop
+
+    K512_EPILOGUE

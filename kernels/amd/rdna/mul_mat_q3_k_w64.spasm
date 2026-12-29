@@ -1,0 +1,125 @@
+; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave 2x-Pipelined MUL_MAT Q3_K x Q8_1 -> F32
+; - 16 lanes/superblock (4 superblocks = 1024 elems = 440 B/iter), 2x software-pipelined weights
+; - Each lane owns 16 elems (1 x b128 hmask, 1 x b128 qs, 3 x u16 hdr, 1 x b128 x_qs, 1 x b64 x_ds)
+; - ZERO LDS, ZERO barriers, 44 VGPRs (16 Wave64s/SIMD max occupancy!), handles ANY K >= 256 && K % 256 == 0
+; Launch: grid = (M * 64, N, ne12), wg = (64, 1, 1)
+; Kernarg: ka_mul_mat_q8_1 (64 bytes)
+
+.include "arch/ops.inc"
+.wave64
+.wg_dims 3
+
+.include "inc/mm_w64_rdna35_common.inc"
+
+.macro Q3K_LOAD_BANK b
+    s_clause           0x4
+    global_load_u16    v$(\b),             v1, s[16:17] offset:108
+    global_load_u16    v$(\b + 1),         v4, s[16:17] offset:0
+    global_load_u16    v$(\b + 2),         v5, s[16:17] offset:0
+    global_load_b128   v[$(\b + 3):$(\b + 6)],  v2, s[16:17] offset:0
+    global_load_b128   v[$(\b + 7):$(\b + 10)], v3, s[16:17] offset:0
+.endm
+
+.macro Q3K_COMPUTE_BANK b
+    .for _d, 0, 4
+    v_lshrrev_b32      v42, v7, v$(\b + 7 + _d)
+    v_and_b32          v42, s34, v42
+    v_lshrrev_b32      v43, v6, v$(\b + 3 + _d)
+    v_and_b32          v43, s35, v43
+    v_lshl_or_b32      v42, v43, 2, v42
+      .if _d == 0
+    v_dot4_i32_i8      v$(\b + 3), v42, v$(36 + _d), 0
+      .else
+    v_dot4_i32_i8      v$(\b + 3), v42, v$(36 + _d), v$(\b + 3)
+      .endif
+    .endfor
+    v_bfe_i32          v42, v41, v10, 16
+    v_lshlrev_b32      v42, 2, v42
+    v_sub_nc_u32       v$(\b + 3), v$(\b + 3), v42
+    v_lshrrev_b32      v42, v8, v$(\b + 1)
+    v_and_b32          v42, 15, v42
+    v_lshrrev_b32      v43, v9, v$(\b + 2)
+    v_and_b32          v43, 3, v43
+    v_lshl_or_b32      v42, v43, 4, v42
+    v_add_nc_u32       v42, 0xffffffe0, v42
+    v_mul_lo_u32       v$(\b + 3), v$(\b + 3), v42
+    v_cvt_f32_i32      v$(\b + 3), v$(\b + 3)
+    v_cvt_f32_f16      v42, v$(\b)
+    v_mul_f32          v42, v42, v40
+    v_fma_f32          v0, v$(\b + 3), v42, v0
+.endm
+
+.macro PIPE_LOAD_W_A
+    Q3K_LOAD_BANK      14
+.endm
+.macro PIPE_LOAD_W_B
+    Q3K_LOAD_BANK      25
+.endm
+.macro PIPE_LOAD_X_TAIL
+    s_clause           0x1
+    global_load_b128   v[36:39], v12, s[18:19] offset:0
+    global_load_b64    v[40:41], v13, s[20:21] offset:0
+.endm
+.macro PIPE_LOAD_X_STEP
+    PIPE_LOAD_X_TAIL
+    ARCH_S_ADD_U32     s16, s16, 440
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s18, s18, 1024
+    ARCH_S_ADDC_U32    s19, s19, 0
+    ARCH_S_ADD_U32     s20, s20, 256
+    ARCH_S_ADDC_U32    s21, s21, 0
+.endm
+.macro PIPE_COMPUTE_A
+    Q3K_COMPUTE_BANK   14
+.endm
+.macro PIPE_COMPUTE_B
+    Q3K_COMPUTE_BANK   25
+.endm
+
+    MM_W64_Q8_1_PROLOGUE_VALU
+
+    v_lshrrev_b32      v11, 4, v0
+    v_and_b32          v14, 15, v0
+    v_lshrrev_b32      v6,  1, v14
+    v_and_b32          v15, 1, v14
+    v_mul_lo_u32       v1, v11, 110
+    v_lshlrev_b32      v16, 4, v15
+    v_add_nc_u32       v2, v1, v16
+    v_lshrrev_b32      v17, 2, v6
+    v_lshlrev_b32      v17, 5, v17
+    v_add_nc_u32       v3, 32, v17
+    v_add_nc_u32       v3, v3, v2
+    v_and_b32          v7, 3, v6
+    v_lshlrev_b32      v7, 1, v7
+    v_add_nc_u32       v4, 96, v7
+    v_add_nc_u32       v4, v1, v4
+    v_and_b32          v17, 1, v6
+    v_lshlrev_b32      v17, 1, v17
+    v_add_nc_u32       v5, 104, v17
+    v_add_nc_u32       v5, v1, v5
+    v_lshrrev_b32      v8, 2, v6
+    v_lshlrev_b32      v8, 2, v8
+    v_lshlrev_b32      v17, 3, v15
+    v_add_nc_u32       v8, v8, v17
+    v_lshrrev_b32      v9, 1, v6
+    v_lshlrev_b32      v9, 1, v9
+    v_add_nc_u32       v9, v9, v17
+    v_lshlrev_b32      v10, 4, v15
+    v_lshlrev_b32      v12, 4, v0
+    v_lshlrev_b32      v13, 6, v11
+    v_lshlrev_b32      v17, 3, v6
+    v_add_nc_u32       v13, v13, v17
+
+    s_mov_b32          s34, 0x03030303
+    s_mov_b32          s35, 0x01010101
+    s_lshr_b32         s50, s24, 8
+    s_lshr_b32         s33, s50, 2
+    s_and_b32          s51, s50, 3
+    v_mov_b32          v0, 0
+
+    MM_W64_2X_PIPE_LOOP 5, s51, v11, 42, 43
+
+reduce:
+    MM_W64_REDUCE_DPP_4LANE_BODY v0, 22, 23, 0
+done:
+    s_endpgm

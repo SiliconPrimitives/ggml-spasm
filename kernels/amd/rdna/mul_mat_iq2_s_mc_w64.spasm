@@ -1,0 +1,53 @@
+; RDNA 3.5 (gfx1150) Wave64 2-Row x 4-Col Multi-Column LDS-LUT MUL_MAT IQ2_S x Q8_1 -> F32
+.include "arch/ops.inc"
+.include "inc/iq_sign_macros.inc"
+.equ IQ_BLK_BYTES, 82
+.equ IQ_LUT_BYTES, 8192
+.equ IQ_RAW_LOADS, 5
+.equ IQ_SCALE_HEX, 0x3e000000
+
+.macro iq_mc_lane_offsets
+    v_lshlrev_b32      v2,  2, v38
+    v_lshlrev_b32      v41, 1, v39
+    v_add_nc_u32       v2,  2, v2
+    v_add_nc_u32       v2,  v2, v41
+    v_add_nc_u32       v2,  v1, v2
+    v_add_nc_u32       v5,  66, v38
+    v_add_nc_u32       v5,  v1, v5
+    v_lshlrev_b32      v17, 2, v39
+.endm
+
+.macro iq_mc_raw_loads ptr_s, b
+    s_clause           0x4
+    global_load_u16    v$(\b),     v1, \ptr_s offset:0
+    global_load_u16    v$(\b + 1), v2, \ptr_s offset:0
+    global_load_u16    v$(\b + 2), v2, \ptr_s offset:32
+    global_load_u8     v$(\b + 3), v5, \ptr_s offset:0
+    global_load_u8     v$(\b + 4), v5, \ptr_s offset:8
+.endm
+
+.macro iq_mc_lds_lut_extract b
+    v_lshrrev_b32      v38, v17, v$(\b + 3)
+.for p, 0, 2
+    v_bfe_u32          v37, v$(\b + 1), $(p * 8), 8
+    v_bfe_u32          v39, v38, $(p * 2), 2
+    v_lshl_or_b32      v37, v39, 8, v37
+    v_lshlrev_b32      v37, 3, v37
+    ds_load_b64        v[$(24 + p*2):$(25 + p*2)], v37
+.endr
+    v_mov_b32          v15, v$(\b + 2)
+    v_bfe_u32          v37, v$(\b + 4), v17, 4
+    v_lshl_or_b32      v37, v37, 1, 1
+    v_cvt_f32_u32      v37, v37
+    v_cvt_f32_f16      v23, v$(\b)
+    v_mul_f32          v23, s47, v23
+    v_mul_f32          v23, v23, v37
+.endm
+
+.macro iq_mc_apply_signs
+.for j, 0, 4
+    iq_sign4_apply     v$(24 + j), v15, $(j * 4), v37, v38, v39, s44, s45, s46
+.endr
+.endm
+
+.include "inc/mul_mat_iq_mc_rdna35_w64.inc"

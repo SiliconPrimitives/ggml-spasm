@@ -11,15 +11,15 @@
     s_mul_i32          s8,  s6,  s32
     s_cmp_eq_u32       s33, 0
     s_cselect_b32      s9,  0,   s7
-    s_add_u32          s8,  s8,  s9
+    ARCH_S_ADD_U32     s8,  s8,  s9
     s_mul_i32          s14, s8,  s26
     s_mul_hi_u32       s15, s8,  s26
-    s_add_u32          s$(52 + _c * 2), s18, s14
-    s_addc_u32         s$(53 + _c * 2), s19, s15
+    ARCH_S_ADD_U32     s$(52 + _c * 2), s18, s14
+    ARCH_S_ADDC_U32    s$(53 + _c * 2), s19, s15
     s_mul_i32          s14, s8,  s10
     s_mul_hi_u32       s15, s8,  s10
-    s_add_u32          s$(60 + _c * 2), s20, s14
-    s_addc_u32         s$(61 + _c * 2), s21, s15
+    ARCH_S_ADD_U32     s$(60 + _c * 2), s20, s14
+    ARCH_S_ADDC_U32    s$(61 + _c * 2), s21, s15
     .endfor
 \done_lbl:
 .endm
@@ -69,12 +69,12 @@
     s_and_b32          s7,  \s_packed, 0xffff
     s_mul_i32          s14, s7,  s30
     s_mul_hi_u32       s15, s7,  s30
-    s_add_u32          s8,  s22, s14
-    s_addc_u32         s9,  s23, s15
+    ARCH_S_ADD_U32     s8,  s22, s14
+    ARCH_S_ADDC_U32    s9,  s23, s15
     s_mul_i32          s14, s6,  s31
     s_mul_hi_u32       s15, s6,  s31
-    s_add_u32          s8,  s8,  s14
-    s_addc_u32         s9,  s9,  s15
+    ARCH_S_ADD_U32     s8,  s8,  s14
+    ARCH_S_ADDC_U32    s9,  s9,  s15
 .endm
 
 .macro GRP8_REDUCE_STORE_64 v_tmp
@@ -108,7 +108,7 @@ chunk_done:
     s_cmp_gt_u32       s39, 4
     s_cbranch_scc0     done
     s_mov_b32          s85, 1
-    s_sub_u32          s50, s39, 4
+    ARCH_S_SUB_U32     s50, s39, 4
     s_mov_b32          s68, s76
     s_mov_b32          s69, s77
     s_mov_b32          s70, s78
@@ -172,53 +172,53 @@ done:
 
 .macro GRP8_DOT_COLS nc, v_qs, v_ds, qlo0, t0
 .if \nc == 1
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     GRP8_DOT_COL       16, \qlo0, \t0, v0
 .elif \nc == 2
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     GRP8_DOT_COL       16, \qlo0, \t0, v0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     GRP8_DOT_COL       40, \qlo0, \t0, v1
 .elif \nc == 3
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     GRP8_DOT_COL       16, \qlo0, \t0, v0
     GRP8_LOAD_X_BANK   16, \v_qs, \v_ds, 56, 57, 64, 65
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     GRP8_DOT_COL       40, \qlo0, \t0, v1
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     GRP8_DOT_COL       16, \qlo0, \t0, v2
 .elif \nc == 4
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     GRP8_DOT_COL       16, \qlo0, \t0, v0
     GRP8_LOAD_X_BANK   16, \v_qs, \v_ds, 56, 57, 64, 65
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     GRP8_DOT_COL       40, \qlo0, \t0, v1
     GRP8_LOAD_X_BANK   40, \v_qs, \v_ds, 58, 59, 66, 67
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     GRP8_DOT_COL       16, \qlo0, \t0, v2
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     GRP8_DOT_COL       40, \qlo0, \t0, v3
 .endif
 .endm
 
 ; Complete 1-row/wave Expert-Grouped MUL_MAT_ID Q4_K (is_q5k=0) or Q5_K (is_q5k=1) x Q8_1 -> F32 kernel
 .macro GRP8_1ROW_Q4K_Q5K is_q5k
-    s_mov_b32          s36, s2
-    s_mov_b32          s37, s3
+    s_mov_b32          s36, $(ARCH_WGID_X)
+    ARCH_WGID_Y        s37
 
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b64         s[32:33], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_ge_u32       s36, s27
     s_cbranch_scc1     done
 
     s_lshl_b32         s4,  s37, 6
-    s_add_u32          s24, s24, s4
-    s_addc_u32         s25, s25, 0
+    ARCH_S_ADD_U32     s24, s24, s4
+    ARCH_S_ADDC_U32    s25, s25, 0
     s_load_b64         s[38:39], s[24:25], 0x0
     s_load_b256        s[72:79], s[24:25], 0x8
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_eq_i32       s38, -1
     s_cbranch_scc1     done
@@ -226,20 +226,20 @@ done:
     s_cbranch_scc1     done
 
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
 
     s_cmp_lt_i32       s38, 0
     s_cbranch_scc1     zero_out
 
     s_mul_i32          s14, s36, s28
     s_mul_hi_u32       s15, s36, s28
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s38, s29
     s_mul_hi_u32       s15, s38, s29
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mov_b32          s80, s16
     s_mov_b32          s81, s17
 
@@ -350,7 +350,7 @@ nc$(_nc)_loop:
     global_load_b128   v[12:15], v5, s[16:17] offset:0
 .endif
     GRP8_LOAD_X_BANK   16, v$(_vqs), v$(_vds), 52, 53, 60, 61
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
   .if _nc >= 2
     GRP8_LOAD_X_BANK   40, v$(_vqs), v$(_vds), 54, 55, 62, 63
   .endif
@@ -373,16 +373,16 @@ nc$(_nc)_loop:
 
     GRP8_DOT_COLS      $(_nc), v$(_vqs), v$(_vds), $(_qlo), $(_tmp)
 
-    s_add_u32          s16, s16, $(_step)
-    s_addc_u32         s17, s17, 0
+    ARCH_S_ADD_U32     s16, s16, $(_step)
+    ARCH_S_ADDC_U32    s17, s17, 0
     .for _c, 0, _nc
-    s_add_u32          s$(52 + _c * 2), s$(52 + _c * 2), 2048
-    s_addc_u32         s$(53 + _c * 2), s$(53 + _c * 2), 0
-    s_add_u32          s$(60 + _c * 2), s$(60 + _c * 2), 512
-    s_addc_u32         s$(61 + _c * 2), s$(61 + _c * 2), 0
+    ARCH_S_ADD_U32     s$(52 + _c * 2), s$(52 + _c * 2), 2048
+    ARCH_S_ADDC_U32    s$(53 + _c * 2), s$(53 + _c * 2), 0
+    ARCH_S_ADD_U32     s$(60 + _c * 2), s$(60 + _c * 2), 512
+    ARCH_S_ADDC_U32    s$(61 + _c * 2), s$(61 + _c * 2), 0
     .endfor
 
-    s_sub_u32          s$(_cnt), s$(_cnt), 1
+    ARCH_S_SUB_U32     s$(_cnt), s$(_cnt), 1
     s_cmp_eq_u32       s$(_cnt), 0
     s_cbranch_scc0     nc$(_nc)_loop
 

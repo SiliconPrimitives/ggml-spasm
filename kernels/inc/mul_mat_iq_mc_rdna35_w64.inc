@@ -22,7 +22,6 @@
     .error "mul_mat_iq_mc_rdna35_w64.inc: caller must define IQ_RAW_LOADS"
 .endif
 
-.arch gfx1150
 .wave64
 .wg_dims 3
 .lds $(IQ_LUT_BYTES)
@@ -72,31 +71,31 @@
     global_load_b32    v58,      v4, s[66:67] offset:0
     iq_mc_raw_loads    s[6:7], 32
 
-    s_waitcnt          vmcnt($(IQ_RAW_LOADS))
+    ARCH_WAIT_LOAD     $(IQ_RAW_LOADS)
     iq_mc_lds_lut_extract 18
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     iq_mc_dot_4cols    v28, v29, v30, v31
 
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     iq_mc_lds_lut_extract 32
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     iq_mc_dot_4cols    v59, v60, v61, v62
 .endm
 
-    s_mov_b32          s38, s4             ; z = wgid_z
-    s_lshl_b32         s37, s3, 2          ; col0 = wgid_y * 4
-    s_lshl_b32         s36, s2, 1          ; row0 = wgid_x * 2
+    ARCH_WGID_YZ       s37, s38            ; y = wgid_y, z = wgid_z
+    s_lshl_b32         s37, s37, 2         ; col0 = wgid_y * 4
+    s_lshl_b32         s36, $(ARCH_WGID_X), 1 ; row0 = wgid_x * 2
 
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b64         s[54:55], s[0:1], 0x40 ; ptr_lut
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
     s_cmp_ge_u32       s37, s31
     s_cbranch_scc1     done
-    s_sub_u32          s48, s30, s36       ; rem_rows = M - row0
-    s_sub_u32          s49, s31, s37       ; rem_cols = N - col0
+    ARCH_S_SUB_U32     s48, s30, s36; rem_rows = M - row0
+    ARCH_S_SUB_U32     s49, s31, s37; rem_cols = N - col0
     s_mov_b32          s39, s38
     s_cmp_eq_u32       s29, 0
     s_cbranch_scc1     head_a_done
@@ -105,86 +104,86 @@ head_a_done:
     ; ptr_c += col0 * nb1 + z * nb2 + row0 * 4
     s_mul_i32          s14, s37, s27
     s_mul_hi_u32       s15, s37, s27
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_mul_i32          s14, s38, s28
     s_mul_hi_u32       s15, s38, s28
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
 
     ; Populate LDS LUT (single Wave64 = 0 barriers!)
     v_lshlrev_b32      v37, 4, v0          ; lane * 16
 .equ _LUT_CHUNKS, IQ_LUT_BYTES / 1024
 .if _LUT_CHUNKS == 1
     global_load_b128   v[10:13], v37, s[54:55] offset:0
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     ds_store_b128      v37, v[10:13] offset:0
 .else
     .for c, 0, _LUT_CHUNKS, 2
         .if c > 0 && (c % 4) == 0
-            s_add_u32          s54, s54, 4096
-            s_addc_u32         s55, s55, 0
+            ARCH_S_ADD_U32     s54, s54, 4096
+            ARCH_S_ADDC_U32    s55, s55, 0
         .endif
         s_clause           0x1
         global_load_b128   v[10:13], v37, s[54:55] offset:$((c % 4) * 1024)
         global_load_b128   v[18:21], v37, s[54:55] offset:$(((c % 4) + 1) * 1024)
-        s_waitcnt          vmcnt(1)
+        ARCH_WAIT_LOAD     1
         ds_store_b128      v37, v[10:13] offset:$(c * 1024)
-        s_waitcnt          vmcnt(0)
+        ARCH_WAIT_LOAD     0
         ds_store_b128      v37, v[18:21] offset:$((c + 1) * 1024)
     .endr
 .endif
 
     ; Q8_1 column pointers (4 columns, clamped to col0 for OOB cols)
     s_mul_i32          s8, s38, s31
-    s_add_u32          s8, s8, s37         ; col_idx0 = z * N + col0
+    ARCH_S_ADD_U32     s8, s8, s37; col_idx0 = z * N + col0
     s_mul_i32          s14, s8, s24
     s_mul_hi_u32       s15, s8, s24
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
     s_lshr_b32         s9, s24, 2          ; ds_col_stride = K / 4
     s_mul_i32          s14, s8, s9
     s_mul_hi_u32       s15, s8, s9
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
     s_cmp_ge_u32       s49, 2
     s_cselect_b32      s14, s24, 0
     s_cselect_b32      s15, s9,  0
-    s_add_u32          s56, s18, s14
-    s_addc_u32         s57, s19, 0
-    s_add_u32          s58, s20, s15
-    s_addc_u32         s59, s21, 0
+    ARCH_S_ADD_U32     s56, s18, s14
+    ARCH_S_ADDC_U32    s57, s19, 0
+    ARCH_S_ADD_U32     s58, s20, s15
+    ARCH_S_ADDC_U32    s59, s21, 0
     s_cmp_ge_u32       s49, 3
     s_cselect_b32      s14, s24, 0
     s_cselect_b32      s15, s9,  0
-    s_add_u32          s60, s56, s14
-    s_addc_u32         s61, s57, 0
-    s_add_u32          s62, s58, s15
-    s_addc_u32         s63, s59, 0
+    ARCH_S_ADD_U32     s60, s56, s14
+    ARCH_S_ADDC_U32    s61, s57, 0
+    ARCH_S_ADD_U32     s62, s58, s15
+    ARCH_S_ADDC_U32    s63, s59, 0
     s_cmp_ge_u32       s49, 4
     s_cselect_b32      s14, s24, 0
     s_cselect_b32      s15, s9,  0
-    s_add_u32          s64, s60, s14
-    s_addc_u32         s65, s61, 0
-    s_add_u32          s66, s62, s15
-    s_addc_u32         s67, s63, 0
+    ARCH_S_ADD_U32     s64, s60, s14
+    ARCH_S_ADDC_U32    s65, s61, 0
+    ARCH_S_ADD_U32     s66, s62, s15
+    ARCH_S_ADDC_U32    s67, s63, 0
 
     ; ptr_a0, ptr_a1
     s_mul_i32          s14, s36, s25
     s_mul_hi_u32       s15, s36, s25
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s39, s26
     s_mul_hi_u32       s15, s39, s26
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_cmp_ge_u32       s48, 2
     s_cselect_b32      s14, s25, 0
-    s_add_u32          s6,  s16, s14
-    s_addc_u32         s7,  s17, 0
+    ARCH_S_ADD_U32     s6,  s16, s14
+    ARCH_S_ADDC_U32    s7,  s17, 0
 
     ; Lane mapping (v0 = 0..63): sb = lane>>4 (0..3), ib = (lane>>1)&7 (0..7), half = lane&1
     v_lshrrev_b32      v8,  4, v0
@@ -209,25 +208,25 @@ head_a_done:
 .irp r, v28, v29, v30, v31, v59, v60, v61, v62
     v_mov_b32          \r, 0
 .endr
-    s_waitcnt          lgkmcnt(0)          ; ensure LDS LUT init complete
+    ARCH_WAIT_DS       0; ensure LDS LUT init complete
     s_cmp_eq_u32       s33, 0
     s_cbranch_scc1     do_tail
 
 k_loop:
     iq_mc_body_2row_4col
-    s_add_u32          s16, s16, $(IQ_BLK_BYTES * 4)
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s6,  s6,  $(IQ_BLK_BYTES * 4)
-    s_addc_u32         s7,  s7,  0
+    ARCH_S_ADD_U32     s16, s16, $(IQ_BLK_BYTES * 4)
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s6,  s6,  $(IQ_BLK_BYTES * 4)
+    ARCH_S_ADDC_U32    s7,  s7,  0
 .for c, 0, 4
     .equ SQ, (c == 0) ? 18 : (56 + (c - 1) * 4)
     .equ SD, (c == 0) ? 20 : (58 + (c - 1) * 4)
-    s_add_u32          s$(SQ), s$(SQ), 1024
-    s_addc_u32         s$(SQ + 1), s$(SQ + 1), 0
-    s_add_u32          s$(SD), s$(SD), 256
-    s_addc_u32         s$(SD + 1), s$(SD + 1), 0
+    ARCH_S_ADD_U32     s$(SQ), s$(SQ), 1024
+    ARCH_S_ADDC_U32    s$(SQ + 1), s$(SQ + 1), 0
+    ARCH_S_ADD_U32     s$(SD), s$(SD), 256
+    ARCH_S_ADDC_U32    s$(SD + 1), s$(SD + 1), 0
 .endr
-    s_sub_u32          s33, s33, 1
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_lg_u32       s33, 0
     s_cbranch_scc1     k_loop
 
@@ -281,8 +280,8 @@ store_out:
     .if c > 0
         s_cmp_ge_u32   s49, $(c + 1)
         s_cbranch_scc0 done
-        s_add_u32      s22, s22, s27
-        s_addc_u32     s23, s23, 0
+        ARCH_S_ADD_U32     s22, s22, s27
+        ARCH_S_ADDC_U32    s23, s23, 0
     .endif
     global_store_b32   v3, v$(28 + c), s[22:23] offset:0
     s_cmp_ge_u32       s48, 2

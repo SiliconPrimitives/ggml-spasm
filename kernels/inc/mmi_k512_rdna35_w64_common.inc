@@ -2,13 +2,12 @@
 ; Kernarg: ka_mul_mat_id_f32 (96 bytes)
 
 .macro K512_PROLOGUE
-    s_mov_b32          s38, s4             ; t = wgid_z
-    s_mov_b32          s37, s3             ; e = wgid_y
-    s_lshl_b32         s36, s2, 1          ; row0 = wgid_x * 2
+    ARCH_WGID_YZ       s37, s38            ; e = wgid_y, t = wgid_z
+    s_lshl_b32         s36, $(ARCH_WGID_X), 1 ; row0 = wgid_x * 2
 
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b256        s[40:47], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_ge_u32       s36, s31
     s_cbranch_scc1     done
@@ -16,12 +15,12 @@
     ; Issue expert_id load early
     s_mul_i32          s14, s37, s40
     s_mul_hi_u32       s15, s37, s40
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_mul_i32          s14, s38, s41
     s_mul_hi_u32       s15, s38, s41
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_load_b32         s39, s[22:23], 0x0
 
     ; Optional fused routing scale load
@@ -31,58 +30,58 @@
     s_cbranch_scc1     scale_load_done
     s_mul_i32          s14, s37, s44
     s_mul_hi_u32       s15, s37, s44
-    s_add_u32          s42, s42, s14
-    s_addc_u32         s43, s43, s15
+    ARCH_S_ADD_U32     s42, s42, s14
+    ARCH_S_ADDC_U32    s43, s43, s15
     s_mul_i32          s14, s38, s45
     s_mul_hi_u32       s15, s38, s45
-    s_add_u32          s42, s42, s14
-    s_addc_u32         s43, s43, s15
+    ARCH_S_ADD_U32     s42, s42, s14
+    ARCH_S_ADDC_U32    s43, s43, s15
     s_load_b32         s50, s[42:43], 0x0
 scale_load_done:
 
     ; ptr_c += e * nb1 + t * nb2 + row0 * 4
     s_mul_i32          s14, s37, s29
     s_mul_hi_u32       s15, s37, s29
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
     s_mul_i32          s14, s38, s30
     s_mul_hi_u32       s15, s38, s30
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, 0
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, 0
 
     ; ptr_b += e * nb11 + t * nb12
     s_mul_i32          s14, s37, s27
     s_mul_hi_u32       s15, s37, s27
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
     s_mul_i32          s14, s38, s28
     s_mul_hi_u32       s15, s38, s28
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
 
     ; row1 stride (0 if odd tail)
-    s_add_u32          s14, s36, 1
+    ARCH_S_ADD_U32     s14, s36, 1
     s_cmp_lt_u32       s14, s31
     s_cselect_b32      s53, s25, 0
 .endm
 
 .macro K512_WAIT_AND_PTR_A
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     s_cmp_lt_i32       s39, 0
     s_cbranch_scc1     zero_out
 
     ; ptr_a += row0 * nb01 + expert_id * nb02
     s_mul_i32          s14, s36, s25
     s_mul_hi_u32       s15, s36, s25
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s39, s26
     s_mul_hi_u32       s15, s39, s26
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
 .endm
 
 .macro K512_EPILOGUE

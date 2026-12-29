@@ -11,63 +11,63 @@
 .if IS_SWIGLU == 0
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b128        s[40:43], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
   .if \has_rem == 1
-    s_sub_u32          s48, s30, s36       ; rem_rows = M - row0
+    ARCH_S_SUB_U32     s48, s30, s36; rem_rows = M - row0
   .endif
     s_mul_i32          s14, s37, s29
     s_mul_hi_u32       s15, s37, s29
-    s_add_u32          s40, s40, s14
-    s_addc_u32         s41, s41, s15
+    ARCH_S_ADD_U32     s40, s40, s14
+    ARCH_S_ADDC_U32    s41, s41, s15
     s_mul_i32          s14, s38, s42
     s_mul_hi_u32       s15, s38, s42
-    s_add_u32          s40, s40, s14
-    s_addc_u32         s41, s41, s15
+    ARCH_S_ADD_U32     s40, s40, s14
+    ARCH_S_ADDC_U32    s41, s41, s15
     s_load_b32         s39, s[40:41], 0x0
     ; ptr_c += e * nb1 + t * nb2 + row0 * 4
     s_mul_i32          s14, s37, s27
     s_mul_hi_u32       s15, s37, s27
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_mul_i32          s14, s38, s28
     s_mul_hi_u32       s15, s38, s28
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
 .else
     s_load_b512        s[16:31], s[0:1], 0x00
     s_load_b512        s[64:79], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     s_cmp_ge_u32       s36, s65
     s_cbranch_scc1     done
   .if \has_rem == 1
-    s_sub_u32          s48, s65, s36       ; rem_rows = M - row0
+    ARCH_S_SUB_U32     s48, s65, s36; rem_rows = M - row0
   .endif
     s_mul_i32          s14, s37, s72
     s_mul_hi_u32       s15, s37, s72
-    s_add_u32          s30, s30, s14
-    s_addc_u32         s31, s31, s15
+    ARCH_S_ADD_U32     s30, s30, s14
+    ARCH_S_ADDC_U32    s31, s31, s15
     s_mul_i32          s14, s38, s73
     s_mul_hi_u32       s15, s38, s73
-    s_add_u32          s30, s30, s14
-    s_addc_u32         s31, s31, s15
+    ARCH_S_ADD_U32     s30, s30, s14
+    ARCH_S_ADDC_U32    s31, s31, s15
     s_load_b32         s39, s[30:31], 0x0
     ; ptr_c (s[24:25]) += e * nb1 + t * nb2 + row0 * 4
     s_mul_i32          s14, s37, s70
     s_mul_hi_u32       s15, s37, s70
-    s_add_u32          s24, s24, s14
-    s_addc_u32         s25, s25, s15
+    ARCH_S_ADD_U32     s24, s24, s14
+    ARCH_S_ADDC_U32    s25, s25, s15
     s_mul_i32          s14, s38, s71
     s_mul_hi_u32       s15, s38, s71
-    s_add_u32          s24, s24, s14
-    s_addc_u32         s25, s25, s15
+    ARCH_S_ADD_U32     s24, s24, s14
+    ARCH_S_ADDC_U32    s25, s25, s15
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s24, s24, s14
-    s_addc_u32         s25, s25, 0
+    ARCH_S_ADD_U32     s24, s24, s14
+    ARCH_S_ADDC_U32    s25, s25, 0
 .endif
 .endm
 
@@ -76,123 +76,123 @@
     s_mul_i32          s8, s38, s31
     s_cmp_eq_u32       s43, 0
     s_cselect_b32      s14, 0, s37
-    s_add_u32          s8, s8, s14
+    ARCH_S_ADD_U32     s8, s8, s14
     s_mul_i32          s14, s8, s24
     s_mul_hi_u32       s15, s8, s24
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
     s_lshr_b32         s9, s24, 2
     s_mul_i32          s14, s8, s9
     s_mul_hi_u32       s15, s8, s9
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
 .else
     s_mul_i32          s8, s38, s74
     s_cmp_eq_u32       s75, 0
     s_cselect_b32      s14, 0, s37
-    s_add_u32          s8, s8, s14
+    ARCH_S_ADD_U32     s8, s8, s14
     s_mul_i32          s14, s8, s64
     s_mul_hi_u32       s15, s8, s64
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
     s_lshr_b32         s9, s64, 2
     s_mul_i32          s14, s8, s9
     s_mul_hi_u32       s15, s8, s9
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
 .endif
 .endm
 
 .macro MMI_WAIT_AND_SETUP_A n_rows
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     s_cmp_lt_i32       s39, 0
     s_cbranch_scc1     zero_out
 .if IS_SWIGLU == 0
     s_mul_i32          s14, s36, s25
     s_mul_hi_u32       s15, s36, s25
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s39, s26
     s_mul_hi_u32       s15, s39, s26
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_cmp_ge_u32       s48, 2
     s_cselect_b32      s14, s25, 0
-    s_add_u32          s6,  s16, s14
-    s_addc_u32         s7,  s17, 0
+    ARCH_S_ADD_U32     s6,  s16, s14
+    ARCH_S_ADDC_U32    s7,  s17, 0
   .if \n_rows == 4
     s_cmp_ge_u32       s48, 3
     s_cselect_b32      s14, s25, 0
-    s_add_u32          s44, s6,  s14
-    s_addc_u32         s45, s7,  0
+    ARCH_S_ADD_U32     s44, s6,  s14
+    ARCH_S_ADDC_U32    s45, s7,  0
     s_cmp_ge_u32       s48, 4
     s_cselect_b32      s14, s25, 0
-    s_add_u32          s46, s44, s14
-    s_addc_u32         s47, s45, 0
+    ARCH_S_ADD_U32     s46, s44, s14
+    ARCH_S_ADDC_U32    s47, s45, 0
   .endif
 .else
     s_mul_i32          s14, s36, s66
     s_mul_hi_u32       s15, s36, s66
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s39, s67
     s_mul_hi_u32       s15, s39, s67
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s36, s68
     s_mul_hi_u32       s15, s36, s68
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
     s_mul_i32          s14, s39, s69
     s_mul_hi_u32       s15, s39, s69
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
   .if \n_rows == 4
     s_cmp_ge_u32       s48, 2
     s_cselect_b32      s14, s66, 0
-    s_add_u32          s6,  s16, s14
-    s_addc_u32         s7,  s17, 0
+    ARCH_S_ADD_U32     s6,  s16, s14
+    ARCH_S_ADDC_U32    s7,  s17, 0
     s_cmp_ge_u32       s48, 2
     s_cselect_b32      s14, s68, 0
-    s_add_u32          s44, s18, s14
-    s_addc_u32         s45, s19, 0
+    ARCH_S_ADD_U32     s44, s18, s14
+    ARCH_S_ADDC_U32    s45, s19, 0
   .endif
 .endif
 .endm
 
 .macro MMI_ADVANCE_PTRS n_rows, a_step
 .if IS_SWIGLU == 0
-    s_add_u32          s16, s16, \a_step
-    s_addc_u32         s17, s17, 0
-    s_add_u32          s6,  s6,  \a_step
-    s_addc_u32         s7,  s7,  0
+    ARCH_S_ADD_U32     s16, s16, \a_step
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s6,  s6,  \a_step
+    ARCH_S_ADDC_U32    s7,  s7,  0
   .if \n_rows == 4
-    s_add_u32          s44, s44, \a_step
-    s_addc_u32         s45, s45, 0
-    s_add_u32          s46, s46, \a_step
-    s_addc_u32         s47, s47, 0
+    ARCH_S_ADD_U32     s44, s44, \a_step
+    ARCH_S_ADDC_U32    s45, s45, 0
+    ARCH_S_ADD_U32     s46, s46, \a_step
+    ARCH_S_ADDC_U32    s47, s47, 0
   .endif
-    s_add_u32          s18, s18, 2048
-    s_addc_u32         s19, s19, 0
-    s_add_u32          s20, s20, 512
-    s_addc_u32         s21, s21, 0
+    ARCH_S_ADD_U32     s18, s18, 2048
+    ARCH_S_ADDC_U32    s19, s19, 0
+    ARCH_S_ADD_U32     s20, s20, 512
+    ARCH_S_ADDC_U32    s21, s21, 0
 .else
-    s_add_u32          s16, s16, \a_step
-    s_addc_u32         s17, s17, 0
+    ARCH_S_ADD_U32     s16, s16, \a_step
+    ARCH_S_ADDC_U32    s17, s17, 0
   .if \n_rows == 4
-    s_add_u32          s6,  s6,  \a_step
-    s_addc_u32         s7,  s7,  0
+    ARCH_S_ADD_U32     s6,  s6,  \a_step
+    ARCH_S_ADDC_U32    s7,  s7,  0
   .endif
-    s_add_u32          s18, s18, \a_step
-    s_addc_u32         s19, s19, 0
+    ARCH_S_ADD_U32     s18, s18, \a_step
+    ARCH_S_ADDC_U32    s19, s19, 0
   .if \n_rows == 4
-    s_add_u32          s44, s44, \a_step
-    s_addc_u32         s45, s45, 0
+    ARCH_S_ADD_U32     s44, s44, \a_step
+    ARCH_S_ADDC_U32    s45, s45, 0
   .endif
-    s_add_u32          s20, s20, 2048
-    s_addc_u32         s21, s21, 0
-    s_add_u32          s22, s22, 512
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s20, s20, 2048
+    ARCH_S_ADDC_U32    s21, s21, 0
+    ARCH_S_ADD_U32     s22, s22, 512
+    ARCH_S_ADDC_U32    s23, s23, 0
 .endif
 .endm
 

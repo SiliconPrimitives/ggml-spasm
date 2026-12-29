@@ -6190,9 +6190,9 @@ static bool match_mmid_gate_up_swiglu_sink(
         }
     } else {
         const bool ok_type =
-            (w_gate->type == GGML_TYPE_Q4_K   && SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1") != NULL) ||
-            (w_gate->type == GGML_TYPE_Q5_K   && SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=1") != NULL) ||
-            (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=1") != NULL);
+            (w_gate->type == GGML_TYPE_Q4_K   && SPASM_KD(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1") != NULL) ||
+            (w_gate->type == GGML_TYPE_Q5_K   && SPASM_KD(bctx, "mmi_q5_k_w64", "IS_SWIGLU=1") != NULL) ||
+            (w_gate->type == GGML_TYPE_IQ4_XS && SPASM_KD(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=1") != NULL);
         if (!ok_type) return false;
         const int64_t max_ntok = (w_gate->type == GGML_TYPE_IQ4_XS) ? 3 : 1;
         if (K < 256 || (K % 256) != 0 || n_used <= 0 || n_tok <= 0 || n_tok > max_ntok ||

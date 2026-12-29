@@ -355,52 +355,52 @@
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=1,IQ_TYPE=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=1,IQ_TYPE=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=1,IQ_TYPE=2"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=1,IQ_TYPE=3"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=1,IQ_TYPE=4"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=0,IQ_TYPE=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=0,IQ_TYPE=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=0,IQ_TYPE=2"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=0,IQ_TYPE=3"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_iq_lds_w64.spasm",
+    "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=0,IQ_TYPE=4"
   },
@@ -595,12 +595,12 @@
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_q8_0_w64.spasm",
+    "kernel": "amd/rdna/mm_q8_0_w64.spasm",
     "name": "mm_q8_0_w64",
     "defines": "IS_MMI=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_q8_0_w64.spasm",
+    "kernel": "amd/rdna/mm_q8_0_w64.spasm",
     "name": "mm_q8_0_w64",
     "defines": "IS_MMI=0"
   },
@@ -675,32 +675,32 @@
     "defines": "MMI_IS_NVFP4=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_iq4_xs_w64.spasm",
+    "kernel": "amd/rdna/mmi_iq4_xs_w64.spasm",
     "name": "mmi_iq4_xs_w64",
     "defines": "IS_SWIGLU=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_iq4_xs_w64.spasm",
+    "kernel": "amd/rdna/mmi_iq4_xs_w64.spasm",
     "name": "mmi_iq4_xs_w64",
     "defines": "IS_SWIGLU=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_q4_k_w64.spasm",
+    "kernel": "amd/rdna/mmi_q4_k_w64.spasm",
     "name": "mmi_q4_k_w64",
     "defines": "IS_SWIGLU=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_q4_k_w64.spasm",
+    "kernel": "amd/rdna/mmi_q4_k_w64.spasm",
     "name": "mmi_q4_k_w64",
     "defines": "IS_SWIGLU=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_q5_k_w64.spasm",
+    "kernel": "amd/rdna/mmi_q5_k_w64.spasm",
     "name": "mmi_q5_k_w64",
     "defines": "IS_SWIGLU=1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_q5_k_w64.spasm",
+    "kernel": "amd/rdna/mmi_q5_k_w64.spasm",
     "name": "mmi_q5_k_w64",
     "defines": "IS_SWIGLU=0"
   },
@@ -1135,12 +1135,12 @@
     "defines": "QUANT=q5_1"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_grp8_w64.spasm",
+    "kernel": "amd/rdna/mmi_grp8_w64.spasm",
     "name": "mmi_grp8_w64",
     "defines": "IS_Q5K=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mmi_grp8_w64.spasm",
+    "kernel": "amd/rdna/mmi_grp8_w64.spasm",
     "name": "mmi_grp8_w64",
     "defines": "IS_Q5K=1"
   },
@@ -1260,12 +1260,12 @@
     "defines": "OP=i32_f32"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_b16_w64.spasm",
+    "kernel": "amd/rdna/mm_b16_w64.spasm",
     "name": "mm_b16_w64",
     "defines": "IS_BF16=0"
   },
   {
-    "kernel": "amd/rdna/rdna35/mm_b16_w64.spasm",
+    "kernel": "amd/rdna/mm_b16_w64.spasm",
     "name": "mm_b16_w64",
     "defines": "IS_BF16=1"
   },

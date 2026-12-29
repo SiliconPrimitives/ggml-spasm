@@ -2,17 +2,10 @@
 
 ; 1-column ka_mul_mat_q8_1 prologue using SALU 64-bit multiplies (q4_k, q5_k, q6_k, iq4_xs)
 .macro MM_W64_Q8_1_PROLOGUE_SALU wgid_rev=0, align_a=0
-  .if \wgid_rev
-    s_mov_b32          s38, s4
-    s_mov_b32          s37, s3
-    s_mov_b32          s36, s2
-  .else
-    s_mov_b32          s36, s2
-    s_mov_b32          s37, s3
-    s_mov_b32          s38, s4
-  .endif
+    s_mov_b32          s36, $(ARCH_WGID_X)
+    ARCH_WGID_YZ       s37, s38
     s_load_b512        s[16:31], s[0:1], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
@@ -27,12 +20,12 @@ head_a_done:
 
     s_mul_i32          s14, s36, s25
     s_mul_hi_u32       s15, s36, s25
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s39, s26
     s_mul_hi_u32       s15, s39, s26
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
 
   .if \align_a
     s_and_b32          s32, s16, 2
@@ -40,30 +33,30 @@ head_a_done:
   .endif
 
     s_mul_i32          s8,  s38, s31
-    s_add_u32          s8,  s8,  s37
+    ARCH_S_ADD_U32     s8,  s8,  s37
 
     s_mul_i32          s14, s8,  s24
     s_mul_hi_u32       s15, s8,  s24
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
 
     s_lshr_b32         s9,  s24, 2
     s_mul_i32          s14, s8,  s9
     s_mul_hi_u32       s15, s8,  s9
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
 
     s_mul_i32          s14, s37, s27
     s_mul_hi_u32       s15, s37, s27
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_mul_i32          s14, s38, s28
     s_mul_hi_u32       s15, s38, s28
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
 .endm
 
 ; Helper: 64-bit VALU mul + readfirstlane + s_add/s_addc into s[dst_lo:dst_hi]
@@ -73,17 +66,16 @@ head_a_done:
     v_mul_hi_u32       v5, v3, \b_s
     v_readfirstlane_b32 s14, v4
     v_readfirstlane_b32 s15, v5
-    s_add_u32          \dst_lo, \dst_lo, s14
-    s_addc_u32         \dst_hi, \dst_hi, s15
+    ARCH_S_ADD_U32     \dst_lo, \dst_lo, s14
+    ARCH_S_ADDC_U32    \dst_hi, \dst_hi, s15
 .endm
 
 ; 1-column ka_mul_mat_q8_1 prologue using VALU multiplies (iq4_nl, q5_0, q3_k, q2_k)
 .macro MM_W64_Q8_1_PROLOGUE_VALU
-    s_mov_b32          s36, s2
-    s_mov_b32          s37, s3
-    s_mov_b32          s38, s4
+    s_mov_b32          s36, $(ARCH_WGID_X)
+    ARCH_WGID_YZ       s37, s38
     s_load_b512        s[16:31], s[0:1], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
@@ -104,7 +96,7 @@ head_a_done:
     v_mov_b32          v3, s38
     v_mul_lo_u32       v4, v3, s31
     v_readfirstlane_b32 s8, v4
-    s_add_u32          s8, s8, s37
+    ARCH_S_ADD_U32     s8, s8, s37
 
     MM_W64_VADD_MUL64  s18, s19, s8, s24
     s_lshr_b32         s9, s24, 2
@@ -112,24 +104,23 @@ head_a_done:
     v_mul_hi_u32       v5, v3, s9
     v_readfirstlane_b32 s14, v4
     v_readfirstlane_b32 s15, v5
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
 
     MM_W64_VADD_MUL64  s22, s23, s37, s27
     MM_W64_VADD_MUL64  s22, s23, s38, s28
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
 .endm
 
 ; 1-column ka_mul_mat (80 bytes, optional bias in s[48:49]) prologue (f16, bf16, f32)
 .macro MM_W64_F32_BIAS_PROLOGUE
-    s_mov_b32          s36, s2
-    s_mov_b32          s37, s3
-    s_mov_b32          s38, s4
+    s_mov_b32          s36, $(ARCH_WGID_X)
+    ARCH_WGID_YZ       s37, s38
     s_load_b512        s[16:31], s[0:1], 0x0
     s_load_b64         s[48:49], s[0:1], 0x40
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_cmp_ge_u32       s36, s30
     s_cbranch_scc1     done
@@ -151,8 +142,8 @@ head_a_done:
     MM_W64_VADD_MUL64  s20, s21, s37, s27
     MM_W64_VADD_MUL64  s20, s21, s38, s28
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, 0
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, 0
 .endm
 
 ; 64-lane DPP (row_shr) + 4-lane readlane reduction + optional bias + store
@@ -176,10 +167,10 @@ head_a_done:
     s_cmp_eq_u32       s14, 0
     s_cbranch_scc1     store_val
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s48, s48, s14
-    s_addc_u32         s49, s49, 0
+    ARCH_S_ADD_U32     s48, s48, s14
+    ARCH_S_ADDC_U32    s49, s49, 0
     s_load_b32         s14, s[48:49], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     v_add_f32          \acc, s14, \acc
 store_val:
   .endif
@@ -216,51 +207,51 @@ store_val:
 head_a_done:
     s_mul_i32          s14, s36, s25
     s_mul_hi_u32       s15, s36, s25
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_mul_i32          s14, s39, s26
     s_mul_hi_u32       s15, s39, s26
-    s_add_u32          s16, s16, s14
-    s_addc_u32         s17, s17, s15
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
     s_and_b32          s32, s16, 2
     s_and_b32          s16, s16, -4
 
     s_mul_i32          s12, s38, s31
-    s_add_u32          s12, s12, s37
+    ARCH_S_ADD_U32     s12, s12, s37
     s_mul_i32          s14, s12, s24
     s_mul_hi_u32       s15, s12, s24
-    s_add_u32          s18, s18, s14
-    s_addc_u32         s19, s19, s15
+    ARCH_S_ADD_U32     s18, s18, s14
+    ARCH_S_ADDC_U32    s19, s19, s15
     s_lshr_b32         s13, s24, 2
     s_mul_i32          s14, s12, s13
     s_mul_hi_u32       s15, s12, s13
-    s_add_u32          s20, s20, s14
-    s_addc_u32         s21, s21, s15
+    ARCH_S_ADD_U32     s20, s20, s14
+    ARCH_S_ADDC_U32    s21, s21, s15
 
-    s_add_u32          s40, s18, s24
-    s_addc_u32         s41, s19, 0
-    s_add_u32          s42, s40, s24
-    s_addc_u32         s43, s41, 0
-    s_add_u32          s44, s42, s24
-    s_addc_u32         s45, s43, 0
-    s_add_u32          s46, s20, s13
-    s_addc_u32         s47, s21, 0
-    s_add_u32          s48, s46, s13
-    s_addc_u32         s49, s47, 0
-    s_add_u32          s50, s48, s13
-    s_addc_u32         s51, s49, 0
+    ARCH_S_ADD_U32     s40, s18, s24
+    ARCH_S_ADDC_U32    s41, s19, 0
+    ARCH_S_ADD_U32     s42, s40, s24
+    ARCH_S_ADDC_U32    s43, s41, 0
+    ARCH_S_ADD_U32     s44, s42, s24
+    ARCH_S_ADDC_U32    s45, s43, 0
+    ARCH_S_ADD_U32     s46, s20, s13
+    ARCH_S_ADDC_U32    s47, s21, 0
+    ARCH_S_ADD_U32     s48, s46, s13
+    ARCH_S_ADDC_U32    s49, s47, 0
+    ARCH_S_ADD_U32     s50, s48, s13
+    ARCH_S_ADDC_U32    s51, s49, 0
 
     s_mul_i32          s14, s37, s27
     s_mul_hi_u32       s15, s37, s27
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_mul_i32          s14, s38, s28
     s_mul_hi_u32       s15, s38, s28
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, s15
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, s15
     s_lshl_b32         s14, s36, 2
-    s_add_u32          s22, s22, s14
-    s_addc_u32         s23, s23, 0
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
 .endm
 
 ; Shared Q8_0 x Q8_1 load X for 1..4 columns into v[24:43]
@@ -290,34 +281,34 @@ head_a_done:
 
     PIPE_LOAD_W_A
     PIPE_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_eq_u32       s33, 0
     s_cbranch_scc1     k_epilogue
 
 k_loop:
     PIPE_LOAD_W_B
-    s_waitcnt          vmcnt(\wait_n)
+    ARCH_WAIT_LOAD     \wait_n
     PIPE_COMPUTE_A
     PIPE_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_eq_u32       s33, 0
     s_cbranch_scc1     k_epilogue_b
 
     PIPE_LOAD_W_A
-    s_waitcnt          vmcnt(\wait_n)
+    ARCH_WAIT_LOAD     \wait_n
     PIPE_COMPUTE_B
     PIPE_LOAD_X_STEP
-    s_sub_u32          s33, s33, 1
+    ARCH_S_SUB_U32     s33, s33, 1
     s_cmp_lg_u32       s33, 0
     s_cbranch_scc1     k_loop
 
 k_epilogue:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     PIPE_COMPUTE_A
     s_branch           do_tail
 
 k_epilogue_b:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     PIPE_COMPUTE_B
 
 do_tail:
@@ -329,7 +320,7 @@ do_tail:
 
     PIPE_LOAD_W_A
     PIPE_LOAD_X_TAIL
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     PIPE_COMPUTE_A
 
 tail_restore:

@@ -145,48 +145,48 @@ struct spasm_kslot * select_mmid_f32_decode_kernel(
     }
     const int64_t total_pairs = n_tok * n_used;
     const bool has_r35_k512 = (K >= 512 && (K % 512) == 0 && (
-        (as->type == GGML_TYPE_Q4_K   && SPASM_K35(bctx, "mul_mat_id_q4_k_k512_rdna35_w64") != NULL) ||
-        (as->type == GGML_TYPE_Q5_K   && SPASM_K35(bctx, "mul_mat_id_q5_k_k512_rdna35_w64") != NULL) ||
-        (as->type == GGML_TYPE_Q6_K   && SPASM_K35(bctx, "mul_mat_id_q6_k_k512_rdna35_w64") != NULL) ||
-        (as->type == GGML_TYPE_IQ4_XS && SPASM_K35(bctx, "mul_mat_id_iq4_xs_k512_rdna35_w64") != NULL)
+        (as->type == GGML_TYPE_Q4_K   && SPASM_K(bctx, "mul_mat_id_q4_k_k512_w64") != NULL) ||
+        (as->type == GGML_TYPE_Q5_K   && SPASM_K(bctx, "mul_mat_id_q5_k_k512_w64") != NULL) ||
+        (as->type == GGML_TYPE_Q6_K   && SPASM_K(bctx, "mul_mat_id_q6_k_k512_w64") != NULL) ||
+        (as->type == GGML_TYPE_IQ4_XS && SPASM_K(bctx, "mul_mat_id_iq4_xs_k512_w64") != NULL)
     ));
     if (((!has_r35_k512 && n_tok >= 8) || (n_tok >= 4 && total_pairs * 2 >= n_mats)) &&
         n_mats >= 1 && n_mats <= 512 && n_used <= 64 && total_pairs <= 524288) {
         return NULL;
     }
     if (as->type == GGML_TYPE_Q4_K && K >= 512 && K < 2048 && (K % 512) == 0 &&
-        !(n_tok == 1 && SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0") != NULL) &&
-        SPASM_K35(bctx, "mul_mat_id_q4_k_k512_rdna35_w64") != NULL &&
+        !(n_tok == 1 && SPASM_KD(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0") != NULL) &&
+        SPASM_K(bctx, "mul_mat_id_q4_k_k512_w64") != NULL &&
         (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX) {
-        return SPASM_K35(bctx, "mul_mat_id_q4_k_k512_rdna35_w64");
+        return SPASM_K(bctx, "mul_mat_id_q4_k_k512_w64");
     }
     if (as->type == GGML_TYPE_Q5_K && K >= 512 && (K % 512) == 0 &&
-        !(n_tok == 1 && K >= 1024 && SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0") != NULL) &&
-        (n_tok == 1 || (K != 512 && K < 2048) || SPASM_K35(bctx, "mul_mat_id_q5_k_k512_grp8_rdna35_w64") == NULL) &&
-        SPASM_K35(bctx, "mul_mat_id_q5_k_k512_rdna35_w64") != NULL &&
+        !(n_tok == 1 && K >= 1024 && SPASM_KD(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0") != NULL) &&
+        (n_tok == 1 || (K != 512 && K < 2048) || SPASM_K(bctx, "mul_mat_id_q5_k_k512_grp8_w64") == NULL) &&
+        SPASM_K(bctx, "mul_mat_id_q5_k_k512_w64") != NULL &&
         (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX) {
-        return SPASM_K35(bctx, "mul_mat_id_q5_k_k512_rdna35_w64");
+        return SPASM_K(bctx, "mul_mat_id_q5_k_k512_w64");
     }
     if (as->type == GGML_TYPE_Q6_K && K >= 512 && K < 2048 && (K % 512) == 0 &&
-        SPASM_K35(bctx, "mul_mat_id_q6_k_k512_rdna35_w64") != NULL &&
+        SPASM_K(bctx, "mul_mat_id_q6_k_k512_w64") != NULL &&
         (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX) {
-        return SPASM_K35(bctx, "mul_mat_id_q6_k_k512_rdna35_w64");
+        return SPASM_K(bctx, "mul_mat_id_q6_k_k512_w64");
     }
     if (as->type == GGML_TYPE_IQ4_XS && K >= 512 && K < 2048 && (K % 512) == 0 && n_tok >= 2 &&
-        SPASM_K35(bctx, "mul_mat_id_iq4_xs_k512_rdna35_w64") != NULL &&
+        SPASM_K(bctx, "mul_mat_id_iq4_xs_k512_w64") != NULL &&
         (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX) {
-        return SPASM_K35(bctx, "mul_mat_id_iq4_xs_k512_rdna35_w64");
+        return SPASM_K(bctx, "mul_mat_id_iq4_xs_k512_w64");
     }
     if (as->type == GGML_TYPE_Q6_K && K >= 1024 && (K % 256) == 0 &&
-        SPASM_K35(bctx, "mul_mat_id_q6_k_rdna35_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX) {
-        return SPASM_K35(bctx, "mul_mat_id_q6_k_rdna35_w64");
+        SPASM_K(bctx, "mul_mat_id_q6_k_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX) {
+        return SPASM_K(bctx, "mul_mat_id_q6_k_w64");
     }
     if (as->type == GGML_TYPE_Q8_0 && K >= 1024 && (K % 32) == 0 &&
-        SPASM_K35D(bctx, "mm_q8_0_w64", "IS_MMI=1") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX) {
-        return SPASM_K35D(bctx, "mm_q8_0_w64", "IS_MMI=1");
+        SPASM_KD(bctx, "mm_q8_0_w64", "IS_MMI=1") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX) {
+        return SPASM_KD(bctx, "mm_q8_0_w64", "IS_MMI=1");
     }
     if (as->type == GGML_TYPE_Q5_K && K >= 512 && K < 2048 && (K % 512) == 0 &&
-        !(K == 512 && n_tok >= 2 && SPASM_K35(bctx, "mul_mat_id_q5_k_k512_grp8_rdna35_w64") != NULL)) {
+        !(K == 512 && n_tok >= 2 && SPASM_K(bctx, "mul_mat_id_q5_k_k512_grp8_w64") != NULL)) {
         return SPASM_K(bctx, "mul_mat_id_q5_k_f32_k512");
     }
     if (as->type == GGML_TYPE_Q6_K && K >= 512 && K < 2048 && (K % 512) == 0) {
@@ -953,14 +953,14 @@ enum ggml_status op_mul_mat_id_ex(
                 .pad       = {0u, 0u},
             };
             const bool is_w64_1row = (
-                f32_kern == SPASM_K35D(bctx, "mm_q8_0_w64", "IS_MMI=1") ||
-                f32_kern == SPASM_K35(bctx, "mul_mat_id_q6_k_rdna35_w64")
+                f32_kern == SPASM_KD(bctx, "mm_q8_0_w64", "IS_MMI=1") ||
+                f32_kern == SPASM_K(bctx, "mul_mat_id_q6_k_w64")
             );
             const bool is_w64_2row = (
-                f32_kern == SPASM_K35(bctx, "mul_mat_id_q4_k_k512_rdna35_w64") ||
-                f32_kern == SPASM_K35(bctx, "mul_mat_id_q5_k_k512_rdna35_w64") ||
-                f32_kern == SPASM_K35(bctx, "mul_mat_id_q6_k_k512_rdna35_w64") ||
-                f32_kern == SPASM_K35(bctx, "mul_mat_id_iq4_xs_k512_rdna35_w64")
+                f32_kern == SPASM_K(bctx, "mul_mat_id_q4_k_k512_w64") ||
+                f32_kern == SPASM_K(bctx, "mul_mat_id_q5_k_k512_w64") ||
+                f32_kern == SPASM_K(bctx, "mul_mat_id_q6_k_k512_w64") ||
+                f32_kern == SPASM_K(bctx, "mul_mat_id_iq4_xs_k512_w64")
             );
             const uint32_t f32_gx = is_w64_2row
                 ? ((((uint32_t)M + 1u) / 2u) * 64u)
@@ -987,30 +987,30 @@ enum ggml_status op_mul_mat_id_ex(
         } else if (as->type == GGML_TYPE_Q5_1) {
             q8_1_kern = SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q5_1,IS_MMI=1");
         } else if (as->type == GGML_TYPE_Q5_K) {
-            if (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0") != NULL &&
+            if (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0") != NULL &&
                 (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX) {
-                q8_1_kern = SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0");
+                q8_1_kern = SPASM_KD(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0");
             } else {
                 q8_1_kern = (K >= 512 && (K % 512) == 0 && (K % 1024) != 0) ? SPASM_K(bctx, "mul_mat_id_q5_k_q8_1_k512") : SPASM_K(bctx, "mul_mat_id_q5_k_q8_1");
             }
         } else if (as->type == GGML_TYPE_Q3_K) {
             q8_1_kern = SPASM_KD(bctx, "mm_q8_1_k", "QUANT=q3_k,IS_MMI=1");
         } else if (as->type == GGML_TYPE_Q2_K) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35(bctx, "mul_mat_id_q2_k_rdna35_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35(bctx, "mul_mat_id_q2_k_rdna35_w64")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_id_q2_k_w64") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_K(bctx, "mul_mat_id_q2_k_w64")
                 : SPASM_KD(bctx, "mm_q8_1_k", "QUANT=q2_k,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ4_NL) {
             q8_1_kern = SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq4_nl,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ4_XS) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0") != NULL && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_KD(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0")
                 : SPASM_K(bctx, "mul_mat_id_iq4_xs_q8_1");
         } else if (as->type == GGML_TYPE_MXFP4) {
             q8_1_kern = SPASM_K(bctx, "mul_mat_id_mxfp4_q8_1");
         } else if (as->type == GGML_TYPE_NVFP4) {
-            q8_1_kern = (K >= 64 && (K % 64) == 0 && SPASM_K35(bctx, "mul_mat_id_nvfp4_rdna35_w64") != NULL &&
+            q8_1_kern = (K >= 64 && (K % 64) == 0 && SPASM_K(bctx, "mul_mat_id_nvfp4_w64") != NULL &&
                          (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35(bctx, "mul_mat_id_nvfp4_rdna35_w64")
+                ? SPASM_K(bctx, "mul_mat_id_nvfp4_w64")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=nvfp4,IS_MMI=1");
         } else if (as->type == GGML_TYPE_Q1_0) {
             q8_1_kern = SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=q1_0,IS_MMI=1");
@@ -1021,35 +1021,35 @@ enum ggml_status op_mul_mat_id_ex(
         } else if (as->type == GGML_TYPE_TQ2_0) {
             q8_1_kern = SPASM_KD(bctx, "mm_q8_1_legacy", "QUANT=tq2_0,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ2_XXS) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq2_xxs,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ2_XS) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq2_xs,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ2_S) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq2_s,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ3_XXS) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq3_xxs,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ3_S) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3") != NULL && (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq3_s,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ1_S) {
             q8_1_kern = SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq1_s,IS_MMI=1");
         } else if (as->type == GGML_TYPE_IQ1_M) {
-            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K35(bctx, "mul_mat_id_iq1_m_rdna35_w64") != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35(bctx, "mul_mat_id_iq1_m_rdna35_w64")
+            q8_1_kern = (K >= 256 && (K % 256) == 0 && SPASM_K(bctx, "mul_mat_id_iq1_m_w64") != NULL && (uint64_t)((M + 1) / 2) * 64u <= (uint64_t)UINT32_MAX)
+                ? SPASM_K(bctx, "mul_mat_id_iq1_m_w64")
                 : SPASM_KD(bctx, "mm_q8_1_iq", "QUANT=iq1_m,IS_MMI=1");
         } else if (as->type == GGML_TYPE_Q4_K && K >= 256 && (K % 256) == 0) {
-            q8_1_kern = (SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0") != NULL &&
+            q8_1_kern = (SPASM_KD(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0") != NULL &&
                          (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                ? SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0")
+                ? SPASM_KD(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0")
                 : SPASM_KD(bctx, "mm_q8_1_k", "QUANT=q4_k,IS_MMI=1");
         } else if (as->type == GGML_TYPE_Q6_K && K >= 256 && (K % 256) == 0) {
             q8_1_kern = (K >= 512 && (K % 512) == 0 && (K % 1024) != 0 && (M % 8) == 0) ? SPASM_K(bctx, "mul_mat_id_q6_k_q8_1_k512") : SPASM_KD(bctx, "mm_q8_1_k", "QUANT=q6_k,IS_MMI=1");
@@ -1075,28 +1075,28 @@ enum ggml_status op_mul_mat_id_ex(
             if (as->type == GGML_TYPE_MXFP4) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_mxfp4_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ4_XS &&
-                       !(SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0") != NULL && K >= 256 && (K % 256) == 0 && n_tok <= 3)) {
+                       !(SPASM_KD(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0") != NULL && K >= 256 && (K % 256) == 0 && n_tok <= 3)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq4_xs_q8_1_grp8");
             } else if (as->type == GGML_TYPE_Q4_K && K >= 256 && (K % 256) == 0) {
-                grp8_kern = (SPASM_K35D(bctx, "mmi_grp8_w64", "IS_Q5K=0") != NULL && K >= 1024)
-                    ? SPASM_K35D(bctx, "mmi_grp8_w64", "IS_Q5K=0")
+                grp8_kern = (SPASM_KD(bctx, "mmi_grp8_w64", "IS_Q5K=0") != NULL && K >= 1024)
+                    ? SPASM_KD(bctx, "mmi_grp8_w64", "IS_Q5K=0")
                     : SPASM_K(bctx, "mul_mat_id_q4_k_q8_1_grp8");
             } else if (as->type == GGML_TYPE_Q6_K && K >= 256 && (K % 256) == 0) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_q6_k_q8_1_grp8");
             } else if (as->type == GGML_TYPE_Q5_K && K >= 256 && (K % 256) == 0) {
-                grp8_kern = (K == 512 && SPASM_K35(bctx, "mul_mat_id_q5_k_k512_grp8_rdna35_w64") != NULL &&
+                grp8_kern = (K == 512 && SPASM_K(bctx, "mul_mat_id_q5_k_k512_grp8_w64") != NULL &&
                              (uint64_t)((M + 3) / 4) * 64u <= (uint64_t)UINT32_MAX)
-                    ? SPASM_K35(bctx, "mul_mat_id_q5_k_k512_grp8_rdna35_w64")
-                    : ((K >= 1024 && SPASM_K35D(bctx, "mmi_grp8_w64", "IS_Q5K=1") != NULL &&
+                    ? SPASM_K(bctx, "mul_mat_id_q5_k_k512_grp8_w64")
+                    : ((K >= 1024 && SPASM_KD(bctx, "mmi_grp8_w64", "IS_Q5K=1") != NULL &&
                         (uint64_t)M * 64u <= (uint64_t)UINT32_MAX)
-                        ? SPASM_K35D(bctx, "mmi_grp8_w64", "IS_Q5K=1")
+                        ? SPASM_KD(bctx, "mmi_grp8_w64", "IS_Q5K=1")
                         : SPASM_K(bctx, "mul_mat_id_q5_k_q8_1_grp8"));
             } else if (as->type == GGML_TYPE_Q2_K && K >= 256 && (K % 256) == 0) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_q2_k_q8_1_grp8");
             } else if (as->type == GGML_TYPE_Q3_K && K >= 256 && (K % 256) == 0) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_q3_k_q8_1_grp8");
             } else if (as->type == GGML_TYPE_NVFP4 && K >= 64 && (K % 64) == 0 &&
-                       !(SPASM_K35(bctx, "mul_mat_id_nvfp4_rdna35_w64") != NULL && n_tok <= 3)) {
+                       !(SPASM_K(bctx, "mul_mat_id_nvfp4_w64") != NULL && n_tok <= 3)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_nvfp4_q8_1_grp8");
             } else if (as->type == GGML_TYPE_Q8_0 && K >= 32 && (K % 32) == 0) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_q8_0_q8_1_grp8");
@@ -1107,22 +1107,22 @@ enum ggml_status op_mul_mat_id_ex(
             } else if (as->type == GGML_TYPE_IQ4_NL && K >= 32 && (K % 32) == 0) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq4_nl_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ3_S && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
-                       !(SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3") != NULL && total_pairs <= n_mats)) {
+                       !(SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3") != NULL && total_pairs <= n_mats)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq3_s_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ3_XXS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
-                       !(SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4") != NULL && total_pairs <= n_mats)) {
+                       !(SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4") != NULL && total_pairs <= n_mats)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq3_xxs_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ2_S && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
-                       !(SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0") != NULL && total_pairs <= n_mats)) {
+                       !(SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0") != NULL && total_pairs <= n_mats)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq2_s_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ2_XS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
-                       !(SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1") != NULL && total_pairs <= n_mats)) {
+                       !(SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1") != NULL && total_pairs <= n_mats)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq2_xs_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ2_XXS && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
-                       !(SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2") != NULL && total_pairs <= n_mats)) {
+                       !(SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2") != NULL && total_pairs <= n_mats)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq2_xxs_q8_1_grp8");
             } else if (as->type == GGML_TYPE_IQ1_M && K >= 256 && (K % 256) == 0 && (uint64_t)M * 32u <= (uint64_t)UINT32_MAX &&
-                       !(SPASM_K35(bctx, "mul_mat_id_iq1_m_rdna35_w64") != NULL && total_pairs <= n_mats)) {
+                       !(SPASM_K(bctx, "mul_mat_id_iq1_m_w64") != NULL && total_pairs <= n_mats)) {
                 grp8_kern = SPASM_K(bctx, "mul_mat_id_iq1_m_q8_1_grp8");
             }
         }
@@ -1292,10 +1292,10 @@ enum ggml_status op_mul_mat_id_ex(
                     .ptr_lut    = iq_lut_va_for_type(bctx->dev_ctx, as->type),
                 };
                 const bool is_grp8_r35_w64      = (
-                    grp8_kern == SPASM_K35D(bctx, "mmi_grp8_w64", "IS_Q5K=0") ||
-                    grp8_kern == SPASM_K35D(bctx, "mmi_grp8_w64", "IS_Q5K=1")
+                    grp8_kern == SPASM_KD(bctx, "mmi_grp8_w64", "IS_Q5K=0") ||
+                    grp8_kern == SPASM_KD(bctx, "mmi_grp8_w64", "IS_Q5K=1")
                 );
-                const bool is_grp8_r35_w64_4row = (grp8_kern == SPASM_K35(bctx, "mul_mat_id_q5_k_k512_grp8_rdna35_w64"));
+                const bool is_grp8_r35_w64_4row = (grp8_kern == SPASM_K(bctx, "mul_mat_id_q5_k_k512_grp8_w64"));
                 const bool is_grp8_1row_w32     = (
                     grp8_kern == SPASM_K(bctx, "mul_mat_id_iq3_s_q8_1_grp8") ||
                     grp8_kern == SPASM_K(bctx, "mul_mat_id_iq3_xxs_q8_1_grp8") ||
@@ -1321,7 +1321,7 @@ enum ggml_status op_mul_mat_id_ex(
             }
             const struct ggml_tensor * wscale = mmid_node->src[3];
             const bool fold_wscale_q8 = (wscale != NULL) &&
-                (q8_1_kern == SPASM_K35(bctx, "mul_mat_id_nvfp4_rdna35_w64")) &&
+                (q8_1_kern == SPASM_K(bctx, "mul_mat_id_nvfp4_w64")) &&
                 (wscale->type == GGML_TYPE_F32) &&
                 !(wscale->ne[0] == M && wscale->ne[1] == n_mats) &&
                 (ggml_nelements(wscale) == n_mats) &&
@@ -1350,17 +1350,17 @@ enum ggml_status op_mul_mat_id_ex(
                 .pad_bias     = fold_wscale_q8 ? (uint32_t)wscale->nb[0] : 0u,
                 .ptr_lut      = fold_wscale_q8 ? tensor_va(wscale) : iq_lut_va_for_type(bctx->dev_ctx, as->type),
             };
-            const bool is_r35_w64_4row = (q8_1_kern == SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0") ||
-                                          q8_1_kern == SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0") ||
-                                          q8_1_kern == SPASM_K35(bctx, "mul_mat_id_q2_k_rdna35_w64") ||
-                                          q8_1_kern == SPASM_K35(bctx, "mul_mat_id_nvfp4_rdna35_w64") ||
-                                          q8_1_kern == SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3") ||
-                                          q8_1_kern == SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4") ||
-                                          q8_1_kern == SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0") ||
-                                          q8_1_kern == SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1") ||
-                                          q8_1_kern == SPASM_K35D(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2"));
-            const bool is_r35_w64_2row = (q8_1_kern == SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0") ||
-                                          q8_1_kern == SPASM_K35(bctx, "mul_mat_id_iq1_m_rdna35_w64"));
+            const bool is_r35_w64_4row = (q8_1_kern == SPASM_KD(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=0") ||
+                                          q8_1_kern == SPASM_KD(bctx, "mmi_q4_k_w64", "IS_SWIGLU=0") ||
+                                          q8_1_kern == SPASM_K(bctx, "mul_mat_id_q2_k_w64") ||
+                                          q8_1_kern == SPASM_K(bctx, "mul_mat_id_nvfp4_w64") ||
+                                          q8_1_kern == SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=3") ||
+                                          q8_1_kern == SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=4") ||
+                                          q8_1_kern == SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=0") ||
+                                          q8_1_kern == SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=1") ||
+                                          q8_1_kern == SPASM_KD(bctx, "mm_iq_lds_w64", "IS_MMI=1,IQ_TYPE=2"));
+            const bool is_r35_w64_2row = (q8_1_kern == SPASM_KD(bctx, "mmi_q5_k_w64", "IS_SWIGLU=0") ||
+                                          q8_1_kern == SPASM_K(bctx, "mul_mat_id_iq1_m_w64"));
             const bool is_wg128_r16 = (q8_1_kern == SPASM_K(bctx, "mul_mat_id_q5_k_q8_1_k512") ||
                                        q8_1_kern == SPASM_K(bctx, "mul_mat_id_mxfp4_q8_1"));
             const bool is_wg128_r32 = (q8_1_kern == SPASM_K(bctx, "mul_mat_id_q6_k_q8_1_k512"));
@@ -1685,11 +1685,11 @@ enum ggml_status op_mul_mat_id_gate_up_swiglu(
 
     struct spasm_kslot * kern = NULL;
     if (w_gate->type == GGML_TYPE_Q4_K) {
-        kern = SPASM_K35D(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1");
+        kern = SPASM_KD(bctx, "mmi_q4_k_w64", "IS_SWIGLU=1");
     } else if (w_gate->type == GGML_TYPE_Q5_K) {
-        kern = SPASM_K35D(bctx, "mmi_q5_k_w64", "IS_SWIGLU=1");
+        kern = SPASM_KD(bctx, "mmi_q5_k_w64", "IS_SWIGLU=1");
     } else if (w_gate->type == GGML_TYPE_IQ4_XS) {
-        kern = SPASM_K35D(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=1");
+        kern = SPASM_KD(bctx, "mmi_iq4_xs_w64", "IS_SWIGLU=1");
     }
     if (!kern) {
         return GGML_STATUS_FAILED;

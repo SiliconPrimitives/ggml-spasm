@@ -1,0 +1,176 @@
+; RDNA 3.5 (gfx1150) Wave64 4-Row/Wave Expert-Grouped MUL_MAT_ID Q5_K (K == 512) x Q8_1 -> F32
+.include "arch/ops.inc"
+.wave64
+.wgp_mode
+.wg_dims 2
+
+.include "inc/mmi_grp8_rdna35_w64_common.inc"
+
+    s_mov_b32          s36, $(ARCH_WGID_X)
+    ARCH_WGID_Y        s37
+
+    s_load_b512        s[16:31], s[0:1], 0x00
+    s_load_b64         s[32:33], s[0:1], 0x40
+    ARCH_WAIT_KM       0
+
+    s_lshl_b32         s36, s36, 2
+    s_cmp_ge_u32       s36, s27
+    s_cbranch_scc1     done
+
+    s_lshl_b32         s4,  s37, 6
+    ARCH_S_ADD_U32     s24, s24, s4
+    ARCH_S_ADDC_U32    s25, s25, 0
+    s_load_b64         s[38:39], s[24:25], 0x0
+    s_load_b256        s[72:79], s[24:25], 0x8
+    ARCH_WAIT_KM       0
+
+    s_cmp_eq_i32       s38, -1
+    s_cbranch_scc1     done
+    s_cmp_eq_u32       s39, 0
+    s_cbranch_scc1     done
+
+    s_lshl_b32         s14, s36, 2
+    ARCH_S_ADD_U32     s22, s22, s14
+    ARCH_S_ADDC_U32    s23, s23, 0
+
+    ; Build store-lane mask in s[82:83]: lanes 0, 16, 32, 48 where row0 + r_sub < M
+    v_lshrrev_b32      v1,  4, v0
+    v_and_b32          v2, 15, v0
+    v_lshlrev_b32      v7,  2, v1
+    v_add_nc_u32       v3,  s36, v1
+    v_cmp_gt_u32       vcc, s27, v3
+    s_mov_b64          s[82:83], vcc
+    v_cmp_eq_u32       vcc, 0, v2
+    s_and_b64          s[82:83], s[82:83], vcc
+
+    s_cmp_lt_i32       s38, 0
+    s_cbranch_scc1     zero_out
+
+    s_mul_i32          s14, s36, s28
+    s_mul_hi_u32       s15, s36, s28
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
+    s_mul_i32          s14, s38, s29
+    s_mul_hi_u32       s15, s38, s29
+    ARCH_S_ADD_U32     s16, s16, s14
+    ARCH_S_ADDC_U32    s17, s17, s15
+
+    ARCH_S_SUB_U32     s14, s27, 1
+    ARCH_S_SUB_U32     s14, s14, s36
+    v_min_u32          v1,  s14, v1
+
+    ; Lane mapping within 16-lane row
+    v_lshrrev_b32      v8,  3, v2
+    v_bfe_u32          v9,  v2, 1, 2
+    v_and_b32          v10, 1, v2
+    v_lshlrev_b32      v11, 1, v9
+    v_mul_lo_u32       v2,  v1,  s28
+    v_mul_lo_u32       v3,  v8,  176
+    v_add_nc_u32       v2,  v2,  v3
+    v_lshlrev_b32      v12, 4,   v10
+    v_add_nc_u32       v3,  16,  v12
+    v_add_nc_u32       v3,  v2,  v3
+    v_lshlrev_b32      v4,  5,   v9
+    v_add_nc_u32       v4,  v4,  v12
+    v_add_nc_u32       v4,  48,  v4
+    v_add_nc_u32       v4,  v2,  v4
+    v_lshlrev_b32      v5,  8,   v8
+    v_lshlrev_b32      v13, 6,   v9
+    v_add_nc_u32       v5,  v5,  v13
+    v_add_nc_u32       v5,  v5,  v12
+    v_lshlrev_b32      v6,  6,   v8
+    v_lshlrev_b32      v13, 4,   v9
+    v_add_nc_u32       v6,  v6,  v13
+
+    s_lshr_b32         s10, s26, 2
+    s_mov_b32          s85, 0
+    s_min_u32          s50, s39, 4
+    s_mov_b32          s68, s72
+    s_mov_b32          s69, s73
+    s_mov_b32          s70, s74
+    s_mov_b32          s71, s75
+    GRP8_SETUP_COL_PTRS col_ptrs_done
+
+    s_clause           0x2
+    global_load_b128   v[8:11],  v2, s[16:17] offset:0
+    global_load_b128   v[12:15], v3, s[16:17] offset:0
+    global_load_b128   v[28:31], v4, s[16:17] offset:0
+    GRP8_LOAD_X_BANK   16, v5, v6, 52, 53, 60, 61
+
+    s_mov_b32          s34, 0xf0f0f0f0
+    s_mov_b32          s35, 0xf0f0f0f0
+    s_mov_b32          s46, 0xaaaaaaaa
+    s_mov_b32          s47, 0xaaaaaaaa
+    s_mov_b32          s48, 0xcccccccc
+    s_mov_b32          s49, 0xcccccccc
+    s_mov_b32          s40, 0x0f0f0f0f
+    s_mov_b32          s41, 0x3f3f3f3f
+    s_mov_b32          s44, 0x30303030
+    s_mov_b32          s45, 0x10101010
+
+    v_bfe_u32          v4,  v0, 1, 2
+    v_lshlrev_b32      v4,  1, v4
+    ARCH_WAIT_LOAD     0
+
+    GRP8_UNPACK_Q5K    v4, v1
+    GRP8_UNPACK_SCALES_MINS v12, v13
+
+run_chunk_body:
+    s_mov_b64          exec, -1
+    .for _r, 0, 4
+    v_mov_b32          v$(_r), 0
+    .endfor
+
+    s_cmp_eq_u32       s50, 1
+    s_cbranch_scc1     nc1_body
+    s_cmp_eq_u32       s50, 2
+    s_cbranch_scc1     nc2_body
+    s_cmp_eq_u32       s50, 3
+    s_cbranch_scc1     nc3_body
+    s_branch           nc4_body
+
+.for _nc, 1, 5
+nc$(_nc)_body:
+  .if _nc >= 2
+    GRP8_LOAD_X_BANK   40, v5, v6, 54, 55, 62, 63
+  .endif
+    GRP8_DOT_COLS      $(_nc), v5, v6, 28, 12
+    s_branch           reduce_store
+.endfor
+
+reduce_store:
+    .for _c, 0, 4
+    .if _c > 0
+    s_cmp_lt_u32       s50, $(_c + 1)
+    s_cbranch_scc1     chunk_done
+    .endif
+    s_mov_b64          exec, -1
+    v_add_f32_dpp      v$(_c), v$(_c), v$(_c) quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v$(_c), v$(_c), v$(_c) quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v$(_c), v$(_c), v$(_c) row_half_mirror row_mask:0xf bank_mask:0xf
+    v_add_f32_dpp      v$(_c), v$(_c), v$(_c) row_mirror row_mask:0xf bank_mask:0xf
+    GRP8_DST_PTR       s$(68 + _c)
+    s_mov_b64          exec, s[82:83]
+    global_store_b32   v7, v$(_c), s[8:9] offset:0
+    .endfor
+
+chunk_done:
+    s_mov_b64          exec, -1
+    s_cmp_eq_u32       s85, 0
+    s_cbranch_scc0     done
+    s_cmp_gt_u32       s39, 4
+    s_cbranch_scc0     done
+    s_mov_b32          s85, 1
+    ARCH_S_SUB_U32     s50, s39, 4
+    s_mov_b32          s68, s76
+    s_mov_b32          s69, s77
+    s_mov_b32          s70, s78
+    s_mov_b32          s71, s79
+    GRP8_SETUP_COL_PTRS c1_ptrs_done
+    GRP8_LOAD_X_BANK   16, v5, v6, 52, 53, 60, 61
+    s_branch           run_chunk_body
+
+zero_out:
+    s_mov_b64          exec, s[82:83]
+    v_mov_b32          v1, 0
+    GRP8_ZERO_OUT_8    v7, v1

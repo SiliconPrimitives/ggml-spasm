@@ -1,0 +1,154 @@
+; RDNA 3.5 (gfx1150) Wave64 Small-K Multi-Row/Wave MUL_MAT Q8_0 x Q8_1 -> F32
+; - Specialized for K == 256 (4 rows/Wave64, 16 lanes/row) and K == 512 (2 rows/Wave64, 32 lanes/row)
+; - 100% SIMD lane utilization (all 64 lanes active), ZERO loop, ZERO LDS, ZERO s_barrier, 45 VGPRs
+; - Supports N >= 1 in 1..4-column tiles (handles decode N=1 and speculative verify N=2..15)
+; Launch:
+;   K == 256: grid = (((M + 3) / 4) * 64, (N + 3) / 4, ne12), wg = (64, 1, 1)
+;   K == 512: grid = (((M + 1) / 2) * 64, (N + 3) / 4, ne12), wg = (64, 1, 1)
+; Kernarg: ka_mul_mat_q8_1 (64 bytes in s[16:31])
+
+.include "arch/ops.inc"
+.wave64
+.wg_dims 3
+
+.include "inc/mm_w64_rdna35_common.inc"
+
+    s_mov_b32          s36, $(ARCH_WGID_X)
+    ARCH_WGID_YZ       s37, s38
+    s_load_b512        s[16:31], s[0:1], 0x00
+    ARCH_WAIT_KM       0
+
+    s_lshl_b32         s37, s37, 2
+    s_cmp_ge_u32       s37, s31
+    s_cbranch_scc1     done
+    ARCH_S_SUB_U32     s35, s31, s37
+    s_min_u32          s35, s35, 4
+
+    s_cmp_eq_u32       s24, 256
+    s_cbranch_scc1     map_k256
+
+    s_lshl_b32         s36, s36, 1
+    s_mov_b32          s34, 1
+    v_lshrrev_b32      v7,  5, v0
+    v_and_b32          v5, 31, v0
+    s_branch           map_done
+
+map_k256:
+    s_lshl_b32         s36, s36, 2
+    s_mov_b32          s34, 0
+    v_lshrrev_b32      v7,  4, v0
+    v_and_b32          v5, 15, v0
+
+map_done:
+    v_add_nc_u32       v8,  s36, v7
+    v_cmp_gt_u32       vcc, s30, v8
+    s_and_saveexec_b64 s[58:59], vcc
+    s_cbranch_execz    done
+
+    v_xor_b32          v23, 16, v0
+    v_lshlrev_b32      v23, 2, v23
+
+    MM_W64_Q8_0_4COL_PTR_SETUP
+
+    v_lshrrev_b32      v8,  1, v5
+    v_and_b32          v9,  1, v5
+    v_mul_lo_u32       v10, v7, s25
+    v_mul_lo_u32       v11, v8, 34
+    v_add_nc_u32       v10, v10, v11
+    v_add_nc_u32       v10, s32, v10
+    v_lshlrev_b32      v11, 4, v9
+    v_add_nc_u32       v11, 2, v11
+    v_add_nc_u32       v11, v10, v11
+    v_and_b32          v1,  -4, v11
+    v_and_b32          v3,  3, v11
+    v_cmp_eq_u32       vcc, 0, v3
+    s_mov_b64          s[52:53], vcc
+    v_add_nc_u32       v12, 16, v10
+    v_cndmask_b32      v2,  v12, v10, s[52:53]
+    v_cmp_eq_u32       vcc, 1, v9
+    v_add_nc_u32       v12, 32, v10
+    v_cndmask_b32      v2,  v2, v12, vcc
+    v_lshlrev_b32      v4,  4, v5
+    v_lshlrev_b32      v6,  3, v8
+    v_lshlrev_b32      v7,  2, v7
+
+    s_clause           0x1
+    global_load_b128   v[8:11], v1, s[16:17] offset:0
+    global_load_u16    v12,     v2, s[16:17] offset:0
+
+    s_cmp_eq_u32       s35, 1
+    s_cbranch_scc1     load_x1
+    s_cmp_eq_u32       s35, 2
+    s_cbranch_scc1     load_x2
+    s_cmp_eq_u32       s35, 3
+    s_cbranch_scc1     load_x3
+
+    MM_W64_Q8_0_LOAD_X 4
+    s_branch           compute
+load_x3:
+    MM_W64_Q8_0_LOAD_X 3
+    s_branch           compute
+load_x2:
+    MM_W64_Q8_0_LOAD_X 2
+    s_branch           compute
+load_x1:
+    MM_W64_Q8_0_LOAD_X 1
+
+compute:
+    ARCH_WAIT_LOAD     0
+    v_cndmask_b32      v13, v8,  v12, s[52:53]
+    v_mov_b32_dpp      v13, v13 quad_perm:[0,0,2,2]
+    v_cvt_f32_f16      v13, v13
+    v_alignbyte_b32    v14, v9,  v8,  v3
+    v_alignbyte_b32    v15, v10, v9,  v3
+    v_alignbyte_b32    v16, v11, v10, v3
+    v_alignbyte_b32    v17, v12, v11, v3
+
+    .for _c, 0, 4
+      .if _c > 0
+    s_cmp_eq_u32       s35, $(_c)
+    s_cbranch_scc1     reduce_k512_chk
+      .endif
+    v_dot4_i32_i8      v22, v14, v$(24 + 5 * _c), 0
+    v_dot4_i32_i8      v22, v15, v$(25 + 5 * _c), v22
+    v_dot4_i32_i8      v22, v16, v$(26 + 5 * _c), v22
+    v_dot4_i32_i8      v22, v17, v$(27 + 5 * _c), v22
+    v_cvt_f32_i32      v22, v22
+    v_mul_f32          v44, v13, v$(28 + 5 * _c)
+    v_mul_f32          v$(18 + _c), v22, v44
+    v_add_f32_dpp      v$(18 + _c), v$(18 + _c), v$(18 + _c) quad_perm:[1,0,3,2]
+    v_add_f32_dpp      v$(18 + _c), v$(18 + _c), v$(18 + _c) quad_perm:[2,3,0,1]
+    v_add_f32_dpp      v$(18 + _c), v$(18 + _c), v$(18 + _c) row_half_mirror
+    v_add_f32_dpp      v$(18 + _c), v$(18 + _c), v$(18 + _c) row_mirror
+    .endfor
+
+reduce_k512_chk:
+    s_cmp_eq_u32       s34, 0
+    s_cbranch_scc1     do_store
+    .for _c, 0, 4
+      .if _c > 0
+    s_cmp_gt_u32       s35, $(_c)
+    s_cbranch_scc0     do_store
+      .endif
+    ds_bpermute_b32    v22, v23, v$(18 + _c)
+    ARCH_WAIT_DS       0
+    v_add_f32          v$(18 + _c), v$(18 + _c), v22
+    .endfor
+
+do_store:
+    v_cmp_eq_u32       vcc, 0, v5
+    s_and_b64          exec, exec, vcc
+    .for _c, 0, 4
+      .if _c > 0
+    s_cmp_gt_u32       s35, $(_c)
+    s_cbranch_scc0     store_wait
+    ARCH_S_ADD_U32     s22, s22, s27
+    ARCH_S_ADDC_U32    s23, s23, 0
+      .endif
+    global_store_b32   v7, v$(18 + _c), s[22:23] offset:0
+    .endfor
+
+store_wait:
+    ARCH_WAIT_LOAD     0
+done:
+    s_endpgm

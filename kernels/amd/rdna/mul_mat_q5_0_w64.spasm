@@ -1,0 +1,99 @@
+; RDNA 3.5 (gfx1150) Wave64 1-Row/Wave 2x-Pipelined MUL_MAT Q5_0 x Q8_1 -> F32
+; - 1 lane/block (64 blocks = 2048 elems = 1408 B = 11 exact 128B cachelines/iter!)
+; - 2x software-pipelined weights, v_dot4_i32_i8, ZERO LDS, ZERO barriers, 39 VGPRs (16 Wave64s/SIMD!)
+; - Handles ANY K >= 32 && K % 32 == 0
+; Launch: grid = (M * 64, N, ne12), wg = (64, 1, 1)
+; Kernarg: ka_mul_mat_q8_1 (64 bytes)
+
+.include "arch/ops.inc"
+.wave64
+.wg_dims 3
+
+.include "inc/mm_w64_rdna35_common.inc"
+
+.macro Q5_0_COMPUTE_BANK d_reg, qh_reg, qs_base
+    v_bfe_i32          v32, v31, 0, 16
+    v_bfe_i32          v33, v31, 16, 16
+    v_add_nc_u32       v31, v32, v33
+    v_lshlrev_b32      v31, 4, v31
+    .for _d, 0, 4
+    v_bfe_u32          v34, \qh_reg, $(_d * 4), 4
+    v_mul_lo_u32       v34, v34, s35
+    v_and_b32          v32, s34, v$(\qs_base + _d)
+    v_and_or_b32       v32, v34, s40, v32
+      .if _d == 0
+    v_dot4_i32_i8      v36, v32, v$(22 + _d), 0
+      .else
+    v_dot4_i32_i8      v36, v32, v$(22 + _d), v36
+      .endif
+    v_bfe_u32          v35, \qh_reg, $(16 + _d * 4), 4
+    v_mul_lo_u32       v35, v35, s35
+    v_lshrrev_b32      v33, 4, v$(\qs_base + _d)
+    v_and_b32          v33, s34, v33
+    v_and_or_b32       v33, v35, s40, v33
+    v_dot4_i32_i8      v36, v33, v$(26 + _d), v36
+    .endfor
+    v_sub_nc_u32       v36, v36, v31
+    v_cvt_f32_i32      v36, v36
+    v_cvt_f32_f16      v32, \d_reg
+    v_mul_f32          v32, v32, v30
+    v_fma_f32          v0,  v36, v32, v0
+.endm
+
+.macro PIPE_LOAD_W_A
+    s_clause           0x2
+    global_load_u16    v10,      v1, s[16:17] offset:0
+    global_load_b32    v11,      v1, s[16:17] offset:2
+    global_load_b128   v[12:15], v2, s[16:17] offset:0
+.endm
+.macro PIPE_LOAD_W_B
+    s_clause           0x2
+    global_load_u16    v16,      v1, s[16:17] offset:0
+    global_load_b32    v17,      v1, s[16:17] offset:2
+    global_load_b128   v[18:21], v2, s[16:17] offset:0
+.endm
+.macro PIPE_LOAD_X_TAIL
+    s_clause           0x2
+    global_load_b128   v[22:25], v3, s[18:19] offset:0
+    global_load_b128   v[26:29], v3, s[18:19] offset:16
+    global_load_b64    v[30:31], v4, s[20:21] offset:0
+.endm
+.macro PIPE_LOAD_X_STEP
+    PIPE_LOAD_X_TAIL
+    ARCH_S_ADD_U32     s16, s16, 1408
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s18, s18, 2048
+    ARCH_S_ADDC_U32    s19, s19, 0
+    ARCH_S_ADD_U32     s20, s20, 512
+    ARCH_S_ADDC_U32    s21, s21, 0
+.endm
+.macro PIPE_COMPUTE_A
+    Q5_0_COMPUTE_BANK  v10, v11, 12
+.endm
+.macro PIPE_COMPUTE_B
+    Q5_0_COMPUTE_BANK  v16, v17, 18
+.endm
+
+    MM_W64_Q8_1_PROLOGUE_VALU
+
+    v_mov_b32          v5, v0
+    v_mul_lo_u32       v1, v0, 22
+    v_add_nc_u32       v2, 6, v1
+    v_lshlrev_b32      v3, 5, v0
+    v_lshlrev_b32      v4, 3, v0
+
+    s_mov_b32          s34, 0x0f0f0f0f
+    s_mov_b32          s35, 0x02040810
+    s_mov_b32          s40, 0x10101010
+
+    s_lshr_b32         s50, s24, 5
+    s_lshr_b32         s33, s50, 6
+    s_and_b32          s51, s50, 63
+    v_mov_b32          v0, 0
+
+    MM_W64_2X_PIPE_LOOP 3, s51, v5, 42, 43
+
+reduce:
+    MM_W64_REDUCE_DPP_4LANE_BODY v0, 22, 23, 0
+done:
+    s_endpgm
