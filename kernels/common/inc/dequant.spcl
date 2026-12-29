@@ -102,15 +102,25 @@ fn dequant_q8_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
 fn dequant_q4_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let p_qs = p_blk + 2;
-    let m_all = lane_id() < splat(W);
-    for c in 0..32 step W {
-        let idx = splat(c) + lane_id();
-        let byte_i = idx & splat(15);
-        let shift = (idx >> splat(4)) << splat(2);
-        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-        let nib = ((b >> shift) & splat(15)) as vec<i32>;
-        let v = ((nib - splat(8 as i32)) as vec<f32>) * d;
-        svstore(dst, dst_off + c, v);
+    if const W <= 16 {
+        for c in 0..16 step W {
+            let b = vload(p_qs + c) as vec<u32>;
+            let lo = (((b & splat(15)) as vec<i32>) - splat(8 as i32)) as vec<f32>;
+            let hi = (((b >> splat(4)) as vec<i32>) - splat(8 as i32)) as vec<f32>;
+            svstore(dst, dst_off + c, lo * d);
+            svstore(dst, dst_off + 16 + c, hi * d);
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let nib = ((b >> shift) & splat(15)) as vec<i32>;
+            let v = ((nib - splat(8 as i32)) as vec<f32>) * d;
+            svstore(dst, dst_off + c, v);
+        }
     }
 }
 
@@ -119,14 +129,22 @@ fn dequant_q4_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let dm = splat(load((p_blk + 2) as ptr<f16>));
     let p_qs = p_blk + 4;
-    let m_all = lane_id() < splat(W);
-    for c in 0..32 step W {
-        let idx = splat(c) + lane_id();
-        let byte_i = idx & splat(15);
-        let shift = (idx >> splat(4)) << splat(2);
-        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-        let nib = ((b >> shift) & splat(15)) as vec<f32>;
-        svstore(dst, dst_off + c, fma(nib, d, dm));
+    if const W <= 16 {
+        for c in 0..16 step W {
+            let b = vload(p_qs + c) as vec<u32>;
+            svstore(dst, dst_off + c, fma((b & splat(15)) as vec<f32>, d, dm));
+            svstore(dst, dst_off + 16 + c, fma((b >> splat(4)) as vec<f32>, d, dm));
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let nib = ((b >> shift) & splat(15)) as vec<f32>;
+            svstore(dst, dst_off + c, fma(nib, d, dm));
+        }
     }
 }
 
@@ -135,16 +153,28 @@ fn dequant_q5_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let qh = splat(load_u32_2x16(p_blk + 2));
     let p_qs = p_blk + 6;
-    let m_all = lane_id() < splat(W);
-    for c in 0..32 step W {
-        let idx = splat(c) + lane_id();
-        let byte_i = idx & splat(15);
-        let shift = (idx >> splat(4)) << splat(2);
-        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-        let lo4 = (b >> shift) & splat(15);
-        let hi1 = ((qh >> idx) & splat(1)) << splat(4);
-        let q = ((lo4 | hi1) as vec<i32>) - splat(16 as i32);
-        svstore(dst, dst_off + c, (q as vec<f32>) * d);
+    if const W <= 16 {
+        for c in 0..16 step W {
+            let idx_lo = splat(c) + lane_id();
+            let idx_hi = idx_lo + splat(16);
+            let b = vload(p_qs + c) as vec<u32>;
+            let q_lo = ((((b & splat(15)) | (((qh >> idx_lo) & splat(1)) << splat(4))) as vec<i32>) - splat(16 as i32)) as vec<f32>;
+            let q_hi = ((((b >> splat(4)) | (((qh >> idx_hi) & splat(1)) << splat(4))) as vec<i32>) - splat(16 as i32)) as vec<f32>;
+            svstore(dst, dst_off + c, q_lo * d);
+            svstore(dst, dst_off + 16 + c, q_hi * d);
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let lo4 = (b >> shift) & splat(15);
+            let hi1 = ((qh >> idx) & splat(1)) << splat(4);
+            let q = ((lo4 | hi1) as vec<i32>) - splat(16 as i32);
+            svstore(dst, dst_off + c, (q as vec<f32>) * d);
+        }
     }
 }
 
@@ -154,16 +184,28 @@ fn dequant_q5_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let dm = splat(load((p_blk + 2) as ptr<f16>));
     let qh = splat(load_u32_2x16(p_blk + 4));
     let p_qs = p_blk + 8;
-    let m_all = lane_id() < splat(W);
-    for c in 0..32 step W {
-        let idx = splat(c) + lane_id();
-        let byte_i = idx & splat(15);
-        let shift = (idx >> splat(4)) << splat(2);
-        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-        let lo4 = (b >> shift) & splat(15);
-        let hi1 = ((qh >> idx) & splat(1)) << splat(4);
-        let q = (lo4 | hi1) as vec<f32>;
-        svstore(dst, dst_off + c, fma(q, d, dm));
+    if const W <= 16 {
+        for c in 0..16 step W {
+            let idx_lo = splat(c) + lane_id();
+            let idx_hi = idx_lo + splat(16);
+            let b = vload(p_qs + c) as vec<u32>;
+            let q_lo = ((b & splat(15)) | (((qh >> idx_lo) & splat(1)) << splat(4))) as vec<f32>;
+            let q_hi = ((b >> splat(4)) | (((qh >> idx_hi) & splat(1)) << splat(4))) as vec<f32>;
+            svstore(dst, dst_off + c, fma(q_lo, d, dm));
+            svstore(dst, dst_off + 16 + c, fma(q_hi, d, dm));
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let lo4 = (b >> shift) & splat(15);
+            let hi1 = ((qh >> idx) & splat(1)) << splat(4);
+            let q = (lo4 | hi1) as vec<f32>;
+            svstore(dst, dst_off + c, fma(q, d, dm));
+        }
     }
 }
 
@@ -171,15 +213,25 @@ fn dequant_q5_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
 fn dequant_iq4_nl_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let p_qs = p_blk + 2;
-    let m_all = lane_id() < splat(W);
-    for c in 0..32 step W {
-        let idx = splat(c) + lane_id();
-        let byte_i = idx & splat(15);
-        let shift = (idx >> splat(4)) << splat(2);
-        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-        let nib = (b >> shift) & splat(15);
-        let q = svload_at(lut, nib) as vec<f32>;
-        svstore(dst, dst_off + c, q * d);
+    if const W <= 16 {
+        for c in 0..16 step W {
+            let b = vload(p_qs + c) as vec<u32>;
+            let q_lo = svload_at(lut, b & splat(15)) as vec<f32>;
+            let q_hi = svload_at(lut, b >> splat(4)) as vec<f32>;
+            svstore(dst, dst_off + c, q_lo * d);
+            svstore(dst, dst_off + 16 + c, q_hi * d);
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let nib = (b >> shift) & splat(15);
+            let q = svload_at(lut, nib) as vec<f32>;
+            svstore(dst, dst_off + c, q * d);
+        }
     }
 }
 
@@ -194,15 +246,25 @@ fn dequant_mxfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32
     }
     let d = splat(d_s);
     let p_qs = p_blk + 1;
-    let m_all = lane_id() < splat(W);
-    for c in 0..32 step W {
-        let idx = splat(c) + lane_id();
-        let byte_i = idx & splat(15);
-        let shift = (idx >> splat(4)) << splat(2);
-        let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-        let nib = (b >> shift) & splat(15);
-        let q = svload_at(lut, nib) as vec<f32>;
-        svstore(dst, dst_off + c, q * d);
+    if const W <= 16 {
+        for c in 0..16 step W {
+            let b = vload(p_qs + c) as vec<u32>;
+            let q_lo = svload_at(lut, b & splat(15)) as vec<f32>;
+            let q_hi = svload_at(lut, b >> splat(4)) as vec<f32>;
+            svstore(dst, dst_off + c, q_lo * d);
+            svstore(dst, dst_off + 16 + c, q_hi * d);
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for c in 0..32 step W {
+            let idx = splat(c) + lane_id();
+            let byte_i = idx & splat(15);
+            let shift = (idx >> splat(4)) << splat(2);
+            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+            let nib = (b >> shift) & splat(15);
+            let q = svload_at(lut, nib) as vec<f32>;
+            svstore(dst, dst_off + c, q * d);
+        }
     }
 }
 
@@ -212,23 +274,45 @@ fn dequant_mxfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32
 
 // NVFP4 (36B / 64 elems: u8[4] ue4m3 scales + u8[32] qs; lut = init_fp4_lut)
 fn dequant_nvfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
-    let m_all = lane_id() < splat(W);
-    for h in 0..2 {
-        let d0 = decode_ue4m3(load(p_blk + h * 2) as u32);
-        let d1 = decode_ue4m3(load(p_blk + h * 2 + 1) as u32);
-        let p_qs = p_blk + 4 + h * 16;
-        for c in 0..32 step W {
-            let idx = splat(c) + lane_id();
-            let hi16 = idx >= splat(16);
-            let d = select(hi16, splat(d1), splat(d0));
-            let sub_b = (idx >> splat(4)) << splat(3);
-            let j = idx & splat(15);
-            let byte_i = sub_b + (j & splat(7));
-            let shift = (j >> splat(3)) << splat(2);
-            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-            let nib = (b >> shift) & splat(15);
-            let q = svload_at(lut, nib) as vec<f32>;
-            svstore(dst, dst_off + h * 32 + c, q * d);
+    if const W == 16 {
+        let hi8 = lane_id() >= splat(8);
+        for h in 0..2 {
+            let d0 = splat(decode_ue4m3(load(p_blk + h * 2) as u32));
+            let d1 = splat(decode_ue4m3(load(p_blk + h * 2 + 1) as u32));
+            let b = vload(p_blk + 4 + h * 16) as vec<u32>;
+            let q_lo = svload_at(lut, b & splat(15)) as vec<f32>;
+            let q_hi = svload_at(lut, b >> splat(4)) as vec<f32>;
+            let q_lo_sw = wave_shuffle_xor(q_lo, 8);
+            let q_hi_sw = wave_shuffle_xor(q_hi, 8);
+            svstore(dst, dst_off + h * 32, select(hi8, q_hi_sw, q_lo) * d0);
+            svstore(dst, dst_off + h * 32 + 16, select(hi8, q_hi, q_lo_sw) * d1);
+        }
+    } else if const W == 8 {
+        for s in 0..4 {
+            let d = splat(decode_ue4m3(load(p_blk + s) as u32));
+            let b = vload(p_blk + 4 + s * 8) as vec<u32>;
+            svstore(dst, dst_off + s * 16, (svload_at(lut, b & splat(15)) as vec<f32>) * d);
+            svstore(dst, dst_off + s * 16 + 8, (svload_at(lut, b >> splat(4)) as vec<f32>) * d);
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for h in 0..2 {
+            let d0 = decode_ue4m3(load(p_blk + h * 2) as u32);
+            let d1 = decode_ue4m3(load(p_blk + h * 2 + 1) as u32);
+            let p_qs = p_blk + 4 + h * 16;
+            for c in 0..32 step W {
+                let idx = splat(c) + lane_id();
+                let hi16 = idx >= splat(16);
+                let d = select(hi16, splat(d1), splat(d0));
+                let sub_b = (idx >> splat(4)) << splat(3);
+                let j = idx & splat(15);
+                let byte_i = sub_b + (j & splat(7));
+                let shift = (j >> splat(3)) << splat(2);
+                let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+                let nib = (b >> shift) & splat(15);
+                let q = svload_at(lut, nib) as vec<f32>;
+                svstore(dst, dst_off + h * 32 + c, q * d);
+            }
         }
     }
 }
@@ -480,20 +564,36 @@ fn dequant_q6_k_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
 fn dequant_iq4_xs_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32>, dst_off: u32) {
     let d = load(p_blk as ptr<f16>);
     let scales_h = load((p_blk + 2) as ptr<u16>) as u32;
-    let m_all = lane_id() < splat(W);
-    for s in 0..8 {
-        let sc_l = ((load(p_blk + 4 + (s >> 1)) as u32) >> ((s & 1) * 4)) & 15;
-        let sc_h = (scales_h >> (s * 2)) & 3;
-        let dl = splat(d * ((((sc_l | (sc_h << 4)) as i32) - (32 as i32)) as f32));
-        let p_qs = p_blk + 8 + s * 16;
-        for c in 0..32 step W {
-            let idx = splat(c) + lane_id();
-            let byte_i = idx & splat(15);
-            let shift = (idx >> splat(4)) << splat(2);
-            let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
-            let nib = (b >> shift) & splat(15);
-            let q = svload_at(lut, nib) as vec<f32>;
-            svstore(dst, dst_off + s * 32 + c, q * dl);
+    if const W <= 16 {
+        for s in 0..8 {
+            let sc_l = ((load(p_blk + 4 + (s >> 1)) as u32) >> ((s & 1) * 4)) & 15;
+            let sc_h = (scales_h >> (s * 2)) & 3;
+            let dl = splat(d * ((((sc_l | (sc_h << 4)) as i32) - (32 as i32)) as f32));
+            let p_qs = p_blk + 8 + s * 16;
+            for c in 0..16 step W {
+                let b = vload(p_qs + c) as vec<u32>;
+                let q_lo = svload_at(lut, b & splat(15)) as vec<f32>;
+                let q_hi = svload_at(lut, b >> splat(4)) as vec<f32>;
+                svstore(dst, dst_off + s * 32 + c, q_lo * dl);
+                svstore(dst, dst_off + s * 32 + 16 + c, q_hi * dl);
+            }
+        }
+    } else {
+        let m_all = lane_id() < splat(W);
+        for s in 0..8 {
+            let sc_l = ((load(p_blk + 4 + (s >> 1)) as u32) >> ((s & 1) * 4)) & 15;
+            let sc_h = (scales_h >> (s * 2)) & 3;
+            let dl = splat(d * ((((sc_l | (sc_h << 4)) as i32) - (32 as i32)) as f32));
+            let p_qs = p_blk + 8 + s * 16;
+            for c in 0..32 step W {
+                let idx = splat(c) + lane_id();
+                let byte_i = idx & splat(15);
+                let shift = (idx >> splat(4)) << splat(2);
+                let b = vgather_masked(p_qs, byte_i, m_all, 0) as vec<u32>;
+                let nib = (b >> shift) & splat(15);
+                let q = svload_at(lut, nib) as vec<f32>;
+                svstore(dst, dst_off + s * 32 + c, q * dl);
+            }
         }
     }
 }

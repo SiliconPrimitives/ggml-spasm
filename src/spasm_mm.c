@@ -138,14 +138,27 @@ static enum ggml_status op_mul_mat_portable(
         dst->nb[2]  <= (size_t)UINT32_MAX;
     const uint32_t r2_recip = (r2 <= 1) ? 0u : (uint32_t)((0x100000000ULL + (uint64_t)r2 - 1ULL) / (uint64_t)r2);
 
-    // Q8_0 prefill (N >= 8): quantize B once to SoA Q8_1 (4x smaller, L2-resident, cached across
-    // Q/K/V and gate/up) and run 2D-tiled `mm_q8_1_vnni` (BM=2 x BN=8) using `dot4_u8_i8` (`vpdpbusd`).
-    if (src0->type == GGML_TYPE_Q8_0 && can_3d_base && N >= 8 && (K & 31) == 0) {
-        struct spasm_kslot * vnni_kern = SPASM_K(bctx, "mm_q8_1_vnni");
+    // Quantized prefill (N >= 8): quantize B once to SoA Q8_1 (4x smaller, L2-resident, cached across
+    // Q/K/V and gate/up) and run 2D-tiled VNNI (`dot4_u8_i8` / `lut16_b8`).
+    // Q8_0 uses BM=2 x BN=8 (`mm_q8_1_vnni`); K-quants / IQ4 / NVFP4 use zero-spill BM=1 x BN=8 (`mm_q8_1_tiled_vnni`).
+    if (can_3d_base && N >= 8) {
+        struct spasm_kslot * vnni_kern = NULL;
+        bool vnni_bm2 = false;
+        switch (src0->type) {
+            case GGML_TYPE_Q8_0:   if ((K & 31)  == 0) { vnni_kern = SPASM_K(bctx, "mm_q8_1_vnni"); vnni_bm2 = true; } break;
+            case GGML_TYPE_Q3_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q3_k"); break;
+            case GGML_TYPE_Q4_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q4_k"); break;
+            case GGML_TYPE_Q5_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q5_k"); break;
+            case GGML_TYPE_Q6_K:   if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=q6_k"); break;
+            case GGML_TYPE_IQ4_XS: if ((K & 255) == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_xs"); break;
+            case GGML_TYPE_IQ4_NL: if ((K & 31)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=iq4_nl"); break;
+            case GGML_TYPE_NVFP4:  if ((K & 63)  == 0) vnni_kern = SPASM_KD(bctx, "mm_q8_1_tiled_vnni", "QUANT=nvfp4"); break;
+            default: break;
+        }
         if (vnni_kern != NULL) {
             const uint32_t n_blks = (uint32_t)(K / 32);
             const uint32_t q_gx   = ((n_blks + 31u) / 32u) * 128u;
-            const uint32_t mm_gx  = (((uint32_t)M + 1u) / 2u) * 32u;
+            const uint32_t mm_gx  = vnni_bm2 ? ((((uint32_t)M + 1u) / 2u) * 32u) : ((uint32_t)M * 32u);
             const bool can_cache  = (src1->ne[3] == 1 && N <= 65535);
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
@@ -315,6 +328,7 @@ static enum ggml_status op_mul_mat_portable(
     const uint32_t q_gx   = ((n_blks + 31u) / 32u) * 128u;
     const uint32_t mm_gx  = (((uint32_t)M + 3u) / 4u) * 32u;
     const uint64_t lut_va = iq_lut_va_for_type(bctx->dev_ctx, src0->type);
+    const bool can_cache  = (src1->ne[3] == 1 && N <= 65535);
 
     for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
         const int64_t i03 = i3 / r3;
@@ -327,30 +341,57 @@ static enum ggml_status op_mul_mat_portable(
             if (!ensure_q8_1_scratch(bctx, ds_off + ds_bytes)) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
-            bctx->q8_1_valid = false;
-            bctx->moe_tiles_valid = false;
             const uint64_t ptr_qs = bctx->q8_1_scratch_va;
             const uint64_t ptr_ds = bctx->q8_1_scratch_va + (uint64_t)ds_off;
-
-            struct ka_quantize_q8_1 qka = {
-                .ptr_src = base_b + (uint64_t)n0 * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
-                .ptr_qs  = ptr_qs,
-                .ptr_ds  = ptr_ds,
-                .n_blks  = n_blks,
-                .nb11    = (uint32_t)src1->nb[1],
-                .nb12    = (uint32_t)src1->nb[2],
-                .n_cols  = (uint32_t)chunk_n,
-                .k_bytes = (uint32_t)K,
-                .pad     = 0u,
-            };
-            bctx->next_no_barrier = false;
-            enum ggml_status st = dispatch_async(
-                bctx, SPASM_K(bctx, "quantize_q8_1"),
-                q_gx, (uint32_t)chunk_n, (uint32_t)src1->ne[2],
-                128u, 1u, 1u,
-                0u, &qka, sizeof(qka)
-            );
-            if (st != GGML_STATUS_SUCCESS) return st;
+            const bool cache_hit  = can_cache && bctx->q8_1_valid &&
+                bctx->q8_1_src_lo == base_b &&
+                bctx->q8_1_k      == (uint32_t)K &&
+                bctx->q8_1_n      == (uint32_t)N &&
+                bctx->q8_1_ne12   == (uint32_t)src1->ne[2] &&
+                bctx->q8_1_nb11   == (uint32_t)src1->nb[1] &&
+                bctx->q8_1_nb12   == (uint32_t)src1->nb[2];
+            if (!cache_hit) {
+                bctx->q8_1_valid = false;
+                bctx->moe_tiles_valid = false;
+                struct ka_quantize_q8_1 qka = {
+                    .ptr_src = base_b + (uint64_t)n0 * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
+                    .ptr_qs  = ptr_qs,
+                    .ptr_ds  = ptr_ds,
+                    .n_blks  = n_blks,
+                    .nb11    = (uint32_t)src1->nb[1],
+                    .nb12    = (uint32_t)src1->nb[2],
+                    .n_cols  = (uint32_t)chunk_n,
+                    .k_bytes = (uint32_t)K,
+                    .pad     = 0u,
+                };
+                bctx->next_no_barrier = false;
+                enum ggml_status st = dispatch_async(
+                    bctx, SPASM_K(bctx, "quantize_q8_1"),
+                    q_gx, (uint32_t)chunk_n, (uint32_t)src1->ne[2],
+                    128u, 1u, 1u,
+                    0u, &qka, sizeof(qka)
+                );
+                if (st != GGML_STATUS_SUCCESS) return st;
+                if (can_cache) {
+                    uint64_t span = (uint64_t)ggml_nbytes(src1);
+                    if (src1->ne[1] > 1) {
+                        uint64_t s1 = (uint64_t)(src1->ne[1] - 1) * (uint64_t)src1->nb[1] + (uint64_t)K * 4u;
+                        if (s1 > span) span = s1;
+                    }
+                    if (src1->ne[2] > 1) {
+                        uint64_t s2 = (uint64_t)(src1->ne[2] - 1) * (uint64_t)src1->nb[2] + (uint64_t)K * 4u;
+                        if (s2 > span) span = s2;
+                    }
+                    bctx->q8_1_valid  = true;
+                    bctx->q8_1_src_lo = base_b;
+                    bctx->q8_1_src_hi = base_b + span;
+                    bctx->q8_1_k      = (uint32_t)K;
+                    bctx->q8_1_n      = (uint32_t)N;
+                    bctx->q8_1_ne12   = (uint32_t)src1->ne[2];
+                    bctx->q8_1_nb11   = (uint32_t)src1->nb[1];
+                    bctx->q8_1_nb12   = (uint32_t)src1->nb[2];
+                }
+            }
 
             struct ka_mul_mat_q8_1 mka = {
                 .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
@@ -367,7 +408,7 @@ static enum ggml_status op_mul_mat_portable(
                 .n        = (uint32_t)chunk_n,
                 .ptr_lut  = lut_va,
             };
-            st = dispatch_async(
+            enum ggml_status st = dispatch_async(
                 bctx, q8_1_kern,
                 mm_gx, (uint32_t)chunk_n, (uint32_t)src1->ne[2],
                 32u, 1u, 1u,

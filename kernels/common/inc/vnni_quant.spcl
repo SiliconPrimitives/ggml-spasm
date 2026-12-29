@@ -1,0 +1,113 @@
+// Shared portable VNNI (`dot4_u8_i8` + `lut16_b8`) quant helpers for `W == 16` (AVX-512 VNNI).
+// All scale/weight unpacking is branchless and vectorized (zero inner-loop branches).
+// Used by `mm_q8_1_k.spcl`, `mm_q8_1_iq.spcl`, and `mm_q8_1_tiled_vnni.spcl`.
+
+// Unpack exact i32 sum of 32 Q8_1 i8 elements from SoA ds word[1] (two packed i16 halves).
+fn vnni_q8_1_sum(packed: u32) -> i32 {
+    let lo = ((packed << 16) as i32) >> 16;
+    let hi = (packed as i32) >> 16;
+    return lo + hi;
+}
+
+// 16-byte LUT for `lut16_b8`: kvalues_iq4nl + 128 (all unsigned u8 in 1..241).
+fn vnni_pack_iq4nl_lut_u8() -> vec<u32> {
+    let l2 = lane_id() & splat(3);
+    return select(l2 == splat(0), splat(0x3f2d1801),
+           select(l2 == splat(1), splat(0x766a5d4f),
+           select(l2 == splat(2), splat(0xa6998d81),
+                                  splat(0xf1d9c5b5))));
+}
+
+// 16-byte LUT for `lut16_b8`: fp4_e2m1_2x + 12 (all unsigned u8 in 0..24).
+fn vnni_pack_fp4_lut_u8() -> vec<u32> {
+    let l2 = lane_id() & splat(3);
+    return select(l2 == splat(0), splat(0x0f0e0d0c),
+           select(l2 == splat(1), splat(0x18141210),
+           select(l2 == splat(2), splat(0x090a0b0c),
+                                  splat(0x00040608))));
+}
+
+// Branchless vector decode of 4 UE4M3 scale bytes packed in `sc4` across 4-lane groups on W=16.
+fn vnni_decode_ue4m3_vec(sc4: u32) -> vec<f32> {
+    let sh = (lane_id() >> splat(2)) << splat(3);
+    let ue = (splat(sc4) >> sh) & splat(0x7f);
+    let norm_f = bitcast_f32(splat(0x3b800000) + (ue << splat(20)));
+    let sub_f = ((ue & splat(7)) as vec<f32>) * splat(bitcast_f32(0x3a800000));
+    let is_sub = (ue & splat(0x78)) == splat(0);
+    let is_nan = ue == splat(0x7f);
+    return select(is_nan, splat(0.0), select(is_sub, sub_f, norm_f));
+}
+
+// Branchless vector decode of 4 signed i8 scales packed in `sc4` * `d` across 4-lane groups on W=16.
+fn vnni_decode_q6k_scales_vec(sc4: u32, d: f32) -> vec<f32> {
+    let sh_l = splat(24) - ((lane_id() >> splat(2)) << splat(3));
+    let sc_i32 = ((splat(sc4) << sh_l) as vec<i32>) >> splat(24 as i32);
+    return (sc_i32 as vec<f32>) * splat(d);
+}
+
+// Branchless vector decode of 4 6-bit unsigned scales packed in `sc4` (minus 32) * `d` for Q3_K.
+fn vnni_decode_q3k_scales_vec(sc4: u32, d: f32) -> vec<f32> {
+    let sh = (lane_id() >> splat(2)) << splat(3);
+    let sc_i32 = (((splat(sc4) >> sh) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+    return (sc_i32 as vec<f32>) * splat(d);
+}
+
+// Branchless vector decode of 2 unsigned u8 values (lo byte -> lanes 0..7, hi byte -> lanes 8..15) * `d`.
+fn vnni_decode_pair_u8_vec(pair16: u32, d: f32) -> vec<f32> {
+    let hi8 = lane_id() >= splat(8);
+    let u = select(hi8, splat((pair16 >> 8) & 0xff), splat(pair16 & 0xff));
+    return (u as vec<f32>) * splat(d);
+}
+
+// Load 32 bytes into lanes 0..7 and duplicate into lanes 8..15 on W=16.
+fn vnni_load32_dup(p: ptr<u8>) -> vec<u32> {
+    let lo8 = lane_id() < splat(8);
+    let hi8 = lane_id() >= splat(8);
+    let v = vload_masked(p as ptr<u32>, lo8, 0);
+    return select(hi8, wave_shuffle_xor(v, 8), v);
+}
+
+// Unpack 64 IQ4_XS weights (sub-blocks 2*p, 2*p+1) into +128-biased u8 bytes via lut16_b8 on W=16.
+fn vnni_unpack_iq4xs_64(
+    p_qs_pair: ptr<u8>,
+    tmp16: shared<u32>,
+    perm_iq4xs: vec<u32>,
+    iq4_lut: vec<u32>,
+) -> vec<u32> {
+    let lo8 = lane_id() < splat(8);
+    let is_hi = (lane_id() & splat(4)) != splat(0);
+    svstore(tmp16, 0, vload_masked(p_qs_pair as ptr<u32>, lo8, 0));
+    let b_al = svload_at(tmp16, perm_iq4xs);
+    let nib = select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
+    return lut16_b8(iq4_lut, nib);
+}
+
+// Unpack 64 IQ4_NL weights (2 consecutive 18B blocks at p_a0, p_a0+18) into +128-biased u8 bytes.
+fn vnni_unpack_iq4nl_64(p_a0: ptr<u8>, iq4_lut: vec<u32>) -> vec<u32> {
+    let lo4 = lane_id() < splat(4);
+    let hi4 = lane_id() >= splat(4);
+    let hi8 = lane_id() >= splat(8);
+    let is_hi = (lane_id() & splat(4)) != splat(0);
+    let raw0 = vload_masked((p_a0 + 2) as ptr<u32>, lo4, 0);
+    let raw1 = vload_masked((p_a0 + 20) as ptr<u32>, lo4, 0);
+    let r0 = select(hi4, wave_shuffle_xor(raw0, 4), raw0);
+    let r1 = select(hi4, wave_shuffle_xor(raw1, 4), raw1);
+    let b_al = select(hi8, wave_shuffle_xor(r1, 8), r0);
+    let nib = select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
+    return lut16_b8(iq4_lut, nib);
+}
+
+// Unpack 64 NVFP4 weights (1 block = 64 elems) into +12-biased u8 bytes via lut16_b8 on W=16.
+fn vnni_unpack_nvfp4_64(
+    p_qs: ptr<u8>,
+    tmp16: shared<u32>,
+    perm_nvfp4: vec<u32>,
+    fp4_lut: vec<u32>,
+) -> vec<u32> {
+    let lo8 = lane_id() < splat(8);
+    let is_hi = (lane_id() & splat(2)) != splat(0);
+    svstore(tmp16, 0, vload_masked(p_qs as ptr<u32>, lo8, 0));
+    let b_al = svload_at(tmp16, perm_nvfp4);
+    let nib = select(is_hi, b_al >> splat(4), b_al) & splat(0x0f0f0f0f);
+    return lut16_b8(fp4_lut, nib);
+}
