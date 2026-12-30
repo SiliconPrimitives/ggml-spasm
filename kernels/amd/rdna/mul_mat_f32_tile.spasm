@@ -13,7 +13,7 @@
     ARCH_S_ADDC_U32    \ptr_hi, \ptr_hi, s9
 .endm
 
-.macro F32_TILE_LOAD_LDS lbl_edge, lbl_edge_end, lbl_done, rem_s, off_v, stride_s, ptr, lds_base
+.macro F32_TILE_ISSUE_LOAD lbl_edge, lbl_edge_end, lbl_done, rem_s, off_v, stride_s, ptr, dst_v
     s_cmp_ge_u32       \rem_s, 32
     s_cbranch_scc0     \lbl_edge
     s_cmp_ge_u32       s34, 16
@@ -23,12 +23,12 @@
 .if r > 0
     v_add_nc_u32       v1, \stride_s, v1
 .endif
-    global_load_b32    v$(4+r), v1, \ptr $(ARCH_SCOPE_CU)
+    global_load_b32    v$(\dst_v+r), v1, \ptr $(ARCH_SCOPE_CU)
 .endfor
     s_branch           \lbl_done
 \lbl_edge:
-.for r, 4, 12
-    v_mov_b32          v$(r), 0
+.for r, 0, 8
+    v_mov_b32          v$(\dst_v+r), 0
 .endfor
     v_cmp_gt_u32       vcc_lo, s34, v32
     s_and_saveexec_b32 s10, vcc_lo
@@ -43,16 +43,23 @@
 .endif
     v_cmp_gt_u32       vcc_lo, \rem_s, v2
     s_and_saveexec_b32 s11, vcc_lo
-    global_load_b32    v$(4+r), v1, \ptr $(ARCH_SCOPE_CU)
+    global_load_b32    v$(\dst_v+r), v1, \ptr $(ARCH_SCOPE_CU)
     s_mov_b32          exec_lo, s11
 .endfor
 \lbl_edge_end:
     s_mov_b32          exec_lo, s10
 \lbl_done:
-    ARCH_WAIT_LOAD     0
-.for r, 0, 8
-    ds_store_b32       v12, v$(4+r) offset:$(\lds_base+r*16)
-.endfor
+.endm
+
+.macro F32_DUAL_4X4 va, vb
+    v_dual_fmac_f32    v16, v$(\va+0), v$(\vb+0) :: v_dual_fmac_f32 v21, v$(\va+1), v$(\vb+1)
+    v_dual_fmac_f32    v18, v$(\va+2), v$(\vb+0) :: v_dual_fmac_f32 v23, v$(\va+3), v$(\vb+1)
+    v_dual_fmac_f32    v17, v$(\va+1), v$(\vb+0) :: v_dual_fmac_f32 v20, v$(\va+0), v$(\vb+1)
+    v_dual_fmac_f32    v19, v$(\va+3), v$(\vb+0) :: v_dual_fmac_f32 v22, v$(\va+2), v$(\vb+1)
+    v_dual_fmac_f32    v24, v$(\va+0), v$(\vb+2) :: v_dual_fmac_f32 v29, v$(\va+1), v$(\vb+3)
+    v_dual_fmac_f32    v26, v$(\va+2), v$(\vb+2) :: v_dual_fmac_f32 v31, v$(\va+3), v$(\vb+3)
+    v_dual_fmac_f32    v25, v$(\va+1), v$(\vb+2) :: v_dual_fmac_f32 v28, v$(\va+0), v$(\vb+3)
+    v_dual_fmac_f32    v27, v$(\va+3), v$(\vb+2) :: v_dual_fmac_f32 v30, v$(\va+2), v$(\vb+3)
 .endm
 
 .include "arch/ops.inc"
@@ -110,22 +117,34 @@ head_a_done:
 
     s_mov_b32          s34, s22            ; k_rem = K
 k_loop:
-    F32_TILE_LOAD_LDS  load_a_edge, load_a_edge_end, load_a_done, s32, v34, s35, s[16:17], 0
-    F32_TILE_LOAD_LDS  load_b_edge, load_b_edge_end, load_b_done, s33, v35, s36, s[18:19], 2304
+    F32_TILE_ISSUE_LOAD load_a_edge, load_a_edge_end, load_a_done, s32, v34, s35, s[16:17], 4
+    F32_TILE_ISSUE_LOAD load_b_edge, load_b_edge_end, load_b_done, s33, v35, s36, s[18:19], 40
+    ARCH_WAIT_LOAD     0
+.for r, 0, 8
+    ds_store_b32       v12, v$(4+r)  offset:$(r*16)
+    ds_store_b32       v12, v$(40+r) offset:$(2304+r*16)
+.endfor
 
     ARCH_WAIT_DS       0
     ARCH_BARRIER
 
-.for k, 0, 16
-    ds_load_b128       v[4:7],  v14 offset:$(k*144)
-    ds_load_b128       v[8:11], v15 offset:$(k*144)
+    ds_load_b128       v[4:7],  v14 offset:0
+    ds_load_b128       v[8:11], v15 offset:0
+.for k, 0, 15
+.if (k & 1) == 0
+    ds_load_b128       v[40:43], v14 offset:$((k+1)*144)
+    ds_load_b128       v[44:47], v15 offset:$((k+1)*144)
+    ARCH_WAIT_DS       2
+    F32_DUAL_4X4       4, 8
+.else
+    ds_load_b128       v[4:7],   v14 offset:$((k+1)*144)
+    ds_load_b128       v[8:11],  v15 offset:$((k+1)*144)
+    ARCH_WAIT_DS       2
+    F32_DUAL_4X4       40, 44
+.endif
+.endfor
     ARCH_WAIT_DS       0
-.for c, 0, 4
-.for r, 0, 4
-    v_fma_f32          v$(16+c*4+r), v$(4+r), v$(8+c), v$(16+c*4+r)
-.endfor
-.endfor
-.endfor
+    F32_DUAL_4X4       40, 44
 
     ARCH_BARRIER
     ARCH_S_ADD_U32       s16, s16, 64

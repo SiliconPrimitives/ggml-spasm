@@ -828,10 +828,13 @@ enum ggml_status op_mul_mat_ex(
     const bool no_f16_src1 = (src1_prec == GGML_PREC_F32) ||
         (src1_prec == GGML_PREC_BF16 && src0->type != GGML_TYPE_BF16);
 
-    /* RDNA 3.5 zero-LDS 32x16 BF16 WMMA for small N (2..12), large K >= 1024 */
+    /* Zero-LDS 32x16 BF16 WMMA for small N (2..12) or small-M under-occupied grids (large K >= 1024) */
     if (bctx->has_wmma_mm && bias == NULL && !no_f16_src1 && src0->type == GGML_TYPE_BF16 &&
         SPASM_K(bctx, "mul_mat_bf16_wmma_16x16") != NULL &&
-        N >= 2 && N <= 12 && K >= 1024 && (K % 16) == 0 && can_3d &&
+        ((N >= 2 && N <= 12) ||
+         (M <= 256 && N >= 2 &&
+          ((M + 63) / 64) * ((N + 63) / 64) * src1->ne[2] < (int64_t)(bctx->dev_ctx->cu_count > 0u ? bctx->dev_ctx->cu_count : 16u))) &&
+        K >= 1024 && (K % 16) == 0 && can_3d &&
         src0->nb[1] <= (size_t)(UINT32_MAX / 16u) &&
         src1->nb[1] <= (size_t)(UINT32_MAX / 16u) &&
         dst->nb[1]  <= (size_t)(UINT32_MAX / 16u)) {

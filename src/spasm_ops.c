@@ -3135,7 +3135,7 @@ enum ggml_status op_pad_f32(
             };
             return dispatch_async(
                 bctx, SPASM_K(bctx, "pad_f32"),
-                align_up_u32(ne01, 64u), (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
+                ((ne01 + 255u) / 256u) * 64u, (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
             );
@@ -3164,14 +3164,14 @@ enum ggml_status op_pad_f32(
             };
             return dispatch_async(
                 bctx, SPASM_K(bctx, "pad_f32"),
-                align_up_u32((uint32_t)dst->ne[0], 64u), ne12, (uint32_t)dst->ne[3],
+                (((uint32_t)dst->ne[0] + 255u) / 256u) * 64u, ne12, (uint32_t)dst->ne[3],
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
             );
         }
     }
 
-    const uint32_t grid_x = align_up_u32((uint32_t)dst->ne[0], 64u);
+    const uint32_t grid_x = (((uint32_t)dst->ne[0] + 255u) / 256u) * 64u;
 
     for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
         const bool zero_plane = (i3 < (int64_t)lp3) || (i3 >= (int64_t)lp3 + src0->ne[3]);
