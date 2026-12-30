@@ -1,0 +1,62 @@
+; RDNA 4 & RDNA 3.5 Expert-Grouped 64x64x32 INT8 WMMA MUL_MAT_ID IQ1_M x Q8_1 -> F32
+.include "arch/ops.inc"
+.equ IQ_BLK_BYTES, 56
+.equ IQ_SCALE_K16, 1
+.equ IQ_IS_IQ1_M,  1
+.equ IQ_SCALE_HEX, 0x3e000000
+
+.macro iq64_subblock
+    ; LDS_SB layout: qs[0..31], qh[32..47], scales[48..55]
+    s_lshl_b32         s47, s46, 2
+    s_lshl_b32         s48, s46, 1
+    s_lshr_b32         s49, s46, 2
+    s_lshl_b32         s49, s49, 2
+    v_lshlrev_b32      v3, 1, v$(V_AHALF)
+    v_add_nc_u32       v1, s47, v$(V_LDS_SB_RD)
+    v_add_nc_u32       v1, v1, v3
+    v_add_nc_u32       v2, s48, v$(V_LDS_SB_RD)
+    v_add_nc_u32       v2, v2, v$(V_AHALF)
+    v_add_nc_u32       v11, s49, v$(V_LDS_SB_RD)
+    ds_load_u16        v16, v1  offset:0
+    ds_load_u8         v17, v2  offset:32
+    ds_load_b32        v19, v11 offset:48
+    ARCH_WAIT_DS       0
+    s_and_b32          s49, s46, 2
+    s_lshl_b32         s49, s49, 3
+    s_and_b32          s50, s46, 1
+    s_mul_i32          s50, s50, 6
+    ARCH_S_ADD_U32     s49, s49, s50
+    v_mul_lo_u32       v3, 3, v$(V_AHALF)
+    v_add_nc_u32       v3, s49, v3
+    v_bfe_u32          v19, v19, v3, 3
+    v_lshl_or_b32      v19, v19, 1, 1
+    v_cvt_f32_u32      v19, v19
+    v_mul_f32          v9, v$(V_A_D), v19
+    v_bfe_u32          v2, v16, 0, 8
+    v_bfe_u32          v3, v17, 0, 3
+    v_lshl_or_b32      v2, v3, 8, v2
+    v_lshlrev_b32      v2, 3, v2
+    global_load_b64    v[20:21], v2, s[26:27] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    v_bfe_u32          v2, v16, 8, 8
+    v_bfe_u32          v3, v17, 4, 3
+    v_lshl_or_b32      v2, v3, 8, v2
+    v_lshlrev_b32      v2, 3, v2
+    global_load_b64    v[22:23], v2, s[26:27] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+    IQ_ISSUE_B_LOADS
+    ARCH_WAIT_LOAD     0
+.for p, 0, 2
+    v_bfe_u32          v2, v17, $(p == 0 ? 3 : 7), 1
+    v_cmp_ne_u32       vcc_lo, 0, v2
+    .for r, 0, 2
+        v_lshlrev_b32  v$(20 + p*2 + r), 3, v$(20 + p*2 + r)
+        v_and_b32      v$(20 + p*2 + r), s41, v$(20 + p*2 + r)
+        v_xor_b32      v3, s43, v$(20 + p*2 + r)
+        v_add_nc_u32   v11, s42, v3
+        v_subrev_nc_u32 v12, s42, v3
+        v_cndmask_b32  v3, v11, v12, vcc_lo
+        v_xor_b32      v$(20 + p*2 + r), s43, v3
+    .endr
+.endr
+.endm
+
+.include "inc/mul_mat_id_iq_q8_1_wmma64.inc"

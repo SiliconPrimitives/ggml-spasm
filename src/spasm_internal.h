@@ -787,6 +787,23 @@ struct ka_mul_mat_id_grp8 {
     uint64_t ptr_lut;
 };
 
+struct ka_mul_mat_id_iq_q8_1_wmma64 {
+    uint64_t ptr_a;
+    uint64_t ptr_qs;
+    uint64_t ptr_ds;
+    uint64_t ptr_c;
+    uint64_t ptr_tiles;
+    uint64_t ptr_lut;
+    uint32_t k_blks;
+    uint32_t m;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb1;
+    uint32_t nb2;
+    uint32_t b_ne1;
+    uint32_t pad;
+};
+
 struct ka_mul_mat_id_wmma32 {
     uint64_t ptr_a;
     uint64_t ptr_b;

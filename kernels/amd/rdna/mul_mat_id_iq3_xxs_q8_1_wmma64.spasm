@@ -1,0 +1,36 @@
+; RDNA 4 & RDNA 3.5 Expert-Grouped 64x64x32 INT8 WMMA MUL_MAT_ID IQ3_XXS x Q8_1 -> F32
+.include "arch/ops.inc"
+.include "inc/iq_sign_macros.inc"
+.equ IQ_BLK_BYTES, 98
+.equ IQ_SCALE_K16, 0
+.equ IQ_SCALE_HEX, 0x3e800000
+
+.macro iq64_subblock
+    ; LDS_SB layout: qs[0..63], signs_and_scales[64..95], d[96..97]
+    s_lshl_b32         s47, s46, 3
+    s_lshl_b32         s48, s46, 2
+    v_lshlrev_b32      v3, 2, v$(V_AHALF)
+    v_add_nc_u32       v1, s47, v$(V_LDS_SB_RD)
+    v_add_nc_u32       v1, v1, v3
+    v_add_nc_u32       v2, s48, v$(V_LDS_SB_RD)
+    ds_load_b32        v16, v1 offset:0
+    ds_load_b32        v17, v2 offset:64
+    ARCH_WAIT_DS       0
+.for j, 0, 4
+    v_bfe_u32          v2, v16, $(j * 8), 8
+    v_lshlrev_b32      v2, 2, v2
+    global_load_b32    v$(20 + j), v2, s[26:27] offset:0 $(ARCH_TH_LOAD_HT) $(ARCH_SCOPE_CU)
+.endr
+    IQ_ISSUE_B_LOADS
+    v_lshrrev_b32      v19, 28, v17
+    v_lshl_or_b32      v19, v19, 1, 1
+    v_cvt_f32_u32      v19, v19
+    v_mul_f32          v9, v$(V_A_D), v19
+    v_mul_lo_u32       v3, 14, v$(V_AHALF)
+    v_lshrrev_b32      v17, v3, v17
+    ARCH_WAIT_LOAD     0
+    iq_sign7_pair_apply v20, v21, v17, 0, v1, v2, v3, v11, v1, s41, s42, s43
+    iq_sign7_pair_apply v22, v23, v17, 7, v1, v2, v3, v11, v1, s41, s42, s43
+.endm
+
+.include "inc/mul_mat_id_iq_q8_1_wmma64.inc"
