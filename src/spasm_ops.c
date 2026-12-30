@@ -1779,6 +1779,47 @@ enum ggml_status op_ssm_conv_state_silu_f32(
     );
 }
 
+enum ggml_status op_ssm_conv_prefill_f32(
+    struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_tensor * past,
+    const struct ggml_tensor * src_q,
+    const struct ggml_tensor * src_k,
+    const struct ggml_tensor * src_v,
+    const struct ggml_tensor * w,
+    struct ggml_tensor * state_dst,
+    struct ggml_tensor * dst,
+    uint32_t do_silu
+) {
+    const uint32_t D     = (uint32_t)dst->ne[0];
+    const uint32_t n_tok = (uint32_t)dst->ne[1];
+    if (D == 0u || n_tok == 0u) {
+        return GGML_STATUS_SUCCESS;
+    }
+    const uint32_t d_q  = (uint32_t)src_q->ne[0];
+    const uint32_t d_qk = src_k ? (d_q + (uint32_t)src_k->ne[0]) : D;
+    struct ka_ssm_conv_prefill ka = {
+        .ptr_past  = tensor_va(past),
+        .ptr_q     = tensor_va(src_q),
+        .ptr_k     = src_k ? tensor_va(src_k) : 0u,
+        .ptr_v     = src_v ? tensor_va(src_v) : 0u,
+        .ptr_w     = tensor_va(w),
+        .ptr_state = tensor_va(state_dst),
+        .ptr_dst   = tensor_va(dst),
+        .D         = D,
+        .d_q       = d_q,
+        .d_qk      = d_qk,
+        .n_tok     = n_tok,
+        .do_silu   = do_silu,
+        .pad       = 0u,
+    };
+    return dispatch_async(
+        bctx, SPASM_K(bctx, "ssm_conv_prefill_f32"),
+        align_up_u32(D, 32u), 1u, 1u,
+        32u, 1u, 1u,
+        0u, &ka, sizeof(ka)
+    );
+}
+
 enum ggml_status op_dflash2_conv_f32(
     struct spasm_ggml_backend_ctx * bctx,
     const struct ggml_tensor * hidden,

@@ -1000,6 +1000,22 @@ struct ka_hc_write_mix {
     uint32_t mode;
 };
 
+struct ka_ssm_conv_prefill {
+    uint64_t ptr_past;
+    uint64_t ptr_q;
+    uint64_t ptr_k;
+    uint64_t ptr_v;
+    uint64_t ptr_w;
+    uint64_t ptr_state;
+    uint64_t ptr_dst;
+    uint32_t D;
+    uint32_t d_q;
+    uint32_t d_qk;
+    uint32_t n_tok;
+    uint32_t do_silu;
+    uint32_t pad;
+};
+
 struct ka_hc_read_rms_mul {
     uint64_t ptr_streams;
     uint64_t ptr_hc_w;
@@ -2799,6 +2815,7 @@ enum ggml_status op_solve_tri_f32(struct spasm_ggml_backend_ctx * bctx, struct g
 enum ggml_status op_ssm_conv(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_ssm_conv_ex(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * conv_node, struct ggml_tensor * dst, bool do_silu);
 enum ggml_status op_ssm_conv_state_silu_f32(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * past, const struct ggml_tensor * cur, const struct ggml_tensor * w, struct ggml_tensor * state_dst, struct ggml_tensor * dst, uint32_t do_silu);
+enum ggml_status op_ssm_conv_prefill_f32(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * past, const struct ggml_tensor * src_q, const struct ggml_tensor * src_k, const struct ggml_tensor * src_v, const struct ggml_tensor * w, struct ggml_tensor * state_dst, struct ggml_tensor * dst, uint32_t do_silu);
 enum ggml_status op_ssm_scan_f32(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_sum_all(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_sum_rows_f32(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);

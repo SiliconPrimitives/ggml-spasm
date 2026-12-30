@@ -1,0 +1,166 @@
+// Portable Fused [Q/K/V Concat +] Conv State Update + 4-Tap SSM_CONV [+ SiLU] (T >= 1, k_conv == 4)
+// Eliminates intermediate Q/K/V concats, [D,T]->[T,D] transpose, conv_input buffer, state CPY, and SiLU.
+// Supports 1-, 2-, or 3-way channel-concatenated inputs (d_q, d_qk multiples of 32).
+// Safe in-place when ptr_state == ptr_past (and ptr_dst == ptr_q in 1-way mode).
+// Launch: grid = (align_up(D, 32), 1, 1), wg = (32, 1, 1) -> 32 channels/WG
+
+include "inc/glu.spcl";
+
+@waves(1)
+kernel ssm_conv_prefill_f32(
+    ptr_past: ptr<f32>,
+    ptr_q: ptr<f32>,
+    ptr_k: ptr<f32>,
+    ptr_v: ptr<f32>,
+    ptr_w: ptr<f32>,
+    ptr_state: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    D: u32,
+    d_q: u32,
+    d_qk: u32,
+    n_tok: u32,
+    do_silu: u32,
+) {
+    let c_wg = gid.x * 32;
+    let mut src_ptr = ptr_q;
+    let mut src_c0 = c_wg;
+    let mut src_stride = d_q;
+    if c_wg >= d_qk {
+        src_ptr = ptr_v;
+        src_c0 = c_wg - d_qk;
+        src_stride = D - d_qk;
+    } else if c_wg >= d_q {
+        src_ptr = ptr_k;
+        src_c0 = c_wg - d_q;
+        src_stride = d_qk - d_q;
+    }
+    let src_nb1 = src_stride * 4;
+    let dst_nb1 = D * 4;
+
+    @unroll for k in 0..32 step W {
+        let c0 = c_wg + k;
+        if c0 < D {
+            let sc0 = src_c0 + k;
+            let c = splat(c0) + lane_id();
+            let m = c < splat(D);
+            let full = (c0 + W) <= D;
+
+            let off_p = c * splat(12);
+            let off_w = c * splat(16);
+            let mut s0 = vgather_masked(ptr_past, off_p, m, 0.0);
+            let mut s1 = vgather_masked(ptr_past, off_p + splat(4), m, 0.0);
+            let mut s2 = vgather_masked(ptr_past, off_p + splat(8), m, 0.0);
+
+            let w0 = vgather_masked(ptr_w, off_w, m, 0.0);
+            let w1 = vgather_masked(ptr_w, off_w + splat(4), m, 0.0);
+            let w2 = vgather_masked(ptr_w, off_w + splat(8), m, 0.0);
+            let w3 = vgather_masked(ptr_w, off_w + splat(12), m, 0.0);
+
+            let mut ps = src_ptr + sc0;
+            let mut pd = ptr_dst + c0;
+
+            if full {
+                let mut t: u32 = 0;
+                if do_silu != 0 {
+                    while (t + 4) <= n_tok {
+                        let x0 = vload(ps);
+                        let ps1 = byte_offset(ps, src_nb1);
+                        let x1 = vload(ps1);
+                        let ps2 = byte_offset(ps1, src_nb1);
+                        let x2 = vload(ps2);
+                        let ps3 = byte_offset(ps2, src_nb1);
+                        let x3 = vload(ps3);
+                        ps = byte_offset(ps3, src_nb1);
+
+                        let y0 = silu(fma(w3, x0, fma(w2, s2, fma(w1, s1, w0 * s0))));
+                        let y1 = silu(fma(w3, x1, fma(w2, x0, fma(w1, s2, w0 * s1))));
+                        let y2 = silu(fma(w3, x2, fma(w2, x1, fma(w1, x0, w0 * s2))));
+                        let y3 = silu(fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0))));
+                        s0 = x1;
+                        s1 = x2;
+                        s2 = x3;
+
+                        vstore(pd, y0);
+                        let pd1 = byte_offset(pd, dst_nb1);
+                        vstore(pd1, y1);
+                        let pd2 = byte_offset(pd1, dst_nb1);
+                        vstore(pd2, y2);
+                        let pd3 = byte_offset(pd2, dst_nb1);
+                        vstore(pd3, y3);
+                        pd = byte_offset(pd3, dst_nb1);
+                        t = t + 4;
+                    }
+                    while t < n_tok {
+                        let x = vload(ps);
+                        let acc = fma(w3, x, fma(w2, s2, fma(w1, s1, w0 * s0)));
+                        s0 = s1;
+                        s1 = s2;
+                        s2 = x;
+                        vstore(pd, silu(acc));
+                        ps = byte_offset(ps, src_nb1);
+                        pd = byte_offset(pd, dst_nb1);
+                        t = t + 1;
+                    }
+                } else {
+                    while (t + 4) <= n_tok {
+                        let x0 = vload(ps);
+                        let ps1 = byte_offset(ps, src_nb1);
+                        let x1 = vload(ps1);
+                        let ps2 = byte_offset(ps1, src_nb1);
+                        let x2 = vload(ps2);
+                        let ps3 = byte_offset(ps2, src_nb1);
+                        let x3 = vload(ps3);
+                        ps = byte_offset(ps3, src_nb1);
+
+                        let y0 = fma(w3, x0, fma(w2, s2, fma(w1, s1, w0 * s0)));
+                        let y1 = fma(w3, x1, fma(w2, x0, fma(w1, s2, w0 * s1)));
+                        let y2 = fma(w3, x2, fma(w2, x1, fma(w1, x0, w0 * s2)));
+                        let y3 = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
+                        s0 = x1;
+                        s1 = x2;
+                        s2 = x3;
+
+                        vstore(pd, y0);
+                        let pd1 = byte_offset(pd, dst_nb1);
+                        vstore(pd1, y1);
+                        let pd2 = byte_offset(pd1, dst_nb1);
+                        vstore(pd2, y2);
+                        let pd3 = byte_offset(pd2, dst_nb1);
+                        vstore(pd3, y3);
+                        pd = byte_offset(pd3, dst_nb1);
+                        t = t + 4;
+                    }
+                    while t < n_tok {
+                        let x = vload(ps);
+                        let acc = fma(w3, x, fma(w2, s2, fma(w1, s1, w0 * s0)));
+                        s0 = s1;
+                        s1 = s2;
+                        s2 = x;
+                        vstore(pd, acc);
+                        ps = byte_offset(ps, src_nb1);
+                        pd = byte_offset(pd, dst_nb1);
+                        t = t + 1;
+                    }
+                }
+            } else {
+                for t in 0..n_tok {
+                    let x = vload_masked(ps, m, 0.0);
+                    let mut acc = fma(w3, x, fma(w2, s2, fma(w1, s1, w0 * s0)));
+                    s0 = s1;
+                    s1 = s2;
+                    s2 = x;
+                    if do_silu != 0 {
+                        acc = silu(acc);
+                    }
+                    vstore_masked(pd, acc, m);
+                    ps = byte_offset(ps, src_nb1);
+                    pd = byte_offset(pd, dst_nb1);
+                }
+            }
+
+            vscatter_masked(ptr_state, off_p, s0, m);
+            vscatter_masked(ptr_state, off_p + splat(4), s1, m);
+            vscatter_masked(ptr_state, off_p + splat(8), s2, m);
+        }
+    }
+}
