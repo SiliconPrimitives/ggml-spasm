@@ -1,23 +1,23 @@
-; RDNA 3.5 (gfx1150) Native Tiled FP16 WMMA GGML_OP_LIGHTNING_INDEXER (n_embd == 128, k_type == F16/F32/Q8_0/Q4_0)
+; Dual-Arch (RDNA 3.5 / RDNA 4) Tiled FP16 WMMA GGML_OP_LIGHTNING_INDEXER
+; (n_embd == 128, k_type == F16/F32/Q8_0/Q4_0)
 ; dst[ik, t, s] = m[ik, t, s%nm] + sum_{h=0..n_head-1} max(dot(q[:, h, t, s], k[:, ik, s]), 0) * w[h, t, s]
 ; Tile: BM=64 tokens (4 Wave32s x 16 tokens) x BN=32 KV positions (2 x 16 KV tiles in LDS).
 ; Launch: grid = (ceil(n_kv / 32) * 128, ceil(n_tokens / 64), n_stream), wg = (128, 1, 1)
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 8720
 
-.set IS_RDNA4, 0
+.set IS_RDNA4, (!ARCH_IS_RDNA35)
 .include "inc/lightning_indexer_wmma_common.inc"
 
-    s_mov_b32          s96, s2
-    s_mov_b32          s97, s3
-    s_mov_b32          s98, s4
+    s_mov_b32          s96, $(ARCH_WGID_X)
+    ARCH_WGID_YZ       s97, s98
 
     s_load_b512        s[4:19],  s[0:1], 0x00
     s_load_b256        s[20:27], s[0:1], 0x40
     s_load_b128        s[28:31], s[0:1], 0x60
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     ; Thread / wave / WG coords
     v_and_b32          v1, 31, v0               ; lane (0..31)
@@ -29,25 +29,36 @@
     s_lshl_b32         s33, s96, 5              ; kv_base = wgid_x * 32
     s_lshl_b32         s34, s97, 6              ; t_block = wgid_y * 64
     s_lshl_b32         s35, s32, 4
-    s_add_u32          s35, s34, s35            ; t_wave = t_block + wid * 16
+    ARCH_S_ADD_U32     s35, s34, s35            ; t_wave = t_block + wid * 16
     s_mov_b32          s36, s98                 ; stream = wgid_z
 
     s_mov_b32          s67, 0x05040100
     s_mov_b32          s69, 0xfc00fc00
+.if ARCH_IS_RDNA35
     s_mov_b32          s70, 0x76543210
     s_mov_b32          s71, 0xfedcba98
+.endif
 
     LIW_STREAM_OFFSETS
     LIW_MASK_LOAD_AND_CHECK
     LIW_K_LOAD_COOP
 
-    ; RDNA 3.5 LDS read addrs (same in both halves): lane_m * 272
-    v_mul_lo_u32       v14, v2, s38             ; lds_k0_base
+    ; LDS read addrs for K0 (rows 0..15) and K1 (rows 16..31)
+    v_mul_lo_u32       v14, v2, s38             ; lane_m * 272
+.if !ARCH_IS_RDNA35
+    v_lshlrev_b32      v60, 4, v3               ; half * 16
+    v_add_nc_u32       v14, v14, v60
+.endif
     v_add_nc_u32       v15, 4352, v14           ; lds_k1_base
 
-    ; Per-lane Q base addr (ptr_q + t_row*nbq2, NO half offset!) and W base addr
+    ; Per-lane Q base addr and W base addr
     v_mul_lo_u32       v69, v68, s19
     v_mul_hi_u32       v70, v68, s19
+.if !ARCH_IS_RDNA35
+    v_lshlrev_b32      v60, 5, v3               ; half * 32 bytes (8 floats)
+    v_add_co_u32       v69, vcc_lo, v69, v60
+    v_add_co_ci_u32    v70, vcc_lo, 0, v70, vcc_lo
+.endif
     v_add_co_u32       v69, vcc_lo, s4, v69
     v_add_co_ci_u32    v70, vcc_lo, s5, v70, vcc_lo
     v_mul_lo_u32       v71, v68, s23
@@ -60,15 +71,21 @@
         v_dual_mov_b32 v$(16 + _i * 2), 0 :: v_dual_mov_b32 v$(17 + _i * 2), 0
     .endfor
 
-    ; Step 4: Head loop h = 0..n_head-1
+    ; Head loop h = 0..n_head-1
     s_mov_b32          s42, 0
 head_loop:
     .for _i, 0, 4
         v_dual_mov_b32 v$(32 + _i * 2), 0 :: v_dual_mov_b32 v$(33 + _i * 2), 0
     .endfor
+.if ARCH_IS_RDNA35
     .for _i, 0, 4
         v_dual_mov_b32 v$(80 + _i * 2), 0 :: v_dual_mov_b32 v$(81 + _i * 2), 0
     .endfor
+.else
+    .for _i, 0, 4
+        v_dual_mov_b32 v$(52 + _i * 2), 0 :: v_dual_mov_b32 v$(53 + _i * 2), 0
+    .endfor
+.endif
     s_mul_i32          s43, s42, s18
     v_add_co_u32       v12, vcc_lo, s43, v69
     v_add_co_ci_u32    v13, vcc_lo, 0, v70, vcc_lo
@@ -79,31 +96,46 @@ head_loop:
             .for _i, 0, 4
                 v_dual_mov_b32 v$(60 + _i * 2), 0 :: v_dual_mov_b32 v$(61 + _i * 2), 0
             .endfor
+.if ARCH_IS_RDNA35
             .for _i, 0, 4
                 v_dual_mov_b32 v$(88 + _i * 2), 0 :: v_dual_mov_b32 v$(89 + _i * 2), 0
             .endfor
+.endif
         .endif
         s_and_saveexec_b32 s39, s37
         global_load_b128 v[60:63], v[12:13], off offset:$(_k * 64)
         global_load_b128 v[64:67], v[12:13], off offset:$(_k * 64 + 16)
+.if ARCH_IS_RDNA35
         global_load_b128 v[88:91], v[12:13], off offset:$(_k * 64 + 32)
         global_load_b128 v[92:95], v[12:13], off offset:$(_k * 64 + 48)
+.endif
         s_mov_b32      exec_lo, s39
+.if ARCH_IS_RDNA35
         ds_load_b128   v[40:43],   v14 offset:$(_k * 32)
         ds_load_b128   v[44:47],   v14 offset:$(_k * 32 + 16)
         ds_load_b128   v[96:99],   v15 offset:$(_k * 32)
         ds_load_b128   v[100:103], v15 offset:$(_k * 32 + 16)
-        s_waitcnt      vmcnt(0)
+.else
+        ds_load_b128   v[40:43], v14 offset:$(_k * 32)
+        ds_load_b128   v[44:47], v15 offset:$(_k * 32)
+.endif
+        ARCH_WAIT_LOAD 0
         .for _j, 0, 4
             v_cvt_pk_rtz_f16_f32 v$(48 + _j), v$(60 + _j * 2), v$(61 + _j * 2)
         .endfor
+.if ARCH_IS_RDNA35
         .for _j, 0, 4
             v_cvt_pk_rtz_f16_f32 v$(52 + _j), v$(88 + _j * 2), v$(89 + _j * 2)
         .endfor
-        s_waitcnt      lgkmcnt(2)
+        ARCH_WAIT_DS   2
         v_wmma_f32_16x16x16_f16 v[32:39], v[40:47],  v[48:55], v[32:39]
-        s_waitcnt      lgkmcnt(0)
+        ARCH_WAIT_DS   0
         v_wmma_f32_16x16x16_f16 v[80:87], v[96:103], v[48:55], v[80:87]
+.else
+        ARCH_WAIT_DS   0
+        v_wmma_f32_16x16x16_f16 v[32:39], v[40:43], v[48:51], v[32:39]
+        v_wmma_f32_16x16x16_f16 v[52:59], v[44:47], v[48:51], v[52:59]
+.endif
     .endfor
 
     ; Load w[h, t_row] -> v60
@@ -113,27 +145,37 @@ head_loop:
     v_mov_b32          v60, 0
     s_and_saveexec_b32 s39, s37
     global_load_b32    v60, v[12:13], off
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     s_mov_b32          exec_lo, s39
 
     ; acc += w * max(tmp, 0)
     .for _i, 0, 8
-        v_max_f32      v$(32 + _i), 0, v$(32 + _i)
+        ARCH_V_MAX_F32 v$(32 + _i), 0, v$(32 + _i)
     .endfor
     .for _i, 0, 8
         v_fma_f32      v$(16 + _i), v$(32 + _i), v60, v$(16 + _i)
     .endfor
+.if ARCH_IS_RDNA35
     .for _i, 0, 8
-        v_max_f32      v$(80 + _i), 0, v$(80 + _i)
+        ARCH_V_MAX_F32 v$(80 + _i), 0, v$(80 + _i)
     .endfor
     .for _i, 0, 8
         v_fma_f32      v$(24 + _i), v$(80 + _i), v60, v$(24 + _i)
     .endfor
+.else
+    .for _i, 0, 8
+        ARCH_V_MAX_F32 v$(52 + _i), 0, v$(52 + _i)
+    .endfor
+    .for _i, 0, 8
+        v_fma_f32      v$(24 + _i), v$(52 + _i), v60, v$(24 + _i)
+    .endfor
+.endif
 
-    s_add_u32          s42, s42, 1
+    ARCH_S_ADD_U32     s42, s42, 1
     s_cmp_lt_u32       s42, s15
     s_cbranch_scc1     head_loop
 
+.if ARCH_IS_RDNA35
     ; Shuffle RDNA 3.5 acc0 (v[16:23]) and acc1 (v[24:31]) from even/odd -> 0..7/8..15
     v_cmp_ne_u32       vcc_lo, 0, v3
     .for _t, 0, 2
@@ -149,5 +191,6 @@ head_loop:
             v_dual_mov_b32 v$(_ab + _i * 2), v$(48 + _i * 2) :: v_dual_mov_b32 v$(_ab + 1 + _i * 2), v$(49 + _i * 2)
         .endfor
     .endfor
+.endif
 
     LIW_ADD_MASK_AND_STORE

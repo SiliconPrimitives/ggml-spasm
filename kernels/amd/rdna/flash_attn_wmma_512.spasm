@@ -30,14 +30,12 @@
     fa512_q8_pack4     v51, v49, v$(\blk+2), v$(\blk+3), v52, v53
 .endm
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wg_dims 3
 .lds 30992
 
-    ; Save GFX11 hardware workgroup IDs (s2=wgid_x, s3=wgid_y, s4=wgid_z)
-    s_mov_b32          s96, s2
-    s_mov_b32          s97, s3
-    s_mov_b32          s98, s4
+    s_mov_b32          s96, $(ARCH_WGID_X)
+    ARCH_WGID_YZ       s97, s98
 
     fa35w_load_kernargs
 
@@ -72,7 +70,7 @@
     v_add_nc_u32       v54, s74, v54            ; d_base + half * 16
 
 .for i, 0, 8
-    s_add_u32          s58, s74, $(i*32)
+    ARCH_S_ADD_U32          s58, s74, $(i*32)
     s_cmp_ge_u32       s58, s16
     s_cbranch_scc1     q_lds_done
     v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
@@ -88,7 +86,7 @@
     global_load_b128   v[60:63], v51, s[4:5] offset:$(i*128+16)
     global_load_b128   v[64:67], v51, s[4:5] offset:$(i*128+32)
     global_load_b128   v[68:71], v51, s[4:5] offset:$(i*128+48)
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 .for k, 0, 8
     v_cvt_pk_rtz_f16_f32 v$(40+k), v$(56+k*2), v$(57+k*2)
 .endr
@@ -98,8 +96,8 @@
     s_mov_b32          exec_lo, s65
 .endr
 q_lds_done:
-    s_waitcnt          lgkmcnt(0)
-    s_barrier
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
 
     ; Precompute LDS & gmem addressing
     v_mul_lo_u32       v7, v2, 1040             ; lane_m * 1040
@@ -115,6 +113,13 @@ q_lds_done:
     v_mul_lo_u32       v48, v2, 80              ; lane_m * 80
     v_add_nc_u32       v48, s58, v48
     v_add_nc_u32       v10, 16640, v48          ; v_lds_rd_addr
+.if !ARCH_IS_RDNA35
+    v_lshlrev_b32      v48, 4, v3
+    v_add_nc_u32       v7, v7, v48
+    v_add_nc_u32       v8, v8, v48
+    v_add_nc_u32       v9, v9, v48
+    v_add_nc_u32       v10, v10, v48
+.endif
 
     v_lshrrev_b32      v48, 3, v1               ; k_r0 (0..3)
     v_and_b32          v49, 7, v1               ; k_c  (0..7)
@@ -223,7 +228,7 @@ mask_skip_done:
     v_lshlrev_b32      v76, 3, v76              ; k_c * 8
     v_add_nc_u32       v76, s74, v76            ; d_base + k_c * 8
 
-    s_sub_u32          s90, s16, s74
+    ARCH_S_SUB_U32          s90, s16, s74
     s_cmp_gt_u32       s16, s74
     s_cselect_b32      s90, s90, 0
     s_min_u32          s90, s90, 256            ; dk_wave = clamp(dk - d_base, 0, 256)
@@ -253,7 +258,7 @@ mask_skip_done:
     v_add_nc_u32       v78, 4, v78
 .endif
 .endr
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 .for j, 0, 8
     ds_store_b128      v11, v[$(40+j*4):$(43+j*4)] offset:$(j*1088)
 .endr
@@ -269,7 +274,7 @@ k512_pass_q8:
     v_add_nc_u32       v78, 4, v78
 .endif
 .endr
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_and_b32          v69, 3, v1
     v_cmp_eq_u32       vcc_lo, 3, v69
     v_mov_b32          v69, 0x07060504
@@ -286,33 +291,43 @@ k512_pass_q8:
 .endr
 k512_pass_done:
     s_mov_b32          exec_lo, s65
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
 .for q, 0, 4
 .if q > 0
-    s_add_u32          s58, s91, $(q*16)
+    ARCH_S_ADD_U32          s58, s91, $(q*16)
     s_cmp_ge_u32       s58, s90
     s_cbranch_scc1     k512_restore
 .endif
+.if ARCH_IS_RDNA35
     ds_load_b128       v[56:59], v7 offset:$(q*32)
     ds_load_b128       v[60:63], v7 offset:$(q*32+16)
     ds_load_b128       v[40:43], v8 offset:$(q*32)
     ds_load_b128       v[44:47], v8 offset:$(q*32+16)
     ds_load_b128       v[64:67], v9 offset:$(q*32)
     ds_load_b128       v[68:71], v9 offset:$(q*32+16)
-    s_waitcnt          lgkmcnt(2)
+    ARCH_WAIT_DS       2
     v_wmma_f32_16x16x16_f16 v[16:23], v[40:47], v[56:63], v[16:23]
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     v_wmma_f32_16x16x16_f16 v[24:31], v[64:71], v[56:63], v[24:31]
+.else
+    ds_load_b128       v[56:59], v7 offset:$(q*32)
+    ds_load_b128       v[40:43], v8 offset:$(q*32)
+    ds_load_b128       v[64:67], v9 offset:$(q*32)
+    ARCH_WAIT_DS       1
+    v_wmma_f32_16x16x16_f16 v[16:23], v[40:43], v[56:59], v[16:23]
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[24:31], v[64:67], v[56:59], v[24:31]
+.endif
 .endr
 .rstep
     s_mov_b32          s58, 128
     s_and_b32          s59, s27, 16
     s_cmp_eq_u32       s59, 0
     s_cselect_b32      s58, s58, 68
-    s_add_u32          s6, s6, s58
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32          s6, s6, s58
+    ARCH_S_ADDC_U32         s7, s7, 0
     v_add_nc_u32       v7, 128, v7
-    s_add_u32          s94, s94, 128
+    ARCH_S_ADD_U32          s94, s94, 128
     v_add_nc_u32       v76, 64, v76
 .endrfor
 k512_restore:
@@ -324,20 +339,20 @@ wmma1_done:
     ds_store_b128      v73, v[20:23] offset:16
     ds_store_b128      v73, v[24:27] offset:32
     ds_store_b128      v73, v[28:31] offset:48
-    s_waitcnt          lgkmcnt(0)
-    s_barrier
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
     ds_load_b128       v[40:43], v74 offset:0
     ds_load_b128       v[44:47], v74 offset:16
     ds_load_b128       v[56:59], v74 offset:32
     ds_load_b128       v[60:63], v74 offset:48
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
 .for k, 0, 8
     v_add_f32          v$(16+k), v$(16+k), v$(40+k)
 .endr
 .for k, 0, 8
     v_add_f32          v$(24+k), v$(24+k), v$(56+k)
 .endr
-    s_barrier
+    ARCH_BARRIER
 
     ; --- Step 4d: Scale, softcap, mask/tail, bias, online softmax ---
     fa35w_scale_scores 0
@@ -386,23 +401,23 @@ o_rescale_done:
     s_cselect_b32      s95, s95, 68             ; v_pass_step = 128 (F16) or 68 (Q8)
 
 .for p, 0, 4
-    s_add_u32          s90, s74, $(p*64)
+    ARCH_S_ADD_U32          s90, s74, $(p*64)
     s_cmp_ge_u32       s90, s17
     s_cbranch_scc1     v512_restore
 .if p > 0
-    s_add_u32          s8, s8, s95
-    s_addc_u32         s9, s9, 0
-    s_add_u32          s94, s94, s95
+    ARCH_S_ADD_U32          s8, s8, s95
+    ARCH_S_ADDC_U32         s9, s9, 0
+    ARCH_S_ADD_U32          s94, s94, s95
     v_add_nc_u32       v79, 64, v79
 .endif
     s_call_b64         s[92:93], v512_load_deq_store
     fa35w_wmma2_pipelined $(80 + p * 32), 4, 1, $(p * 64), v512_restore, w2_p$(p)
 .endr
 v512_restore:
-    s_sub_u32          s8, s8, s94
-    s_subb_u32         s9, s9, 0
+    ARCH_S_SUB_U32          s8, s8, s94
+    ARCH_S_SUBB_U32         s9, s9, 0
 wmma2_done:
-    s_barrier
+    ARCH_BARRIER
 
     fa35w_kv_tile_next
 
@@ -423,13 +438,13 @@ epilogue_no_sinks:
     v_cmp_ne_u32       vcc_lo, 0, v3
     s_mov_b32          s66, vcc_lo
 .for i, 0, 16
-    s_add_u32          s58, s74, $(i*16)
+    ARCH_S_ADD_U32          s58, s74, $(i*16)
     s_cmp_ge_u32       s58, s17
     s_cbranch_scc1     epilogue_store_done
     fa35w_epilogue_store_tile $(80+i*8), 64, $(i*64)
 .endr
 epilogue_store_done:
-    s_waitcnt_vscnt    null, 0
+    ARCH_WAIT_STORE    0
     s_endpgm
 
 ; Outlined 64-col V load + optional Q8_0 dequant + transpose store + initial LDS preload
@@ -449,7 +464,7 @@ v512_load_deq_store:
     .set _r, 32 + h * 24
     .set _foff, h * 64
 .if h == 1
-    s_add_u32          s58, s90, 32
+    ARCH_S_ADD_U32          s58, s90, 32
     s_cmp_ge_u32       s58, s17
     s_cbranch_scc1     v512_sub_loads_issued
 .endif
@@ -479,7 +494,7 @@ v512_sub_q8:
     .set _r, 32 + h * 24
     .set _qoff, h * 34
 .if h == 1
-    s_add_u32          s58, s90, 32
+    ARCH_S_ADD_U32          s58, s90, 32
     s_cmp_ge_u32       s58, s17
     s_cbranch_scc1     v512_sub_loads_issued
 .endif
@@ -504,7 +519,7 @@ v512_sub_q8:
     s_mov_b32          exec_lo, s65
 .endr
 v512_sub_loads_issued:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     v512_sub_deq_done
@@ -516,7 +531,7 @@ v512_sub_loads_issued:
     fa512_q8_dequant_v 36
     fa512_q8_dequant_v 40
     fa512_q8_dequant_v 44
-    s_add_u32          s58, s90, 32
+    ARCH_S_ADD_U32          s58, s90, 32
     s_cmp_ge_u32       s58, s17
     s_cbranch_scc1     v512_sub_deq_done
     fa512_q8_dequant_v 56
@@ -528,7 +543,7 @@ v512_sub_deq_done:
     .set _r, 32 + h * 24
     .set _boff, h * 2560
 .if h == 1
-    s_add_u32          s58, s90, 32
+    ARCH_S_ADD_U32          s58, s90, 32
     s_cmp_ge_u32       s58, s17
     s_cbranch_scc1     v512_sub_store_done
 .endif
@@ -540,9 +555,14 @@ v512_sub_deq_done:
     s_mov_b32          exec_lo, s65
 .endr
 v512_sub_store_done:
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
+.if ARCH_IS_RDNA35
     ds_load_b128       v[40:43], v10 offset:0
     ds_load_b128       v[44:47], v10 offset:16
     ds_load_b128       v[56:59], v10 offset:32
     ds_load_b128       v[60:63], v10 offset:48
+.else
+    ds_load_b128       v[40:43], v10 offset:0
+    ds_load_b128       v[56:59], v10 offset:32
+.endif
     s_setpc_b64        s[92:93]

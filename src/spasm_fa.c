@@ -221,8 +221,8 @@ enum ggml_status op_flash_attn_ext_ex(
     const uint64_t sparse_y_groups_64 = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sparse_tiles_per_kv;
     const bool can_sparse_wmma =
         (SPASM_K(bctx, "fa_sparse_compact") != NULL &&
-         SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1") != NULL &&
-         SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") != NULL) &&
+         SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1") != NULL &&
+         SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") != NULL) &&
         mask != NULL && n_kv_max > 0u &&
         max_bias == 0.0f && logit_softcap == 0.0f && !has_bias &&
         mask->type == GGML_TYPE_F16 &&
@@ -245,7 +245,7 @@ enum ggml_status op_flash_attn_ext_ex(
         ((uint64_t)nq * 256u <= (uint64_t)UINT32_MAX);
 
     if (can_sparse_wmma) {
-        struct spasm_kslot * sp_kern = need_512 ? SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") : SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1");
+        struct spasm_kslot * sp_kern = need_512 ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") : SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1");
         const uint32_t wg_x = need_512 ? 64u : 128u;
         const uint32_t kv_align = need_512 ? 32u : 128u;
         const uint32_t min_kv_split = need_512 ? 32u : 128u;
@@ -426,7 +426,7 @@ enum ggml_status op_flash_attn_ext_ex(
 
     /* RDNA 3.5 native Wave64 GQA-2 2x-pipelined F16 split-KV decode (nq=1, D=128/256, rk2=2) */
     const bool can_fa_f16_r35_gqa2 =
-        SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0") != NULL &&
+        SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0") != NULL &&
         !any_ext && !has_bias && !q_f16 &&
         nq == 1u &&
         rk2 == 2u && rv2 == 2u &&
@@ -468,7 +468,7 @@ enum ggml_status op_flash_attn_ext_ex(
                 ka_g2.partial_bytes = partial_bytes;
 
                 enum ggml_status st = dispatch_async(
-                    bctx, SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0"),
+                    bctx, SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0"),
                     g2_splits * 64u, hkv, b,
                     64u, 1u, 1u,
                     0u, &ka_g2, sizeof(ka_g2)
@@ -485,7 +485,7 @@ enum ggml_status op_flash_attn_ext_ex(
             }
         }
         return dispatch_async(
-            bctx, SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0"),
+            bctx, SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=2,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=1,SPLIT_SKIP_EMPTY=1,MAP_D_OFF=0"),
             64u, hkv, b,
             64u, 1u, 1u,
             0u, &ka_g2, sizeof(ka_g2)
@@ -493,11 +493,11 @@ enum ggml_status op_flash_attn_ext_ex(
     }
 
     /* RDNA 3.5 native Wave64 GQA-8 2x-pipelined F16, Q8_0, K8V4 & K4V4 split-KV decode (D=128/256) */
-    const bool gqa8_f16_kv  = !any_ext && SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=0,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
+    const bool gqa8_f16_kv  = !any_ext && SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=0,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
     const bool gqa8_q8_kv   = k_q8 && v_q8 && !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
-                              SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=1,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
-    const bool gqa8_k8v4_kv = k_q8 && v_q4 && SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=0,HAS_D512=1,HAS_BIAS=0") != NULL;
-    const bool gqa8_k4v4_kv = k_q4 && v_q4 && SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=1,HAS_D512=1,HAS_BIAS=0") != NULL;
+                              SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=1,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
+    const bool gqa8_k8v4_kv = k_q8 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=0,HAS_D512=1,HAS_BIAS=0") != NULL;
+    const bool gqa8_k4v4_kv = k_q4 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=1,HAS_D512=1,HAS_BIAS=0") != NULL;
     const bool gqa8_rk_ok   = (rk2 == 8u && rv2 == 8u) ||
                               ((gqa8_k8v4_kv || gqa8_k4v4_kv) && dk > 128u &&
                                rk2 >= 8u && (rk2 % 8u) == 0u && rv2 >= 8u && (rv2 % 8u) == 0u);
@@ -516,12 +516,12 @@ enum ggml_status op_flash_attn_ext_ex(
 
     if (can_fa_r35_gqa8) {
         struct spasm_kslot * g8_kern = gqa8_k4v4_kv
-            ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=1,HAS_D512=1,HAS_BIAS=0")
+            ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=1,HAS_D512=1,HAS_BIAS=0")
             : (gqa8_k8v4_kv
-                ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=0,HAS_D512=1,HAS_BIAS=0")
+                ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=8,IS_K4V4=0,HAS_D512=1,HAS_BIAS=0")
                 : (gqa8_q8_kv
-                    ? SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=1,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
-                    : SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=0,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")));
+                    ? SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=1,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
+                    : SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=8,IS_Q8=0,O_AFTER_TMP=1,WGX_MODE=1,SKIP_LOOP=2,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")));
         struct ka_flash_attn ka_g8 = ka;
         if (mask && mask->ne[1] == 1) {
             ka_g8.m_nb1 = 0u;
@@ -578,11 +578,11 @@ enum ggml_status op_flash_attn_ext_ex(
     }
 
     /* RDNA 3.5 native Wave64 GQA-6 2x-pipelined Q8_0/K8V4/K4V4 (and D=128 F16) split-KV decode (1.0x K/V DRAM reads!) */
-    const bool gqa6_f16_kv  = !any_ext && dk == 128u && dv == 128u && SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
+    const bool gqa6_f16_kv  = !any_ext && dk == 128u && dv == 128u && SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
     const bool gqa6_q8_kv   = k_q8 && v_q8 && !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
-                              SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=1,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
-    const bool gqa6_k8v4_kv = k_q8 && v_q4 && SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=0,HAS_D512=0,HAS_BIAS=0") != NULL;
-    const bool gqa6_k4v4_kv = k_q4 && v_q4 && SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=1,HAS_D512=0,HAS_BIAS=0") != NULL;
+                              SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=1,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL;
+    const bool gqa6_k8v4_kv = k_q8 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=0,HAS_D512=0,HAS_BIAS=0") != NULL;
+    const bool gqa6_k4v4_kv = k_q4 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=1,HAS_D512=0,HAS_BIAS=0") != NULL;
     const bool can_fa_r35_gqa6 =
         (gqa6_f16_kv || gqa6_q8_kv || gqa6_k8v4_kv || gqa6_k4v4_kv) &&
         !has_bias && !q_f16 &&
@@ -597,12 +597,12 @@ enum ggml_status op_flash_attn_ext_ex(
 
     if (can_fa_r35_gqa6) {
         struct spasm_kslot * g6_kern = gqa6_k4v4_kv
-            ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=1,HAS_D512=0,HAS_BIAS=0")
+            ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=1,HAS_D512=0,HAS_BIAS=0")
             : (gqa6_k8v4_kv
-                ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=0,HAS_D512=0,HAS_BIAS=0")
+                ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=0,HAS_D512=0,HAS_BIAS=0")
                 : (gqa6_q8_kv
-                    ? SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=1,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
-                    : SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")));
+                    ? SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=1,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")
+                    : SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=6,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=0,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0")));
         struct ka_flash_attn ka_g6 = ka;
         if (mask && mask->ne[1] == 1) {
             ka_g6.m_nb1 = 0u;
@@ -658,11 +658,11 @@ enum ggml_status op_flash_attn_ext_ex(
     }
 
     /* RDNA 3.5 native Wave64 GQA-3/2 2x-pipelined F16, Q8_0, K8V4 & K4V4 split-KV decode (nq=1, D=128/256, rk2=2/3/6) */
-    const bool gqa3_f16_kv  = !any_ext && !has_bias && SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=3,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=3,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=2") != NULL;
+    const bool gqa3_f16_kv  = !any_ext && !has_bias && SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=3,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=3,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=2") != NULL;
     const bool gqa3_q8_kv   = k_q8 && v_q8 && !k_bf16 && !v_bf16 && !k_q4 && !v_q4 &&
-                              SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,V_IS_Q8=1,HAS_D512=0,HAS_BIAS=1") != NULL;
-    const bool gqa3_k8v4_kv = k_q8 && v_q4 && SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,HAS_D512=0,HAS_BIAS=1") != NULL;
-    const bool gqa3_k4v4_kv = k_q4 && v_q4 && SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=1,HAS_D512=0,HAS_BIAS=1") != NULL;
+                              SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,V_IS_Q8=1,HAS_D512=0,HAS_BIAS=1") != NULL;
+    const bool gqa3_k8v4_kv = k_q8 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,HAS_D512=0,HAS_BIAS=1") != NULL;
+    const bool gqa3_k4v4_kv = k_q4 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=1,HAS_D512=0,HAS_BIAS=1") != NULL;
     const bool gqa3_quant_kv = gqa3_q8_kv || gqa3_k8v4_kv || gqa3_k4v4_kv;
     const bool can_fa_r35_gqa3 =
         (gqa3_f16_kv || gqa3_quant_kv) &&
@@ -678,12 +678,12 @@ enum ggml_status op_flash_attn_ext_ex(
 
     if (can_fa_r35_gqa3) {
         struct spasm_kslot * g3_kern = gqa3_k4v4_kv
-            ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=1,HAS_D512=0,HAS_BIAS=1")
+            ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=1,HAS_D512=0,HAS_BIAS=1")
             : (gqa3_k8v4_kv
-                ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,HAS_D512=0,HAS_BIAS=1")
+                ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,HAS_D512=0,HAS_BIAS=1")
                 : (gqa3_q8_kv
-                    ? SPASM_K35D(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,V_IS_Q8=1,HAS_D512=0,HAS_BIAS=1")
-                    : SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=3,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=3,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=2")));
+                    ? SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=3,IS_K4V4=0,V_IS_Q8=1,HAS_D512=0,HAS_BIAS=1")
+                    : SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=3,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=3,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=2")));
         struct ka_flash_attn ka_g3 = ka;
         if (mask && mask->ne[1] == 1) {
             ka_g3.m_nb1 = 0u;
@@ -741,7 +741,7 @@ enum ggml_status op_flash_attn_ext_ex(
 
     /* RDNA 3.5 native Wave64 Zero-LDS GQA-4 2x-pipelined F16 split-KV decode (nq=1, D=128/256, rk2=4/8) */
     const bool can_fa_f16_r35_gqa4 =
-        SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL &&
+        SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0") != NULL &&
         !any_ext && !has_bias && !q_f16 &&
         nq == 1u &&
         rk2 == rv2 && (rk2 == 4u || rk2 == 8u) &&
@@ -785,7 +785,7 @@ enum ggml_status op_flash_attn_ext_ex(
                 ka_g4.partial_bytes = partial_bytes;
 
                 enum ggml_status st = dispatch_async(
-                    bctx, SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0"),
+                    bctx, SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0"),
                     g4_splits * groups_per_kv * 64u, hkv, b,
                     64u, 1u, 1u,
                     0u, &ka_g4, sizeof(ka_g4)
@@ -802,7 +802,7 @@ enum ggml_status op_flash_attn_ext_ex(
             }
         }
         return dispatch_async(
-            bctx, SPASM_K35D(bctx, "fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0"),
+            bctx, SPASM_KD(bctx, "fa_f16_q8_gqa_vec", "GQA=4,IS_Q8=0,O_AFTER_TMP=0,WGX_MODE=2,SKIP_LOOP=0,SPLIT_SKIP_EMPTY=0,MAP_D_OFF=0"),
             groups_per_kv * 64u, hkv, b,
             64u, 1u, 1u,
             0u, &ka_g4, sizeof(ka_g4)
@@ -815,9 +815,9 @@ enum ggml_status op_flash_attn_ext_ex(
     const uint32_t n_wmma_y_groups = hkv * tiles_per_kv;
     const bool gqa_wmma_r35_128_ok =
         !need_512 && dk <= 128u && dv <= 128u &&
-        SPASM_K35(bctx, "flash_attn_rdna35_gqa_wmma_128") != NULL;
+        SPASM_K(bctx, "flash_attn_gqa_wmma_128") != NULL;
     const bool can_gqa_wmma =
-        ((arch_is_rdna35(bctx->dev_ctx->arch) ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0") : SPASM_KR4D(bctx, "fa_gqa_wmma", "FA_RDNA4_512=0")) != NULL && (arch_is_rdna35(bctx->dev_ctx->arch) ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0") : SPASM_KR4D(bctx, "fa_gqa_wmma", "FA_RDNA4_512=1")) != NULL) &&
+        (SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0") != NULL && SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0") != NULL) &&
         !k_bf16 && !v_bf16 && ((!k_q4 && !v_q4) || gqa_wmma_r35_128_ok) &&
         nq >= 1u && (nq <= 16u || (nq <= 32u && rk2 >= 8u)) &&
         rk2 == rv2 && rk2 >= 1u && (rk2 >= 2u || nq >= 2u) &&
@@ -837,14 +837,14 @@ enum ggml_status op_flash_attn_ext_ex(
     if (can_gqa_wmma) {
         const bool use_r35_128 =
             !need_512 && dk <= 128u && dv <= 128u &&
-            SPASM_K35(bctx, "flash_attn_rdna35_gqa_wmma_128") != NULL;
+            SPASM_K(bctx, "flash_attn_gqa_wmma_128") != NULL;
         const bool use_r35_f16_256 =
             !need_512 && !use_r35_128 && !any_ext && dk == 256u && dv == 256u &&
-            SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=1") != NULL;
+            SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=1") != NULL;
         struct spasm_kslot * gqa_w_kern = need_512
-            ? (arch_is_rdna35(bctx->dev_ctx->arch) ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0") : SPASM_KR4D(bctx, "fa_gqa_wmma", "FA_RDNA4_512=1"))
-            : (use_r35_128 ? SPASM_K35(bctx, "flash_attn_rdna35_gqa_wmma_128")
-                           : (use_r35_f16_256 ? SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=1") : (arch_is_rdna35(bctx->dev_ctx->arch) ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0") : SPASM_KR4D(bctx, "fa_gqa_wmma", "FA_RDNA4_512=0"))));
+            ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0")
+            : (use_r35_128 ? SPASM_K(bctx, "flash_attn_gqa_wmma_128")
+                           : (use_r35_f16_256 ? SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=1") : SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0")));
         const uint32_t wg_x = use_r35_128 ? 32u : (need_512 ? 64u : 128u);
         const uint32_t kv_align = (use_r35_128 || need_512) ? 32u : 128u;
         const uint32_t min_kv_split = (use_r35_128 || need_512) ? 64u : 128u;
@@ -940,15 +940,15 @@ enum ggml_status op_flash_attn_ext_ex(
         (!k_quant || (dk % 32u == 0u && k->ne[2] <= 65535 && k->nb[1] <= (size_t)UINT32_MAX && k->nb[2] <= (size_t)UINT32_MAX)) &&
         (!v_quant || (dv % 32u == 0u && v->ne[2] <= 65535 && v->nb[1] <= (size_t)UINT32_MAX && v->nb[2] <= (size_t)UINT32_MAX));
 
-    const bool has_fa_wmma_r35 =
-        SPASM_K35D(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1") != NULL &&
-        SPASM_K35D(bctx, "fa_wmma_bq64", "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0") != NULL &&
-        SPASM_K35(bctx, "flash_attn_rdna35_wmma_512") != NULL &&
+    const bool has_fa_wmma_unified =
+        SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1") != NULL &&
+        SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0") != NULL &&
+        SPASM_K(bctx, "flash_attn_wmma_512") != NULL &&
         dk <= 512u && dv <= 512u &&
         !k_bf16 && !v_bf16 && ((!k_q4 && !v_q4) || can_dequant_quant_kv);
 
     const bool can_wmma =
-        (bctx->has_wmma_rdna4 || has_fa_wmma_r35) &&
+        (has_fa_wmma_unified || (bctx->has_wmma_rdna4 && need_576)) &&
         (dk <= 576u && dv <= 512u) &&
         (!need_576 || !any_ext || can_dequant_quant_kv) &&
         ((!k_q4 && !v_q4) || can_dequant_quant_kv) &&
@@ -1075,51 +1075,29 @@ enum ggml_status op_flash_attn_ext_ex(
         struct spasm_kslot * kern;
         if ((k_q4 || v_q4) && !use_f16_wmma) {
             kern = NULL;
-        } else if (!bctx->has_wmma_rdna4) {
-            /* Native RDNA 3.5 WMMA FA kernels handle F16, Q8_0, and mixed F16/Q8_0 KV directly on the fly */
-            kern = need_512
-                ? ((use_f16_wmma && nq >= 32u && SPASM_K35(bctx, "flash_attn_rdna35_wmma_512_bq32") != NULL)
-                    ? SPASM_K35(bctx, "flash_attn_rdna35_wmma_512_bq32")
-                    : SPASM_K35(bctx, "flash_attn_rdna35_wmma_512"))
-                : ((dk <= 128u && dv <= 128u)
-                    ? SPASM_K35D(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1")
-                    : SPASM_K35D(bctx, "fa_wmma_bq64", "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0"));
-        } else if (!use_f16_wmma) {
-            if (need_576) {
-                /* Fallback if scratch alloc failed for dk>512 */
-                kern = NULL;
-            } else if (need_512) {
-                kern = SPASM_KR4(bctx, "flash_attn_q8_0_wmma_512");
-            } else if (dk <= 128u && dv <= 128u) {
-                kern = SPASM_KR4D(bctx, "fa_bkv32_wmma", "FA4_DMAX=128,FA4_HAS_Q8=1");
-            } else {
-                kern = SPASM_KR4D(bctx, "fa_bkv32_wmma", "FA4_DMAX=256,FA4_HAS_Q8=1");
-            }
+        } else if (need_576) {
+            kern = (use_f16_wmma && bctx->has_wmma_rdna4) ? SPASM_KR4(bctx, "flash_attn_f16_wmma_576") : NULL;
         } else {
-            if (need_576) {
-                kern = SPASM_KR4(bctx, "flash_attn_f16_wmma_576");
-            } else if (need_512) {
-                kern = SPASM_KR4D(bctx, "fa_f16_wmma", "FA_RDNA4_F16_512=1");
-            } else if (dk <= 128u && dv <= 128u) {
-                kern = SPASM_KR4D(bctx, "fa_bkv32_wmma", "FA4_DMAX=128,FA4_HAS_Q8=0");
-            } else {
-                kern = SPASM_KR4D(bctx, "fa_f16_wmma", "FA_RDNA4_F16_512=0");
-            }
+            /* Unified RDNA 3.5 / RDNA 4 WMMA FA kernels handle F16, Q8_0, and mixed F16/Q8_0 KV */
+            kern = need_512
+                ? ((use_f16_wmma && nq >= 32u && SPASM_K(bctx, "flash_attn_wmma_512_bq32") != NULL)
+                    ? SPASM_K(bctx, "flash_attn_wmma_512_bq32")
+                    : SPASM_K(bctx, "flash_attn_wmma_512"))
+                : ((dk <= 128u && dv <= 128u)
+                    ? SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1")
+                    : SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0"));
         }
         if (kern != NULL) {
             uint32_t wg_x = 128u;
             uint32_t q_tiles = need_512 ? ((nq + 31u) / 32u) : ((nq + 63u) / 64u);
-            if (kern == SPASM_KR4D(bctx, "fa_f16_wmma", "FA_RDNA4_F16_512=0")) {
-                wg_x = 32u;
-                q_tiles = (nq + 15u) / 16u;
-            } else if (kern == SPASM_K35(bctx, "flash_attn_rdna35_wmma_512_bq32")) {
+            if (kern == SPASM_K(bctx, "flash_attn_wmma_512_bq32")) {
                 wg_x = 256u;
                 q_tiles = (nq + 31u) / 32u;
-            } else if (kern == SPASM_KR4D(bctx, "fa_f16_wmma", "FA_RDNA4_F16_512=1") || kern == SPASM_K35(bctx, "flash_attn_rdna35_wmma_512")) {
+            } else if (kern == SPASM_K(bctx, "flash_attn_wmma_512")) {
                 wg_x = 64u;
                 q_tiles = (nq + 15u) / 16u;
             }
-            if (kern == SPASM_K35D(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1") || kern == SPASM_K35(bctx, "flash_attn_rdna35_wmma_512_bq32")) {
+            if (kern == SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1") || kern == SPASM_K(bctx, "flash_attn_wmma_512_bq32")) {
                 return dispatch_async(
                     bctx, kern,
                     hq * wg_x, q_tiles, b,
@@ -1233,7 +1211,7 @@ enum ggml_status op_flash_attn_ext_ex(
 
     /* RDNA 3.5 native Wave64 1-Wave64/WG zero-LDS sub-group b128 2x-pipelined F16 split-KV decode */
     const bool can_fa_f16_r35_vec =
-        SPASM_K35(bctx, "flash_attn_f16_rdna35_vec") != NULL &&
+        SPASM_K(bctx, "flash_attn_f16_vec_w64") != NULL &&
         !any_ext && !has_bias && !q_f16 &&
         ((dk == 128u && dv == 128u) || (dk == 256u && dv == 256u)) &&
         ((uint64_t)k->nb[1] * 8u + 512u <= (uint64_t)UINT32_MAX) &&
@@ -1271,7 +1249,7 @@ enum ggml_status op_flash_attn_ext_ex(
                 ka_sp.partial_bytes = partial_bytes;
 
                 enum ggml_status st = dispatch_async(
-                    bctx, SPASM_K35(bctx, "flash_attn_f16_rdna35_vec"),
+                    bctx, SPASM_K(bctx, "flash_attn_f16_vec_w64"),
                     nq * r35_splits * 64u, hq, b,
                     64u, 1u, 1u,
                     0u, &ka_sp, sizeof(ka_sp)
@@ -1288,7 +1266,7 @@ enum ggml_status op_flash_attn_ext_ex(
             }
         }
         return dispatch_async(
-            bctx, SPASM_K35(bctx, "flash_attn_f16_rdna35_vec"),
+            bctx, SPASM_K(bctx, "flash_attn_f16_vec_w64"),
             nq * 64u, hq, b,
             64u, 1u, 1u,
             0u, &ka_r35, sizeof(ka_r35)
@@ -1866,9 +1844,7 @@ enum ggml_status op_lightning_indexer_ex(
         }
     }
 
-    struct spasm_kslot * li_wmma = bctx->has_wmma_rdna4
-        ? SPASM_KR4(bctx, "lightning_indexer_wmma")
-        : SPASM_K35(bctx, "lightning_indexer_rdna35_wmma");
+    struct spasm_kslot * li_wmma = SPASM_K(bctx, "lightning_indexer_wmma");
     if (!is_indexed && li_wmma != NULL &&
         (eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_F32 ||
          eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) &&

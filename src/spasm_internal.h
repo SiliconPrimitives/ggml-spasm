@@ -2617,10 +2617,7 @@ static inline bool arch_is_unified_cpu_mem(enum ggml_spasm_uarch arch) {
 #define SPASM_KRDNAD(bctx, lbl, d)   (arch_is_rdna((bctx)->dev_ctx->arch) ? spasm_kslot_lookup((bctx), (lbl), (d)) : NULL)
 #define SPASM_KMM(bctx, lbl)         ((bctx)->has_wmma_mm ? spasm_kslot_lookup((bctx), (lbl), NULL) : NULL)
 #define SPASM_KMMD(bctx, lbl, d)     ((bctx)->has_wmma_mm ? spasm_kslot_lookup((bctx), (lbl), (d)) : NULL)
-#define SPASM_K35(bctx, lbl)         (arch_is_rdna35((bctx)->dev_ctx->arch) ? spasm_kslot_lookup((bctx), (lbl), NULL) : NULL)
-#define SPASM_K35D(bctx, lbl, d)     (arch_is_rdna35((bctx)->dev_ctx->arch) ? spasm_kslot_lookup((bctx), (lbl), (d)) : NULL)
 #define SPASM_KR4(bctx, lbl)         ((bctx)->has_wmma_rdna4 ? spasm_kslot_lookup((bctx), (lbl), NULL) : NULL)
-#define SPASM_KR4D(bctx, lbl, d)     ((bctx)->has_wmma_rdna4 ? spasm_kslot_lookup((bctx), (lbl), (d)) : NULL)
 
 
 /* ========================================================================= */

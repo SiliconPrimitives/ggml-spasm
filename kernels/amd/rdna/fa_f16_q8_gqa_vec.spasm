@@ -35,7 +35,7 @@
     .error "fa_f16_q8_rdna35_gqa_vec.inc: caller must define MAP_D_OFF"
 .endif
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wg_dims 3
 .lds 1536
@@ -132,13 +132,13 @@
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     \pfx()_nm
     global_load_u16    v$(\buf+6), v$(M_OFF), s[10:11] offset:0
-    s_add_u32          s10, s10, s83
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32          s10, s10, s83
+    ARCH_S_ADDC_U32         s11, s11, 0
 .if \do_wait
-    s_waitcnt          vmcnt(5)
+    ARCH_WAIT_LOAD     5
     s_branch           \pfx()_rdy
 \pfx()_nm:
-    s_waitcnt          vmcnt(4)
+    ARCH_WAIT_LOAD     4
 \pfx()_rdy:
 .else
 \pfx()_nm:
@@ -151,22 +151,22 @@
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     \pfx()_nm
     global_load_u16    v$(\buf+8), v$(M_OFF), s[10:11] offset:0
-    s_add_u32          s10, s10, s83
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32          s10, s10, s83
+    ARCH_S_ADDC_U32         s11, s11, 0
 .if \do_wait
-    s_waitcnt          vmcnt(3)
+    ARCH_WAIT_LOAD     3
     s_branch           \pfx()_rdy
 \pfx()_nm:
-    s_waitcnt          vmcnt(2)
+    ARCH_WAIT_LOAD     2
 \pfx()_rdy:
 .else
 \pfx()_nm:
 .endif
 .endif
-    s_add_u32          s6, s6, s84
-    s_addc_u32         s7, s7, 0
-    s_add_u32          s8, s8, s85
-    s_addc_u32         s9, s9, 0
+    ARCH_S_ADD_U32          s6, s6, s84
+    ARCH_S_ADDC_U32         s7, s7, 0
+    ARCH_S_ADD_U32          s8, s8, s85
+    ARCH_S_ADDC_U32         s9, s9, 0
 .endm
 
 ; Helper: full slot body (emitted once per buffer A/B as outlined subroutines)
@@ -231,8 +231,8 @@
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     \tag()_nosc
 .for h, 0, $(GQA)
-    v_max_f32          v$(S_BASE+h), s86, v$(S_BASE+h)
-    v_min_f32          v$(S_BASE+h), s87, v$(S_BASE+h)
+    ARCH_V_MAX_F32          v$(S_BASE+h), s86, v$(S_BASE+h)
+    ARCH_V_MIN_F32          v$(S_BASE+h), s87, v$(S_BASE+h)
     v_mul_f32          v$(S_BASE+h), s71, v$(S_BASE+h)
     v_exp_f32          v$(S_BASE+h), v$(S_BASE+h)
     v_add_f32          v$(S_BASE+h), 1.0, v$(S_BASE+h)
@@ -263,7 +263,7 @@
     unpack_i8x8_to_f16 v$(\buf+4), v$(\buf+5)
 .endif
 .for h, 0, $(GQA)
-    v_max_f32          v$(T0), v$(ML_BASE+2*h), v$(S_BASE+h)
+    ARCH_V_MAX_F32          v$(T0), v$(ML_BASE+2*h), v$(S_BASE+h)
     v_cmp_ne_u32       vcc, 0xff800000, v$(T0)
     s_cbranch_vccz     \tag()_skip_h$(h)
     v_sub_f32          v$(T1), v$(ML_BASE+2*h), v$(T0)
@@ -329,7 +329,7 @@
 .endif
     s_cbranch_scc0     \dtag()_start
     s_load_b128        s[88:91], s[10:11], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     s_mov_b32          s76, 0xfc00fc00
     s_xor_b32          s88, s88, s76
     s_xor_b32          s89, s89, s76
@@ -341,26 +341,26 @@
     s_cmp_eq_u32       s88, 0
     s_cbranch_scc0     \dtag()_start
 .if \dim == 128
-    s_sub_u32          s67, s67, 2
+    ARCH_S_SUB_U32          s67, s67, 2
 .else
-    s_sub_u32          s67, s67, 4
+    ARCH_S_SUB_U32          s67, s67, 4
 .endif
-    s_add_u32          s10, s10, 16
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32          s10, s10, 16
+    ARCH_S_ADDC_U32         s11, s11, 0
 .if \dim == 128
     s_lshl_b32         s88, s84, 1
-    s_add_u32          s6, s6, s88
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32          s6, s6, s88
+    ARCH_S_ADDC_U32         s7, s7, 0
     s_lshl_b32         s89, s85, 1
-    s_add_u32          s8, s8, s89
-    s_addc_u32         s9, s9, 0
+    ARCH_S_ADD_U32          s8, s8, s89
+    ARCH_S_ADDC_U32         s9, s9, 0
 .else
     s_lshl_b32         s88, s84, 2
-    s_add_u32          s6, s6, s88
-    s_addc_u32         s7, s7, 0
+    ARCH_S_ADD_U32          s6, s6, s88
+    ARCH_S_ADDC_U32         s7, s7, 0
     s_lshl_b32         s89, s85, 2
-    s_add_u32          s8, s8, s89
-    s_addc_u32         s9, s9, 0
+    ARCH_S_ADD_U32          s8, s8, s89
+    ARCH_S_ADDC_U32         s9, s9, 0
 .endif
     s_branch           \dtag()_skip_loop
 \dtag()_start:
@@ -368,18 +368,18 @@
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     \dtag()_tail
     fa_issue_kv_load \dtag()_pro, $(BUF_A), 0
-    s_sub_u32          s67, s67, 1
+    ARCH_S_SUB_U32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     \dtag()_epi_a
 \dtag()_loop:
     fa_issue_kv_load \dtag()_la, $(BUF_B), 1
     fa_compute_slot \dim, \dtag()_ba, $(BUF_A)
-    s_sub_u32          s67, s67, 1
+    ARCH_S_SUB_U32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     \dtag()_epi_b
     fa_issue_kv_load \dtag()_lb, $(BUF_A), 1
     fa_compute_slot \dim, \dtag()_bb, $(BUF_B)
-    s_sub_u32          s67, s67, 1
+    ARCH_S_SUB_U32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
 .if SKIP_LOOP > 0
     s_cbranch_scc1     \dtag()_epi_a
@@ -393,7 +393,7 @@
 .endif
     v_cmp_ne_u32       vcc, 0xfc00, v$(BUF_B+M_SLOT)
     s_cbranch_vccnz    \dtag()_loop
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     v_cmp_ne_u32       vcc, 0xfc00, v$(BUF_A+M_SLOT)
     s_cbranch_vccnz    \dtag()_loop
     s_branch           \dtag()_skip_loop
@@ -401,11 +401,11 @@
     s_cbranch_scc0     \dtag()_loop
 .endif
 \dtag()_epi_a:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     fa_compute_slot \dim, \dtag()_ea, $(BUF_A)
     s_branch           \dtag()_tail
 \dtag()_epi_b:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     fa_compute_slot \dim, \dtag()_eb, $(BUF_B)
 \dtag()_tail:
     s_cmp_eq_u32       s66, 0
@@ -418,7 +418,7 @@
     v_and_b32          v$(BUF_A+0), 31, v$(LANE_ID)
     v_lshrrev_b32      v$(BUF_A+1), 5, v$(LANE_ID)
 .endif
-    s_sub_u32          s76, s66, 1
+    ARCH_S_SUB_U32          s76, s66, 1
     v_min_u32          v$(BUF_A+2), s76, v$(BUF_A+1)
     v_lshlrev_b32      v$(BUF_A+3), 4, v$(BUF_A+0)
     v_mul_lo_u32       v$(K_OFF), v$(BUF_A+2), s36
@@ -455,7 +455,7 @@
     global_load_u16    v$(BUF_B+8), v$(M_OFF), s[10:11] offset:0
 .endif
 \dtag()_t_nm:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     fa_compute_slot \dim, \dtag()_tb, $(BUF_B), 1
 .if WGX_MODE != 2
     s_mov_b64          exec, s[80:81]
@@ -467,12 +467,11 @@
 ; =============================================================================
 ; Kernel Entry
 ; =============================================================================
-    s_mov_b32          s50, s4             ; iq3 = wgid_z
-    s_mov_b32          s49, s3             ; ik2 or q_group = wgid_y
+    ARCH_WGID_YZ       s49, s50            ; wgid_y, wgid_z
 .if (WGX_MODE == 2) || (WGX_MODE == 3)
-    s_mov_b32          s48, s2             ; wgid_x = split_idx * groups_per_kv + g_idx
+    s_mov_b32          s48, $(ARCH_WGID_X)             ; wgid_x = split_idx * groups_per_kv + g_idx
 .else
-    s_mov_b32          s51, s2             ; split_idx = wgid_x
+    s_mov_b32          s51, $(ARCH_WGID_X)             ; split_idx = wgid_x
 .endif
 
     s_load_b512        s[4:19],  s[0:1], 0x00
@@ -480,7 +479,7 @@
     s_load_b256        s[36:43], s[0:1], 0x80
     s_load_b128        s[44:47], s[0:1], 0xa0
     s_load_b128        s[60:63], s[0:1], 0xb0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     v_mov_b32          v$(LANE_ID), v0     ; lane_id
 
@@ -504,7 +503,7 @@ g_rk4:
 g_dec_done:
     s_mul_i32          s53, s49, s21
     s_lshl_b32         s76, s52, 2
-    s_add_u32          s53, s53, s76
+    ARCH_S_ADD_U32          s53, s53, s76
 .else
     s_cmp_eq_u32       s21, 6
     s_cbranch_scc0     g_rk3
@@ -517,7 +516,7 @@ g_rk3:
 g_dec_done:
     s_mul_i32          s53, s49, s21
     s_mul_i32          s76, s52, 3
-    s_add_u32          s53, s53, s76
+    ARCH_S_ADD_U32          s53, s53, s76
 .endif
 
 .if WGX_MODE == 1
@@ -532,7 +531,7 @@ g_dec_done:
     s_mov_b32          s71, 0x4038aa3b     ; 2 * LOG2_E
     s_mov_b32          s86, 0xc1a00000     ; -20.0f
     s_mov_b32          s87, 0x41a00000     ;  20.0f
-    s_sub_u32          s66, s65, s64       ; n_kv_split
+    ARCH_S_SUB_U32          s66, s65, s64       ; n_kv_split
 
 .for r, $(O_BASE), $(O_BASE + 8 * GQA)
     v_mov_b32          v$(r), 0
@@ -595,10 +594,10 @@ map_done:
     global_load_b128   v[$(Q_TMP+0):$(Q_TMP+3)], v$(Q_OFF), s[4:5] offset:0
     global_load_b128   v[$(Q_TMP+4):$(Q_TMP+7)], v$(Q_OFF), s[4:5] offset:16
 .if h < (GQA - 1)
-    s_add_u32          s4, s4, s34
-    s_addc_u32         s5, s5, 0
+    ARCH_S_ADD_U32          s4, s4, s34
+    ARCH_S_ADDC_U32         s5, s5, 0
 .endif
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
 .for j, 0, 8
     v_mul_f32          v$(Q_TMP+j), s28, v$(Q_TMP+j)
 .endfor
@@ -645,8 +644,8 @@ sp_skip_o$(h):
     global_store_b64   v$(BUF_A+1), v[$(ML_BASE+2*h):$(ML_BASE+2*h+1)], s[14:15] offset:0
 .endif
 .if h < (GQA - 1)
-    s_add_u32          s14, s14, s58
-    s_addc_u32         s15, s15, 0
+    ARCH_S_ADD_U32          s14, s14, s58
+    ARCH_S_ADDC_U32         s15, s15, 0
 .endif
 .endfor
     s_endpgm
@@ -656,8 +655,8 @@ out_nosplit:
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     out_ns_nosink
     s_lshl_b32         s76, s53, 2
-    s_add_u32          s12, s12, s76
-    s_addc_u32         s13, s13, 0
+    ARCH_S_ADD_U32          s12, s12, s76
+    ARCH_S_ADDC_U32         s13, s13, 0
 .if GQA == 8
     s_load_b256        s[80:87], s[12:13], 0x0
 .elif GQA == 6
@@ -671,10 +670,10 @@ out_nosplit:
 .else
     s_load_b64         s[80:81], s[12:13], 0x0
 .endif
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 .for h, 0, $(GQA)
     v_mov_b32          v$(BUF_A+1), s$(80+h)
-    v_max_f32          v$(BUF_A+2), v$(ML_BASE+2*h), v$(BUF_A+1)
+    ARCH_V_MAX_F32          v$(BUF_A+2), v$(ML_BASE+2*h), v$(BUF_A+1)
     v_cmp_ne_u32       vcc, 0xff800000, v$(BUF_A+2)
     s_cbranch_vccz     sink_skip_h$(h)
     v_sub_f32          v$(BUF_A+3), v$(ML_BASE+2*h), v$(BUF_A+2)
@@ -705,8 +704,8 @@ out_ns_nosink:
     global_store_b128  v$(BUF_A), v[$(O_BASE+8*h):$(O_BASE+8*h+3)], s[14:15] offset:0
     global_store_b128  v$(BUF_A), v[$(O_BASE+8*h+4):$(O_BASE+8*h+7)], s[14:15] offset:16
 .if h < (GQA - 1)
-    s_add_u32          s14, s14, s58
-    s_addc_u32         s15, s15, 0
+    ARCH_S_ADD_U32          s14, s14, s58
+    ARCH_S_ADDC_U32         s15, s15, 0
 .endif
 .endfor
     s_endpgm

@@ -3638,8 +3638,8 @@ static bool can_fuse_top_k_mask_fa(
     int * out_fa_idx
 ) {
     if (!SPASM_K(bctx, "fa_top_k_to_idx") ||
-        !SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1") ||
-        !SPASM_K35D(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") ||
+        !SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1") ||
+        !SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") ||
         !tkm || (tkm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         tkm->type != GGML_TYPE_F16 ||
         ref_table_get(bctx, tkm) != 1) {

@@ -2,7 +2,7 @@
 ; Supports DK == DV == 128 (8 lanes/row, 8 KV rows/iter) and DK == DV == 256 (16 lanes/row, 4 KV rows/iter).
 ; Launch: grid = (nq * n_splits * 64, hq, b), wg = (64, 1, 1)
 
-.arch gfx1150
+.include "arch/ops.inc"
 .wave64
 .wg_dims 3
 .lds 1536
@@ -17,13 +17,13 @@
     s_mul_i32          s76, \q_out, \den
     s_cmp_lt_u32       \num, s76
     s_cbranch_scc0     \lbl_ok1
-    s_sub_u32          \q_out, \q_out, 1
-    s_sub_u32          s76, s76, \den
+    ARCH_S_SUB_U32          \q_out, \q_out, 1
+    ARCH_S_SUB_U32          s76, s76, \den
 \lbl_ok1:
-    s_sub_u32          s77, \num, s76
+    ARCH_S_SUB_U32          s77, \num, s76
     s_cmp_ge_u32       s77, \den
     s_cbranch_scc0     \lbl_done
-    s_add_u32          \q_out, \q_out, 1
+    ARCH_S_ADD_U32          \q_out, \q_out, 1
 \lbl_done:
 .endm
 
@@ -37,12 +37,12 @@
     s_mul_i32          s77, s76, \den
     s_cmp_lt_u32       \num, s77
     s_cbranch_scc0     \lbl_ok1
-    s_sub_u32          s77, s77, \den
+    ARCH_S_SUB_U32          s77, s77, \den
 \lbl_ok1:
-    s_sub_u32          \r_out, \num, s77
+    ARCH_S_SUB_U32          \r_out, \num, s77
     s_cmp_ge_u32       \r_out, \den
     s_cbranch_scc0     \lbl_done
-    s_sub_u32          \r_out, \r_out, \den
+    ARCH_S_SUB_U32          \r_out, \r_out, \den
 \lbl_done:
 .endm
 
@@ -52,8 +52,8 @@
     v_mul_hi_u32       v4, v2, \stride
     v_readfirstlane_b32 s76, v3
     v_readfirstlane_b32 s77, v4
-    s_add_u32          \plo, \plo, s76
-    s_addc_u32         \phi, \phi, s77
+    ARCH_S_ADD_U32          \plo, \plo, s76
+    ARCH_S_ADDC_U32         \phi, \phi, s77
 .endm
 
 ; Compute dot(Q, K), softcap, mask, softmax, and O += p * V for a bank (kb=30|46, vb=kb+8, mv=62|63)
@@ -71,8 +71,8 @@
     s_and_b32          s76, s27, 2
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     \pfx()_nosc
-    v_max_f32          v\kb, s86, v\kb
-    v_min_f32          v\kb, s87, v\kb
+    ARCH_V_MAX_F32          v\kb, s86, v\kb
+    ARCH_V_MIN_F32          v\kb, s87, v\kb
     v_mul_f32          v\kb, s71, v\kb
     v_exp_f32          v\kb, v\kb
     v_add_f32          v\kb, 1.0, v\kb
@@ -86,7 +86,7 @@
     v_cvt_f32_f16      v$(\kb + 1), v\mv
     v_fma_f32          v\kb, v$(\kb + 1), s58, v\kb
 \pfx()_nma:
-    v_max_f32          v$(\kb + 1), v25, v\kb
+    ARCH_V_MAX_F32          v$(\kb + 1), v25, v\kb
     v_cmp_ne_u32       vcc, 0xff800000, v$(\kb + 1)
     s_cbranch_vccz     \skip_lbl
     v_sub_f32          v$(\kb + 2), v25, v$(\kb + 1)
@@ -129,7 +129,7 @@
     s_mov_b32          s83, \mstep
     s_lshr_b32         s67, s66, \stepsh
     s_and_b32          s66, s66, $((1 << \stepsh) - 1)
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     .for _i, 0, 16
     v_mul_f32          v$(34 + _i), s28, v$(34 + _i)
     .endfor
@@ -150,15 +150,15 @@
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     d\dim()_pro_nm
     global_load_u16    v62, v29, s[10:11] offset:0
-    s_add_u32          s10, s10, s83
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32          s10, s10, s83
+    ARCH_S_ADDC_U32         s11, s11, 0
 d\dim()_pro_nm:
-    s_add_u32          s6, s6, s84
-    s_addc_u32         s7, s7, 0
-    s_add_u32          s8, s8, s85
-    s_addc_u32         s9, s9, 0
+    ARCH_S_ADD_U32          s6, s6, s84
+    ARCH_S_ADDC_U32         s7, s7, 0
+    ARCH_S_ADD_U32          s8, s8, s85
+    ARCH_S_ADDC_U32         s9, s9, 0
 
-    s_sub_u32          s67, s67, 1
+    ARCH_S_SUB_U32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     d\dim()_epi_a
 
@@ -173,22 +173,22 @@ d\dim()_loop:
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     d\dim()_la_nm
     global_load_u16    v63, v29, s[10:11] offset:0
-    s_add_u32          s10, s10, s83
-    s_addc_u32         s11, s11, 0
-    s_waitcnt          vmcnt(5)
+    ARCH_S_ADD_U32          s10, s10, s83
+    ARCH_S_ADDC_U32         s11, s11, 0
+    ARCH_WAIT_LOAD     5
     s_branch           d\dim()_la_rdy
 d\dim()_la_nm:
-    s_waitcnt          vmcnt(4)
+    ARCH_WAIT_LOAD     4
 d\dim()_la_rdy:
-    s_add_u32          s6, s6, s84
-    s_addc_u32         s7, s7, 0
-    s_add_u32          s8, s8, s85
-    s_addc_u32         s9, s9, 0
+    ARCH_S_ADD_U32          s6, s6, s84
+    ARCH_S_ADDC_U32         s7, s7, 0
+    ARCH_S_ADD_U32          s8, s8, s85
+    ARCH_S_ADDC_U32         s9, s9, 0
 
     R35V_COMPUTE_BANK  30, 62, \xmask8, d\dim()_la, d\dim()_la_skip
 d\dim()_la_skip:
 
-    s_sub_u32          s67, s67, 1
+    ARCH_S_SUB_U32          s67, s67, 1
     s_cmp_eq_u32       s67, 0
     s_cbranch_scc1     d\dim()_epi_b
 
@@ -202,32 +202,32 @@ d\dim()_la_skip:
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     d\dim()_lb_nm
     global_load_u16    v62, v29, s[10:11] offset:0
-    s_add_u32          s10, s10, s83
-    s_addc_u32         s11, s11, 0
-    s_waitcnt          vmcnt(5)
+    ARCH_S_ADD_U32          s10, s10, s83
+    ARCH_S_ADDC_U32         s11, s11, 0
+    ARCH_WAIT_LOAD     5
     s_branch           d\dim()_lb_rdy
 d\dim()_lb_nm:
-    s_waitcnt          vmcnt(4)
+    ARCH_WAIT_LOAD     4
 d\dim()_lb_rdy:
-    s_add_u32          s6, s6, s84
-    s_addc_u32         s7, s7, 0
-    s_add_u32          s8, s8, s85
-    s_addc_u32         s9, s9, 0
+    ARCH_S_ADD_U32          s6, s6, s84
+    ARCH_S_ADDC_U32         s7, s7, 0
+    ARCH_S_ADD_U32          s8, s8, s85
+    ARCH_S_ADDC_U32         s9, s9, 0
 
     R35V_COMPUTE_BANK  46, 63, \xmask8, d\dim()_lb, d\dim()_lb_skip
 d\dim()_lb_skip:
 
-    s_sub_u32          s67, s67, 1
+    ARCH_S_SUB_U32          s67, s67, 1
     s_cmp_lg_u32       s67, 0
     s_cbranch_scc1     d\dim()_loop
 
 d\dim()_epi_a:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     R35V_COMPUTE_BANK  30, 62, \xmask8, d\dim()_ea, d\dim()_tail
     s_branch           d\dim()_tail
 
 d\dim()_epi_b:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     R35V_COMPUTE_BANK  46, 63, \xmask8, d\dim()_eb, d\dim()_tail
 
 d\dim()_tail:
@@ -246,14 +246,14 @@ d\dim()_tail:
     s_cbranch_scc1     d\dim()_t_nm
     global_load_u16    v62, v29, s[10:11] offset:0
 d\dim()_t_nm:
-    s_waitcnt          vmcnt(0)
+    ARCH_WAIT_LOAD     0
     R35V_COMPUTE_BANK  30, 62, \xmask8, d\dim()_t, d\dim()_t_done
 d\dim()_t_done:
     s_mov_b64          exec, s[80:81]
 .endm
 
 .macro R35V_MERGE_PEER
-    v_max_f32          v33, v25, v31
+    ARCH_V_MAX_F32          v33, v25, v31
     v_sub_f32          v34, v25, v33
     v_mul_f32          v34, s70, v34
     v_exp_f32          v34, v34
@@ -275,16 +275,15 @@ d\dim()_t_done:
 
 ; --- Kernel Entry ---
 
-    s_mov_b32          s50, s4             ; iq3 = wgid_z
-    s_mov_b32          s49, s3             ; iq2 = wgid_y
-    s_mov_b32          s48, s2             ; wgid_x = iq1 (or iq1 * n_splits + split_idx)
+    ARCH_WGID_YZ       s49, s50            ; iq2 = wgid_y, iq3 = wgid_z
+    s_mov_b32          s48, $(ARCH_WGID_X) ; wgid_x = iq1 (or iq1 * n_splits + split_idx)
 
     s_load_b512        s[4:19],  s[0:1], 0x00
     s_load_b512        s[20:35], s[0:1], 0x40
     s_load_b256        s[36:43], s[0:1], 0x80
     s_load_b128        s[44:47], s[0:1], 0xa0
     s_load_b128        s[60:63], s[0:1], 0xb0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
 
     s_mov_b32          s51, 0
     s_mov_b32          s64, 0
@@ -301,19 +300,19 @@ d\dim()_t_done:
     s_mul_i32          s77, s76, s60
     s_cmp_lt_u32       s48, s77
     s_cbranch_scc0     sp_div_ok1
-    s_sub_u32          s76, s76, 1
-    s_sub_u32          s77, s77, s60
+    ARCH_S_SUB_U32          s76, s76, 1
+    ARCH_S_SUB_U32          s77, s77, s60
 sp_div_ok1:
-    s_sub_u32          s51, s48, s77
+    ARCH_S_SUB_U32          s51, s48, s77
     s_cmp_ge_u32       s51, s60
     s_cbranch_scc0     sp_div_ok2
-    s_add_u32          s76, s76, 1
-    s_sub_u32          s51, s51, s60
+    ARCH_S_ADD_U32          s76, s76, 1
+    ARCH_S_SUB_U32          s51, s51, s60
 sp_div_ok2:
     s_mov_b32          s48, s76
     s_mul_i32          s64, s51, s61
     s_min_u32          s64, s64, s19
-    s_add_u32          s65, s64, s61
+    ARCH_S_ADD_U32          s65, s64, s61
     s_min_u32          s65, s65, s19
 split_decode_done:
 
@@ -330,16 +329,16 @@ split_decode_done:
     s_cbranch_scc1     alibi_done
     s_cmp_lt_u32       s49, s32
     s_cbranch_scc0     alibi_hi
-    s_add_u32          s76, s49, 1
+    ARCH_S_ADD_U32          s76, s49, 1
     v_cvt_f32_u32      v2, s76
     v_mul_f32          v2, s30, v2
     v_exp_f32          v2, v2
     v_readfirstlane_b32 s58, v2
     s_branch           alibi_done
 alibi_hi:
-    s_sub_u32          s76, s49, s32
+    ARCH_S_SUB_U32          s76, s49, s32
     s_lshl_b32         s76, s76, 1
-    s_add_u32          s76, s76, 1
+    ARCH_S_ADD_U32          s76, s76, 1
     v_cvt_f32_u32      v2, s76
     v_mul_f32          v2, s31, v2
     v_exp_f32          v2, v2
@@ -363,19 +362,19 @@ alibi_done:
     R35V_PTR_ADD64     s10, s11, s56, s43
     R35V_PTR_ADD64     s10, s11, s57, s44
     s_lshl_b32         s76, s64, 1
-    s_add_u32          s10, s10, s76
-    s_addc_u32         s11, s11, 0
+    ARCH_S_ADD_U32          s10, s10, s76
+    ARCH_S_ADDC_U32         s11, s11, 0
 mask_ptr_done:
 
     s_and_b32          s76, s27, 64
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     dst_ptr_nosplit
     s_mul_i32          s76, s50, s20
-    s_add_u32          s76, s76, s49
+    ARCH_S_ADD_U32          s76, s76, s49
     s_mul_i32          s76, s76, s18
-    s_add_u32          s76, s76, s48
+    ARCH_S_ADD_U32          s76, s76, s48
     s_mul_i32          s76, s76, s60
-    s_add_u32          s76, s76, s51
+    ARCH_S_ADD_U32          s76, s76, s51
     R35V_PTR_ADD64     s14, s15, s76, s62
     s_branch           dst_ptr_done
 dst_ptr_nosplit:
@@ -388,7 +387,7 @@ dst_ptr_done:
     s_mov_b32          s71, 0x4038aa3b     ; 2 * LOG2_E
     s_mov_b32          s86, 0xc1a00000     ; -20.0f
     s_mov_b32          s87, 0x41a00000     ;  20.0f
-    s_sub_u32          s66, s65, s64       ; n_kv_split
+    ARCH_S_SUB_U32          s66, s65, s64       ; n_kv_split
 
     .for _i, 0, 16
     v_mov_b32          v$(9 + _i), 0
@@ -417,7 +416,7 @@ sg_reduce_loop:
     .for _i, 0, 16
     ds_bpermute_b32    v$(36 + _i), v30, v$(9 + _i)
     .endfor
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     R35V_MERGE_PEER
     s_lshl_b32         s80, s80, 1
     s_cmp_lt_u32       s80, 32
@@ -432,14 +431,14 @@ sg_reduce_loop:
     .for _i, 0, 4
     ds_store_b128      v30, v[$(9 + _i * 4):$(12 + _i * 4)] offset:$(16 + _i * 16)
     .endfor
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     s_mov_b32          exec_lo, 0xffff
     s_mov_b32          exec_hi, 0
     ds_load_b64        v[31:32], v30 offset:0
     .for _i, 0, 4
     ds_load_b128       v[$(36 + _i * 4):$(39 + _i * 4)], v30 offset:$(16 + _i * 16)
     .endfor
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_DS       0
     R35V_MERGE_PEER
     s_mov_b64          exec, -1
 
@@ -476,12 +475,12 @@ out_nosplit:
     s_cmp_eq_u32       s76, 0
     s_cbranch_scc1     out_norm
     s_lshl_b32         s76, s49, 2
-    s_add_u32          s12, s12, s76
-    s_addc_u32         s13, s13, 0
+    ARCH_S_ADD_U32          s12, s12, s76
+    ARCH_S_ADDC_U32         s13, s13, 0
     s_load_b32         s77, s[12:13], 0x0
-    s_waitcnt          lgkmcnt(0)
+    ARCH_WAIT_KM       0
     v_mov_b32          v31, s77
-    v_max_f32          v32, v25, v31
+    ARCH_V_MAX_F32          v32, v25, v31
     v_cmp_ne_u32       vcc, 0xff800000, v32
     s_cbranch_vccz     out_norm
     v_sub_f32          v33, v25, v32
