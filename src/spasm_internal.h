@@ -1191,6 +1191,14 @@ struct ka_fill {
     uint32_t pad[4];
 };
 
+struct ka_allreduce_f32 {
+    uint64_t ptr_tensor;
+    uint64_t ptr_slot;
+    uint32_t n;
+    uint32_t mode;
+    uint32_t pad[2];
+};
+
 struct ka_flash_attn {
     uint64_t ptr_q;
     uint64_t ptr_k;
@@ -2518,6 +2526,12 @@ struct spasm_ggml_backend_ctx {
     bool           dma_pending;
     struct spasm_deferred_get deferred_gets[SPASM_DEFERRED_GET_MAX];
     uint32_t       n_deferred_gets;
+
+    spasm_buffer * p2p_staging;
+    uint64_t       p2p_staging_va;
+    size_t         p2p_staging_size;
+    spasm_event  * ev_p2p_ready;
+    bool           p2p_in_flight;
 
     spasm_buffer * q8_1_scratch;
     uint64_t       q8_1_scratch_va;

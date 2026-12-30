@@ -1,0 +1,133 @@
+// Portable Multi-GPU AllReduce Pack / Zero / Reduce-Add Kernel (F32 & F16 wire)
+// Processes 256 elements per workgroup (2 waves x 4x unrolled coalesced loads/stores).
+//   mode == 0: Pack F32       (slot_f32[i] = tensor_f32[i])
+//   mode == 1: Zero F32       (slot_f32[i] = 0; tensor_f32[i] = 0)
+//   mode == 2: Reduce-Add F32 (tensor_f32[i] += peer_slot_f32[i])
+//   mode == 3: Pack F16       (slot_f16[i] = f16(tensor_f32[i]))
+//   mode == 4: Zero F16       (slot_f16[i] = f16(0); tensor_f32[i] = 0)
+//   mode == 5: Reduce-Add F16 (tensor_f32[i] += f32(peer_slot_f16[i]))
+// Launch: groups = (ceil(n / 256), 1, 1), wg = (64, 1, 1)
+
+@waves(2)
+kernel allreduce_f32(
+    ptr_tensor: ptr<f32>,
+    ptr_slot: ptr<u8>,
+    n: u32,
+    mode: u32,
+) {
+    let blk_base = gid.x * 256;
+    let base = blk_base + wave_id() * W;
+    let full_blk = (blk_base + 256) <= n;
+
+    if mode == 0 {
+        let s32 = ptr_slot as ptr<f32>;
+        if full_blk {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                vstore(s32 + idx, vload(ptr_tensor + idx));
+            }
+        } else {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                if idx < n {
+                    let m = (splat(idx) + lane_id()) < splat(n);
+                    let v = vload_masked(ptr_tensor + idx, m, 0.0);
+                    vstore_masked(s32 + idx, v, m);
+                }
+            }
+        }
+    } else if mode == 2 {
+        let s32 = ptr_slot as ptr<f32>;
+        if full_blk {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                let a = vload(ptr_tensor + idx);
+                let b = vload(s32 + idx);
+                vstore(ptr_tensor + idx, a + b);
+            }
+        } else {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                if idx < n {
+                    let m = (splat(idx) + lane_id()) < splat(n);
+                    let a = vload_masked(ptr_tensor + idx, m, 0.0);
+                    let b = vload_masked(s32 + idx, m, 0.0);
+                    vstore_masked(ptr_tensor + idx, a + b, m);
+                }
+            }
+        }
+    } else if mode == 3 {
+        let s16 = ptr_slot as ptr<f16>;
+        if full_blk {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                vstore(s16 + idx, vload(ptr_tensor + idx));
+            }
+        } else {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                if idx < n {
+                    let m = (splat(idx) + lane_id()) < splat(n);
+                    let v = vload_masked(ptr_tensor + idx, m, 0.0);
+                    vstore_masked(s16 + idx, v, m);
+                }
+            }
+        }
+    } else if mode == 5 {
+        let s16 = ptr_slot as ptr<f16>;
+        if full_blk {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                let a = vload(ptr_tensor + idx);
+                let b = vload(s16 + idx);
+                vstore(ptr_tensor + idx, a + b);
+            }
+        } else {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                if idx < n {
+                    let m = (splat(idx) + lane_id()) < splat(n);
+                    let a = vload_masked(ptr_tensor + idx, m, 0.0);
+                    let b = vload_masked(s16 + idx, m, 0.0);
+                    vstore_masked(ptr_tensor + idx, a + b, m);
+                }
+            }
+        }
+    } else if mode == 1 {
+        let s32 = ptr_slot as ptr<f32>;
+        if full_blk {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                vstore(s32 + idx, splat(0.0));
+                vstore(ptr_tensor + idx, splat(0.0));
+            }
+        } else {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                if idx < n {
+                    let m = (splat(idx) + lane_id()) < splat(n);
+                    vstore_masked(s32 + idx, splat(0.0), m);
+                    vstore_masked(ptr_tensor + idx, splat(0.0), m);
+                }
+            }
+        }
+    } else {
+        let s16 = ptr_slot as ptr<f16>;
+        if full_blk {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                vstore(s16 + idx, splat(0.0));
+                vstore(ptr_tensor + idx, splat(0.0));
+            }
+        } else {
+            @unroll for k in 0..256 step NUM_WAVES * W {
+                let idx = base + k;
+                if idx < n {
+                    let m = (splat(idx) + lane_id()) < splat(n);
+                    vstore_masked(s16 + idx, splat(0.0), m);
+                    vstore_masked(ptr_tensor + idx, splat(0.0), m);
+                }
+            }
+        }
+    }
+}
