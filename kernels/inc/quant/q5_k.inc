@@ -111,10 +111,10 @@
 ; ---- MC32 algorithm hooks ----
 
 .macro MC32_Q_ALLOC_AND_INIT
-    .valloc q_da,   1
-    .valloc q_dmin, 1
     .valloc q_sc,   1
     .valloc q_mn,   1
+    .valloc q_da,   1
+    .valloc q_dmin, 1
     .valloc q_qh,   8
     .salloc q_m0f,  1
     .salloc q_m01,  1
