@@ -136,6 +136,22 @@ struct ka_quantize_q8_1 {
     uint32_t pad;
 };
 
+struct ka_quantize_softcap_q8_1 {
+    uint64_t ptr_src;
+    uint64_t ptr_qs;
+    uint64_t ptr_ds;
+    uint32_t n_blks;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t n_cols;
+    uint32_t k_bytes;
+    uint32_t flags;
+    float    in_scale;
+    float    out_scale;
+    float    neg_2s_l2e;
+    uint32_t pad;
+};
+
 struct ka_mul_mat_q8_1 {
     uint64_t ptr_a;
     uint64_t ptr_qs;
@@ -2716,6 +2732,8 @@ enum ggml_status op_mul_mat_gate_up_glu_t16(struct spasm_ggml_backend_ctx * bctx
 /* src/spasm_mmi.c */
 enum ggml_status op_mul_mat_id(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_mul_mat_id_ex(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * mmid_node, struct ggml_tensor * dst, const struct ggml_tensor * bias, const struct ggml_tensor * scale, bool * out_wscale_folded);
+bool spasm_mmi_supports_softcap_act(const struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * mmid_node, const struct ggml_tensor * b_in);
+enum ggml_status op_mul_mat_id_softcap(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst, const struct ggml_tensor * b_in, float in_scale, float out_scale, uint32_t act_flags);
 enum ggml_status op_mul_mat_id_gate_up_swiglu(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * b, const struct ggml_tensor * ids, struct ggml_tensor * dst, bool merged_gate_up);
 struct spasm_kslot * select_mmid_f32_decode_kernel(const struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * as, const struct ggml_tensor * b, const struct ggml_tensor * ids, const struct ggml_tensor * dst);
 struct spasm_kslot * select_mmid_wmma32_kernel(const struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * mmid_node, const struct ggml_tensor * as, const struct ggml_tensor * b, const struct ggml_tensor * ids, const struct ggml_tensor * dst, int64_t * out_max_tiles);

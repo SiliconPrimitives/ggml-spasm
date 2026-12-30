@@ -3963,6 +3963,7 @@ enum spasm_deferred_inkling_kind {
     SPASM_DEF_HC_WRITE_MIX     = 15,
     SPASM_DEF_HC_READ_RMS      = 16,
     SPASM_DEF_SSM_CONV_PREFILL = 17,
+    SPASM_DEF_SOFTCAP_MMID     = 18,
 };
 
 struct spasm_deferred_inkling {
@@ -7770,6 +7771,80 @@ static bool match_ssm_conv_prefill_sink(
     return false;
 }
 
+/* Sink-driven matcher absorbing an already-planned SPASM_DEF_LOGIT_SOFTCAP (ReLU^2 / Softcap+ReLU^2)
+ * directly into the Q8_1 quantization of its sole consumer MUL_MAT_ID (e.g. ffn_moe_relu_sqr -> ffn_moe_down). */
+static bool match_softcap_relu_sqr_mmid_sink(
+    const struct spasm_ggml_backend_ctx * bctx,
+    const struct ggml_cgraph * cgraph,
+    int sink_idx,
+    uint8_t * node_done,
+    int16_t * deferred_ink_map,
+    const struct spasm_deferred_inkling * deferred_ink,
+    const struct ggml_tensor * mmid,
+    struct spasm_deferred_inkling * out_def
+) {
+    if (!mmid || mmid->op != GGML_OP_MUL_MAT_ID || !mmid->src[0] || !mmid->src[1] || !mmid->src[2]) {
+        return false;
+    }
+    const struct ggml_tensor * b = mmid->src[1];
+    if (b->op != GGML_OP_SQR || (b->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ref_table_get(bctx, b) != 1u || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b)) {
+        return false;
+    }
+    const int sqr_idx = ref_table_node_idx(bctx, b);
+    if (sqr_idx < 0 || sqr_idx >= sink_idx || node_done[sqr_idx]) {
+        return false;
+    }
+    const int old_id = deferred_ink_map[sqr_idx];
+    if (old_id < 0) {
+        return false;
+    }
+    const struct spasm_deferred_inkling * old_def = &deferred_ink[old_id];
+    if (old_def->kind != SPASM_DEF_LOGIT_SOFTCAP || (old_def->u0 != 1u && old_def->u0 != 2u)) {
+        return false;
+    }
+    if (old_def->u0 == 1u && (old_def->f[0] <= 0.0f || old_def->f[1] <= 0.0f)) {
+        return false;
+    }
+    const struct ggml_tensor * src_in = old_def->t[0];
+    if (!src_in || src_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(src_in) ||
+        src_in->ne[0] != b->ne[0] || src_in->ne[1] != b->ne[1] ||
+        src_in->ne[2] != b->ne[2] || src_in->ne[3] != b->ne[3]) {
+        return false;
+    }
+    if (!spasm_mmi_supports_softcap_act(bctx, mmid, src_in)) {
+        return false;
+    }
+    struct spasm_va_range r_src, r_dst;
+    if (!tensor_va_range(src_in, &r_src) || !tensor_va_range(mmid, &r_dst) ||
+        va_overlaps(&r_dst, &r_src)) {
+        return false;
+    }
+    const struct ggml_tensor * ins[3] = { mmid->src[0], src_in, mmid->src[2] };
+    int in_rdy[3];
+    for (int k = 0; k < 3; k++) {
+        const int p_idx = ref_table_node_idx(bctx, ins[k]);
+        in_rdy[k] = (p_idx > sqr_idx && p_idx < sink_idx) ? p_idx : sqr_idx;
+    }
+    const struct ggml_tensor * forb[1] = { b };
+    if (!deferred_range_safe(cgraph, sqr_idx, sink_idx, NULL, 0, ins, in_rdy, 3, forb, 1, NULL, -1)) {
+        return false;
+    }
+
+    /* Absorb the SQR sink into this MUL_MAT_ID */
+    deferred_ink_map[sqr_idx] = -1;
+    node_done[sqr_idx]        = 1u;
+
+    memset(out_def, 0, sizeof(*out_def));
+    out_def->target_idx = sink_idx;
+    out_def->kind       = SPASM_DEF_SOFTCAP_MMID;
+    out_def->t[0]       = src_in;
+    out_def->f[0]       = old_def->f[0];
+    out_def->f[1]       = old_def->f[1];
+    out_def->u0         = old_def->u0;
+    return true;
+}
+
 /* Pre-pass sink-driven fusion planner: matches multi-op subgraphs backward from their
  * semantic sink nodes using O(1) ref_table_node_idx lookups (zero max_dist / scheduling fragility). */
 static void plan_deferred_sink_fusions(
@@ -7857,9 +7932,9 @@ static void plan_deferred_sink_fusions(
                                                   qkv_plan_map, df2_save_lo, df2_save_hi, n_df2_saves,
                                                   node, &def_e, sk, &n_sk, &save_idx);
             }
-        } else if (node->op == GGML_OP_UNARY || node->op == GGML_OP_SSM_CONV) {
-            matched = match_ssm_conv_prefill_sink(bctx, cgraph, i, n_nodes, node_done, deferred_ink_map, deferred_ink,
-                                                  qkv_plan_map, node, &def_e, sk, &n_sk);
+        } else if (node->op == GGML_OP_MUL_MAT_ID) {
+            matched = match_softcap_relu_sqr_mmid_sink(bctx, cgraph, i, node_done, deferred_ink_map, deferred_ink,
+                                                       node, &def_e);
         }
 
         if (matched) {
@@ -8587,6 +8662,10 @@ enum ggml_status spasm_backend_graph_compute(
                 } else if (d->kind == SPASM_DEF_LOGIT_SOFTCAP) {
                     const struct ggml_tensor * fsrcs[1] = { d->t[0] };
                     bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, 1);
+                } else if (d->kind == SPASM_DEF_SOFTCAP_MMID) {
+                    const struct ggml_tensor * fsrcs[3] = { node->src[0], d->t[0], node->src[2] };
+                    (void)hazard_prepare(&haz, node, fsrcs, 3);
+                    bctx->next_no_barrier = false;
                 } else if (d->kind == SPASM_DEF_HC_WRITE_MIX) {
                     const struct ggml_tensor * fsrcs[4] = { d->t[0], d->t[1], d->t[2], d->t[3] };
                     bctx->next_no_barrier = hazard_prepare(&haz, node, fsrcs, 4) && ((d->u0 & 1u) == 0u);
@@ -8734,6 +8813,8 @@ enum ggml_status spasm_backend_graph_compute(
                 st = op_mul_mat_id_gate_up_swiglu(bctx, d->t[0], d->t[1], d->t[2], d->t[3], node, (d->u0 & 1u) != 0u);
             } else if (d->kind == SPASM_DEF_LOGIT_SOFTCAP) {
                 st = op_logit_softcap_f32(bctx, d->t[0], node, d->f[0], d->f[1], d->u0);
+            } else if (d->kind == SPASM_DEF_SOFTCAP_MMID) {
+                st = op_mul_mat_id_softcap(bctx, node, d->t[0], d->f[0], d->f[1], d->u0);
             } else if (d->kind == SPASM_DEF_HC_WRITE_MIX) {
                 st = op_hc_write_mix_f32(bctx, d->t[0], d->t[1], d->t[2], d->t[3], node, (d->u0 & 1u) != 0u, d->u1);
             } else if (d->kind == SPASM_DEF_HC_READ_RMS) {
@@ -9867,6 +9948,32 @@ void spasm_backend_graph_optimize(
             if (!added_split) {
                 params->add_alloc_dep(params->user_data, cur_base, sink);
             }
+        }
+        /* Keep pre-activation MoE up output alive until MUL_MAT_ID(down) so gallocr
+         * never overlaps MUL_MAT_ID dst with the input to fused softcap_relu_sqr_q8_1. */
+        for (int i = 0; i < n; i++) {
+            struct ggml_tensor * mmid = nodes[i];
+            if (mmid->op != GGML_OP_MUL_MAT_ID || !mmid->src[1]) {
+                continue;
+            }
+            struct ggml_tensor * sqr = mmid->src[1];
+            if (sqr->op != GGML_OP_SQR || !sqr->src[0]) {
+                continue;
+            }
+            struct ggml_tensor * relu = sqr->src[0];
+            if (relu->op != GGML_OP_UNARY || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU || !relu->src[0]) {
+                continue;
+            }
+            struct ggml_tensor * src_in = relu->src[0];
+            if (src_in->op == GGML_OP_SCALE && src_in->src[0] &&
+                src_in->src[0]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(src_in->src[0]) == GGML_UNARY_OP_TANH &&
+                src_in->src[0]->src[0] &&
+                src_in->src[0]->src[0]->op == GGML_OP_SCALE &&
+                src_in->src[0]->src[0]->src[0]) {
+                src_in = src_in->src[0]->src[0]->src[0];
+            }
+            params->add_alloc_dep(params->user_data, src_in, mmid);
         }
     }
 
