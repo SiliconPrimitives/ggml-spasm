@@ -1,12 +1,11 @@
 ; Shared RDNA 3.5 Wave64 helpers for MUL_MAT_ID (Q8_1 input) and fused gate+up+SwiGLU kernels
 
 .macro MMI_LOAD_KA_AND_EXPERT_PTR shift_x, has_rem
-    s_mov_b32          s38, s4             ; t = wgid_z
-    s_mov_b32          s37, s3             ; e = wgid_y
+    ARCH_WGID_YZ       s37, s38            ; e = wgid_y, t = wgid_z
 .if \shift_x == 0
-    s_mov_b32          s36, s2             ; row0 = wgid_x
+    s_mov_b32          s36, $(ARCH_WGID_X) ; row0 = wgid_x
 .else
-    s_lshl_b32         s36, s2, \shift_x   ; row0 = wgid_x << shift_x
+    s_lshl_b32         s36, $(ARCH_WGID_X), \shift_x ; row0 = wgid_x << shift_x
 .endif
 .if IS_SWIGLU == 0
     s_load_b512        s[16:31], s[0:1], 0x00
