@@ -4231,6 +4231,37 @@ enum ggml_status op_repeat(
     const uint64_t base_s = tensor_va(src0);
     const uint64_t base_d = tensor_va(dst);
     const uint32_t dst_ne0 = (uint32_t)dst->ne[0];
+
+    /* Flat 1D coalesced fast path for contiguous dim-0 broadcast with small dst->ne[0]
+     * (e.g. HyperConnections [1, 1572864] -> [3, 1572864], avoiding 1.5M 3-lane WGs). */
+    if ((dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_I32) &&
+        src0->ne[0] == 1 && dst->ne[0] >= 2 && dst->ne[0] < 64 &&
+        src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3] &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        const uint64_t n_rows = (uint64_t)dst->ne[1] * (uint64_t)dst->ne[2] * (uint64_t)dst->ne[3];
+        const uint64_t n_out  = (uint64_t)dst_ne0 * n_rows;
+        if (n_rows <= 0x3FFFFFFFULL && n_out > 0 && n_out <= 0x3FFFFFFFULL) {
+            struct spasm_kslot * fkern = SPASM_K(bctx, "repeat_f32_flat");
+            if (fkern != NULL) {
+                struct ka_repeat_flat ka = {
+                    .ptr_src   = base_s,
+                    .ptr_dst   = base_d,
+                    .n_out     = (uint32_t)n_out,
+                    .dst_ne0   = dst_ne0,
+                    .recip_ne0 = (uint32_t)(0x100000000ULL / (uint64_t)dst_ne0),
+                    .pad       = {0, 0, 0},
+                };
+                const uint32_t n_wg = (uint32_t)((n_out + 255u) / 256u);
+                return dispatch_async(
+                    bctx, fkern,
+                    n_wg * 64u, 1u, 1u,
+                    64u, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+            }
+        }
+    }
+
     const uint32_t gx      = align_up_u32(dst_ne0, 64u);
 
     const uint32_t s_ne0   = (src0->ne[0] <= 1) ? 2u : (uint32_t)src0->ne[0];

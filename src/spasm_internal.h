@@ -1278,6 +1278,15 @@ struct ka_clamp {
     uint32_t pad[3];
 };
 
+struct ka_repeat_flat {
+    uint64_t ptr_src;
+    uint64_t ptr_dst;
+    uint32_t n_out;
+    uint32_t dst_ne0;
+    uint32_t recip_ne0;
+    uint32_t pad[3];
+};
+
 struct ka_repeat {
     uint64_t ptr_src;
     uint64_t ptr_dst;
