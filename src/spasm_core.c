@@ -915,7 +915,10 @@ static void spasm_buf_set_tensor(
         if (host_base != NULL && buf_off + size <= bctx->size) {
             repack_host((uint8_t *)host_base + buf_off, (const uint8_t *)data,
                         rlayout, tensor->type, tensor->ne[0], tensor->ne[1]);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (size > 0) {
+                (void)(*(const volatile uint8_t *)((const uint8_t *)host_base + buf_off));
+            }
             spasm_repack_insert(dctx, va, size, tensor->ne[0], tensor->ne[1], tensor->type, rlayout);
             dctx->repack_total_bytes += size;
             dctx->repack_total_us += (now_us() - rt0);
