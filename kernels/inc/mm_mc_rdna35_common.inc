@@ -46,12 +46,12 @@
     v_add_nc_u32       v$(\vb+2), 512, v$(\vb+2)
     ds_load_u8         v$(\vb+3), v$(\vb+1)
     ds_load_u8         v$(\vb+4), v$(\vb+2)
-    ARCH_WAIT_KM       0
+    ARCH_WAIT_DS       0
     v_lshl_or_b32      v$(\vb+3), v$(\vb+4), 8, v$(\vb+3)
     v_lshlrev_b32      v$(\vb+5), 1, v$(\vb)
     ds_store_b16       v$(\vb+5), v$(\vb+3)
     .endr
-    ARCH_WAIT_KM       0
+    ARCH_WAIT_DS       0
     ARCH_BARRIER
 .endm
 
@@ -367,7 +367,7 @@ red_wave0_wait:
     s_cbranch_scc1     done
     ds_load_b128       v[24:27], v88, offset:0
     ds_load_b128       v[28:31], v88, offset:16
-    ARCH_WAIT_KM       0
+    ARCH_WAIT_DS       0
     .for _r, 0, 4
     v_dual_add_f32     v$(_r*2), v$(_r*2), v$(24+_r*2) :: v_dual_add_f32 v$(_r*2+1), v$(_r*2+1), v$(25+_r*2)
     .endr
@@ -689,7 +689,7 @@ wait_reduce:
     ds_load_b128       v[20:23], v$(\v_t1), offset:16
     ds_load_b128       v[24:27], v$(\v_t1), offset:32
     ds_load_b128       v[28:31], v$(\v_t1), offset:48
-    ARCH_WAIT_KM       0
+    ARCH_WAIT_DS       0
     .for _r, 0, 8
     v_dual_add_f32     v$(_r*2), v$(_r*2), v$(16+_r*2) :: v_dual_add_f32 v$(_r*2+1), v$(_r*2+1), v$(17+_r*2)
     .endr

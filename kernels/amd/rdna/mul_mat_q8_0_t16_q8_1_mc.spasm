@@ -149,7 +149,7 @@ wait_reduce:
     s_cbranch_scc1     done
     ds_load_b128       v[8:11],  v89, offset:0
     ds_load_b128       v[12:15], v89, offset:16
-    ARCH_WAIT_KM       0
+    ARCH_WAIT_DS       0
 .for i, 0, 4
     v_dual_add_f32     v$(i*2), v$(i*2), v$(8+i*2) :: v_dual_add_f32 v$(i*2+1), v$(i*2+1), v$(9+i*2)
 .endfor
