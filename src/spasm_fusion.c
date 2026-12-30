@@ -8171,9 +8171,11 @@ enum ggml_status spasm_backend_graph_compute(
                     return GGML_STATUS_FAILED;
                 }
                 bctx->pending_dispatches = 0;
+                bctx->sync_gen++;
             }
             spasm_status rst = spasm_queue_replay(bctx->queue, hit->cmdbuf);
             if (rst == SPASM_OK) {
+                hit->last_replay_sync_gen    = bctx->sync_gen;
                 bctx->pending_dispatches    += hit->n_dispatches;
                 bctx->concurrent_dispatches += hit->n_concurrent;
                 if (prof_fast) {
@@ -9461,9 +9463,12 @@ enum ggml_status spasm_backend_graph_compute(
                 }
                 struct spasm_graph_cache_entry * slot = &bctx->graph_cache[victim];
                 if (slot->cmdbuf != NULL) {
-                    if (bctx->pending_dispatches > 0) {
+                    if (bctx->pending_dispatches > 0 &&
+                        slot->last_replay_sync_gen != 0u &&
+                        slot->last_replay_sync_gen == bctx->sync_gen) {
                         spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
                         bctx->pending_dispatches = 0;
+                        bctx->sync_gen++;
                     }
                     spasm_cmdbuf_destroy(slot->cmdbuf);
                     slot->cmdbuf = NULL;
@@ -9475,6 +9480,7 @@ enum ggml_status spasm_backend_graph_compute(
                 slot->buf_free_gen    = cur_buf_free_gen;
                 slot->kpool_inval_gen = cur_kpool_inval_gen;
                 slot->last_use        = ++bctx->graph_cache_clock;
+                slot->last_replay_sync_gen = 0u;
                 slot->n_nodes         = n_nodes;
                 slot->cmdbuf          = cb;
                 slot->n_dispatches    = spasm_cmdbuf_dispatch_count(cb);

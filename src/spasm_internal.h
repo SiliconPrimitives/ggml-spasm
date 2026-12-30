@@ -2433,7 +2433,7 @@ struct spasm_ref_slot {
 
 #define SPASM_ASYNC_STAGING_BYTES (4u * 1024u * 1024u)
 #define SPASM_DEFERRED_GET_MAX    64u
-#define SPASM_GRAPH_CACHE_SLOTS   8u
+#define SPASM_GRAPH_CACHE_SLOTS   16u
 
 struct spasm_graph_cache_entry {
     uint64_t       uid;
@@ -2443,6 +2443,7 @@ struct spasm_graph_cache_entry {
     uint64_t       buf_free_gen;
     uint64_t       kpool_inval_gen;
     uint64_t       last_use;
+    uint64_t       last_replay_sync_gen;
     int            n_nodes;
     spasm_cmdbuf * cmdbuf;
     uint32_t       n_dispatches;
@@ -2504,6 +2505,7 @@ struct spasm_ggml_backend_ctx {
     bool           next_no_barrier;
     bool           batch_doorbell;
     uint64_t       scratch_gen;
+    uint64_t       sync_gen;
     uint64_t       graph_cache_clock;
     struct spasm_graph_cache_entry graph_cache[SPASM_GRAPH_CACHE_SLOTS];
 

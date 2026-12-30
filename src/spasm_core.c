@@ -296,6 +296,7 @@ bool ensure_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes
             return false;
         }
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
     }
     if (bctx->q8_1_scratch) {
         spasm_buffer_free(bctx->q8_1_scratch);
@@ -349,6 +350,7 @@ bool ensure_q8_1_glu_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_b
             return false;
         }
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
     }
     if (bctx->q8_1_glu_scratch) {
         spasm_buffer_free(bctx->q8_1_glu_scratch);
@@ -377,6 +379,7 @@ bool ensure_src1_f32_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_b
             return false;
         }
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
     }
     if (bctx->src1_f32_scratch) {
         spasm_buffer_free(bctx->src1_f32_scratch);
@@ -406,6 +409,7 @@ bool ensure_dflash2_dyn_scratch(struct spasm_ggml_backend_ctx * bctx, size_t nee
             return false;
         }
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
     }
     if (bctx->dflash2_dyn_scratch) {
         spasm_buffer_free(bctx->dflash2_dyn_scratch);
@@ -453,6 +457,7 @@ enum ggml_status dispatch_async(
             return GGML_STATUS_FAILED;
         }
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
         flags &= ~(uint32_t)SPASM_DISPATCH_NO_BARRIER;
     }
 
@@ -1590,6 +1595,7 @@ void spasm_backend_synchronize(ggml_backend_t backend) {
                     (int)st, spasm_last_error());
         }
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
     }
     spasm_backend_drain_dma(bctx);
 }
@@ -2056,6 +2062,7 @@ static ggml_backend_t spasm_dev_init_backend(ggml_backend_dev_t dev, const char 
     bctx->dev_ctx        = dctx;
     bctx->has_wmma_mm    = arch_is_rdna(dctx->arch);
     bctx->has_wmma_rdna4 = arch_is_rdna4(dctx->arch);
+    bctx->sync_gen       = 1u;
 
     spasm_status st = spasm_queue_create(dctx->dev, SPASM_QUEUE_COMPUTE, &bctx->queue);
     if (st != SPASM_OK) {

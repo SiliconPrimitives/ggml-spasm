@@ -1613,6 +1613,7 @@ static bool spasm_kpool_evict_lru(struct spasm_ggml_backend_ctx * bctx, uint32_t
     if (bctx->pending_dispatches > 0) {
         spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
         bctx->pending_dispatches = 0;
+        bctx->sync_gen++;
     }
     struct spasm_kpool_shadow * v = &bctx->kpool_shadows[victim];
     const size_t v_bytes = v->shadow_k ? ((size_t)v->cap_n_pool * ((size_t)v->row_bytes + sizeof(int32_t))) : 0u;
@@ -1724,6 +1725,7 @@ static bool spasm_kpool_sync_shadow(
             if (bctx->pending_dispatches > 0) {
                 spasm_queue_sync(bctx->queue, SPASM_SYNC_TIMEOUT_MS);
                 bctx->pending_dispatches = 0;
+                bctx->sync_gen++;
             }
             if (sl->shadow_k)   { spasm_buffer_free(sl->shadow_k);   sl->shadow_k = NULL; }
             if (sl->shadow_ids) { spasm_buffer_free(sl->shadow_ids); sl->shadow_ids = NULL; }
