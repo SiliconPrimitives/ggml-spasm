@@ -997,7 +997,7 @@ struct ka_hc_write_mix {
     uint64_t ptr_w;
     uint64_t ptr_dst;
     uint32_t L;
-    uint32_t pad;
+    uint32_t mode;
 };
 
 struct ka_hc_read_rms_mul {
@@ -2755,7 +2755,7 @@ enum ggml_status op_glu_ext(struct spasm_ggml_backend_ctx * bctx, struct ggml_te
 enum ggml_status op_glu_q8_1_r35(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst, uint32_t op_id);
 enum ggml_status op_group_norm_f32(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_hc_read_rms_norm_mul_f32(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * streams, const struct ggml_tensor * hc_w, const struct ggml_tensor * norm_w, struct ggml_tensor * dst, float eps, bool use_tmp_dst);
-enum ggml_status op_hc_write_mix_f32(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * streams, const struct ggml_tensor * update, const struct ggml_tensor * mix, const struct ggml_tensor * w, struct ggml_tensor * dst, bool use_tmp_dst);
+enum ggml_status op_hc_write_mix_f32(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * streams, const struct ggml_tensor * update, const struct ggml_tensor * mix, const struct ggml_tensor * w, struct ggml_tensor * dst, bool use_tmp_dst, uint32_t mode);
 enum ggml_status op_im2col(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_im2col_3d(struct spasm_ggml_backend_ctx * bctx, struct ggml_tensor * dst);
 enum ggml_status op_inkling_conv_f32(struct spasm_ggml_backend_ctx * bctx, const struct ggml_tensor * past, const struct ggml_tensor * cur, const struct ggml_tensor * cell, const struct ggml_tensor * w, const struct ggml_tensor * dyn, const struct ggml_tensor * res, struct ggml_tensor * dst, float inv_sqrt, uint32_t head_shift);

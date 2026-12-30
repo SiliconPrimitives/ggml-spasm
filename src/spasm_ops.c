@@ -7507,7 +7507,8 @@ enum ggml_status op_hc_write_mix_f32(
     const struct ggml_tensor * mix,
     const struct ggml_tensor * w,
     struct ggml_tensor * dst,
-    bool use_tmp_dst
+    bool use_tmp_dst,
+    uint32_t mode
 ) {
     const int64_t L = dst->ne[1];
     if (L <= 0) {
@@ -7523,12 +7524,12 @@ enum ggml_status op_hc_write_mix_f32(
     }
     struct ka_hc_write_mix ka = {
         .ptr_streams = tensor_va(streams),
-        .ptr_update  = tensor_va(update),
-        .ptr_mix     = tensor_va(mix),
-        .ptr_w       = tensor_va(w),
+        .ptr_update  = update ? tensor_va(update) : 0u,
+        .ptr_mix     = mix    ? tensor_va(mix)    : 0u,
+        .ptr_w       = w      ? tensor_va(w)      : 0u,
         .ptr_dst     = dst_va,
         .L           = (uint32_t)L,
-        .pad         = 0u,
+        .mode        = mode,
     };
     const uint32_t n_vec4 = (uint32_t)(((uint64_t)L + 3u) >> 2);
     const uint32_t grid_x = align_up_u32(n_vec4, 64u);

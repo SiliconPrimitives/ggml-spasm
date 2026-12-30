@@ -1104,6 +1104,15 @@ enum ggml_status op_mul_mat_ex(
         }
     }
 
+    /* Coalesced LDS-transposed 3-stream HyperConnections mix: F32 [3,3] x [3,L] -> [3,L] */
+    if (bias == NULL && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        M == 3 && K == 3 && N >= 16 && (uint64_t)N <= 357913940ULL &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        SPASM_K(bctx, "hc_write_mix_f32") != NULL) {
+        return op_hc_write_mix_f32(bctx, src1, NULL, src0, NULL, dst, false, 1u);
+    }
+
     /* Fast small-M, small-K F32 GEMM (scalar-loaded A, 64 N cols/WG, N on grid_x) */
     if (bias == NULL && can_3d_base && src0->type == GGML_TYPE_F32 &&
         M <= 8 && M <= 65535 && N >= 16 && N <= (int64_t)(UINT32_MAX - 64u) && K <= 64 &&

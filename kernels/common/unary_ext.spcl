@@ -92,26 +92,38 @@ kernel unary_ext(
     let dst_dt = (flags >> 2) & 3;
     let base = gid.x * 64 + wave_id() * W;
 
-    @unroll for k in 0..64 step NUM_WAVES * W {
-        let lanes = base + k + lane_id();
-        let m = lanes < n;
-        let soff = lanes * src_nb0;
-        let mut x = splat(0.0);
-        if src_dt == 0 {
-            x = vgather_masked(ps, soff, m, 0.0);
-        } else if src_dt == 1 {
-            x = vgather_masked(ps as ptr<f16>, soff, m, 0.0);
-        } else {
-            x = vgather_masked(ps as ptr<bf16>, soff, m, 0.0);
+    if (src_dt == 0) && (dst_dt == 0) && (src_nb0 == 4) && (dst_nb0 == 4) {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let idx = base + k;
+            if idx < n {
+                let m = (splat(idx) + lane_id()) < splat(n);
+                let x = vload_masked(ps + idx, m, 0.0);
+                let y = eval_unary_ext(op_id, x, p0, p1, p2, p3);
+                vstore_masked(pd + idx, y, m);
+            }
         }
-        let y = eval_unary_ext(op_id, x, p0, p1, p2, p3);
-        let doff = lanes * dst_nb0;
-        if dst_dt == 0 {
-            vscatter_masked(pd, doff, y, m);
-        } else if dst_dt == 1 {
-            vscatter_masked(pd as ptr<f16>, doff, y, m);
-        } else {
-            vscatter_masked(pd as ptr<bf16>, doff, y, m);
+    } else {
+        @unroll for k in 0..64 step NUM_WAVES * W {
+            let lanes = base + k + lane_id();
+            let m = lanes < n;
+            let soff = lanes * src_nb0;
+            let mut x = splat(0.0);
+            if src_dt == 0 {
+                x = vgather_masked(ps, soff, m, 0.0);
+            } else if src_dt == 1 {
+                x = vgather_masked(ps as ptr<f16>, soff, m, 0.0);
+            } else {
+                x = vgather_masked(ps as ptr<bf16>, soff, m, 0.0);
+            }
+            let y = eval_unary_ext(op_id, x, p0, p1, p2, p3);
+            let doff = lanes * dst_nb0;
+            if dst_dt == 0 {
+                vscatter_masked(pd, doff, y, m);
+            } else if dst_dt == 1 {
+                vscatter_masked(pd as ptr<f16>, doff, y, m);
+            } else {
+                vscatter_masked(pd as ptr<bf16>, doff, y, m);
+            }
         }
     }
 }

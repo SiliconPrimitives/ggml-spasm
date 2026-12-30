@@ -1,6 +1,9 @@
-// Portable Fused 3-Stream HyperConnections Write+Mix (safe in-place dst==streams)
-// dst[m, j] = sum_{k=0..2} mix[k + m*3] * streams[k + j*3] + w[m] * update[j]
-// Launch: groups = (ceil(ceil(L / 4) / 64), 1, 1), wg = (64, 1, 1) on RDNA
+// Portable Fused 3-Stream HyperConnections Kernel (0 LDS, 128-bit vectorized, safe in-place dst==streams)
+//   mode == 0 (write_mix): dst[m, j] = sum_{k=0..2} mix[k + m*3] * streams[k + j*3] + w[m] * update[j]
+//   mode == 1 (mix3):      dst[m, j] = sum_{k=0..2} mix[k + m*3] * streams[k + j*3]
+//   mode == 2 (write_add): dst[m, j] = streams[m + j*3] + w[m] * update[j]
+// Launch: grid = (align_up((L + 3) / 4, 64), 1, 1), wg = (64, 1, 1) -> 256 positions/wg
+
 @waves(2)
 kernel hc_write_mix_f32(
     ptr_streams: ptr<f32>,
@@ -9,69 +12,172 @@ kernel hc_write_mix_f32(
     ptr_w: ptr<f32>,
     ptr_dst: ptr<f32>,
     L: u32,
+    mode: u32,
 ) {
-    let m00 = splat(load(ptr_mix + 0)); let m01 = splat(load(ptr_mix + 1)); let m02 = splat(load(ptr_mix + 2));
-    let m10 = splat(load(ptr_mix + 3)); let m11 = splat(load(ptr_mix + 4)); let m12 = splat(load(ptr_mix + 5));
-    let m20 = splat(load(ptr_mix + 6)); let m21 = splat(load(ptr_mix + 7)); let m22 = splat(load(ptr_mix + 8));
-    let w0 = splat(load(ptr_w + 0));
-    let w1 = splat(load(ptr_w + 1));
-    let w2 = splat(load(ptr_w + 2));
-
     let wg_base = gid.x * 64 + wave_id() * W;
-    for k_wg in 0..64 step NUM_WAVES * W {
-    let v4_base = wg_base + k_wg;
-    let j0 = (splat(v4_base) + lane_id()) << splat(2);
-    let m_full = (j0 + splat(4)) <= splat(L);
 
-    if mask_any(m_full) {
-        let s_off = j0 * splat(12);
-        let (u0, u1, u2, u3) = vload4_masked(ptr_update + (v4_base << 2), m_full, 0.0);
-        let (s00, s10, s20, s01) = vgather4_masked(ptr_streams, s_off, m_full, 0.0);
-        let (s11, s21, s02, s12) = vgather4_masked(ptr_streams, s_off + splat(16), m_full, 0.0);
-        let (s22, s03, s13, s23) = vgather4_masked(ptr_streams, s_off + splat(32), m_full, 0.0);
+    if mode == 2 {
+        let w0 = splat(load(ptr_w + 0));
+        let w1 = splat(load(ptr_w + 1));
+        let w2 = splat(load(ptr_w + 2));
 
-        let mut d00 = w0 * u0; d00 = fma(m00, s00, d00); d00 = fma(m01, s10, d00); d00 = fma(m02, s20, d00);
-        let mut d10 = w1 * u0; d10 = fma(m10, s00, d10); d10 = fma(m11, s10, d10); d10 = fma(m12, s20, d10);
-        let mut d20 = w2 * u0; d20 = fma(m20, s00, d20); d20 = fma(m21, s10, d20); d20 = fma(m22, s20, d20);
+        for k_wg in 0..64 step NUM_WAVES * W {
+            let v4_base = wg_base + k_wg;
+            let j0 = (splat(v4_base) + lane_id()) << splat(2);
+            let m_full = (j0 + splat(4)) <= splat(L);
 
-        let mut d01 = w0 * u1; d01 = fma(m00, s01, d01); d01 = fma(m01, s11, d01); d01 = fma(m02, s21, d01);
-        let mut d11 = w1 * u1; d11 = fma(m10, s01, d11); d11 = fma(m11, s11, d11); d11 = fma(m12, s21, d11);
-        let mut d21 = w2 * u1; d21 = fma(m20, s01, d21); d21 = fma(m21, s11, d21); d21 = fma(m22, s21, d21);
+            if mask_any(m_full) {
+                let s_off = j0 * splat(12);
+                let (u0, u1, u2, u3) = vload4_masked(ptr_update + (v4_base << 2), m_full, 0.0);
+                let (s00, s10, s20, s01) = vgather4_masked(ptr_streams, s_off, m_full, 0.0);
+                let (s11, s21, s02, s12) = vgather4_masked(ptr_streams, s_off + splat(16), m_full, 0.0);
+                let (s22, s03, s13, s23) = vgather4_masked(ptr_streams, s_off + splat(32), m_full, 0.0);
 
-        let mut d02 = w0 * u2; d02 = fma(m00, s02, d02); d02 = fma(m01, s12, d02); d02 = fma(m02, s22, d02);
-        let mut d12 = w1 * u2; d12 = fma(m10, s02, d12); d12 = fma(m11, s12, d12); d12 = fma(m12, s22, d12);
-        let mut d22 = w2 * u2; d22 = fma(m20, s02, d22); d22 = fma(m21, s12, d22); d22 = fma(m22, s22, d22);
+                let d00 = fma(w0, u0, s00); let d10 = fma(w1, u0, s10); let d20 = fma(w2, u0, s20);
+                let d01 = fma(w0, u1, s01); let d11 = fma(w1, u1, s11); let d21 = fma(w2, u1, s21);
+                let d02 = fma(w0, u2, s02); let d12 = fma(w1, u2, s12); let d22 = fma(w2, u2, s22);
+                let d03 = fma(w0, u3, s03); let d13 = fma(w1, u3, s13); let d23 = fma(w2, u3, s23);
 
-        let mut d03 = w0 * u3; d03 = fma(m00, s03, d03); d03 = fma(m01, s13, d03); d03 = fma(m02, s23, d03);
-        let mut d13 = w1 * u3; d13 = fma(m10, s03, d13); d13 = fma(m11, s13, d13); d13 = fma(m12, s23, d13);
-        let mut d23 = w2 * u3; d23 = fma(m20, s03, d23); d23 = fma(m21, s13, d23); d23 = fma(m22, s23, d23);
+                vscatter4_masked(ptr_dst, s_off, d00, d10, d20, d01, m_full);
+                vscatter4_masked(ptr_dst, s_off + splat(16), d11, d21, d02, d12, m_full);
+                vscatter4_masked(ptr_dst, s_off + splat(32), d22, d03, d13, d23, m_full);
+            }
 
-        vscatter4_masked(ptr_dst, s_off, d00, d10, d20, d01, m_full);
-        vscatter4_masked(ptr_dst, s_off + splat(16), d11, d21, d02, d12, m_full);
-        vscatter4_masked(ptr_dst, s_off + splat(32), d22, d03, d13, d23, m_full);
-    }
-
-    let m_tail = (!m_full) && (j0 < splat(L));
-    if mask_any(m_tail) {
-        for t in 0..4 {
-            let jt = j0 + splat(t);
-            let mt = m_tail && (jt < splat(L));
-            if mask_any(mt) {
-                let u = vgather_masked(ptr_update, jt << splat(2), mt, 0.0);
-                let so = jt * splat(12);
-                let s0 = vgather_masked(ptr_streams, so, mt, 0.0);
-                let s1 = vgather_masked(ptr_streams, so + splat(4), mt, 0.0);
-                let s2 = vgather_masked(ptr_streams, so + splat(8), mt, 0.0);
-
-                let mut o0 = w0 * u; o0 = fma(m00, s0, o0); o0 = fma(m01, s1, o0); o0 = fma(m02, s2, o0);
-                let mut o1 = w1 * u; o1 = fma(m10, s0, o1); o1 = fma(m11, s1, o1); o1 = fma(m12, s2, o1);
-                let mut o2 = w2 * u; o2 = fma(m20, s0, o2); o2 = fma(m21, s1, o2); o2 = fma(m22, s2, o2);
-
-                vscatter_masked(ptr_dst, so, o0, mt);
-                vscatter_masked(ptr_dst, so + splat(4), o1, mt);
-                vscatter_masked(ptr_dst, so + splat(8), o2, mt);
+            let m_tail = (!m_full) && (j0 < splat(L));
+            if mask_any(m_tail) {
+                for t in 0..4 {
+                    let jt = j0 + splat(t);
+                    let mt = m_tail && (jt < splat(L));
+                    if mask_any(mt) {
+                        let u = vgather_masked(ptr_update, jt << splat(2), mt, 0.0);
+                        let so = jt * splat(12);
+                        let s0 = vgather_masked(ptr_streams, so, mt, 0.0);
+                        let s1 = vgather_masked(ptr_streams, so + splat(4), mt, 0.0);
+                        let s2 = vgather_masked(ptr_streams, so + splat(8), mt, 0.0);
+                        vscatter_masked(ptr_dst, so, fma(w0, u, s0), mt);
+                        vscatter_masked(ptr_dst, so + splat(4), fma(w1, u, s1), mt);
+                        vscatter_masked(ptr_dst, so + splat(8), fma(w2, u, s2), mt);
+                    }
+                }
             }
         }
-    }
+    } else if mode == 1 {
+        let m00 = splat(load(ptr_mix + 0)); let m01 = splat(load(ptr_mix + 1)); let m02 = splat(load(ptr_mix + 2));
+        let m10 = splat(load(ptr_mix + 3)); let m11 = splat(load(ptr_mix + 4)); let m12 = splat(load(ptr_mix + 5));
+        let m20 = splat(load(ptr_mix + 6)); let m21 = splat(load(ptr_mix + 7)); let m22 = splat(load(ptr_mix + 8));
+
+        for k_wg in 0..64 step NUM_WAVES * W {
+            let v4_base = wg_base + k_wg;
+            let j0 = (splat(v4_base) + lane_id()) << splat(2);
+            let m_full = (j0 + splat(4)) <= splat(L);
+
+            if mask_any(m_full) {
+                let s_off = j0 * splat(12);
+                let (s00, s10, s20, s01) = vgather4_masked(ptr_streams, s_off, m_full, 0.0);
+                let (s11, s21, s02, s12) = vgather4_masked(ptr_streams, s_off + splat(16), m_full, 0.0);
+                let (s22, s03, s13, s23) = vgather4_masked(ptr_streams, s_off + splat(32), m_full, 0.0);
+
+                let d00 = fma(m02, s20, fma(m01, s10, m00 * s00));
+                let d10 = fma(m12, s20, fma(m11, s10, m10 * s00));
+                let d20 = fma(m22, s20, fma(m21, s10, m20 * s00));
+
+                let d01 = fma(m02, s21, fma(m01, s11, m00 * s01));
+                let d11 = fma(m12, s21, fma(m11, s11, m10 * s01));
+                let d21 = fma(m22, s21, fma(m21, s11, m20 * s01));
+
+                let d02 = fma(m02, s22, fma(m01, s12, m00 * s02));
+                let d12 = fma(m12, s22, fma(m11, s12, m10 * s02));
+                let d22 = fma(m22, s22, fma(m21, s12, m20 * s02));
+
+                let d03 = fma(m02, s23, fma(m01, s13, m00 * s03));
+                let d13 = fma(m12, s23, fma(m11, s13, m10 * s03));
+                let d23 = fma(m22, s23, fma(m21, s13, m20 * s03));
+
+                vscatter4_masked(ptr_dst, s_off, d00, d10, d20, d01, m_full);
+                vscatter4_masked(ptr_dst, s_off + splat(16), d11, d21, d02, d12, m_full);
+                vscatter4_masked(ptr_dst, s_off + splat(32), d22, d03, d13, d23, m_full);
+            }
+
+            let m_tail = (!m_full) && (j0 < splat(L));
+            if mask_any(m_tail) {
+                for t in 0..4 {
+                    let jt = j0 + splat(t);
+                    let mt = m_tail && (jt < splat(L));
+                    if mask_any(mt) {
+                        let so = jt * splat(12);
+                        let s0 = vgather_masked(ptr_streams, so, mt, 0.0);
+                        let s1 = vgather_masked(ptr_streams, so + splat(4), mt, 0.0);
+                        let s2 = vgather_masked(ptr_streams, so + splat(8), mt, 0.0);
+                        vscatter_masked(ptr_dst, so, fma(m02, s2, fma(m01, s1, m00 * s0)), mt);
+                        vscatter_masked(ptr_dst, so + splat(4), fma(m12, s2, fma(m11, s1, m10 * s0)), mt);
+                        vscatter_masked(ptr_dst, so + splat(8), fma(m22, s2, fma(m21, s1, m20 * s0)), mt);
+                    }
+                }
+            }
+        }
+    } else {
+        let m00 = splat(load(ptr_mix + 0)); let m01 = splat(load(ptr_mix + 1)); let m02 = splat(load(ptr_mix + 2));
+        let m10 = splat(load(ptr_mix + 3)); let m11 = splat(load(ptr_mix + 4)); let m12 = splat(load(ptr_mix + 5));
+        let m20 = splat(load(ptr_mix + 6)); let m21 = splat(load(ptr_mix + 7)); let m22 = splat(load(ptr_mix + 8));
+        let w0 = splat(load(ptr_w + 0));
+        let w1 = splat(load(ptr_w + 1));
+        let w2 = splat(load(ptr_w + 2));
+
+        for k_wg in 0..64 step NUM_WAVES * W {
+            let v4_base = wg_base + k_wg;
+            let j0 = (splat(v4_base) + lane_id()) << splat(2);
+            let m_full = (j0 + splat(4)) <= splat(L);
+
+            if mask_any(m_full) {
+                let s_off = j0 * splat(12);
+                let (u0, u1, u2, u3) = vload4_masked(ptr_update + (v4_base << 2), m_full, 0.0);
+                let (s00, s10, s20, s01) = vgather4_masked(ptr_streams, s_off, m_full, 0.0);
+                let (s11, s21, s02, s12) = vgather4_masked(ptr_streams, s_off + splat(16), m_full, 0.0);
+                let (s22, s03, s13, s23) = vgather4_masked(ptr_streams, s_off + splat(32), m_full, 0.0);
+
+                let mut d00 = w0 * u0; d00 = fma(m00, s00, d00); d00 = fma(m01, s10, d00); d00 = fma(m02, s20, d00);
+                let mut d10 = w1 * u0; d10 = fma(m10, s00, d10); d10 = fma(m11, s10, d10); d10 = fma(m12, s20, d10);
+                let mut d20 = w2 * u0; d20 = fma(m20, s00, d20); d20 = fma(m21, s10, d20); d20 = fma(m22, s20, d20);
+
+                let mut d01 = w0 * u1; d01 = fma(m00, s01, d01); d01 = fma(m01, s11, d01); d01 = fma(m02, s21, d01);
+                let mut d11 = w1 * u1; d11 = fma(m10, s01, d11); d11 = fma(m11, s11, d11); d11 = fma(m12, s21, d11);
+                let mut d21 = w2 * u1; d21 = fma(m20, s01, d21); d21 = fma(m21, s11, d21); d21 = fma(m22, s21, d21);
+
+                let mut d02 = w0 * u2; d02 = fma(m00, s02, d02); d02 = fma(m01, s12, d02); d02 = fma(m02, s22, d02);
+                let mut d12 = w1 * u2; d12 = fma(m10, s02, d12); d12 = fma(m11, s12, d12); d12 = fma(m12, s22, d12);
+                let mut d22 = w2 * u2; d22 = fma(m20, s02, d22); d22 = fma(m21, s12, d22); d22 = fma(m22, s22, d22);
+
+                let mut d03 = w0 * u3; d03 = fma(m00, s03, d03); d03 = fma(m01, s13, d03); d03 = fma(m02, s23, d03);
+                let mut d13 = w1 * u3; d13 = fma(m10, s03, d13); d13 = fma(m11, s13, d13); d13 = fma(m12, s23, d13);
+                let mut d23 = w2 * u3; d23 = fma(m20, s03, d23); d23 = fma(m21, s13, d23); d23 = fma(m22, s23, d23);
+
+                vscatter4_masked(ptr_dst, s_off, d00, d10, d20, d01, m_full);
+                vscatter4_masked(ptr_dst, s_off + splat(16), d11, d21, d02, d12, m_full);
+                vscatter4_masked(ptr_dst, s_off + splat(32), d22, d03, d13, d23, m_full);
+            }
+
+            let m_tail = (!m_full) && (j0 < splat(L));
+            if mask_any(m_tail) {
+                for t in 0..4 {
+                    let jt = j0 + splat(t);
+                    let mt = m_tail && (jt < splat(L));
+                    if mask_any(mt) {
+                        let u = vgather_masked(ptr_update, jt << splat(2), mt, 0.0);
+                        let so = jt * splat(12);
+                        let s0 = vgather_masked(ptr_streams, so, mt, 0.0);
+                        let s1 = vgather_masked(ptr_streams, so + splat(4), mt, 0.0);
+                        let s2 = vgather_masked(ptr_streams, so + splat(8), mt, 0.0);
+
+                        let mut o0 = w0 * u; o0 = fma(m00, s0, o0); o0 = fma(m01, s1, o0); o0 = fma(m02, s2, o0);
+                        let mut o1 = w1 * u; o1 = fma(m10, s0, o1); o1 = fma(m11, s1, o1); o1 = fma(m12, s2, o1);
+                        let mut o2 = w2 * u; o2 = fma(m20, s0, o2); o2 = fma(m21, s1, o2); o2 = fma(m22, s2, o2);
+
+                        vscatter_masked(ptr_dst, so, o0, mt);
+                        vscatter_masked(ptr_dst, so + splat(4), o1, mt);
+                        vscatter_masked(ptr_dst, so + splat(8), o2, mt);
+                    }
+                }
+            }
+        }
     }
 }
