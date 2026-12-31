@@ -1,203 +1,437 @@
 # Benchmarks — RDNA 4 (`AMD Radeon AI PRO R9700`, `gfx1201`)
 
-Full benchmark results comparing `llama.cpp`'s ROCm/HIP and Vulkan RADV backends against `ggml-spasm` on an **AMD Radeon AI PRO R9700 (`gfx1201`, RDNA 4)** at both **210 W** (quiet power-limited profile) and **300 W** (stock TDP). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for RDNA 3.5 APU (`gfx1150`) results.
+Head-to-head benchmarks comparing `llama.cpp`'s **ROCm/HIP**, **Vulkan (RADV)**, and **SPASM** backends on **AMD Radeon AI PRO R9700 (`gfx1201`, 64 CUs, 32 GiB VRAM)** across the same 6-model suite as [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md). Single-GPU models run on the headless card (`0000:09:00.0`, avoiding display/compositor jitter); `NemoChonk-Nano-95B-A7B` (`31.70 GiB`) runs across both R9700s via `-sm layer` (noting that the second card is attached via PCIe Gen4 x4).
 
-## Test Environment
+All tests are run at a **210 W power cap** (`70%` of the 300 W stock TDP) because it is significantly quieter and more power-efficient while retaining nearly all throughput. Raising the power limit by +43% to stock **300 W** yields only modest geometric-mean gains across backends:
+- **Prefill (`llama-bench pp2048`, 24 configs):** ROCm **+11.6%**, Vulkan **+11.3%**, SPASM **+13.2%** (compute-heavy `Gemma-4-31B` long-context `head_dim=512` prefill benefits most at +20–31%).
+- **Plain decode (`llama-bench tg128`, 24 configs):** ROCm **+3.8%**, Vulkan **+3.0%**, SPASM **+2.4%** (`llama-server` plain: +2.9% / +2.9% / +2.4%).
+- **Speculative decode (`llama-server`, 12 configs):** ROCm **+6.1%**, Vulkan **+7.3%**, SPASM **+2.6%**.
+
+All head-to-head comparisons standardize on **`q8_0` KV cache** (`-ctk q8_0 -ctv q8_0`). SPASM wins **86 / 106 (81.1%)** head-to-head cells overall: **30 / 37** context-sweep prefill, **32 / 37** context-sweep decode, **11 / 12** `llama-server` plain, **8 / 12** speculative decoding, and **5 / 8** multimodal vision (`mmproj`).
+
+## At a Glance (`q8_0` KV, 210 W)
+
+Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (lower is better); `vs Best` compares SPASM against `max(ROCm, Vulkan)` (or `min / SPASM - 1` for latency).
+
+| Model | Architecture (Active Weights) | Prefill (`d=0`) | Decode (`d=0`) | Best Speculative (`tg`) | Deepest Context (`tg`) | Vision (`896×896`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3.8-27B](#qwen38-27b) | Dense, 48 GDN + 16 full (16.6 GB) | **`1,330.3`** (+13.2%) | **`33.39`** (+10.1%) | **`72.41`** `MTP (n=6)` (+7.3%) | `14.67` @ 256K (-23.2%) |  |
+| [Inkling-2-Mini](#inkling-2-mini) | MoE 8/128, 3× loop + ViT (4.1 GB) | **`2,745.0`** (+31.4%) | **`81.37`** (+27.8%) | **`85.69`** `DFlash2 (n=2)` (+3.6%) | **`41.49`** @ 256K (+14.2%) | **`601 ms`** (+15.1%) |
+| [Gemma-4-31B](#gemma-4-31b) | Dense, 50 SWA + 10 global (18.3 GB) | **`1,156.2`** (+29.5%) | **`30.68`** (+8.0%) | **`97.87`** `MTP (n=6)` (+24.0%) | **`16.59`** @ 256K (+15.8%) |  |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | MoE 8/256, 30 GDN + QSA + ViT (3.2 GB) | `3,290.8` (-3.6%) | **`113.25`** (+14.5%) | **`131.47`** `MTP (n=2)` (+1.6%) | `11.15` @ 256K (-85.4%) | `2,317 ms` (-77.8%) |
+| [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b) | Dense, 39 SWA + 13 full + ViT (14.9 GB) | **`1,391.6`** (+5.4%) | **`38.57`** (+11.3%) | **`90.79`** `DFlash2 (n=15)` (+27.9%) | `27.70` @ 256K (-6.4%) | **`1,479 ms`** (+18.4%) |
+| [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b-preview) | MoE 10/512 `IQ2_S`, 32 GDP + ViT (3.1 GB) | **`3,500.8`** (+36.6%) | **`94.51`** (+19.0%) | **`87.55`** `MTP (n=1)` (+2.6%) | **`50.19`** @ 1M (+76.9%) | **`909 ms`** (+20.4%) |
+
+## Test Environment & Methodology
 
 | Component | Specification |
 | --- | --- |
-| GPU | AMD Radeon AI PRO R9700 (`gfx1201`, Navi 48, 64 CUs, 32 GiB VRAM, 300 W stock TDP) |
-| CPU | AMD Ryzen 9 7950X (16 cores / 32 threads) |
-| System RAM | 96 GB (93.9 GiB usable) |
-| OS | Fedora Linux 45 (Workstation Edition) |
-| Kernel | `7.3.4-300.fc45.x86_64` |
-| `llama.cpp` | commit `ee4671584` (`Qwen3.8-27B`, `Inkling-2-Mini`, `Gemma-4-31B`); commit `4f96610ea` (`Qwen4-35B-A3B`, ROCm/HIP and Vulkan built from the same commit) |
-| `ggml-spasm` | commit `4135d83` (`Qwen3.8-27B`, `Inkling-2-Mini`, `Gemma-4-31B`); commit `2b85025` (`Qwen4-35B-A3B`) |
-| `spasm` | commit `7b3ecc0` |
-| ROCm / HIP | HIP `7.2.53211-9999` (`clang 22.0.0.rocm`) |
-| Vulkan | Mesa `26.2.7` RADV (`Vulkan API 1.4.354`) |
-| Power profiles | 210 W cap (`power1_cap=210000000` uW) and stock 300 W (`power1_cap=300000000` uW) |
+| GPU | 2× AMD Radeon AI PRO R9700 (`gfx1201`, Navi 48 / RDNA 4, 64 CUs, 32 GiB GDDR6 @ `640.0 GB/s`, 210 W cap via `power1_cap=210000000` uW); 1-GPU tests on headless `0000:09:00.0` (`ROCm1`/`Vulkan1`/`SPASM1`), `NemoChonk` on both cards (`-sm layer`; `0000:03:00.0` Gen5 x16 + `0000:09:00.0` Gen4 x4) |
+| CPU / RAM | AMD Ryzen 9 7950X (16 cores / 32 threads), 96 GiB DDR5 |
+| OS / Kernel | Fedora Linux 45 (Workstation Edition), Linux `7.3.8-300.fc45.x86_64` |
+| `llama.cpp` | `fb37e36ad` (`b13807`) — ROCm/HIP, Vulkan, and SPASM host binaries all built from the same commit |
+| `ggml-spasm` / `spasm` | `ggml-spasm` `f606324` (`2,241` target checks, dual-arch RDNA kernels, async cross-GPU SDMA copy, 16-slot PM4 graph replay), `spasm` `7a27adc` |
+| ROCm / HIP | `rocm-hip-devel` `7.2.2-4.fc45` |
+| Vulkan | Mesa `26.2.8` RADV (`GFX1201`) |
 
-## Methodology & Models
+- **Flags:** `-fa on -ctk q8_0 -ctv q8_0 -ub 1024` (`-p 2048 -r 3` for `llama-bench`; `-fit off -c 32768 --temp 0`, `n=256`, 2 reps via `/v1/chat/completions` for `llama-server`). Default `-ngl` (`-1` / all layers) and `-b 2048` are used.
+- **Context depths:** `0`, `8K`, `32K` use `llama-bench` (`pp2048` / `tg128`); `64K`, `128K`, `256K`, `1M` (marked `*`) use [`tools/bench_deep_ctx.cpp`](tools/bench_deep_ctx.cpp) (`1M` uses `pp512` / `tg32` at `-ub 128`).
+- **Formatting:** Fastest backend in each row is **`bolded`**. `OOM` indicates the configuration exceeded device memory; blank cells indicate no `mmproj` available. `Theo tg` and `% Theo` reference the hardware memory-bandwidth decode roofline (see [Theoretical Decode Roofline](#theoretical-decode-roofline)).
 
-- All runs execute on a single idle GPU with `-ngl 99 -fa on -b 2048 -ub 1024`.
-- Throughput is reported in tokens/sec (`t/s`). The fastest backend in each row is highlighted (**`value`**), and `vs Best` shows SPASM's percentage difference against `max(ROCm, Vulkan)`. For memory-bound plain decode (`tg128`), `Theo tg` is the hardware memory-bandwidth ceiling and `% Theo` is SPASM's achieved fraction (`SPASM tg / Theo tg`).
-- Models:
-  - `Qwen3.8-27B`: `Qwen3.8-27B-UD-Q4_K_XL.gguf` (built-in MTP head)
-  - `Inkling-2-Mini`: `Inkling-2-Mini-UD-Q4_K_M.gguf` + `Inkling-2-Mini-DFlash2-Q8_0.gguf`
-  - `Gemma-4-31B`: `gemma-4-31B-it-Q4_K_M.gguf` + `mtp-gemma-4-31B-it.gguf`
-  - `Qwen4-35B-A3B`: `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards with lazy-loaded 20B PLE table + built-in `blk.40` MTP head)
+---
 
-## 210 W vs. 300 W Scaling Summary
+## Qwen3.8-27B
 
-Geometric mean throughput gain when raising the GPU power cap from 210 W to stock 300 W (+43% power limit):
+> **Files:** `Qwen3.8-27B-UD-Q4_K_XL.gguf` (built-in MTP head) · **Architecture:** Dense, 48 GDN + 16 full attention · **Active per token:** `16.58 GB` weights + `302 MB` GDN state R+W (`16.88 GB` base) · **KV / 1K:** `67.11 MB` (`f16`) / `35.65 MB` (`q8_0`) / `27.26 MB` (`k8v4`)
 
-| Workload | ROCm | Vulkan | SPASM |
-| --- | ---: | ---: | ---: |
-| Prefill (`llama-bench pp2048`, 24 configs) | +11.6% | +11.3% | +13.2% |
-| Plain decode (`llama-bench tg128`, 24 configs) | +3.8% | +3.0% | +2.4% |
-| Plain decode (`llama-server`, 12 configs) | +2.9% | +2.9% | +2.4% |
-| Speculative decode (`llama-server`, 12 configs) | +6.1% | +7.3% | +2.6% |
+### Context Depth Sweep (`q8_0` KV, `pp2048` / `tg128`)
 
-At 210 W (70% of stock power), plain decode retains ~97-98% of stock throughput and most prefill workloads retain ~88-93%, except compute-heavy `Gemma-4-31B` long-context prefill where 300 W adds +20-31% on SPASM (`head_dim=512` WMMA FlashAttention).
+| Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1,175.2 | 1,054.9 | **`1,330.3`** | +13.2% | 30.02 | 30.33 | **`33.39`** | +10.1% | 37.90 (88.1%) |
+| 8K | 1,080.3 | 975.7 | **`1,192.9`** | +10.4% | 28.94 | 29.65 | **`32.14`** | +8.4% | 37.27 (86.2%) |
+| 32K | 852.1 | 795.8 | **`900.8`** | +5.7% | 26.06 | 28.19 | **`28.75`** | +2.0% | 35.50 (81.0%) |
+| 64K* | 676.0 | 674.9 | **`682.6`** | +1.0% | 22.92 | **`26.51`** | 25.29 | -4.6% | 33.39 (75.7%) |
+| 128K* | 476.7 | **`500.7`** | 457.4 | -8.7% | 16.00 | **`23.63`** | 20.35 | -13.9% | 29.84 (68.2%) |
+| 256K* | 301.0 | **`318.4`** | 256.5 | -19.5% | 8.73 | **`19.10`** | 14.67 | -23.2% | 24.60 (59.6%) |
+
+*\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `2.27 GiB` at `64K`, `4.40 GiB` at `128K`, `8.65 GiB` at `256K`).*
+
+### Plain vs. Speculative Decoding (`llama-server`, `q8_0` KV)
+
+| Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| plain | 119 | 29.88 | 30.25 | **`33.34`** | +10.2% | — |
+| plain | 11,252 | 28.49 | 29.16 | **`31.61`** | +8.4% | — |
+| MTP (n=6) | 119 | 67.49 | 65.75 | **`72.41`** | +7.3% | 55.4% / 52.9% / 56.6% |
+| MTP (n=6) | 11,252 | **`54.58`** | 53.82 | 49.15 | -9.9% | 46.3% / 45.3% / 35.4% |
+
+### Multimodal Vision (`llama-server`, `mmproj`, `q8_0` KV, latency↓)
+
+| Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | ---: | ---: | ---: | ---: |
+| `448×448` |  |  |  |  |
+| `896×896` |  |  |  |  |
+
+### KV Cache Quantization (SPASM, `bench_deep_ctx`)
+
+| Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32K | `f16` | 2.15 GiB | 931.6 | **`29.69`** | +2.8% |
+| 32K | `q8_0` | 1.21 GiB | 916.6 | 28.89 | — |
+| 32K | `k8v4` | 0.96 GiB | 914.5 | 29.20 | +1.1% |
+| 32K | `k4v4` | 0.71 GiB | 907.6 | 29.02 | +0.4% |
+| 64K | `f16` | 4.15 GiB | 705.8 | **`26.83`** | +5.6% |
+| 64K | `q8_0` | 2.27 GiB | 690.3 | 25.41 | — |
+| 64K | `k8v4` | 1.77 GiB | 689.0 | 25.94 | +2.1% |
+| 64K | `k4v4` | 1.27 GiB | 685.9 | 25.74 | +1.3% |
+| 128K | `f16` | 8.15 GiB | 466.5 | **`22.56`** | +10.2% |
+| 128K | `q8_0` | 4.40 GiB | 454.2 | 20.48 | — |
+| 128K | `k8v4` | 3.40 GiB | 453.1 | 21.23 | +3.7% |
+| 128K | `k4v4` | 2.40 GiB | 451.8 | 20.99 | +2.5% |
+| 256K | `f16` |  | OOM | OOM |  |
+| 256K | `q8_0` | 8.65 GiB | 258.0 | 14.73 | — |
+| 256K | `k8v4` | 6.65 GiB | 8.9 | **`15.47`** | +5.0% |
+| 256K | `k4v4` |  | Timeout† | Timeout† |  |
+
+*†Hit 120 s per-dispatch timeout when dequantized F16 K+V exceeded RDNA 4's `640 MiB` scratch cap and fell back to scalar `Q4_0` prefill.*
+
+---
+
+## Inkling-2-Mini
+
+> **Files:** `Inkling-2-Mini-UD-Q4_K_M.gguf` + `Inkling-2-Mini-DFlash2-Q8_0.gguf` + `Inkling-2-Mini-UD-mmproj.gguf` · **Architecture:** MoE 8/128, 3× looped blocks, 40 SWA-1024 + 8 full attention · **Active per token:** `4.06 GB` weights · **KV / 1K:** `33.55 MB` (`f16`) / `17.83 MB` (`q8_0`) / `13.63 MB` (`k8v4`)
+
+### Context Depth Sweep (`q8_0` KV, `pp2048` / `tg128`)
+
+| Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2,088.4 | 1,905.4 | **`2,745.0`** | +31.4% | 63.67 | 62.47 | **`81.37`** | +27.8% | 157.34 (51.7%) |
+| 8K | 1,754.9 | 1,726.8 | **`2,369.4`** | +35.0% | 61.46 | 60.04 | **`74.76`** | +21.6% | 149.06 (50.2%) |
+| 32K | 1,284.5 | 1,365.4 | **`1,743.0`** | +27.7% | 57.87 | 56.73 | **`68.89`** | +19.0% | 135.55 (50.8%) |
+| 64K* | 937.5 | 1,094.8 | **`1,293.2`** | +18.1% | 52.74 | 52.84 | **`63.22`** | +19.6% | 120.94 (52.3%) |
+| 128K* | 616.2 | 780.0 | **`851.9`** | +9.2% | 45.20 | 46.41 | **`54.06`** | +16.5% | 99.49 (54.3%) |
+| 256K* | 322.3 | **`397.6`** | 375.9 | -5.4% | 34.13 | 36.33 | **`41.49`** | +14.2% | 73.44 (56.5%) |
+
+*\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `1.15 GiB` at `64K`, `2.21 GiB` at `128K`, `4.34 GiB` at `256K`).*
+
+### Plain vs. Speculative Decoding (`llama-server`, `q8_0` KV)
+
+| Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| plain | 89 | 62.53 | 61.52 | **`78.11`** | +24.9% | — |
+| plain | 11,802 | 56.95 | 57.25 | **`63.76`** | +11.4% | — |
+| DFlash2 (n=2) | 89 | 82.74 | 72.47 | **`85.69`** | +3.6% | 56.5% / 59.7% / 59.2% |
+| DFlash2 (n=2) | 11,802 | **`74.02`** | 69.16 | 73.38 | -0.9% | 63.8% / 59.2% / 58.8% |
+
+### Multimodal Vision (`llama-server`, `mmproj`, `q8_0` KV, latency↓)
+
+| Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | ---: | ---: | ---: | ---: |
+| `448×448` (170 tok) | 455.2 ms | 418.0 ms | **`365.4 ms`** | +14.4% |
+| `896×896` (555 tok) | 791.6 ms | 692.2 ms | **`601.4 ms`** | +15.1% |
+
+### KV Cache Quantization (SPASM, `bench_deep_ctx`)
+
+| Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32K | `f16` | 1.16 GiB | 1,778.3 | 65.01 | -6.6% |
+| 32K | `q8_0` | 0.62 GiB | 1,739.4 | 69.62 | — |
+| 32K | `k8v4` | 0.47 GiB | 1,723.5 | **`69.70`** | +0.1% |
+| 32K | `k4v4` | 0.33 GiB | 1,710.9 | 69.59 | -0.0% |
+| 64K | `f16` | 2.16 GiB | 1,334.1 | 55.31 | -12.6% |
+| 64K | `q8_0` | 1.15 GiB | 1,304.0 | 63.26 | — |
+| 64K | `k8v4` | 0.88 GiB | 1,306.8 | **`63.40`** | +0.2% |
+| 64K | `k4v4` | 0.61 GiB | 1,299.4 | 63.29 | +0.0% |
+| 128K | `f16` | 4.16 GiB | 688.8 | 42.23 | -21.5% |
+| 128K | `q8_0` | 2.21 GiB | 676.8 | 53.80 | — |
+| 128K | `k8v4` | 1.69 GiB | 677.0 | **`53.87`** | +0.1% |
+| 128K | `k4v4` | 1.17 GiB | 679.6 | 53.64 | -0.3% |
+| 256K | `f16` | 8.16 GiB | 392.7 | 28.88 | -30.4% |
+| 256K | `q8_0` | 4.34 GiB | 378.7 | 41.48 | — |
+| 256K | `k8v4` | 3.32 GiB | 26.6 | **`41.63`** | +0.4% |
+| 256K | `k4v4` | 2.30 GiB | 22.5 | 41.28 | -0.5% |
+
+---
+
+## Gemma-4-31B
+
+> **Files:** `gemma-4-31B-it-Q4_K_M.gguf` + `mtp-gemma-4-31B-it.gguf` · **Architecture:** Dense, 50 SWA-1024 + 10 global (`head_dim=512`), tied LM head · **Active per token:** `18.31 GB` weights · **KV / 1K:** `83.89 MB` (`f16`) / `44.56 MB` (`q8_0`) / `34.08 MB` (`k8v4`)
+
+### Context Depth Sweep (`q8_0` KV, `pp2048` / `tg128`)
+
+| Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 892.6 | 852.0 | **`1,156.2`** | +29.5% | 27.13 | 28.40 | **`30.68`** | +8.0% | 34.90 (87.9%) |
+| 8K | 597.6 | 754.4 | **`951.1`** | +26.1% | 25.68 | 26.58 | **`28.80`** | +8.4% | 33.49 (86.0%) |
+| 32K | 317.6 | 571.7 | **`638.5`** | +11.7% | 23.83 | 24.83 | **`26.77`** | +7.8% | 31.71 (84.4%) |
+| 64K* | 198.8 | 437.6 | **`449.8`** | +2.8% | 21.82 | 22.89 | **`24.56`** | +7.3% | 29.62 (82.9%) |
+| 128K* | 112.4 | **`296.1`** | 153.0 | -48.3% | 18.56 | 19.91 | **`21.04`** | +5.7% | 26.16 (80.4%) |
+| 256K* | 59.8 | TDR† | **`82.1`** | +37.2% | 14.33 | TDR† | **`16.59`** | +15.8% | 21.22 (78.2%) |
+
+*\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `3.07 GiB` at `64K`, `5.73 GiB` at `128K`, `11.04 GiB` at `256K`). †Vulkan/RADV hit a GPU TDR (`device lost`) at `256K`; `vs Best` compares SPASM against ROCm.*
+
+### Plain vs. Speculative Decoding (`llama-server`, `q8_0` KV)
+
+| Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| plain | 90 | 26.89 | 28.06 | **`30.11`** | +7.3% | — |
+| plain | 11,214 | 23.57 | **`25.72`** | 24.96 | -3.0% | — |
+| MTP (n=6) | 90 | 77.61 | 78.92 | **`97.87`** | +24.0% | 61.2% / 59.8% / 64.4% |
+| MTP (n=6) | 11,214 | 71.98 | 78.19 | **`96.15`** | +23.0% | 78.7% / 73.8% / 77.8% |
+
+### Multimodal Vision (`llama-server`, `mmproj`, `q8_0` KV, latency↓)
+
+| Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | ---: | ---: | ---: | ---: |
+| `448×448` |  |  |  |  |
+| `896×896` |  |  |  |  |
+
+### KV Cache Quantization (SPASM, `bench_deep_ctx`)
+
+| Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32K | `f16` | 3.28 GiB | 657.4 | 26.55 | -0.9% |
+| 32K | `q8_0` | 1.74 GiB | 651.2 | **`26.80`** | — |
+| 32K | `k8v4` | 1.33 GiB | 649.1 | 22.86 | -14.7% |
+| 32K | `k4v4` | 0.92 GiB | 658.1 | 22.63 | -15.6% |
+| 64K | `f16` | 5.78 GiB | 459.7 | 23.80 | -3.3% |
+| 64K | `q8_0` | 3.07 GiB | 454.6 | **`24.61`** | — |
+| 64K | `k8v4` | 2.35 GiB | 454.1 | 18.67 | -24.1% |
+| 64K | `k4v4` | 1.63 GiB | 459.3 | 18.39 | -25.3% |
+| 128K | `f16` | 10.78 GiB | 284.6 | 19.75 | -6.4% |
+| 128K | `q8_0` | 5.73 GiB | 153.5 | **`21.09`** | — |
+| 128K | `k8v4` | 4.38 GiB | 12.2 | 13.62 | -35.4% |
+| 128K | `k4v4` | 3.03 GiB | 9.6 | 13.34 | -36.7% |
+| 256K | `f16` |  | OOM | OOM |  |
+| 256K | `q8_0` | 11.04 GiB | 82.4 | **`16.63`** | — |
+| 256K | `k8v4` |  | Timeout† | Timeout† |  |
+| 256K | `k4v4` |  | Timeout† | Timeout† |  |
+
+*†Hit 120 s per-dispatch timeout when dequantized F16 K+V exceeded RDNA 4's `640 MiB` scratch cap and fell back to scalar `Q4_0` prefill.*
+
+---
+
+## Qwen4-35B-A3B
+
+> **Files:** `Qwen4-35B-A3B-UD-Q4_K_M` (2 shards, lazy-loaded 20B PLE + built-in `blk.40` MTP head) + `mmproj-Qwen4-35B-A3B-UD-F16.gguf` · **Architecture:** MoE 8/256, 30 GDN + 10 full w/ QSA top-2048 · **Active per token:** `3.19 GB` weights + `126 MB` GDN state R+W (`3.32 GB` base) · **KV / 1K:** `0.66 MB` (`f16`) / `0.35 MB` (`q8_0`) / `0.27 MB` (`k8v4`)
+
+### Context Depth Sweep (`q8_0` KV, `pp2048` / `tg128`)
+
+| Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | **`3,414.4`** | 3,391.0 | 3,290.8 | -3.6% | 60.61 | 98.95 | **`113.25`** | +14.5% | 192.97 (58.7%) |
+| 8K | **`3,135.1`** | 2,904.3 | 2,971.8 | -5.2% | 57.88 | 95.54 | **`108.50`** | +13.6% | 191.56 (56.6%) |
+| 32K | 2,798.8 | 2,572.2 | **`2,925.6`** | +4.5% | 53.91 | 91.98 | **`103.38`** | +12.4% | 191.08 (54.1%) |
+| 64K* | 2,782.2 | 2,643.1 | **`3,256.2`** | +17.0% | 49.60 | 89.75 | **`103.45`** | +15.3% | 190.45 (54.3%) |
+| 128K* | 2,420.4 | 2,293.4 | **`2,915.9`** | +20.5% | 39.02 | 84.58 | **`98.90`** | +16.9% | 189.20 (52.3%) |
+| 256K* | **`1,808.0`** | 1,677.3 | 187.2 | -89.6% | 23.62 | **`76.11`** | 11.15 | -85.4% | 186.74 (6.0%) |
+
+*\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `0.89 GiB` at `64K`, `1.73 GiB` at `128K`, `3.39 GiB` at `256K`).*
+
+### Plain vs. Speculative Decoding (`llama-server`, `q8_0` KV)
+
+| Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| plain | 89 | 61.06 | 100.35 | **`111.40`** | +11.0% | — |
+| plain | 11,222 | 57.89 | 97.87 | **`108.80`** | +11.2% | — |
+| MTP (n=2) | 89 | 104.00 | 129.35 | **`131.47`** | +1.6% | 67.3% / 64.1% / 60.4% |
+| MTP (n=2) | 11,222 | 91.36 | **`128.16`** | 123.16 | -3.9% | 61.1% / 68.4% / 56.5% |
+
+### Multimodal Vision (`llama-server`, `mmproj`, `q8_0` KV, latency↓)
+
+| Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | ---: | ---: | ---: | ---: |
+| `448×448` (227 tok) | 357.0 ms | **`304.5 ms`** | 476.2 ms | -36.1% |
+| `896×896` (815 tok) | 760.0 ms | **`513.8 ms`** | 2,316.7 ms | -77.8% |
+
+### KV Cache Quantization (SPASM, `bench_deep_ctx`)
+
+| Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32K | `f16` | 0.84 GiB | 3,642.0 | **`107.30`** | +1.3% |
+| 32K | `q8_0` | 0.48 GiB | 3,452.1 | 105.89 | — |
+| 32K | `k8v4` | 0.40 GiB | 3,536.1 | 105.73 | -0.2% |
+| 32K | `k4v4` | 0.28 GiB | 3,584.2 | 106.68 | +0.7% |
+| 64K | `f16` | 1.63 GiB | 3,413.5 | **`104.89`** | +1.4% |
+| 64K | `q8_0` | 0.89 GiB | 3,260.4 | 103.40 | — |
+| 64K | `k8v4` | 0.74 GiB | 3,314.9 | 103.61 | +0.2% |
+| 64K | `k4v4` | 0.50 GiB | 3,364.0 | 102.99 | -0.4% |
+| 128K | `f16` | 3.19 GiB | 2,715.2 | **`99.38`** | +0.6% |
+| 128K | `q8_0` | 1.73 GiB | 2,883.3 | 98.81 | — |
+| 128K | `k8v4` | 1.42 GiB | 2,936.9 | 98.83 | +0.0% |
+| 128K | `k4v4` | 0.95 GiB | 2,963.7 | 95.91 | -2.9% |
+| 256K | `f16` | 6.32 GiB | 188.4 | 11.15 | -0.1% |
+| 256K | `q8_0` | 3.39 GiB | 188.4 | **`11.16`** | — |
+| 256K | `k8v4` | 2.77 GiB | 188.6 | **`11.16`** | +0.0% |
+| 256K | `k4v4` | 1.83 GiB | 188.8 | 11.04 | -1.1% |
+
+---
+
+## Muse-Glimmer-1.5-30B
+
+> **Files:** `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`DFlash2` `b=16`) + `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (50-layer `Q4_1`/`Q8_0` ViT) · **Architecture:** Dense, 39 SWA-2048 + 13 full attention · **Active per token:** `14.92 GB` weights · **KV / 1K:** `13.63 MB` (`f16`) / `7.24 MB` (`q8_0`) / `5.54 MB` (`k8v4`)
+
+### Context Depth Sweep (`q8_0` KV, `pp2048` / `tg128`)
+
+| Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1,319.7 | 1,067.0 | **`1,391.6`** | +5.4% | 31.80 | 34.66 | **`38.57`** | +11.3% | 42.90 (89.9%) |
+| 8K | 1,213.9 | 1,001.4 | **`1,296.5`** | +6.8% | 31.14 | 34.13 | **`37.14`** | +8.8% | 42.61 (87.2%) |
+| 32K | 1,045.2 | 873.1 | **`1,128.8`** | +8.0% | 30.22 | 33.52 | **`35.91`** | +7.1% | 42.13 (85.2%) |
+| 64K* | 889.3 | 757.0 | **`964.0`** | +8.4% | 29.18 | 32.84 | **`34.44`** | +4.9% | 41.49 (83.0%) |
+| 128K* | 683.4 | 592.8 | **`739.0`** | +8.1% | 27.29 | 31.68 | **`31.85`** | +0.5% | 40.28 (79.1%) |
+| 256K* | 468.2 | 450.0 | **`488.5`** | +4.3% | 23.95 | **`29.58`** | 27.70 | -6.4% | 38.06 (72.8%) |
+
+*\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `0.47 GiB` at `64K`, `0.91 GiB` at `128K`, `1.77 GiB` at `256K`).*
+
+### Plain vs. Speculative Decoding (`llama-server`, `q8_0` KV)
+
+| Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| plain | 217 | 31.65 | 34.26 | **`38.11`** | +11.2% | — |
+| plain | 10,983 | 30.21 | 33.62 | **`36.24`** | +7.8% | — |
+| DFlash2 (n=15) | 217 | **`86.18`** | 49.18 | 79.03 | -8.3% | 21.9% / 19.7% / 15.9% |
+| DFlash2 (n=15) | 10,983 | 70.96 | 50.27 | **`90.79`** | +27.9% | 19.4% / 22.4% / 24.7% |
+
+### Multimodal Vision (`llama-server`, `mmproj`, `q8_0` KV, latency↓)
+
+| Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | ---: | ---: | ---: | ---: |
+| `448×448` (417 tok) | 666.6 ms | 706.5 ms | **`561.3 ms`** | +18.8% |
+| `896×896` (1,185 tok) | 1,915.3 ms | 1,750.7 ms | **`1,478.8 ms`** | +18.4% |
+
+### KV Cache Quantization (SPASM, `bench_deep_ctx`)
+
+| Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32K | `f16` | 0.48 GiB | 1,184.5 | **`37.00`** | +2.8% |
+| 32K | `q8_0` | 0.26 GiB | 1,163.5 | 35.98 | — |
+| 32K | `k8v4` | 0.20 GiB | 1,158.4 | 36.11 | +0.4% |
+| 32K | `k4v4` | 0.14 GiB | 1,156.3 | 36.43 | +1.3% |
+| 64K | `f16` | 0.89 GiB | 996.7 | **`35.76`** | +3.7% |
+| 64K | `q8_0` | 0.47 GiB | 983.2 | 34.50 | — |
+| 64K | `k8v4` | 0.36 GiB | 981.4 | 34.70 | +0.6% |
+| 64K | `k4v4` | 0.25 GiB | 978.8 | 35.10 | +1.7% |
+| 128K | `f16` | 1.70 GiB | 741.3 | **`33.65`** | +5.7% |
+| 128K | `q8_0` | 0.91 GiB | 732.6 | 31.83 | — |
+| 128K | `k8v4` | 0.69 GiB | 731.8 | 32.15 | +1.0% |
+| 128K | `k4v4` | 0.48 GiB | 731.1 | 32.69 | +2.7% |
+| 256K | `f16` | 3.33 GiB | 499.1 | **`30.10`** | +8.6% |
+| 256K | `q8_0` | 1.77 GiB | 493.4 | 27.71 | — |
+| 256K | `k8v4` | 1.35 GiB | 493.6 | 28.11 | +1.4% |
+| 256K | `k4v4` | 0.94 GiB | 493.1 | 28.84 | +4.1% |
+
+---
+
+## NemoChonk-Nano-95B-A7B-Preview
+
+> **Dual-GPU (`-sm layer`, `0/1`; card 1 on PCIe Gen4 x4)** · **Files:** `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf` (`31.70 GiB`, 95.19B / ~7B active) + `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`3.29 GiB`) + `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`1.70 GiB`, 30-layer Pixtral ViT) · **Architecture:** MoE 10/512 (`IQ2_S`), 32 Gated Delta Product + 8 MQA-16 w/ `LIGHTNING_INDEXER` (top-2048) + 3-stream HyperConnections · **Active per token:** `3.10 GB` weights + `50 MB` GDP state R+W (`3.15 GB` base) · **KV / 1K:** `5.57 MB` (`q8_0`) / `4.52 MB` (`k8v4`)
+
+### Context Depth Sweep (`q8_0` KV, `pp2048` / `tg128`)
+
+| Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2,563.7 | 2,429.6 | **`3,500.8`** | +36.6% | 68.07 | 79.45 | **`94.51`** | +19.0% | 203.17 (46.5%) |
+| 8K | 2,214.7 | 2,059.0 | **`3,069.4`** | +38.6% | 64.23 | 74.85 | **`90.25`** | +20.6% | 200.28 (45.1%) |
+| 32K | 1,813.7 | 1,726.3 | **`2,916.8`** | +60.8% | 61.58 | 70.42 | **`88.95`** | +26.3% | 192.04 (46.3%) |
+| 64K* | 1,640.9 | 1,505.2 | **`2,961.7`** | +80.5% | 57.83 | 68.03 | **`86.78`** | +27.6% | 182.06 (47.7%) |
+| 128K* | 1,193.1 | 1,083.8 | **`2,442.7`** | +104.7% | 52.80 | 61.97 | **`81.73`** | +31.9% | 164.94 (49.6%) |
+| 256K* | 590.5 | 578.0 | **`1,354.0`** | +129.3% | 44.40 | 53.40 | **`73.85`** | +38.3% | 138.86 (53.2%) |
+| 1M* | 150.1 | 232.5 | **`359.0`** | +54.4% | 22.19 | 28.37 | **`50.19`** | +76.9% | 71.20 (70.5%) |
+
+*\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `0.39 GiB` at `64K`, `0.72 GiB` at `128K`, `1.39 GiB` at `256K`, `5.39 GiB` at `1M`). `1M*` uses `pp512` / `tg32` at `-ub 128`.*
+
+### Plain vs. Speculative Decoding (`llama-server`, `q8_0` KV)
+
+| Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| plain | 81 | 67.00 | 77.54 | **`89.86`** | +15.9% | — |
+| plain | 10,939 | 62.58 | 73.17 | **`85.89`** | +17.4% | — |
+| MTP (n=1) | 81 | 79.85 | 80.14 | **`85.13`** | +6.2% | 67.1% / 62.8% / 60.8% |
+| MTP (n=1) | 10,939 | 79.50 | 85.31 | **`87.55`** | +2.6% | 77.1% / 81.4% / 74.7% |
+
+### Multimodal Vision (`llama-server`, `mmproj`, `q8_0` KV, latency↓)
+
+| Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
+| --- | ---: | ---: | ---: | ---: |
+| `448×448` (294 tok) | **`400.2 ms`** | 445.5 ms | 582.0 ms | -31.2% |
+| `896×896` (1,078 tok) | 1,094.0 ms | 1,106.3 ms | **`909.0 ms`** | +20.4% |
+
+### KV Cache Quantization (SPASM, `bench_deep_ctx`)
+
+| Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32K | `f16` | 0.37 GiB | 3,339.0 | **`90.25`** | +1.9% |
+| 32K | `q8_0` | 0.22 GiB | 3,256.0 | 88.53 | — |
+| 32K | `k8v4` | 0.19 GiB | 3,258.7 | 89.05 | +0.6% |
+| 32K | `k4v4` | 0.14 GiB | 3,267.4 | 88.87 | +0.4% |
+| 64K | `f16` | 0.68 GiB | 3,133.7 | **`87.73`** | +1.4% |
+| 64K | `q8_0` | 0.39 GiB | 2,983.7 | 86.51 | — |
+| 64K | `k8v4` | 0.32 GiB | 2,990.2 | 86.82 | +0.4% |
+| 64K | `k4v4` | 0.23 GiB | 3,010.4 | 86.73 | +0.3% |
+| 128K | `f16` | 1.31 GiB | 1,890.7 | **`83.61`** | +2.9% |
+| 128K | `q8_0` | 0.72 GiB | 1,816.9 | 81.29 | — |
+| 128K | `k8v4` | 0.59 GiB | 1,824.8 | 81.61 | +0.4% |
+| 128K | `k4v4` | 0.41 GiB | 1,833.7 | 82.00 | +0.9% |
+| 256K | `f16` | 2.56 GiB | 1,408.6 | **`76.44`** | +3.4% |
+| 256K | `q8_0` | 1.39 GiB | 1,356.8 | 73.94 | — |
+| 256K | `k8v4` | 1.14 GiB | 1,364.0 | 74.30 | +0.5% |
+| 256K | `k4v4` | 0.76 GiB | 1,360.5 | 75.02 | +1.5% |
+| **1M** | `f16` | 10.08 GiB | 375.5 | **`53.81`** | +7.4% |
+| **1M** | `q8_0` | 5.39 GiB | 359.9 | 50.10 | — |
+| **1M** | `k8v4` | 4.39 GiB | 361.4 | 50.27 | +0.3% |
+| **1M** | `k4v4` | 2.89 GiB | 359.6 | 52.33 | +4.5% |
+
+*`1M` rows use `pp512` / `tg32` at `-ub 128`.*
+
+---
 
 ## Theoretical Decode Roofline
 
-Single-token autoregressive decode (`tg128`) is memory-bandwidth bound: each generated token must stream all active model weights, recurrent state updates, and active KV cache entries from VRAM.
+Single-token autoregressive decode (`tg128`) is memory-bandwidth bound: each generated token must stream all active model weights, recurrent state updates, and active KV cache entries from memory.
 
-- **Hardware VRAM pin peak (`BW_peak`):** **`640.0 GB/s`** (decimal `10^9 B/s`), from the 256-bit GDDR6 @ 20 Gbps memory bus (`32 B × 20 GT/s`).
-- **Formula:**
+- **Hardware VRAM pin peak (`BW_peak`):** **`640.0 GB/s`** (decimal `10^9 B/s`, 256-bit GDDR6 @ 20 Gbps: `32 B × 20 GT/s`).
+- **Formula** (computed from exact GGUF tensor headers via [`tools/calc_roofline.py`](tools/calc_roofline.py) `--bw 640.0`):
   $$\text{Theo tg}(d) = \frac{\text{BW}_{\text{peak}}}{B_{\text{weights,active}} + B_{\text{state,rw}} + B_{\text{KV,active}}(d + n_{\text{tg}}/2)}$$
-  evaluated at the average generation depth $d + 64$ ($n_{\text{tg}} = 128$). Active byte counts are computed directly from the exact GGUF tensor headers and quantization block sizes via [`tools/calc_roofline.py`](tools/calc_roofline.py) (`python3 tools/calc_roofline.py --bw 640.0`): excludes 1-row embedding lookups (`token_embd.weight` when `output.weight` exists, `per_layer_token_embd.weight`) and unexecuted `nextn` / MTP blocks; includes tied `token_embd.weight` as the LM head on `Gemma-4-31B`; scales MoE `*_exps` by $K/E$ and looped blocks by `loop.count` (`3×` on `Inkling-2-Mini` `blk.6..17`); counts recurrent GDN state as read + write ($2\times$ F32); and accounts for full K+V, SWA-capped K+V, and QSA sparse `top_k = 2048` K+V + pooled indexer keys.
-- Speculative decoding (`MTP` / `DFlash2`) amortizes weight reads across $1 + \bar{a} \cdot n_{\text{draft}}$ accepted tokens per verification step, allowing throughput to exceed the single-token memory ceiling (e.g. `Gemma-4-31B` `MTP n=6` hits `100.38 t/s` — `2.9×` its `34.85 t/s` plain-decode ceiling).
+  Excludes 1-row embedding lookups (`token_embd.weight` when a separate `output.weight` exists, `per_layer_token_embd.weight`) and unexecuted MTP blocks; includes tied `token_embd.weight` (`Gemma-4-31B`); scales MoE `*_exps` by $K/E$ and looped blocks by `loop.count`; counts recurrent GDN/GDP state as read + write ($2\times$ F32); and models full, SWA-capped, and sparse `top_k = 2048` KV + indexer geometry.
 
-| Model | Active Weights | Recr State R+W | Active Base | KV / 1K (`f16`) | KV / 1K (`q8_0`) | Notes |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Qwen3.8-27B | 16.58 GB | 302 MB | 16.88 GB | 67.11 MB | 35.65 MB | 48 GDN + 16 full |
-| Inkling-2-Mini | 4.06 GB | 0 MB | 4.06 GB | 33.55 MB | 17.83 MB | MoE 8/128, loop 3×, 40 SWA-1024 + 8 full |
-| Gemma-4-31B | 18.31 GB | 0 MB | 18.31 GB | 83.89 MB | 44.56 MB | 50 SWA-1024 + 10 full, tied LM head |
-| Qwen4-35B-A3B | 3.19 GB | 126 MB | 3.32 GB | 0.66 MB | 0.35 MB | MoE 8/256, 30 GDN + 10 full, QSA top-2048 |
+## Numerical Fidelity (Perplexity & KL Divergence vs. CPU `f16`)
 
-**Optimization Headroom:** Dense 27B–31B models already reach **`79.0%–88.6%`** of GDDR6 pin peak (`506–567 GB/s`, peaking at `88.6%` on `Gemma-4-31B f16 64K` at 300 W). Sparse and looped MoE models retain the largest decode optimization headroom on RDNA 4: **`Qwen4-35B-A3B`** achieves **`45.0%–55.5%`** (falling with depth due to QSA indexer/selection overhead) and **`Inkling-2-Mini`** achieves **`43.8%–55.1%`** (looped `NVFP4` MoE + small-tensor kernel launch overhead).
+Measured with [`tools/check_kld.py`](tools/check_kld.py) using `llama-perplexity` (`--save-all-logits` / `--kl-divergence`) against a cached **CPU `f16`-KV baseline** (`-dev none -ngl 0 -fa on -ctk f16 -ctv f16`) on `wikitext-2-raw/wiki.test.raw`, in both **prefill** (`-b 512 -ub 512`, `2` chunks except `1` chunk on `Gemma-4-31B`) and **single-token decode** (`-b 1 -ub 1`, `1` chunk). Lower KLD is closer to CPU.
 
-## 210 W Profile
+### Cross-Backend Fidelity (`ROCm` vs. `Vulkan` vs. `SPASM`, `q8_0` KV)
 
-SPASM wins **96 / 96** cells across both tables.
+| Model | Mode | CPU PPL | ROCm KLD | Vulkan KLD | SPASM KLD | PPL (R / V / S) | Same Top-1 (R / V / S) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| Qwen3.8-27B | prefill | 6.131 | 0.00187 | 0.00195 | **`0.00177`** | 6.128 / 6.136 / 6.138 | 98.2% / 97.8% / 98.4% |
+| Qwen3.8-27B | decode | 4.330 | 0.00169 | **`0.00139`** | 0.00152 | 4.326 / 4.319 / 4.320 | 98.8% / 99.6% / 99.6% |
+| Inkling-2-Mini | prefill | 6.466 | 0.00229 | 0.00198 | **`0.00175`** | 6.459 / 6.441 / 6.476 | 97.8% / 97.6% / 98.0% |
+| Inkling-2-Mini | decode | 5.274 | 0.00171 | 0.00180 | **`0.00168`** | 5.270 / 5.262 / 5.245 | 98.0% / 98.4% / 99.2% |
+| Gemma-4-31B‡ | prefill | 14.466 | 0.00846 | 0.01035 | **`0.00823`** | 16.428 / 16.154 / 16.545 | 98.0% / 97.6% / 98.0% |
+| Gemma-4-31B‡ | decode | 14.466 | **`0.00784`** | 0.00847 | 0.01164 | 16.599 / 16.435 / 16.821 | 98.0% / 97.3% / 98.4% |
+| Qwen4-35B-A3B | prefill | 4.749 | 0.02334 | **`0.01974`** | 0.02546 | 4.761 / 4.839 / 4.756 | 95.7% / 94.5% / 92.9% |
+| Qwen4-35B-A3B | decode | 3.711 | 0.02197 | **`0.02113`** | 0.02167 | 3.711 / 3.691 / 3.731 | 94.9% / 95.7% / 95.7% |
+| Muse-Glimmer-1.5-30B | prefill | 5.632 | 0.00181 | 0.00217 | **`0.00158`** | 5.632 / 5.638 / 5.611 | 97.6% / 97.1% / 97.8% |
+| Muse-Glimmer-1.5-30B | decode | 4.801 | 0.00145 | **`0.00145`** | 0.00146 | 4.773 / 4.785 / 4.769 | 97.6% / 98.0% / 97.3% |
+| NemoChonk-Nano-95B | prefill | 5.865 | 0.00281 | 0.00256 | **`0.00231`** | 5.925 / 5.923 / 5.911 | 98.8% / 98.2% / 98.2% |
+| NemoChonk-Nano-95B | decode | 4.546 | 0.00232 | **`0.00205`** | 0.00251 | 4.560 / 4.562 / 4.561 | 98.0% / 98.8% / 99.2% |
 
-Note: In the 210 W speculative table below, `Qwen3.8-27B` MTP rows were measured on `ggml-spasm` commit `6e51153` (just before `4135d83` added the small-batch `Q4_K` INT8 WMMA kernel); `Qwen4-35B-A3B` rows were measured on `llama.cpp` `4f96610ea` and `ggml-spasm` `2b85025` (`348` kernels, including WMMA `LIGHTNING_INDEXER`, single-dispatch radix `TOP_K`, tiled transpose/conv, and GDN prefill replay). All other 210 W rows and all 300 W rows reflect `llama.cpp` `ee4671584` and `ggml-spasm` `4135d83`.
+‡ `Gemma-4-31B-it` is evaluated on `1` chunk (`c=512`, `255` scored tokens) wrapped in Gemma 4's turn header. Because `llama-perplexity`'s `--save-all-logits` clamps reference log-probs at `NLL <= 16.0`, the stored `CPU PPL` reads `14.466` while ROCm, Vulkan, and SPASM all agree closely around `16.2–16.8`.
 
-### Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`, 3 reps)
+### SPASM KV Quantization Fidelity (`c=512`, vs. CPU `f16` Baseline)
 
-| Model | KV | Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best pp | ROCm tg | Vulkan tg | SPASM tg | vs Best tg | Theo tg | % Theo |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | `f16` | 0 | 1199.5 | 1036.6 | **`1229.4`** | +2.5% | 28.70 | 29.61 | **`31.61`** | +6.8% | 37.90 | 83.4% |
-| Qwen3.8-27B | `f16` | 8K | 1104.6 | 975.9 | **`1143.2`** | +3.5% | 27.90 | 28.72 | **`30.51`** | +6.2% | 36.73 | 83.1% |
-| Qwen3.8-27B | `f16` | 32K | 875.5 | 811.2 | **`944.2`** | +7.8% | 25.99 | 26.72 | **`27.80`** | +4.0% | 33.62 | 82.7% |
-| Qwen3.8-27B | `f16` | 64K | 696.1 | 602.1 | **`776.9`** | +11.6% | 23.71 | 24.46 | **`25.25`** | +3.2% | 30.21 | 83.6% |
-| Qwen3.8-27B | `q8_0` | 0 | 1164.8 | 1022.0 | **`1206.9`** | +3.6% | 28.26 | 29.40 | **`31.23`** | +6.2% | 37.90 | 82.4% |
-| Qwen3.8-27B | `q8_0` | 8K | 1082.6 | 944.8 | **`1115.9`** | +3.1% | 27.12 | 28.70 | **`30.40`** | +5.9% | 37.27 | 81.6% |
-| Qwen3.8-27B | `q8_0` | 32K | 862.8 | 783.2 | **`914.5`** | +6.0% | 24.82 | 27.33 | **`28.96`** | +6.0% | 35.50 | 81.6% |
-| Qwen3.8-27B | `q8_0` | 64K | 675.2 | 632.3 | **`733.6`** | +8.6% | 21.92 | 25.69 | **`26.39`** | +2.7% | 33.39 | 79.0% |
-| Inkling-2-Mini | `f16` | 0 | 1753.7 | 1510.6 | **`2122.4`** | +21.0% | 59.89 | 49.17 | **`70.12`** | +17.1% | 157.12 | 44.6% |
-| Inkling-2-Mini | `f16` | 8K | 1397.5 | 1399.3 | **`1890.2`** | +35.1% | 56.84 | 47.45 | **`64.94`** | +14.3% | 142.25 | 45.7% |
-| Inkling-2-Mini | `f16` | 32K | 943.4 | 1154.0 | **`1457.5`** | +26.3% | 48.34 | 44.48 | **`59.07`** | +22.2% | 120.65 | 49.0% |
-| Inkling-2-Mini | `f16` | 64K | 655.7 | 898.1 | **`1110.3`** | +23.6% | 48.53 | 41.03 | **`53.51`** | +10.3% | 100.34 | 53.3% |
-| Inkling-2-Mini | `q8_0` | 0 | 1704.2 | 1479.5 | **`2100.1`** | +23.2% | 57.84 | 47.96 | **`68.93`** | +19.2% | 157.34 | 43.8% |
-| Inkling-2-Mini | `q8_0` | 8K | 1362.2 | 1369.9 | **`1848.5`** | +34.9% | 56.01 | 46.37 | **`65.29`** | +16.6% | 149.06 | 43.8% |
-| Inkling-2-Mini | `q8_0` | 32K | 924.9 | 1130.8 | **`1429.3`** | +26.4% | 51.06 | 44.53 | **`61.18`** | +19.8% | 135.55 | 45.1% |
-| Inkling-2-Mini | `q8_0` | 64K | 642.9 | 896.3 | **`1085.2`** | +21.1% | 48.54 | 42.23 | **`55.38`** | +14.1% | 120.94 | 45.8% |
-| Gemma-4-31B | `f16` | 0 | 897.7 | 869.3 | **`1104.9`** | +23.1% | 27.37 | 28.42 | **`29.64`** | +4.3% | 34.85 | 85.1% |
-| Gemma-4-31B | `f16` | 8K | 600.9 | 776.8 | **`975.8`** | +25.6% | 25.45 | 26.40 | **`27.51`** | +4.2% | 32.29 | 85.2% |
-| Gemma-4-31B | `f16` | 32K | 345.6 | 594.7 | **`725.3`** | +22.0% | 23.32 | 24.30 | **`25.27`** | +4.0% | 29.31 | 86.2% |
-| Gemma-4-31B | `f16` | 64K | 206.7 | 451.5 | **`504.1`** | +11.7% | 21.30 | 21.99 | **`22.82`** | +3.8% | 26.10 | 87.4% |
-| Gemma-4-31B | `q8_0` | 0 | 883.9 | 844.4 | **`1076.3`** | +21.8% | 26.69 | 27.73 | **`28.84`** | +4.0% | 34.90 | 82.6% |
-| Gemma-4-31B | `q8_0` | 8K | 596.9 | 747.2 | **`947.3`** | +26.8% | 24.36 | 26.07 | **`27.42`** | +5.2% | 33.49 | 81.9% |
-| Gemma-4-31B | `q8_0` | 32K | 334.8 | 568.4 | **`707.9`** | +24.5% | 20.05 | 24.41 | **`26.04`** | +6.7% | 31.71 | 82.1% |
-| Gemma-4-31B | `q8_0` | 64K | 210.2 | 427.0 | **`509.5`** | +19.3% | 16.40 | 22.51 | **`24.43`** | +8.5% | 29.62 | 82.5% |
-| Qwen4-35B-A3B | `f16` | 0 | 3461.1 | 3553.5 | **`3675.3`** | +3.4% | 58.56 | 86.71 | **`107.11`** | +23.5% | 192.93 | 55.5% |
-| Qwen4-35B-A3B | `f16` | 8K | 3324.6 | 3222.3 | **`3408.9`** | +2.5% | 56.30 | 83.03 | **`101.50`** | +22.2% | 190.30 | 53.3% |
-| Qwen4-35B-A3B | `f16` | 32K | 2420.8 | 2433.1 | **`2854.9`** | +17.3% | 50.77 | 76.06 | **`92.41`** | +21.5% | 189.42 | 48.8% |
-| Qwen4-35B-A3B | `f16` | 64K | 1749.3 | 1657.3 | **`2491.1`** | +42.4% | 48.68 | 71.10 | **`85.20`** | +19.8% | 188.25 | 45.3% |
-| Qwen4-35B-A3B | `q8_0` | 0 | 3691.5 | 3510.6 | **`4508.7`** | +22.1% | 59.00 | 85.81 | **`105.12`** | +22.5% | 192.97 | 54.5% |
-| Qwen4-35B-A3B | `q8_0` | 8K | 3351.8 | 3111.6 | **`4055.3`** | +21.0% | 56.34 | 81.79 | **`101.31`** | +23.9% | 191.56 | 52.9% |
-| Qwen4-35B-A3B | `q8_0` | 32K | 2454.7 | 2280.8 | **`3177.4`** | +29.4% | 52.58 | 76.23 | **`92.85`** | +21.8% | 191.08 | 48.6% |
-| Qwen4-35B-A3B | `q8_0` | 64K | 1819.0 | 1641.3 | **`2621.1`** | +44.1% | 48.12 | 71.14 | **`85.75`** | +20.5% | 190.45 | 45.0% |
-
-### Plain vs. Speculative Decoding (`llama-server`, `-c 65536`, `--temp 0`, `n=256`, 2 reps)
-
-| Model | KV | Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Qwen3.8-27B | `f16` | plain | 354 | 28.33 | 29.33 | **`31.45`** | +7.2% | - |
-| Qwen3.8-27B | `f16` | plain | 11,809 | 27.30 | 28.24 | **`29.65`** | +5.0% | - |
-| Qwen3.8-27B | `f16` | MTP (n=6) | 354 | 61.79 | 55.35 | **`67.95`** | +10.0% | 54.0% / 54.2% / 54.5% |
-| Qwen3.8-27B | `f16` | MTP (n=6) | 11,809 | 38.54 | 43.40 | **`53.24`** | +22.7% | 30.3% / 34.3% / 41.2% |
-| Qwen3.8-27B | `q8_0` | plain | 354 | 28.19 | 29.18 | **`30.81`** | +5.6% | - |
-| Qwen3.8-27B | `q8_0` | plain | 11,809 | 26.81 | 28.38 | **`29.80`** | +5.0% | - |
-| Qwen3.8-27B | `q8_0` | MTP (n=6) | 354 | 64.01 | 61.30 | **`65.40`** | +2.2% | 57.3% / 54.3% / 52.9% |
-| Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | 37.64 | 42.67 | **`51.51`** | +20.7% | 29.9% / 35.0% / 40.0% |
-| Inkling-2-Mini | `f16` | plain | 358 | 58.39 | 48.37 | **`68.48`** | +17.3% | - |
-| Inkling-2-Mini | `f16` | plain | 12,765 | 54.93 | 46.08 | **`63.00`** | +14.7% | - |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | 92.11 | 62.80 | **`92.19`** | +0.1% | 73.8% / 59.7% / 64.1% |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | 81.95 | 64.57 | **`88.33`** | +7.8% | 68.4% / 67.6% / 66.2% |
-| Inkling-2-Mini | `q8_0` | plain | 358 | 56.74 | 47.09 | **`67.04`** | +18.2% | - |
-| Inkling-2-Mini | `q8_0` | plain | 12,765 | 53.54 | 45.42 | **`63.78`** | +19.1% | - |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | 86.37 | 65.82 | **`90.93`** | +5.3% | 72.6% / 67.9% / 63.4% |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | 76.27 | 64.38 | **`91.68`** | +20.2% | 69.8% / 68.4% / 68.7% |
-| Gemma-4-31B | `f16` | plain | 345 | 26.72 | 27.73 | **`29.04`** | +4.7% | - |
-| Gemma-4-31B | `f16` | plain | 13,777 | 24.30 | 25.65 | **`26.89`** | +4.8% | - |
-| Gemma-4-31B | `f16` | MTP (n=6) | 345 | 79.78 | 76.44 | **`95.96`** | +20.3% | 63.7% / 60.3% / 60.2% |
-| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | 56.02 | 64.83 | **`78.13`** | +20.5% | 55.4% / 54.5% / 52.8% |
-| Gemma-4-31B | `q8_0` | plain | 345 | 26.36 | 27.19 | **`28.35`** | +4.3% | - |
-| Gemma-4-31B | `q8_0` | plain | 13,777 | 22.69 | 25.31 | **`27.02`** | +6.8% | - |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | 75.85 | 74.92 | **`94.45`** | +24.5% | 63.7% / 60.3% / 60.8% |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | 57.66 | 60.37 | **`79.71`** | +32.0% | 63.2% / 53.9% / 55.5% |
-| Qwen4-35B-A3B | `f16` | plain | 324 | 58.46 | 84.39 | **`106.44`** | +26.1% | - |
-| Qwen4-35B-A3B | `f16` | plain | 11,779 | 54.60 | 81.42 | **`100.44`** | +23.4% | - |
-| Qwen4-35B-A3B | `f16` | MTP (n=2) | 324 | 82.61 | 98.71 | **`116.52`** | +18.0% | 55.8% / 50.8% / 59.5% |
-| Qwen4-35B-A3B | `f16` | MTP (n=2) | 11,779 | 79.76 | 109.71 | **`114.77`** | +4.6% | 59.2% / 67.6% / 64.1% |
-| Qwen4-35B-A3B | `q8_0` | plain | 324 | 57.55 | 83.69 | **`104.93`** | +25.4% | - |
-| Qwen4-35B-A3B | `q8_0` | plain | 11,779 | 55.01 | 80.32 | **`99.06`** | +23.3% | - |
-| Qwen4-35B-A3B | `q8_0` | MTP (n=2) | 324 | 86.61 | 100.36 | **`109.80`** | +9.4% | 62.3% / 53.5% / 54.3% |
-| Qwen4-35B-A3B | `q8_0` | MTP (n=2) | 11,779 | 78.52 | 96.79 | **`115.23`** | +19.1% | 59.1% / 55.6% / 65.2% |
-
-## 300 W Profile (Stock TDP)
-
-SPASM wins **72 / 72** cells across both tables.
-
-### Context Depth Sweep (`llama-bench`, `pp2048` / `tg128`, 3 reps)
-
-| Model | KV | Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best pp | ROCm tg | Vulkan tg | SPASM tg | vs Best tg | Theo tg | % Theo |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | `f16` | 0 | 1350.5 | 1183.0 | **`1358.9`** | +0.6% | 29.54 | 30.31 | **`31.93`** | +5.3% | 37.90 | 84.3% |
-| Qwen3.8-27B | `f16` | 8K | 1221.9 | 1101.1 | **`1263.5`** | +3.4% | 28.73 | 29.37 | **`30.79`** | +4.8% | 36.73 | 83.8% |
-| Qwen3.8-27B | `f16` | 32K | 974.7 | 901.3 | **`1048.0`** | +7.5% | 26.83 | 27.30 | **`27.93`** | +2.3% | 33.62 | 83.1% |
-| Qwen3.8-27B | `f16` | 64K | 769.9 | 662.7 | **`855.6`** | +11.1% | 24.55 | 24.95 | **`25.28`** | +1.3% | 30.21 | 83.7% |
-| Qwen3.8-27B | `q8_0` | 0 | 1343.3 | 1171.9 | **`1365.6`** | +1.7% | 29.38 | 30.15 | **`31.81`** | +5.5% | 37.90 | 83.9% |
-| Qwen3.8-27B | `q8_0` | 8K | 1214.4 | 1071.2 | **`1247.7`** | +2.7% | 28.52 | 29.40 | **`31.05`** | +5.6% | 37.27 | 83.3% |
-| Qwen3.8-27B | `q8_0` | 32K | 956.3 | 875.1 | **`1027.4`** | +7.4% | 26.16 | 28.07 | **`29.57`** | +5.3% | 35.50 | 83.3% |
-| Qwen3.8-27B | `q8_0` | 64K | 749.9 | 712.0 | **`829.6`** | +10.6% | 23.29 | 26.56 | **`26.95`** | +1.5% | 33.39 | 80.7% |
-| Inkling-2-Mini | `f16` | 0 | 1923.5 | 1655.5 | **`2368.0`** | +23.1% | 61.63 | 51.25 | **`73.57`** | +19.4% | 157.12 | 46.8% |
-| Inkling-2-Mini | `f16` | 8K | 1494.9 | 1513.6 | **`2064.2`** | +36.4% | 59.29 | 49.39 | **`67.83`** | +14.4% | 142.25 | 47.7% |
-| Inkling-2-Mini | `f16` | 32K | 1024.1 | 1225.5 | **`1556.7`** | +27.0% | 54.78 | 46.10 | **`61.35`** | +12.0% | 120.65 | 50.8% |
-| Inkling-2-Mini | `f16` | 64K | 719.5 | 940.3 | **`1172.1`** | +24.7% | 49.86 | 42.32 | **`55.32`** | +11.0% | 100.34 | 55.1% |
-| Inkling-2-Mini | `q8_0` | 0 | 1906.4 | 1644.4 | **`2330.1`** | +22.2% | 59.54 | 50.01 | **`71.82`** | +20.6% | 157.34 | 45.6% |
-| Inkling-2-Mini | `q8_0` | 8K | 1486.6 | 1502.8 | **`1997.3`** | +32.9% | 57.78 | 48.51 | **`67.57`** | +16.9% | 149.06 | 45.3% |
-| Inkling-2-Mini | `q8_0` | 32K | 1018.2 | 1220.5 | **`1518.1`** | +24.4% | 54.61 | 46.49 | **`63.19`** | +15.7% | 135.55 | 46.6% |
-| Inkling-2-Mini | `q8_0` | 64K | 714.3 | 953.0 | **`1141.5`** | +19.8% | 50.45 | 44.02 | **`57.18`** | +13.3% | 120.94 | 47.3% |
-| Gemma-4-31B | `f16` | 0 | 1017.8 | 994.1 | **`1306.1`** | +28.3% | 28.39 | 29.07 | **`30.25`** | +4.1% | 34.85 | 86.8% |
-| Gemma-4-31B | `f16` | 8K | 696.9 | 880.1 | **`1132.8`** | +28.7% | 26.02 | 26.90 | **`28.01`** | +4.1% | 32.29 | 86.8% |
-| Gemma-4-31B | `f16` | 32K | 382.5 | 670.1 | **`876.1`** | +30.7% | 23.29 | 24.70 | **`25.66`** | +3.9% | 29.31 | 87.6% |
-| Gemma-4-31B | `f16` | 64K | 237.7 | 509.8 | **`660.8`** | +29.6% | 21.95 | 22.33 | **`23.12`** | +3.5% | 26.10 | 88.6% |
-| Gemma-4-31B | `q8_0` | 0 | 1002.6 | 964.7 | **`1274.0`** | +27.1% | 27.69 | 28.46 | **`29.46`** | +3.5% | 34.90 | 84.4% |
-| Gemma-4-31B | `q8_0` | 8K | 689.9 | 846.6 | **`1108.7`** | +31.0% | 25.05 | 26.72 | **`28.01`** | +4.8% | 33.49 | 83.6% |
-| Gemma-4-31B | `q8_0` | 32K | 369.1 | 641.0 | **`842.4`** | +31.4% | 20.35 | 25.18 | **`26.61`** | +5.7% | 31.71 | 83.9% |
-| Gemma-4-31B | `q8_0` | 64K | 236.5 | 484.5 | **`628.3`** | +29.7% | 16.46 | 23.49 | **`24.97`** | +6.3% | 29.62 | 84.3% |
-
-### Plain vs. Speculative Decoding (`llama-server`, `-c 65536`, `--temp 0`, `n=256`, 2 reps)
-
-| Model | KV | Mode | Prompt | ROCm tg | Vulkan tg | SPASM tg | vs Best | Accept (R / V / S) |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Qwen3.8-27B | `f16` | plain | 354 | 29.20 | 30.00 | **`31.85`** | +6.2% | - |
-| Qwen3.8-27B | `f16` | plain | 11,809 | 28.30 | 28.87 | **`30.09`** | +4.2% | - |
-| Qwen3.8-27B | `f16` | MTP (n=6) | 354 | 65.54 | 65.33 | **`70.31`** | +7.3% | 54.0% / 54.2% / 52.7% |
-| Qwen3.8-27B | `f16` | MTP (n=6) | 11,809 | 41.16 | 46.01 | **`50.73`** | +10.3% | 30.3% / 34.3% / 34.9% |
-| Qwen3.8-27B | `q8_0` | plain | 354 | 29.09 | 29.86 | **`31.58`** | +5.8% | - |
-| Qwen3.8-27B | `q8_0` | plain | 11,809 | 28.10 | 29.08 | **`30.53`** | +5.0% | - |
-| Qwen3.8-27B | `q8_0` | MTP (n=6) | 354 | 67.32 | 64.73 | **`72.72`** | +8.0% | 57.3% / 54.3% / 54.7% |
-| Qwen3.8-27B | `q8_0` | MTP (n=6) | 11,809 | 40.49 | 45.23 | **`48.42`** | +7.1% | 29.9% / 35.0% / 32.5% |
-| Inkling-2-Mini | `f16` | plain | 358 | 60.49 | 50.51 | **`70.87`** | +17.2% | - |
-| Inkling-2-Mini | `f16` | plain | 12,765 | 55.18 | 47.88 | **`64.85`** | +17.5% | - |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 358 | 96.13 | 65.88 | **`96.94`** | +0.8% | 73.8% / 59.7% / 64.1% |
-| Inkling-2-Mini | `f16` | DFlash2 (n=2) | 12,765 | 86.06 | 67.38 | **`92.44`** | +7.4% | 68.4% / 67.6% / 66.2% |
-| Inkling-2-Mini | `q8_0` | plain | 358 | 58.54 | 49.21 | **`69.82`** | +19.3% | - |
-| Inkling-2-Mini | `q8_0` | plain | 12,765 | 55.24 | 47.21 | **`65.69`** | +18.9% | - |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 358 | 90.70 | 69.25 | **`95.21`** | +5.0% | 72.6% / 67.9% / 63.4% |
-| Inkling-2-Mini | `q8_0` | DFlash2 (n=2) | 12,765 | 80.48 | 67.30 | **`94.39`** | +17.3% | 69.8% / 68.4% / 68.7% |
-| Gemma-4-31B | `f16` | plain | 345 | 27.71 | 28.26 | **`29.56`** | +4.6% | - |
-| Gemma-4-31B | `f16` | plain | 13,777 | 24.87 | 26.09 | **`27.35`** | +4.8% | - |
-| Gemma-4-31B | `f16` | MTP (n=6) | 345 | 85.08 | 82.79 | **`100.38`** | +18.0% | 63.7% / 60.3% / 60.8% |
-| Gemma-4-31B | `f16` | MTP (n=6) | 13,777 | 59.73 | 70.03 | **`79.02`** | +12.8% | 55.4% / 54.5% / 52.1% |
-| Gemma-4-31B | `q8_0` | plain | 345 | 27.03 | 27.85 | **`28.88`** | +3.7% | - |
-| Gemma-4-31B | `q8_0` | plain | 13,777 | 23.07 | 26.07 | **`27.54`** | +5.6% | - |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 345 | 82.07 | 81.50 | **`98.03`** | +19.4% | 63.7% / 60.3% / 60.8% |
-| Gemma-4-31B | `q8_0` | MTP (n=6) | 13,777 | 61.25 | 65.76 | **`81.18`** | +23.4% | 63.2% / 53.9% / 54.0% |
+| Model | Mode | `f16` KLD (Top-1) | `q8_0` KLD (Top-1) | `k8v4` KLD (Top-1) | `k4v4` KLD (Top-1) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | prefill | 0.00177 (98.2%) | 0.00177 (98.4%) | **0.00252 (97.5%)** | 0.00364 (97.6%) |
+| Qwen3.8-27B | decode | 0.00146 (98.4%) | 0.00152 (99.6%) | **0.00242 (98.0%)** | 0.00338 (98.0%) |
+| Inkling-2-Mini | prefill | 0.00202 (97.8%) | 0.00175 (98.0%) | **0.00461 (96.7%)** | 0.00688 (96.9%) |
+| Inkling-2-Mini | decode | 0.00120 (98.0%) | 0.00168 (99.2%) | **0.00503 (96.1%)** | 0.00762 (95.3%) |
+| Gemma-4-31B‡ | prefill | 0.01046 (98.0%) | 0.00823 (98.0%) | **0.03719 (95.3%)** | 0.03701 (93.7%) |
+| Gemma-4-31B‡ | decode | 0.01170 (98.0%) | 0.01164 (98.4%) | **0.03902 (95.3%)** | 0.06182 (93.3%) |
+| Qwen4-35B-A3B | prefill | 0.02179 (93.7%) | 0.02546 (92.9%) | **0.03338 (94.5%)** | 0.02971 (93.5%) |
+| Qwen4-35B-A3B | decode | 0.01610 (96.5%) | 0.02167 (95.7%) | **0.02380 (96.9%)** | 0.02702 (96.1%) |
+| Muse-Glimmer-1.5-30B | prefill | 0.00153 (98.0%) | 0.00158 (97.8%) | **0.00379 (96.5%)** | 0.01089 (95.3%) |
+| Muse-Glimmer-1.5-30B | decode | 0.00142 (98.4%) | 0.00146 (97.3%) | **0.00333 (98.0%)** | 0.00874 (95.3%) |
+| NemoChonk-Nano-95B | prefill | 0.00243 (98.4%) | 0.00231 (98.2%) | **0.00286 (98.4%)** | 0.00405 (98.4%) |
+| NemoChonk-Nano-95B | decode | 0.00213 (98.0%) | 0.00251 (99.2%) | **0.00329 (98.4%)** | 0.00317 (98.8%) |

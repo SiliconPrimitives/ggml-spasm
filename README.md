@@ -6,59 +6,70 @@ All compute kernels are written in RDNA4 / RDNA 3.5 assembly (`.spasm`), assembl
 
 ## Benchmarks
 
-Summary highlights on a single idle AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM, 210 W power limit) against `llama.cpp` (`ee4671584` / `4f96610ea`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache). Throughput is in tokens/sec (`t/s`); `vs Best` compares SPASM against `max(ROCm, Vulkan)`.
+Summary highlights on AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM, 210 W power limit; single headless GPU, dual-GPU `-sm layer` for `NemoChonk`) against `llama.cpp` (`fb37e36ad` / `b13807`, `-fa on -ctk q8_0 -ctv q8_0 -ub 1024`). Throughput is in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (lower is better); `vs Best` compares SPASM against `max(ROCm, Vulkan)`.
 
 | Model | Workload | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 1199.5 | 1036.6 | **`1229.4`** | +2.5% |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=64K`) | 696.1 | 602.1 | **`776.9`** | +11.6% |
-| Qwen3.8-27B | Decode (`tg128`, `d=0`) | 28.70 | 29.61 | **`31.61`** | +6.8% |
-| Qwen3.8-27B | Speculative (`MTP n=6`, short) | 61.79 | 55.35 | **`67.95`** | +10.0% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 1753.7 | 1510.6 | **`2122.4`** | +21.0% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=64K`) | 655.7 | 898.1 | **`1110.3`** | +23.6% |
-| Inkling-2-Mini | Decode (`tg128`, `d=0`) | 59.89 | 49.17 | **`70.12`** | +17.1% |
-| Inkling-2-Mini | Speculative (`DFlash2 n=2`, short) | 92.11 | 62.80 | **`92.19`** | +0.1% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 897.7 | 869.3 | **`1104.9`** | +23.1% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | 206.7 | 451.5 | **`504.1`** | +11.7% |
-| Gemma-4-31B | Decode (`tg128`, `d=0`) | 27.37 | 28.42 | **`29.64`** | +4.3% |
-| Gemma-4-31B | Speculative (`MTP n=6`, short) | 79.78 | 76.44 | **`95.96`** | +20.3% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 3461.1 | 3553.5 | **`3675.3`** | +3.4% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=64K`) | 1749.3 | 1657.3 | **`2491.1`** | +42.4% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 58.56 | 86.71 | **`107.11`** | +23.5% |
-| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | 82.61 | 98.71 | **`116.52`** | +18.0% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 1,175.2 | 1,054.9 | **`1,330.3`** | +13.2% |
+| Qwen3.8-27B | Decode (`tg128`, `d=0`) | 30.02 | 30.33 | **`33.39`** | +10.1% |
+| Qwen3.8-27B | Speculative (`MTP n=6`, short) | 67.49 | 65.75 | **`72.41`** | +7.3% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 2,088.4 | 1,905.4 | **`2,745.0`** | +31.4% |
+| Inkling-2-Mini | Decode (`tg128`, `d=0`) | 63.67 | 62.47 | **`81.37`** | +27.8% |
+| Inkling-2-Mini | Decode (`tg128`, `d=256K`) | 34.13 | 36.33 | **`41.49`** | +14.2% |
+| Inkling-2-Mini | Vision (`mmproj`, `896×896`) | 791.6 ms | 692.2 ms | **`601.4 ms`** | +15.1% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 892.6 | 852.0 | **`1,156.2`** | +29.5% |
+| Gemma-4-31B | Decode (`tg128`, `d=0`) | 27.13 | 28.40 | **`30.68`** | +8.0% |
+| Gemma-4-31B | Decode (`tg128`, `d=256K`) | 14.33 | TDR | **`16.59`** | +15.8% |
+| Gemma-4-31B | Speculative (`MTP n=6`, short) | 77.61 | 78.92 | **`97.87`** | +24.0% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`) | 2,420.4 | 2,293.4 | **`2,915.9`** | +20.5% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 60.61 | 98.95 | **`113.25`** | +14.5% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`) | 39.02 | 84.58 | **`98.90`** | +16.9% |
+| Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | 104.00 | 129.35 | **`131.47`** | +1.6% |
+| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 1,319.7 | 1,067.0 | **`1,391.6`** | +5.4% |
+| Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 31.80 | 34.66 | **`38.57`** | +11.3% |
+| Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, long) | 70.96 | 50.27 | **`90.79`** | +27.9% |
+| Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`) | 1,915.3 ms | 1,750.7 ms | **`1,478.8 ms`** | +18.4% |
+| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=0`) | 2,563.7 | 2,429.6 | **`3,500.8`** | +36.6% |
+| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=256K`) | 590.5 | 578.0 | **`1,354.0`** | +129.3% |
+| NemoChonk-Nano-95B-A7B | Decode (`tg128`, `d=0`) | 68.07 | 79.45 | **`94.51`** | +19.0% |
+| NemoChonk-Nano-95B-A7B | Decode (`tg32`, `d=1M`) | 22.19 | 28.37 | **`50.19`** | +76.9% |
+| NemoChonk-Nano-95B-A7B | Vision (`mmproj`, `896×896`) | 1,094.0 ms | 1,106.3 ms | **`909.0 ms`** | +20.4% |
 
-SPASM wins **96 / 96** test cells across the full RDNA 4 210 W suite (and 72 / 72 at stock 300 W). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for the complete RDNA 4 (`gfx1201`) 210 W and 300 W tables, scaling analysis, and full OS/hardware specifications.
+SPASM wins **86 / 106 (81.1%)** head-to-head cells across the standardized 6-model RDNA 4 `q8_0` suite (**30 / 37** prefill, **32 / 37** decode, **11 / 12** `llama-server` plain, **8 / 12** speculative, **5 / 8** vision). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for the complete per-model RDNA 4 (`gfx1201`) tables, KV cache quantization sweeps, 210 W vs. 300 W power scaling notes, and numerical fidelity (PPL & KLD).
 
 ### RDNA 3.5 APU Highlights (`AMD Radeon 890M`, `gfx1150`)
 
-Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB LPDDR5X unified memory, ~28 W sustained TDP, Fedora 45 / ROCm 7.2 / Mesa 26.3.2) against `llama.cpp` (`ca717f305`, `-ngl 99 -fa on -b 2048 -ub 1024`, `f16` KV cache):
+Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB LPDDR5X unified memory, ~24–28 W sustained APU envelope, Fedora 45 / ROCm 7.2 / Mesa 26.3.2) against `llama.cpp` (`fb37e36ad` / `b13807`, `-fa on -ctk q8_0 -ctv q8_0 -ub 1024`):
 
 | Model | Workload | ROCm | Vulkan | SPASM | vs Best |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 115.4 | 119.0 | **`171.9`** | +44.5% |
-| Qwen3.8-27B | Prefill (`pp2048`, `d=128K`) | 34.8 | 57.5 | **`66.9`** | +16.3% |
-| Qwen3.8-27B | Decode (`tg128`, `d=0`) | 5.31 | 5.42 | **`5.46`** | +0.7% |
-| Qwen3.8-27B | Speculative (`MTP n=6`, short) | 17.92 | 17.40 | **`19.54`** | +9.0% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 233.1 | 268.7 | **`401.6`** | +49.5% |
-| Inkling-2-Mini | Prefill (`pp2048`, `d=256K`, `q8_0`) | 42.7 | 90.3 | **`137.5`** | +52.3% |
-| Inkling-2-Mini | Decode (`tg128`, `d=256K`, `q8_0`) | 4.46 | 8.22 | **`9.21`** | +12.0% |
-| Inkling-2-Mini | Speculative (`DFlash2 n=2`, long) | 14.68 | 16.85 | **`19.57`** | +16.1% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 110.1 | 107.5 | **`149.1`** | +35.4% |
-| Gemma-4-31B | Prefill (`pp2048`, `d=64K`) | 31.4 | 41.9 | **`54.9`** | +31.1% |
-| Gemma-4-31B | Decode (`tg128`, `d=0`) | 4.29 | 4.97 | **`5.03`** | +1.2% |
-| Gemma-4-31B | Speculative (`MTP n=6`, long) | 11.73 | 11.65 | **`14.50`** | +23.6% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 477.6 | 558.1 | **`683.4`** | +22.5% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`, `q8_0`) | 296.0 | 354.8 | **`492.9`** | +38.9% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 21.93 | 24.50 | **`26.53`** | +8.3% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`, `q8_0`) | 6.71 | 20.78 | **`23.98`** | +15.4% |
-| Qwen4-35B-A3B | Speculative (`MTP n=2`, long, `q8_0`) | 27.31 | 31.84 | **`32.91`** | +3.4% |
-| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 120.3 | 119.0 | **`186.3`** | +54.9% |
-| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=256K`, `q8_0`) | 47.4 | 56.1 | **`71.5`** | +27.4% |
-| Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=256K`, `q8_0`) | 4.48 | 5.32 | **`5.39`** | +1.3% |
-| Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 52.32 | 40.95 | **`64.99`** | +24.2% |
-| Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`, latency) | 17,540 ms | 13,481 ms | **`10,728 ms`** | +25.7% |
+| Qwen3.8-27B | Prefill (`pp2048`, `d=0`) | 113.0 | 120.6 | **`183.6`** | +52.3% |
+| Qwen3.8-27B | Decode (`tg128`, `d=0`) | 5.30 | 5.46 | **`5.56`** | +1.8% |
+| Qwen3.8-27B | Decode (`tg128`, `d=256K`) | 1.21 | 3.31 | **`3.44`** | +3.9% |
+| Qwen3.8-27B | Speculative (`MTP n=6`, long) | 9.79 | 9.67 | **`11.02`** | +12.6% |
+| Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 234.6 | 303.9 | **`429.3`** | +41.3% |
+| Inkling-2-Mini | Decode (`tg128`, `d=0`) | 18.68 | 19.20 | **`21.14`** | +10.1% |
+| Inkling-2-Mini | Decode (`tg128`, `d=256K`) | 4.51 | 8.40 | **`10.14`** | +20.7% |
+| Inkling-2-Mini | Vision (`mmproj`, `896×896`) | 3,574.6 ms | 3,187.4 ms | **`2,395.2 ms`** | +33.1% |
+| Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 95.4 | 106.8 | **`154.6`** | +44.7% |
+| Gemma-4-31B | Decode (`tg128`, `d=0`) | 4.79 | 5.06 | **`5.16`** | +2.0% |
+| Gemma-4-31B | Decode (`tg128`, `d=256K`) | 2.51 | TDR | **`2.92`** | +16.3% |
+| Gemma-4-31B | Speculative (`MTP n=6`, long) | 14.67 | 13.86 | **`19.90`** | +35.7% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 487.2 | 564.2 | **`722.3`** | +28.0% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`) | 298.6 | 360.9 | **`529.2`** | +46.6% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 22.21 | 24.89 | **`25.07`** | +0.7% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`) | 6.97 | 21.09 | **`23.89`** | +13.3% |
+| Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 118.6 | 130.9 | **`190.1`** | +45.3% |
+| Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 5.93 | 6.26 | **`6.41`** | +2.4% |
+| Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 14.55 | 9.41 | **`18.39`** | +26.4% |
+| Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`) | 17,780.9 ms | 13,128.5 ms | **`10,177.2 ms`** | +29.0% |
+| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=0`) | 270.6 | 282.2 | **`344.5`** | +22.1% |
+| NemoChonk-Nano-95B-A7B | Prefill (`pp512`, `d=1M`) | 16.8 | 57.8 | **`116.1`** | +101.0% |
+| NemoChonk-Nano-95B-A7B | Decode (`tg128`, `d=0`) | 20.64 | 23.88 | **`24.45`** | +2.4% |
+| NemoChonk-Nano-95B-A7B | Decode (`tg32`, `d=1M`) | 4.68 | 8.98 | **`14.25`** | +58.7% |
+| NemoChonk-Nano-95B-A7B | Vision (`mmproj`, `896×896`) | 8,244.3 ms | 7,231.7 ms | **`6,199.8 ms`** | +16.6% |
 
-On RDNA 3.5, SPASM wins **142 / 142 (100%)** test cells overall (**60 / 60** `llama-bench`, **44 / 44** `64K`–`256K` deep-context across all 5 models, **36 / 36** `llama-server`, and **2 / 2** multimodal vision), while matching or beating ROCm (`15 / 22`) and Vulkan (`14 / 22`) in CPU-referenced KL divergence across prefill and single-token decode (`f16` & `q8_0` KV). See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables (`f16` and `q8_0` KV, 0–256K depths, short/long speculative runs, vision benchmarks, and PPL/KLD fidelity verification) and full OS/hardware specifications.
+On RDNA 3.5, SPASM wins **98 / 106 (92.5%)** head-to-head cells across the standardized 6-model `q8_0` suite (**36 / 37** prefill, **35 / 37** decode, **12 / 12** `llama-server` plain, **9 / 12** speculative, **6 / 8** vision), with zero OOMs up to `256K` / `1M` and CPU-referenced KL divergence matching or beating ROCm and Vulkan across prefill and decode. See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables, KV cache quantization sweeps (`f16` / `q8_0` / `k8v4` / `k4v4`), and full PPL/KLD fidelity verification.
 
 ## Repository Layout
 
@@ -104,11 +115,11 @@ Point `GGML_BACKEND_PATH` to `build/libggml-spasm.so` (or its directory) and sel
 ```sh
 # Benchmark
 GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
-    llama-bench -m /path/to/model.gguf -dev SPASM0 -ngl 99 -fa 1
+    llama-bench -m /path/to/model.gguf -dev SPASM0 -fa on -ub 1024
 
 # Completion / server
 GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
-    llama-server -m /path/to/model.gguf -dev SPASM0 -ngl 99 -fa 1
+    llama-server -m /path/to/model.gguf -dev SPASM0 -fa on -ub 1024
 
 # Backend operator test suite
 GGML_BACKEND_PATH=$PWD/build/libggml-spasm.so \
