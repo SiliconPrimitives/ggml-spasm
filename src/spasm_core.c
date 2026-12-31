@@ -1593,6 +1593,58 @@ static void spasm_backend_drain_dma(struct spasm_ggml_backend_ctx * bctx) {
     bctx->async_staging_cursor = 0;
 }
 
+/* Release oversized transient scratch allocations (> 64 MiB) once the GPU is
+ * idle outside graph_compute so peak temporary spikes don't permanently pin VRAM. */
+#define SPASM_SCRATCH_RETAIN_CAP (64u << 20)
+
+static void spasm_trim_oversized_scratch(struct spasm_ggml_backend_ctx * bctx) {
+    if (!bctx || bctx->in_graph_compute || bctx->pending_dispatches > 0) {
+        return;
+    }
+    bool trimmed = false;
+    if (bctx->q8_1_scratch && bctx->q8_1_scratch_size > SPASM_SCRATCH_RETAIN_CAP) {
+        spasm_buffer_free(bctx->q8_1_scratch);
+        bctx->q8_1_scratch      = NULL;
+        bctx->q8_1_scratch_va   = 0;
+        bctx->q8_1_scratch_size = 0;
+        bctx->q8_1_valid        = false;
+        bctx->moe_tiles_valid   = false;
+        trimmed = true;
+    }
+    if (bctx->q8_1_glu_scratch && bctx->q8_1_glu_scratch_size > SPASM_SCRATCH_RETAIN_CAP) {
+        spasm_buffer_free(bctx->q8_1_glu_scratch);
+        bctx->q8_1_glu_scratch      = NULL;
+        bctx->q8_1_glu_scratch_va   = 0;
+        bctx->q8_1_glu_scratch_size = 0;
+        bctx->q8_1_glu_valid        = false;
+        trimmed = true;
+    }
+    if (bctx->src1_f32_scratch && bctx->src1_f32_scratch_size > SPASM_SCRATCH_RETAIN_CAP) {
+        spasm_buffer_free(bctx->src1_f32_scratch);
+        bctx->src1_f32_scratch      = NULL;
+        bctx->src1_f32_scratch_va   = 0;
+        bctx->src1_f32_scratch_size = 0;
+        trimmed = true;
+    }
+    if (bctx->dflash2_dyn_scratch && bctx->dflash2_dyn_scratch_size > SPASM_SCRATCH_RETAIN_CAP) {
+        spasm_buffer_free(bctx->dflash2_dyn_scratch);
+        bctx->dflash2_dyn_scratch      = NULL;
+        bctx->dflash2_dyn_scratch_va   = 0;
+        bctx->dflash2_dyn_scratch_size = 0;
+        trimmed = true;
+    }
+    if (bctx->p2p_staging && !bctx->p2p_in_flight && bctx->p2p_staging_size > SPASM_SCRATCH_RETAIN_CAP) {
+        spasm_buffer_free(bctx->p2p_staging);
+        bctx->p2p_staging      = NULL;
+        bctx->p2p_staging_va   = 0;
+        bctx->p2p_staging_size = 0;
+        trimmed = true;
+    }
+    if (trimmed) {
+        bctx->scratch_gen++;
+    }
+}
+
 void spasm_backend_synchronize(ggml_backend_t backend) {
     struct spasm_ggml_backend_ctx * bctx = (struct spasm_ggml_backend_ctx *)backend->context;
     if (bctx->pending_dispatches > 0) {
@@ -1605,6 +1657,7 @@ void spasm_backend_synchronize(ggml_backend_t backend) {
         bctx->sync_gen++;
     }
     spasm_backend_drain_dma(bctx);
+    spasm_trim_oversized_scratch(bctx);
 }
 
 static void spasm_backend_set_tensor_2d_async(

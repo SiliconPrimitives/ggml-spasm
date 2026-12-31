@@ -8079,7 +8079,7 @@ static void spasm_hash_cgraph(
     *out_hi = h1;
 }
 
-enum ggml_status spasm_backend_graph_compute(
+static enum ggml_status spasm_backend_graph_compute_impl(
     ggml_backend_t backend,
     struct ggml_cgraph * cgraph
 ) {
@@ -9521,6 +9521,17 @@ enum ggml_status spasm_backend_graph_compute(
     }
 
     return GGML_STATUS_SUCCESS;
+}
+
+enum ggml_status spasm_backend_graph_compute(
+    ggml_backend_t backend,
+    struct ggml_cgraph * cgraph
+) {
+    struct spasm_ggml_backend_ctx * bctx = (struct spasm_ggml_backend_ctx *)backend->context;
+    bctx->in_graph_compute = true;
+    enum ggml_status st = spasm_backend_graph_compute_impl(backend, cgraph);
+    bctx->in_graph_compute = false;
+    return st;
 }
 
 static inline bool opt_is_empty(const struct ggml_tensor * t) {

@@ -2587,6 +2587,7 @@ struct spasm_ggml_backend_ctx {
     bool     graph_skip_replay_capture;
     bool     graph_inval_kpool;
     bool     kpool_handled_this_node;
+    bool     in_graph_compute;
 
     struct spasm_kslot kslots[SPASM_KSLOT_HT_SIZE];
     uint32_t           kslot_count;
