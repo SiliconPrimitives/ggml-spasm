@@ -953,7 +953,9 @@ enum ggml_status op_flash_attn_ext_ex(
         (!need_576 || !any_ext || can_dequant_quant_kv) &&
         ((!k_q4 && !v_q4) || can_dequant_quant_kv) &&
         (nq >= 16u || (nq >= 2u && !can_gqa8 && (hq * b >= 16u || nq >= 4u))) &&
-        (dk % 16u == 0u) && (dv % 16u == 0u) &&
+        ((dk <= 128u && dv <= 128u && !k_q8 && !v_q8 && !k_q4 && !v_q4)
+            ? ((dk % 8u == 0u) && (dv % 8u == 0u))
+            : ((dk % 16u == 0u) && (dv % 16u == 0u))) &&
         ((!k_q8 && !k_q4) || (dk % 32u == 0u)) &&
         ((!v_q8 && !v_q4) || (dv % 32u == 0u)) &&
         (k->nb[1] <= (size_t)(UINT32_MAX / 32u)) &&

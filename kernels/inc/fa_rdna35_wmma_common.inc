@@ -563,7 +563,7 @@ kv_tile_next:
     v_mov_b32          v51, v50
 .endm
 
-.macro fa35w_epilogue_store_tile o_v, stg_v, off
+.macro fa35w_epilogue_store_tile o_v, stg_v, off, d_col=-1
     v_dual_mul_f32     v40, v50, v$(\o_v)   :: v_dual_mul_f32 v41, v51, v$(\o_v+1)
     v_dual_mul_f32     v42, v50, v$(\o_v+2) :: v_dual_mul_f32 v43, v51, v$(\o_v+3)
     v_dual_mul_f32     v44, v50, v$(\o_v+4) :: v_dual_mul_f32 v45, v51, v$(\o_v+5)
@@ -577,12 +577,26 @@ kv_tile_next:
     v_cndmask_b32      v$(\stg_v + k*2),   v$(40+k), v$(60+k), vcc_lo
     v_cndmask_b32      v$(\stg_v + k*2+1), v$(56+k), v$(44+k), vcc_lo
 .endr
+.if \d_col >= 0
+    s_and_b32          s59, s65, 0x0000ffff
+    s_cmp_lt_u32       $(\d_col + 8), s17
+    s_cselect_b32      s59, s65, s59
+    s_and_saveexec_b32 s58, s59
+.else
     s_and_saveexec_b32 s58, s65
+.endif
     global_store_b128  v48, v[$(\stg_v):$(\stg_v+3)], s[14:15] offset:$(\off)
     global_store_b128  v48, v[$(\stg_v+4):$(\stg_v+7)], s[14:15] offset:$(\off + 16)
     s_mov_b32          exec_lo, s58
 .else
+.if \d_col >= 0
+    s_and_b32          s59, s65, 0x0000ffff
+    s_cmp_lt_u32       $(\d_col + 8), s17
+    s_cselect_b32      s59, s65, s59
+    s_and_saveexec_b32 s58, s59
+.else
     s_and_saveexec_b32 s58, s65
+.endif
     global_store_b128  v48, v[40:43], s[14:15] offset:$(\off)
     global_store_b128  v48, v[44:47], s[14:15] offset:$(\off + 16)
     s_mov_b32          exec_lo, s58

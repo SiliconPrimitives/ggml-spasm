@@ -894,10 +894,14 @@ enum ggml_status op_mul_mat_ex(
         (src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0 && SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc32") != NULL)
     );
     const bool use_wmma_small_n = (N >= 2 && !has_multi_col_q8_1 && M >= 64);
+    const bool wmma_k_ok = (K >= 32) && (
+        (K % 32) == 0 ||
+        ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) && (K % 16) == 0)
+    );
     if (bctx->has_wmma_mm && bias == NULL && !no_f16_src1 &&
         (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || is_new_quant_wmma) &&
         ((N >= 16 && !prefer_mc_r35_n16 && !prefer_mc_r35_n32) || use_wmma_small_n) &&
-        K >= 32 && (K % 32) == 0 &&
+        wmma_k_ok &&
         (wmma_can_chunk_n ? can_3d_base : can_3d) &&
         src0->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
         src1->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
@@ -981,7 +985,7 @@ enum ggml_status op_mul_mat_ex(
                     .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
                     .ptr_b    = base_b + (uint64_t)n0  * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
                     .ptr_c    = base_c + (uint64_t)n0  * dst->nb[1]  + (uint64_t)i3 * dst->nb[3],
-                    .k        = (uint32_t)(K / 32),
+                    .k        = (uint32_t)(K / 32) | (((K & 16) != 0) ? 0x80000000u : 0u),
                     .nb01     = (uint32_t)src0->nb[1],
                     .nb02     = (uint32_t)src0->nb[2],
                     .nb11     = (uint32_t)src1->nb[1],
@@ -1080,7 +1084,7 @@ enum ggml_status op_mul_mat_ex(
                             .ptr_a    = f16_va,
                             .ptr_b    = base_b + (uint64_t)n0 * src1->nb[1],
                             .ptr_c    = base_c + (uint64_t)row0 * sizeof(float) + (uint64_t)n0 * dst->nb[1],
-                            .k        = (uint32_t)(K / 32),
+                            .k        = (uint32_t)(K / 32) | (((K & 16) != 0) ? 0x80000000u : 0u),
                             .nb01     = (uint32_t)f16_row_bytes,
                             .nb02     = 0u,
                             .nb11     = (uint32_t)src1->nb[1],

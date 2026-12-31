@@ -14,6 +14,8 @@
     ARCH_WGID_YZ       s5, s13
     s_load_b512        s[16:31], s[0:1], 0x0 $(ARCH_SCOPE_CU)
     ARCH_WAIT_KM       0
+    s_lshr_b32         s39, s22, 31        ; has_k16_tail (0 or 1)
+    s_and_b32          s22, s22, 0x7fffffff
     .if MM4_IS_BF16
     s_mov_b32          s32, 0x07060302
     .endif
@@ -195,10 +197,31 @@ pipe_loop:
 
 tail_buf0:
     MM4_64_WMMA_BODY lds_off=0, is_bf16=MM4_IS_BF16
-    s_branch           epilogue
+    s_branch           check_k16_tail
 
 tail_buf1:
     MM4_64_WMMA_BODY lds_off=10240, is_bf16=MM4_IS_BF16
+
+check_k16_tail:
+    s_cmp_eq_u32       s39, 0
+    s_cbranch_scc1     epilogue
+    ARCH_S_ADD_U32     s16, s16, 64
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
+.for _z, 2, 10, 2
+    v_dual_mov_b32     v$(_z), 0 :: v_dual_mov_b32 v$(_z+1), 0
+.endr
+.for _z, 64, 80, 2
+    v_dual_mov_b32     v$(_z), 0 :: v_dual_mov_b32 v$(_z+1), 0
+.endr
+    v_and_b32          v1, 1, v0           ; half (0..1)
+    v_cmp_eq_u32       vcc_lo, 0, v1
+    s_and_saveexec_b32 s40, vcc_lo
+    F16_64_LOAD_AB
+    s_mov_b32          exec_lo, s40
+    F16_64_STORE_AB 0
+    MM4_64_WMMA_BODY lds_off=0, is_bf16=MM4_IS_BF16
 
 epilogue:
     ARCH_WMMA_ACC_SHUFFLE 32, 4

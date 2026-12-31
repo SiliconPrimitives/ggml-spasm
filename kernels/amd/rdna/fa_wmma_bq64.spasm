@@ -65,13 +65,29 @@
     v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
 .endr
 .for i, 0, 8
+.for r, 56, (ARCH_IS_RDNA35 ? 72 : 64), 2
+    v_dual_mov_b32     v$(r), 0 :: v_dual_mov_b32 v$(r+1), 0
+.endr
+.if ARCH_IS_RDNA35
     v_cmp_gt_u32       vcc_lo, s18, v6          ; q_row < nq
     s_and_saveexec_b32 s66, vcc_lo
     global_load_b128   v[56:59], v51, s[4:5] offset:$(i*64)
     global_load_b128   v[60:63], v51, s[4:5] offset:$(i*64+16)
-.if ARCH_IS_RDNA35
+    s_cmp_lt_u32       $(i*16+8), s16
+    s_cbranch_scc0     q_vgpr_hi_skip_$(i)
     global_load_b128   v[64:67], v51, s[4:5] offset:$(i*64+32)
     global_load_b128   v[68:71], v51, s[4:5] offset:$(i*64+48)
+q_vgpr_hi_skip_$(i):
+.else
+    v_lshlrev_b32      v48, 3, v3               ; half * 8
+    v_add_nc_u32       v48, $(i*16), v48        ; i*16 + half*8
+    v_cmp_gt_u32       vcc_lo, s16, v48         ; d < dk
+    s_mov_b32          s65, vcc_lo
+    v_cmp_gt_u32       vcc_lo, s18, v6          ; q_row < nq
+    s_and_b32          s65, s65, vcc_lo
+    s_and_saveexec_b32 s66, s65
+    global_load_b128   v[56:59], v51, s[4:5] offset:$(i*64)
+    global_load_b128   v[60:63], v51, s[4:5] offset:$(i*64+16)
 .endif
     ARCH_WAIT_LOAD     0
 .for k, 0, (ARCH_IS_RDNA35 ? 8 : 4)
@@ -322,11 +338,7 @@ k_loads_issued:
 k_dequant_done:
 .for i, 0, $(FA_N_K_CHUNKS)
     .set _r, 16 + i * 4 + (i / 4) * 8 + (i / 6) * 8
-    v_add_nc_u32       v50, $(i*32), v49
-    v_cmp_gt_u32       vcc_lo, s16, v50
-    s_and_saveexec_b32 s65, vcc_lo
     ds_store_b128      v11, v[$(_r):$(_r+3)] offset:$(i*64)
-    s_mov_b32          exec_lo, s65
 .if i < (FA_N_K_CHUNKS - 1)
     s_cmp_ge_u32       $((i+1)*32), s16
     s_cbranch_scc1     k_lds_load_done
@@ -607,15 +619,9 @@ o_rescale_done:
 .endif
 .endr
 v_dequant_done:
-    v_and_b32          v52, 7, v0
-    v_lshlrev_b32      v52, 3, v52              ; (tid & 7) * 8
 .for i, 0, $(FA_N_V_CHUNKS)
     .set _r, 32 + i * 8 + (i / 2) * 8
-    v_add_nc_u32       v53, $(i*64), v52
-    v_cmp_gt_u32       vcc_lo, s17, v53
-    s_and_saveexec_b32 s65, vcc_lo
     fa35w_v_transpose_store $(_r), $(_r+4), $(i*5120)
-    s_mov_b32          exec_lo, s65
 .if i < (FA_N_V_CHUNKS - 1)
     s_cmp_ge_u32       $((i+1)*64), s17
     s_cbranch_scc1     v_lds_load_done
@@ -656,7 +662,7 @@ epilogue_no_sinks:
     v_cmp_ne_u32       vcc_lo, 0, v3            ; half == 1
     s_mov_b32          s66, vcc_lo
 .for i, 0, $(FA_N_O_TILES)
-    fa35w_epilogue_store_tile $(80+i*8), 64, $(i*64)
+    fa35w_epilogue_store_tile $(80+i*8), 64, $(i*64), $(i*16)
 .if i < (FA_N_O_TILES - 1)
     s_cmp_ge_u32       $((i+1)*16), s17
     s_cbranch_scc1     epilogue_store_done

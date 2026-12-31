@@ -13,6 +13,8 @@
 
     MM4_HEADER
     MM4_PROLOGUE_PTRS is_bf16=MM4_IS_BF16
+    s_lshr_b32         s39, s22, 31        ; has_k16_tail (0 or 1)
+    s_and_b32          s22, s22, 0x7fffffff
 
     v_mul_lo_u32       v10, v3, s23
     v_lshlrev_b32      v4, 5, v2
@@ -66,8 +68,31 @@ pipe_loop:
 
 tail_buf0:
     MM4_WMMA_STEP 0, is_bf16=MM4_IS_BF16
-    s_branch           epilogue
+    s_branch           check_k16_tail
 
 tail_buf1:
     MM4_WMMA_STEP 1, is_bf16=MM4_IS_BF16
+
+check_k16_tail:
+    s_cmp_eq_u32       s39, 0
+    s_cbranch_scc1     epilogue
+    ARCH_S_ADD_U32     s16, s16, 64
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
+.for _z, 2, 10, 2
+    v_dual_mov_b32     v$(_z), 0 :: v_dual_mov_b32 v$(_z+1), 0
+.endr
+.for _z, 0, 16, 2
+    v_dual_mov_b32     v$(MM4_B_BASE+_z), 0 :: v_dual_mov_b32 v$(MM4_B_BASE+_z+1), 0
+.endr
+    v_and_b32          v1, 1, v0           ; half (0..1)
+    v_cmp_eq_u32       vcc_lo, 0, v1
+    s_and_saveexec_b32 s40, vcc_lo
+    F16_LOAD_A
+    MM4_LOAD_B
+    s_mov_b32          exec_lo, s40
+    F16_STORE_A 0
+    MM4_STORE_B_NO_ADV 0, is_bf16=MM4_IS_BF16
+    MM4_WMMA_STEP 0, is_bf16=MM4_IS_BF16
     MM4_EPILOGUE
