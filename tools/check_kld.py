@@ -179,17 +179,20 @@ def run_backend_kld(
     vulkan_bin: str,
     rocm_bin: str,
     spasm_so: str,
+    rocm_dev: str = "ROCm0",
+    vulkan_dev: str = "Vulkan0",
+    spasm_dev: str = "SPASM0",
 ) -> Dict[str, object]:
     env = os.environ.copy()
     if backend == "rocm":
         binary = rocm_bin
-        device = "ROCm0"
+        device = rocm_dev
     elif backend == "vulkan":
         binary = vulkan_bin
-        device = "Vulkan0"
+        device = vulkan_dev
     elif backend == "spasm":
         binary = vulkan_bin
-        device = "SPASM0"
+        device = spasm_dev
         env["GGML_BACKEND_PATH"] = spasm_so
     else:
         raise ValueError(f"Unknown backend: {backend}")
@@ -221,8 +224,8 @@ def run_backend_kld(
         model_path,
         "-dev",
         device,
-        "-ngl",
-        "999",
+        "-fit",
+        "off",
         "-t",
         str(threads),
         "-c",
@@ -311,6 +314,10 @@ def main() -> int:
     ap.add_argument("--vulkan-bin", default=DEFAULT_VULKAN_BIN)
     ap.add_argument("--rocm-bin", default=DEFAULT_ROCM_BIN)
     ap.add_argument("--spasm-so", default=DEFAULT_SPASM_SO)
+    ap.add_argument("--rocm-dev", default="ROCm0")
+    ap.add_argument("--vulkan-dev", default="Vulkan0")
+    ap.add_argument("--spasm-dev", default="SPASM0")
+    ap.add_argument("--model-override", action="append", default=[], help="Override model path as key=/path/to/model.gguf")
     ap.add_argument("--rebuild-baseline", action="store_true")
     ap.add_argument("--delete-baseline", action="store_true")
     ap.add_argument("--json", dest="json_out", default="")
@@ -324,11 +331,17 @@ def main() -> int:
     all_rows: List[Dict[str, object]] = []
     baseline_dir = Path(args.baseline_dir)
 
+    model_overrides: Dict[str, str] = {}
+    for item in args.model_override:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            model_overrides[k.strip()] = v.strip()
+
     for mk in model_keys:
         if mk not in DEFAULT_MODELS:
             raise ValueError(f"Unknown model key '{mk}'. Valid: {', '.join(DEFAULT_MODELS)}")
         minfo = DEFAULT_MODELS[mk]
-        mpath = minfo["path"]
+        mpath = model_overrides.get(mk, minfo["path"])
         label = minfo["label"]
         if not Path(mpath).exists():
             raise FileNotFoundError(f"Model not found: {mpath}")
@@ -377,6 +390,9 @@ def main() -> int:
                         vulkan_bin=args.vulkan_bin,
                         rocm_bin=args.rocm_bin,
                         spasm_so=args.spasm_so,
+                        rocm_dev=args.rocm_dev,
+                        vulkan_dev=args.vulkan_dev,
+                        spasm_dev=args.spasm_dev,
                     )
                     row = {
                         "model": mk,

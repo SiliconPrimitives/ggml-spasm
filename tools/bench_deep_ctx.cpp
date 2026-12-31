@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdexcept>
@@ -24,6 +25,68 @@ static double now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static bool read_amdgpu_temp_c(double & temp_c) {
+    DIR * dir = opendir("/sys/class/hwmon");
+    if (!dir) return false;
+    bool found = false;
+    struct dirent * ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (strncmp(ent->d_name, "hwmon", 5) != 0) continue;
+        std::string base = std::string("/sys/class/hwmon/") + ent->d_name;
+        FILE * fn = std::fopen((base + "/name").c_str(), "r");
+        if (!fn) continue;
+        char buf[64] = {0};
+        bool is_amd = (std::fgets(buf, sizeof(buf), fn) != nullptr && strncmp(buf, "amdgpu", 6) == 0);
+        std::fclose(fn);
+        if (!is_amd) continue;
+        FILE * ft = std::fopen((base + "/temp1_input").c_str(), "r");
+        if (!ft) continue;
+        long mc = 0;
+        if (std::fscanf(ft, "%ld", &mc) == 1 && mc > 0) {
+            temp_c = mc / 1000.0;
+            found = true;
+        }
+        std::fclose(ft);
+        if (found) break;
+    }
+    closedir(dir);
+    return found;
+}
+
+static void cooldown_if_configured(const char * label) {
+    const char * s_target = std::getenv("BENCH_DEEP_CTX_COOL_TEMP");
+    if (!s_target || !s_target[0]) return;
+    double target_c = std::atof(s_target);
+    if (target_c <= 0.0) return;
+    const char * s_fb = std::getenv("BENCH_DEEP_CTX_COOL_FALLBACK");
+    const char * s_to = std::getenv("BENCH_DEEP_CTX_COOL_TIMEOUT");
+    double fallback_s = (s_fb && s_fb[0]) ? std::atof(s_fb) : 30.0;
+    double timeout_s  = (s_to && s_to[0]) ? std::atof(s_to) : 60.0;
+
+    double t_c = 0.0;
+    if (!read_amdgpu_temp_c(t_c)) {
+        fprintf(stderr, "[cool:%s] temp unavailable, sleeping %.0fs\n", label, fallback_s);
+        usleep((useconds_t)(fallback_s * 1e6));
+        return;
+    }
+    if (t_c <= target_c) return;
+    double t0 = now_s();
+    while (t_c > target_c) {
+        double elapsed = now_s() - t0;
+        if (elapsed >= timeout_s) {
+            fprintf(stderr, "[cool:%s] timeout %.1fs -> %.1fC\n", label, elapsed, t_c);
+            return;
+        }
+        usleep(1000000);
+        if (!read_amdgpu_temp_c(t_c)) {
+            fprintf(stderr, "[cool:%s] temp read lost, sleeping %.0fs\n", label, fallback_s);
+            usleep((useconds_t)(fallback_s * 1e6));
+            return;
+        }
+    }
+    fprintf(stderr, "[cool:%s] %.1fs -> %.1fC\n", label, now_s() - t0, t_c);
 }
 
 struct Reader {
@@ -367,20 +430,34 @@ int main(int argc, char ** argv) {
 #endif
     ggml_backend_load_all();
     const char * bp = std::getenv("GGML_BACKEND_PATH");
-    if (bp && bp[0] && (strcmp(dev_name, "auto") == 0 || !ggml_backend_dev_by_name(dev_name))) {
+    if (bp && bp[0]) {
         ggml_backend_load(bp);
     }
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 99;
-    ggml_backend_dev_t devs[2] = { nullptr, nullptr };
+    mparams.n_gpu_layers = -1;
+    mparams.split_mode   = LLAMA_SPLIT_MODE_LAYER;
+    ggml_backend_dev_t devs[16] = { nullptr };
     if (strcmp(dev_name, "auto") != 0) {
-        devs[0] = ggml_backend_dev_by_name(dev_name);
-        if (!devs[0]) {
-            fprintf(stderr, "Device %s not found\n", dev_name);
-            return 1;
+        size_t ndev = 0;
+        std::string s(dev_name);
+        size_t pos = 0;
+        while (pos <= s.size() && ndev + 1 < 16) {
+            size_t comma = s.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+            if (!tok.empty()) {
+                ggml_backend_dev_t d = ggml_backend_dev_by_name(tok.c_str());
+                if (!d) {
+                    fprintf(stderr, "Device %s not found\n", tok.c_str());
+                    return 1;
+                }
+                devs[ndev++] = d;
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
         }
+        devs[ndev] = nullptr;
         mparams.devices = devs;
     }
 
@@ -419,7 +496,7 @@ int main(int argc, char ** argv) {
     }
 
     // 2. Expand to target depth
-    const bool use_disk_state = (depth >= 524288u);
+    const bool use_disk_state = (depth >= 262144u);
     std::string state_file_path;
     std::vector<uint8_t> exp_buf;
     double state_gib = 0.0;
@@ -519,6 +596,7 @@ int main(int argc, char ** argv) {
     }
 
     // 4. Timed tg at depth
+    cooldown_if_configured("pre-tg");
     double best_tg = 0.0;
     for (int r = 0; r < reps; ++r) {
         int tg_pos = (int)depth;
