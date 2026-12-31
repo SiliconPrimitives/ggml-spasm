@@ -229,7 +229,6 @@ enum ggml_status op_flash_attn_ext_ex(
         (uint32_t)mask->ne[0] == nkv && (uint32_t)mask->ne[1] >= nq && mask->ne[2] == 1 &&
         nkv >= 4096u && (uint64_t)nkv >= 2u * (uint64_t)n_kv_max &&
         !k_bf16 && !v_bf16 && !q_f16 &&
-        (!need_512 || (!k_q4 && !v_q4)) &&
         rk2 == rv2 && rk2 >= 1u &&
         sparse_y_groups_64 > 0u && sparse_y_groups_64 <= 65535u && b <= 65535u &&
         dk <= 512u && dv <= 512u &&
@@ -809,16 +808,13 @@ enum ggml_status op_flash_attn_ext_ex(
         );
     }
 
-    /* High-GQA + query-token-folded WMMA split-KV path (nq=1..16, F16/Q8_0/Q4_0(D<=128) KV, optional has_bias) */
+    /* High-GQA + query-token-folded WMMA split-KV path (nq=1..16, F16/Q8_0/Q4_0 KV, optional has_bias) */
     const uint32_t total_gqa_rows = nq * rk2;
     const uint32_t tiles_per_kv   = (total_gqa_rows + 15u) / 16u;
     const uint32_t n_wmma_y_groups = hkv * tiles_per_kv;
-    const bool gqa_wmma_r35_128_ok =
-        !need_512 && dk <= 128u && dv <= 128u &&
-        SPASM_K(bctx, "flash_attn_gqa_wmma_128") != NULL;
     const bool can_gqa_wmma =
         (SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0") != NULL && SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0") != NULL) &&
-        !k_bf16 && !v_bf16 && ((!k_q4 && !v_q4) || gqa_wmma_r35_128_ok) &&
+        !k_bf16 && !v_bf16 &&
         nq >= 1u && (nq <= 16u || (nq <= 32u && rk2 >= 8u)) &&
         rk2 == rv2 && rk2 >= 1u && (rk2 >= 2u || nq >= 2u) &&
         n_wmma_y_groups > 0u && n_wmma_y_groups <= 65535u && b <= 65535u &&

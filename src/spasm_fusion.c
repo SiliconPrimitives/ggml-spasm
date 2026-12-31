@@ -3706,11 +3706,8 @@ static bool can_fuse_top_k_mask_fa(
             const uint32_t rk2 = (uint32_t)(q->ne[2] / k->ne[2]);
             const uint32_t rv2 = (uint32_t)(q->ne[2] / v->ne[2]);
             const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
-            const bool need_512 = (dk > 256u || dv > 256u);
-            const bool k_ok = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 ||
-                               (!need_512 && k->type == GGML_TYPE_Q4_0));
-            const bool v_ok = (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0 ||
-                               (!need_512 && v->type == GGML_TYPE_Q4_0));
+            const bool k_ok = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0);
+            const bool v_ok = (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0);
             const bool nq_ok = (nq == 1u) || (nq >= 1u && blocks == NULL && extra == NULL);
             const uint32_t sparse_tiles_per_kv = (rk2 + 15u) / 16u;
             const uint64_t sparse_y_groups_64  = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sparse_tiles_per_kv;

@@ -27,36 +27,22 @@
 .endif
 .endm
 
-; Dequantize 2x i32 (8x i8) in (q0, q1) with f32 scale sc -> 4x packed f16 v[44:47]
+; Dequantize 2x i32 (8x i8) in (q0, q1) with pk_f16 scale sc -> 4x packed f16 v[44:47]
 .macro fa_k_dequant_q8 q0, q1, sc
-    v_bfe_i32          v77, \q0, 0, 8
-    v_bfe_i32          v78, \q0, 8, 8
-    v_cvt_f32_i32      v77, v77
-    v_cvt_f32_i32      v78, v78
-    v_mul_f32          v77, v77, \sc
-    v_mul_f32          v78, v78, \sc
-    v_cvt_pk_rtz_f16_f32 v44, v77, v78
-    v_bfe_i32          v77, \q0, 16, 8
-    v_ashrrev_i32      v78, 24, \q0
-    v_cvt_f32_i32      v77, v77
-    v_cvt_f32_i32      v78, v78
-    v_mul_f32          v77, v77, \sc
-    v_mul_f32          v78, v78, \sc
-    v_cvt_pk_rtz_f16_f32 v45, v77, v78
-    v_bfe_i32          v77, \q1, 0, 8
-    v_bfe_i32          v78, \q1, 8, 8
-    v_cvt_f32_i32      v77, v77
-    v_cvt_f32_i32      v78, v78
-    v_mul_f32          v77, v77, \sc
-    v_mul_f32          v78, v78, \sc
-    v_cvt_pk_rtz_f16_f32 v46, v77, v78
-    v_bfe_i32          v77, \q1, 16, 8
-    v_ashrrev_i32      v78, 24, \q1
-    v_cvt_f32_i32      v77, v77
-    v_cvt_f32_i32      v78, v78
-    v_mul_f32          v77, v77, \sc
-    v_mul_f32          v78, v78, \sc
-    v_cvt_pk_rtz_f16_f32 v47, v77, v78
+    v_xor_b32          v77, 0x80808080, \q0
+    v_perm_b32         v44, s101, v77, s102
+    v_perm_b32         v45, s101, v77, s103
+    v_pk_add_f16       v44, v44, s105
+    v_pk_add_f16       v45, v45, s105
+    v_pk_mul_f16       v44, v44, \sc
+    v_pk_mul_f16       v45, v45, \sc
+    v_xor_b32          v77, 0x80808080, \q1
+    v_perm_b32         v46, s101, v77, s102
+    v_perm_b32         v47, s101, v77, s103
+    v_pk_add_f16       v46, v46, s105
+    v_pk_add_f16       v47, v47, s105
+    v_pk_mul_f16       v46, v46, \sc
+    v_pk_mul_f16       v47, v47, \sc
 .endm
 
 ; Dequantize Q4_0 nibbles (lo if shift==0, hi if shift==4) in (q0, q1) with pk_f16 scale sc -> v[44:47]
@@ -220,22 +206,200 @@ k_f16_tail:
 .endif
 .endm
 
-; Rolled Q8_0 K path (32 dims/iter)
+; Fast full-tile (double-buffered on RDNA 4) + guarded tail Q8_0 K path (32 dims/iter)
 .macro fa_wmma_k_q8_path is_sparse, has_q4=0
 k_q8_path:
     v_cmp_ne_u32       vcc_lo, 0, v3
     s_mov_b32          s66, vcc_lo              ; mask_half1
+.if !\is_sparse
+    ARCH_S_ADD_U32     s58, s57, 32
+    s_cmp_ge_u32       s49, s58
+    s_cbranch_scc0     k_q8_tail
+.endif
+    s_mov_b64          s[86:87], s[6:7]
+    v_mov_b32          v79, v8
+.if !ARCH_IS_RDNA35
+    ; RDNA 4: Double-buffered Q8_0 K (buf A: v[32:39],v40,v41; buf B: v[48:55],v60,v61)
+    s_mov_b32          s91, 32
+    s_clause           0x5
+    global_load_u16    v40, v6, s[6:7] offset:0
+    global_load_b64    v[32:33], v7, s[6:7] offset:0
+    global_load_b64    v[34:35], v7, s[6:7] offset:16
 .if \is_sparse
-    s_mov_b32          s58, 0xffffffff          ; sparse idx_safe always valid
-    s_mov_b32          s59, 0xffffffff
+    global_load_u16    v41, v72, s[6:7] offset:0
+    global_load_b64    v[36:37], v15, s[6:7] offset:0
+    global_load_b64    v[38:39], v15, s[6:7] offset:16
 .else
+    global_load_u16    v41, v6, s[60:61] offset:0
+    global_load_b64    v[36:37], v7, s[60:61] offset:0
+    global_load_b64    v[38:39], v7, s[60:61] offset:16
+.endif
+    ds_load_b128       v[56:59], v79 offset:0
+kq8_loop:
+    s_cmp_ge_u32       s91, s84
+    s_cbranch_scc1     kq8_last_even
+    s_clause           0x5
+    global_load_u16    v60, v6, s[6:7] offset:34
+    global_load_b64    v[48:49], v7, s[6:7] offset:34
+    global_load_b64    v[50:51], v7, s[6:7] offset:50
+.if \is_sparse
+    global_load_u16    v61, v72, s[6:7] offset:34
+    global_load_b64    v[52:53], v15, s[6:7] offset:34
+    global_load_b64    v[54:55], v15, s[6:7] offset:50
+.else
+    global_load_u16    v61, v6, s[60:61] offset:34
+    global_load_b64    v[52:53], v7, s[60:61] offset:34
+    global_load_b64    v[54:55], v7, s[60:61] offset:50
+.endif
+    ARCH_WAIT_LOAD     6
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    fa_k_dequant_q8 v32, v33, v40
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v36, v37, v41
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q8 v34, v35, v40
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v38, v39, v41
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    v_add_nc_u32       v79, 64, v79
+    ds_load_b128       v[56:59], v79 offset:0
+    ARCH_S_ADD_U32     s91, s91, 32
+    s_cmp_ge_u32       s91, s84
+    s_cbranch_scc1     kq8_last_odd
+    ARCH_S_ADD_U32     s6, s6, 68
+    ARCH_S_ADDC_U32    s7, s7, 0
+.if !\is_sparse
+    ARCH_S_ADD_U32     s60, s60, 68
+    ARCH_S_ADDC_U32    s61, s61, 0
+.endif
+    s_clause           0x5
+    global_load_u16    v40, v6, s[6:7] offset:0
+    global_load_b64    v[32:33], v7, s[6:7] offset:0
+    global_load_b64    v[34:35], v7, s[6:7] offset:16
+.if \is_sparse
+    global_load_u16    v41, v72, s[6:7] offset:0
+    global_load_b64    v[36:37], v15, s[6:7] offset:0
+    global_load_b64    v[38:39], v15, s[6:7] offset:16
+.else
+    global_load_u16    v41, v6, s[60:61] offset:0
+    global_load_b64    v[36:37], v7, s[60:61] offset:0
+    global_load_b64    v[38:39], v7, s[60:61] offset:16
+.endif
+    ARCH_WAIT_LOAD     6
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v60, v60, v60
+    v_pack_b32_f16     v61, v61, v61
+    fa_k_dequant_q8 v48, v49, v60
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v52, v53, v61
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q8 v50, v51, v60
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v54, v55, v61
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    v_add_nc_u32       v79, 64, v79
+    ds_load_b128       v[56:59], v79 offset:0
+    ARCH_S_ADD_U32     s91, s91, 32
+    s_branch           kq8_loop
+kq8_last_even:
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    fa_k_dequant_q8 v32, v33, v40
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v36, v37, v41
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q8 v34, v35, v40
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v38, v39, v41
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    s_mov_b64          s[6:7], s[86:87]
+    s_branch           wmma1_done
+kq8_last_odd:
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v60, v60, v60
+    v_pack_b32_f16     v61, v61, v61
+    fa_k_dequant_q8 v48, v49, v60
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v52, v53, v61
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q8 v50, v51, v60
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q8 v54, v55, v61
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    s_mov_b64          s[6:7], s[86:87]
+    s_branch           wmma1_done
+.else
+    ; RDNA 3.5: Fast unguarded full-tile Q8_0 K with magic FP16 dequant
+.rfor b, ctr=s91, limit=s84, step=32, unroll=1, max=256
+.rbody
+    s_clause           0x5
+    global_load_u16    v40, v6, s[6:7] offset:$(34*b)
+    global_load_b64    v[32:33], v7, s[6:7] offset:$(34*b)
+    global_load_b64    v[34:35], v7, s[6:7] offset:$(34*b+16)
+.if \is_sparse
+    global_load_u16    v41, v72, s[6:7] offset:$(34*b)
+    global_load_b64    v[36:37], v15, s[6:7] offset:$(34*b)
+    global_load_b64    v[38:39], v15, s[6:7] offset:$(34*b+16)
+.else
+    global_load_u16    v41, v6, s[60:61] offset:$(34*b)
+    global_load_b64    v[36:37], v7, s[60:61] offset:$(34*b)
+    global_load_b64    v[38:39], v7, s[60:61] offset:$(34*b+16)
+.endif
+    ds_load_b128       v[56:59], v79 offset:$(64*b)
+    ds_load_b128       v[60:63], v79 offset:$(64*b+16)
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    fa_k_dequant_q8 v32, v33, v40
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 16
+    fa_k_dequant_q8 v36, v37, v41
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 24
+    ds_load_b128       v[56:59], v79 offset:$(64*b+32)
+    ds_load_b128       v[60:63], v79 offset:$(64*b+48)
+    fa_k_dequant_q8 v34, v35, v40
+    ARCH_WAIT_DS       0
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 16
+    fa_k_dequant_q8 v38, v39, v41
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 24
+.rstep
+    ARCH_S_ADD_U32     s6, s6, 34
+    ARCH_S_ADDC_U32    s7, s7, 0
+.if !\is_sparse
+    ARCH_S_ADD_U32     s60, s60, 34
+    ARCH_S_ADDC_U32    s61, s61, 0
+.endif
+    v_add_nc_u32       v79, 64, v79
+.rfini
+    s_mov_b64          s[6:7], s[86:87]
+.endrfor
+    s_branch           wmma1_done
+.endif
+.if !\is_sparse
+k_q8_tail:
     v_add_nc_u32       v75, s57, v2
     v_cmp_gt_u32       vcc_lo, s49, v75
     s_mov_b32          s58, vcc_lo              ; valid_k_lo
     v_add_nc_u32       v76, 16, v75
     v_cmp_gt_u32       vcc_lo, s49, v76
     s_mov_b32          s59, vcc_lo              ; valid_k_hi
-.endif
 .rfor b, ctr=s91, limit=s84, step=32, unroll=1, max=256
 .rinit
     s_mov_b64          s[86:87], s[6:7]
@@ -252,15 +416,9 @@ k_q8_path:
     global_load_b64    v[34:35], v7, s[6:7] offset:$(34*b+16)
     s_mov_b32          exec_lo, s65
     s_and_saveexec_b32 s65, s59
-.if \is_sparse
-    global_load_u16    v41, v72, s[6:7] offset:$(34*b)
-    global_load_b64    v[36:37], v15, s[6:7] offset:$(34*b)
-    global_load_b64    v[38:39], v15, s[6:7] offset:$(34*b+16)
-.else
     global_load_u16    v41, v6, s[60:61] offset:$(34*b)
     global_load_b64    v[36:37], v7, s[60:61] offset:$(34*b)
     global_load_b64    v[38:39], v7, s[60:61] offset:$(34*b+16)
-.endif
     s_mov_b32          exec_lo, s65
     ds_load_b128       v[56:59], v79 offset:$(64*b)
 .if ARCH_IS_RDNA35
@@ -268,8 +426,8 @@ k_q8_path:
 .endif
     ARCH_WAIT_LOAD     0
     ARCH_WAIT_DS       0
-    v_cvt_f32_f16      v40, v40
-    v_cvt_f32_f16      v41, v41
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
     fa_k_dequant_q8 v32, v33, v40
     s_mov_b32          vcc_lo, s66
     fa_k_perm_fma 44, 16
@@ -288,12 +446,10 @@ k_q8_path:
     s_mov_b32          vcc_lo, s66
     fa_k_perm_fma 44, 24
 .rstep
-    ARCH_S_ADD_U32          s6, s6, 34
-    ARCH_S_ADDC_U32         s7, s7, 0
-.if !\is_sparse
-    ARCH_S_ADD_U32          s60, s60, 34
-    ARCH_S_ADDC_U32         s61, s61, 0
-.endif
+    ARCH_S_ADD_U32     s6, s6, 34
+    ARCH_S_ADDC_U32    s7, s7, 0
+    ARCH_S_ADD_U32     s60, s60, 34
+    ARCH_S_ADDC_U32    s61, s61, 0
     v_add_nc_u32       v79, 64, v79
 .rfini
     s_mov_b64          s[6:7], s[86:87]
@@ -301,23 +457,208 @@ k_q8_path:
 .if \has_q4
     s_branch           wmma1_done
 .endif
+.endif
 .endm
 
-; Rolled Q4_0 K path for sparse_wmma_256
-.macro fa_wmma_k_q4_path
+; Fast full-tile (double-buffered on RDNA 4) + guarded tail Q4_0 K path (dense & sparse, D<=512)
+.macro fa_wmma_k_q4_path is_sparse
 k_q4_path:
     v_cmp_ne_u32       vcc_lo, 0, v3
     s_mov_b32          s66, vcc_lo              ; mask_half1
+.if !\is_sparse
+    ARCH_S_ADD_U32     s58, s57, 32
+    s_cmp_ge_u32       s49, s58
+    s_cbranch_scc0     k_q4_tail
+.endif
+    s_mov_b64          s[86:87], s[6:7]
+    v_mov_b32          v79, v8
+.if !ARCH_IS_RDNA35
+    ; RDNA 4: Double-buffered Q4_0 K (buf A: v[32:33],v[36:37],v40,v41; buf B: v[48:49],v[52:53],v60,v61)
+    s_mov_b32          s91, 32
+    s_clause           0x3
+    global_load_u16    v40, v6, s[6:7] offset:0
+    global_load_b64    v[32:33], v7, s[6:7] offset:0
+.if \is_sparse
+    global_load_u16    v41, v72, s[6:7] offset:0
+    global_load_b64    v[36:37], v15, s[6:7] offset:0
+.else
+    global_load_u16    v41, v6, s[60:61] offset:0
+    global_load_b64    v[36:37], v7, s[60:61] offset:0
+.endif
+    ds_load_b128       v[56:59], v79 offset:0
+kq4_loop:
+    s_cmp_ge_u32       s91, s84
+    s_cbranch_scc1     kq4_last_even
+    s_clause           0x3
+    global_load_u16    v60, v6, s[6:7] offset:18
+    global_load_b64    v[48:49], v7, s[6:7] offset:18
+.if \is_sparse
+    global_load_u16    v61, v72, s[6:7] offset:18
+    global_load_b64    v[52:53], v15, s[6:7] offset:18
+.else
+    global_load_u16    v61, v6, s[60:61] offset:18
+    global_load_b64    v[52:53], v7, s[60:61] offset:18
+.endif
+    ARCH_WAIT_LOAD     4
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    fa_k_dequant_q4 v32, v33, v40, 0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v36, v37, v41, 0
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q4 v32, v33, v40, 4
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v36, v37, v41, 4
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    v_add_nc_u32       v79, 64, v79
+    ds_load_b128       v[56:59], v79 offset:0
+    ARCH_S_ADD_U32     s91, s91, 32
+    s_cmp_ge_u32       s91, s84
+    s_cbranch_scc1     kq4_last_odd
+    ARCH_S_ADD_U32     s6, s6, 36
+    ARCH_S_ADDC_U32    s7, s7, 0
+.if !\is_sparse
+    ARCH_S_ADD_U32     s60, s60, 36
+    ARCH_S_ADDC_U32    s61, s61, 0
+.endif
+    s_clause           0x3
+    global_load_u16    v40, v6, s[6:7] offset:0
+    global_load_b64    v[32:33], v7, s[6:7] offset:0
+.if \is_sparse
+    global_load_u16    v41, v72, s[6:7] offset:0
+    global_load_b64    v[36:37], v15, s[6:7] offset:0
+.else
+    global_load_u16    v41, v6, s[60:61] offset:0
+    global_load_b64    v[36:37], v7, s[60:61] offset:0
+.endif
+    ARCH_WAIT_LOAD     4
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v60, v60, v60
+    v_pack_b32_f16     v61, v61, v61
+    fa_k_dequant_q4 v48, v49, v60, 0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v52, v53, v61, 0
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q4 v48, v49, v60, 4
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v52, v53, v61, 4
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    v_add_nc_u32       v79, 64, v79
+    ds_load_b128       v[56:59], v79 offset:0
+    ARCH_S_ADD_U32     s91, s91, 32
+    s_branch           kq4_loop
+kq4_last_even:
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    fa_k_dequant_q4 v32, v33, v40, 0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v36, v37, v41, 0
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q4 v32, v33, v40, 4
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v36, v37, v41, 4
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    s_mov_b64          s[6:7], s[86:87]
+    s_branch           wmma1_done
+kq4_last_odd:
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v60, v60, v60
+    v_pack_b32_f16     v61, v61, v61
+    fa_k_dequant_q4 v48, v49, v60, 0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v52, v53, v61, 0
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    ds_load_b128       v[56:59], v79 offset:32
+    fa_k_dequant_q4 v48, v49, v60, 4
+    ARCH_WAIT_DS       0
+    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
+    fa_k_dequant_q4 v52, v53, v61, 4
+    v_wmma_f32_16x16x16_f16 v[24:31], v[44:47], v[56:59], v[24:31]
+    s_mov_b64          s[6:7], s[86:87]
+    s_branch           wmma1_done
+.else
+.rfor b, ctr=s91, limit=s84, step=32, unroll=1, max=256
+.rbody
+    s_clause           0x3
+    global_load_u16    v40, v6, s[6:7] offset:$(18*b)
+    global_load_b64    v[32:33], v7, s[6:7] offset:$(18*b)
+.if \is_sparse
+    global_load_u16    v41, v72, s[6:7] offset:$(18*b)
+    global_load_b64    v[36:37], v15, s[6:7] offset:$(18*b)
+.else
+    global_load_u16    v41, v6, s[60:61] offset:$(18*b)
+    global_load_b64    v[36:37], v7, s[60:61] offset:$(18*b)
+.endif
+    ds_load_b128       v[56:59], v79 offset:$(64*b)
+    ds_load_b128       v[60:63], v79 offset:$(64*b+16)
+    ARCH_WAIT_LOAD     0
+    ARCH_WAIT_DS       0
+    v_pack_b32_f16     v40, v40, v40
+    v_pack_b32_f16     v41, v41, v41
+    fa_k_dequant_q4 v32, v33, v40, 0
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 16
+    fa_k_dequant_q4 v36, v37, v41, 0
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 24
+    ds_load_b128       v[56:59], v79 offset:$(64*b+32)
+    ds_load_b128       v[60:63], v79 offset:$(64*b+48)
+    fa_k_dequant_q4 v32, v33, v40, 4
+    ARCH_WAIT_DS       0
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 16
+    fa_k_dequant_q4 v36, v37, v41, 4
+    s_mov_b32          vcc_lo, s66
+    fa_k_perm_fma 44, 24
+.rstep
+    ARCH_S_ADD_U32     s6, s6, 18
+    ARCH_S_ADDC_U32    s7, s7, 0
+.if !\is_sparse
+    ARCH_S_ADD_U32     s60, s60, 18
+    ARCH_S_ADDC_U32    s61, s61, 0
+.endif
+    v_add_nc_u32       v79, 64, v79
+.rfini
+    s_mov_b64          s[6:7], s[86:87]
+.endrfor
+.if !\is_sparse
+    s_branch           wmma1_done
+.endif
+.endif
+.if !\is_sparse
+k_q4_tail:
+    v_add_nc_u32       v75, s57, v2
+    v_cmp_gt_u32       vcc_lo, s49, v75
+    s_mov_b32          s58, vcc_lo              ; valid_k_lo
+    v_add_nc_u32       v76, 16, v75
+    v_cmp_gt_u32       vcc_lo, s49, v76
+    s_mov_b32          s59, vcc_lo              ; valid_k_hi
 .rfor b, ctr=s91, limit=s84, step=32, unroll=1, max=256
 .rinit
     s_mov_b64          s[86:87], s[6:7]
     v_mov_b32          v79, v8
 .rbody
-    s_clause           0x3
+    v_dual_mov_b32     v32, 0 :: v_dual_mov_b32 v33, 0
+    v_dual_mov_b32     v36, 0 :: v_dual_mov_b32 v37, 0
+    v_dual_mov_b32     v40, 0 :: v_dual_mov_b32 v41, 0
+    s_and_saveexec_b32 s65, s58
     global_load_u16    v40, v6, s[6:7] offset:$(18*b)
     global_load_b64    v[32:33], v7, s[6:7] offset:$(18*b)
-    global_load_u16    v41, v72, s[6:7] offset:$(18*b)
-    global_load_b64    v[36:37], v15, s[6:7] offset:$(18*b)
+    s_mov_b32          exec_lo, s65
+    s_and_saveexec_b32 s65, s59
+    global_load_u16    v41, v6, s[60:61] offset:$(18*b)
+    global_load_b64    v[36:37], v7, s[60:61] offset:$(18*b)
+    s_mov_b32          exec_lo, s65
     ds_load_b128       v[56:59], v79 offset:$(64*b)
 .if ARCH_IS_RDNA35
     ds_load_b128       v[60:63], v79 offset:$(64*b+16)
@@ -337,36 +678,22 @@ k_q4_path:
     ds_load_b128       v[60:63], v79 offset:$(64*b+48)
 .endif
     fa_k_dequant_q4 v32, v33, v40, 4
+    ARCH_WAIT_DS       0
     s_mov_b32          vcc_lo, s66
-.if ARCH_IS_RDNA35
-    v_permlanex16_b32  v52, v44, s70, s71
-    v_permlanex16_b32  v53, v45, s70, s71
-    v_permlanex16_b32  v54, v46, s70, s71
-    v_permlanex16_b32  v55, v47, s70, s71
-    v_cndmask_b32      v48, v44, v52, vcc_lo
-    v_cndmask_b32      v52, v52, v44, vcc_lo
-    v_cndmask_b32      v49, v45, v53, vcc_lo
-    v_cndmask_b32      v53, v53, v45, vcc_lo
-    v_cndmask_b32      v50, v46, v54, vcc_lo
-    v_cndmask_b32      v54, v54, v46, vcc_lo
-    v_cndmask_b32      v51, v47, v55, vcc_lo
-    v_cndmask_b32      v55, v55, v47, vcc_lo
-    ARCH_WAIT_DS       0
-    v_wmma_f32_16x16x16_f16 v[16:23], v[48:55], v[56:63], v[16:23]
-.else
-    ARCH_WAIT_DS       0
-    v_wmma_f32_16x16x16_f16 v[16:23], v[44:47], v[56:59], v[16:23]
-.endif
+    fa_k_perm_fma 44, 16
     fa_k_dequant_q4 v36, v37, v41, 4
     s_mov_b32          vcc_lo, s66
     fa_k_perm_fma 44, 24
 .rstep
-    ARCH_S_ADD_U32          s6, s6, 18
-    ARCH_S_ADDC_U32         s7, s7, 0
+    ARCH_S_ADD_U32     s6, s6, 18
+    ARCH_S_ADDC_U32    s7, s7, 0
+    ARCH_S_ADD_U32     s60, s60, 18
+    ARCH_S_ADDC_U32    s61, s61, 0
     v_add_nc_u32       v79, 64, v79
 .rfini
     s_mov_b64          s[6:7], s[86:87]
 .endrfor
+.endif
 .endm
 
 ; =============================================================================
@@ -640,22 +967,15 @@ vf16_tail_step:
     s_setpc_b64        s[86:87]
 .endm
 
-; Dequantize 1x i32 (4x i8) in src with f32 scale sc -> 2x packed f16 (d0, d1)
+; Dequantize 1x i32 (4x i8) in src with pk_f16 scale sc -> 2x packed f16 (d0, d1)
 .macro fa_v_dequant_q8_one src, sc, d0, d1
-    v_bfe_i32          v66, \src, 0, 8
-    v_bfe_i32          v67, \src, 8, 8
-    v_cvt_f32_i32      v66, v66
-    v_cvt_f32_i32      v67, v67
-    v_mul_f32          v66, v66, \sc
-    v_mul_f32          v67, v67, \sc
-    v_cvt_pk_rtz_f16_f32 \d0, v66, v67
-    v_bfe_i32          v66, \src, 16, 8
-    v_ashrrev_i32      v67, 24, \src
-    v_cvt_f32_i32      v66, v66
-    v_cvt_f32_i32      v67, v67
-    v_mul_f32          v66, v66, \sc
-    v_mul_f32          v67, v67, \sc
-    v_cvt_pk_rtz_f16_f32 \d1, v66, v67
+    v_xor_b32          v66, 0x80808080, \src
+    v_perm_b32         \d0, s101, v66, s102
+    v_perm_b32         \d1, s101, v66, s103
+    v_pk_add_f16       \d0, \d0, s105
+    v_pk_add_f16       \d1, \d1, s105
+    v_pk_mul_f16       \d0, \d0, \sc
+    v_pk_mul_f16       \d1, \d1, \sc
 .endm
 
 ; Dequantize 1x Q4_0 half-word (lo if shift==0, hi if shift==4) with pk_f16 sc -> (d0, d1)
@@ -712,14 +1032,10 @@ vf16_tail_step:
 .endif
 .endm
 
-; 8-block Q8_0 V path (32 dims/block = 256 dims total) using compact s_call_b64 helpers
+; Pipelined 8-block Q8_0 V path (32 dims/block = 256 dims total) with magic FP16 & single-wait bursts
 .macro fa_wmma_v_q8_path is_sparse, has_q4=0
 v_q8_path:
 .if \is_sparse
-    s_mov_b32          s58, 0xffffffff
-    s_mov_b32          s59, 0xffffffff
-    s_mov_b32          s60, 0xffffffff
-    s_mov_b32          s61, 0xffffffff
     v_mov_b32          v11, v75
     v_mov_b32          v13, v76
     v_mov_b32          v75, v77
@@ -732,6 +1048,10 @@ v_q8_path:
     v_add_nc_u32       v77, v75, v48
     v_add_nc_u32       v78, v76, v48
 .else
+    ARCH_S_ADD_U32     s58, s57, 32
+    s_cmp_ge_u32       s49, s58
+    s_cselect_b32      s62, 0, 1                ; 0 = full tile, 1 = tail tile
+    s_cbranch_scc1     vq8_offs_done
     v_cmp_gt_u32       vcc_lo, s49, v75
     s_mov_b32          s58, vcc_lo
     v_cmp_gt_u32       vcc_lo, s49, v76
@@ -740,20 +1060,16 @@ v_q8_path:
     s_mov_b32          s60, vcc_lo
     v_cmp_gt_u32       vcc_lo, s49, v78
     s_mov_b32          s61, vcc_lo
+vq8_offs_done:
     v_add_nc_u32       v75, s64, v11
     v_add_nc_u32       v76, s64, v13
     v_add_nc_u32       v77, s64, v73
     v_add_nc_u32       v78, s64, v74
 .endif
     s_mov_b32          s91, 0
+    s_call_b64         s[86:87], vq8_load_blk
 .for b, 0, 8
-.if b > 0
-    s_cmp_ge_u32       $(32*b), s85
-    s_cbranch_scc1     vq8_restore
-    ARCH_S_ADD_U32          s8, s8, 34
-    ARCH_S_ADDC_U32         s9, s9, 0
-    ARCH_S_ADD_U32          s91, s91, 34
-.endif
+    ARCH_WAIT_LOAD     0
     s_call_b64         s[86:87], vq8_blk_sub0
 .if ARCH_IS_RDNA35
     v_wmma_f32_16x16x16_f16 v[$(80+16*b):$(87+16*b)], v[40:47], v[16:23], v[$(80+16*b):$(87+16*b)]
@@ -764,7 +1080,17 @@ v_q8_path:
     ARCH_WAIT_DS       0
     v_wmma_f32_16x16x16_f16 v[$(80+16*b):$(87+16*b)], v[48:51], v[24:27], v[$(80+16*b):$(87+16*b)]
 .endif
-    s_call_b64         s[86:87], vq8_blk_sub1
+    s_call_b64         s[86:87], vq8_blk_sub1_deq
+.if b < 7
+    s_cmp_ge_u32       $(32*(b+1)), s85
+    s_cbranch_scc1     vq8_nopref_$(b)
+    ARCH_S_ADD_U32     s8, s8, 34
+    ARCH_S_ADDC_U32    s9, s9, 0
+    ARCH_S_ADD_U32     s91, s91, 34
+    s_call_b64         s[86:87], vq8_load_blk
+vq8_nopref_$(b):
+.endif
+    s_call_b64         s[86:87], vq_lds_common
 .if ARCH_IS_RDNA35
     v_wmma_f32_16x16x16_f16 v[$(88+16*b):$(95+16*b)], v[40:47], v[16:23], v[$(88+16*b):$(95+16*b)]
     ARCH_WAIT_DS       0
@@ -774,68 +1100,84 @@ v_q8_path:
     ARCH_WAIT_DS       0
     v_wmma_f32_16x16x16_f16 v[$(88+16*b):$(95+16*b)], v[48:51], v[24:27], v[$(88+16*b):$(95+16*b)]
 .endif
+.if b < 7
+    s_cmp_ge_u32       $(32*(b+1)), s85
+    s_cbranch_scc1     vq8_restore
+.endif
 .endfor
 vq8_restore:
-    ARCH_S_SUB_U32          s8, s8, s91
-    ARCH_S_SUBB_U32         s9, s9, 0
+    ARCH_S_SUB_U32     s8, s8, s91
+    ARCH_S_SUBB_U32    s9, s9, 0
     s_branch           wmma2_done
 
-vq8_blk_sub0:
+vq8_load_blk:
+.if !\is_sparse
+    s_cmp_eq_u32       s62, 0
+    s_cbranch_scc0     vq8_load_tail
+.endif
+    s_clause           0xb
+    global_load_u16    v58, v11, s[8:9] offset:0
+    global_load_u16    v59, v13, s[8:9] offset:0
+    global_load_u16    v60, v75, s[8:9] offset:0
+    global_load_u16    v61, v76, s[8:9] offset:0
+    global_load_b32    v62, v73, s[8:9] offset:0
+    global_load_b32    v63, v74, s[8:9] offset:0
+    global_load_b32    v64, v77, s[8:9] offset:0
+    global_load_b32    v65, v78, s[8:9] offset:0
+    global_load_b32    v68, v73, s[8:9] offset:16
+    global_load_b32    v69, v74, s[8:9] offset:16
+    global_load_b32    v70, v77, s[8:9] offset:16
+    global_load_b32    v71, v78, s[8:9] offset:16
+    s_setpc_b64        s[86:87]
+.if !\is_sparse
+vq8_load_tail:
     v_dual_mov_b32     v58, 0 :: v_dual_mov_b32 v59, 0
     v_dual_mov_b32     v60, 0 :: v_dual_mov_b32 v61, 0
+    v_dual_mov_b32     v62, 0 :: v_dual_mov_b32 v63, 0
+    v_dual_mov_b32     v64, 0 :: v_dual_mov_b32 v65, 0
+    v_dual_mov_b32     v68, 0 :: v_dual_mov_b32 v69, 0
+    v_dual_mov_b32     v70, 0 :: v_dual_mov_b32 v71, 0
     s_and_saveexec_b32 s65, s58
     global_load_u16    v58, v11, s[8:9] offset:0
+    global_load_b32    v62, v73, s[8:9] offset:0
+    global_load_b32    v68, v73, s[8:9] offset:16
     s_mov_b32          exec_lo, s65
     s_and_saveexec_b32 s65, s59
     global_load_u16    v59, v13, s[8:9] offset:0
+    global_load_b32    v63, v74, s[8:9] offset:0
+    global_load_b32    v69, v74, s[8:9] offset:16
     s_mov_b32          exec_lo, s65
     s_and_saveexec_b32 s65, s60
     global_load_u16    v60, v75, s[8:9] offset:0
+    global_load_b32    v64, v77, s[8:9] offset:0
+    global_load_b32    v70, v77, s[8:9] offset:16
     s_mov_b32          exec_lo, s65
     s_and_saveexec_b32 s65, s61
     global_load_u16    v61, v76, s[8:9] offset:0
-    s_mov_b32          exec_lo, s65
-    v_dual_mov_b32     v62, 0 :: v_dual_mov_b32 v63, 0
-    v_dual_mov_b32     v64, 0 :: v_dual_mov_b32 v65, 0
-    s_and_saveexec_b32 s65, s58
-    global_load_b32    v62, v73, s[8:9] offset:0
-    s_mov_b32          exec_lo, s65
-    s_and_saveexec_b32 s65, s59
-    global_load_b32    v63, v74, s[8:9] offset:0
-    s_mov_b32          exec_lo, s65
-    s_and_saveexec_b32 s65, s60
-    global_load_b32    v64, v77, s[8:9] offset:0
-    s_mov_b32          exec_lo, s65
-    s_and_saveexec_b32 s65, s61
     global_load_b32    v65, v78, s[8:9] offset:0
+    global_load_b32    v71, v78, s[8:9] offset:16
     s_mov_b32          exec_lo, s65
-    ARCH_WAIT_LOAD     0
-    v_cvt_f32_f16      v58, v58
-    v_cvt_f32_f16      v59, v59
-    v_cvt_f32_f16      v60, v60
-    v_cvt_f32_f16      v61, v61
-    s_branch           vq8_deq_common
+    s_setpc_b64        s[86:87]
+.endif
 
-vq8_blk_sub1:
-    v_dual_mov_b32     v62, 0 :: v_dual_mov_b32 v63, 0
-    v_dual_mov_b32     v64, 0 :: v_dual_mov_b32 v65, 0
-    s_and_saveexec_b32 s65, s58
-    global_load_b32    v62, v73, s[8:9] offset:16
-    s_mov_b32          exec_lo, s65
-    s_and_saveexec_b32 s65, s59
-    global_load_b32    v63, v74, s[8:9] offset:16
-    s_mov_b32          exec_lo, s65
-    s_and_saveexec_b32 s65, s60
-    global_load_b32    v64, v77, s[8:9] offset:16
-    s_mov_b32          exec_lo, s65
-    s_and_saveexec_b32 s65, s61
-    global_load_b32    v65, v78, s[8:9] offset:16
-    s_mov_b32          exec_lo, s65
-    ARCH_WAIT_LOAD     0
+vq8_blk_sub1_deq:
+    fa_v_dequant_q8_one v68, v58, v32, v33
+    fa_v_dequant_q8_one v69, v59, v34, v35
+    fa_v_dequant_q8_one v70, v60, v36, v37
+    fa_v_dequant_q8_one v71, v61, v38, v39
+    s_setpc_b64        s[86:87]
 
-vq8_deq_common:
+vq8_blk_sub0:
+    v_pack_b32_f16     v58, v58, v58
+    v_pack_b32_f16     v59, v59, v59
+    v_pack_b32_f16     v60, v60, v60
+    v_pack_b32_f16     v61, v61, v61
     fa_v_dequant_q8_one v62, v58, v32, v33
     fa_v_dequant_q8_one v63, v59, v34, v35
+    fa_v_dequant_q8_one v64, v60, v36, v37
+    fa_v_dequant_q8_one v65, v61, v38, v39
+
+vq_lds_common:
     v_perm_b32         v40, v34, v32, s67
     v_perm_b32         v41, v34, v32, s68
     v_perm_b32         v42, v35, v33, s67
@@ -844,8 +1186,6 @@ vq8_deq_common:
     ds_store_b32       v10, v41 offset:80
     ds_store_b32       v10, v42 offset:160
     ds_store_b32       v10, v43 offset:240
-    fa_v_dequant_q8_one v64, v60, v36, v37
-    fa_v_dequant_q8_one v65, v61, v38, v39
     v_perm_b32         v44, v38, v36, s67
     v_perm_b32         v45, v38, v36, s68
     v_perm_b32         v46, v39, v37, s67
@@ -869,9 +1209,10 @@ vq8_deq_common:
     s_setpc_b64        s[86:87]
 .endm
 
-; 8-block Q4_0 V path for sparse_wmma_256 using compact s_call_b64 helpers
-.macro fa_wmma_v_q4_path
+; Pipelined 8-block Q4_0 V path (dense & sparse, D<=512)
+.macro fa_wmma_v_q4_path is_sparse
 v_q4_path:
+.if \is_sparse
     v_mov_b32          v11, v75
     v_mov_b32          v13, v76
     v_mov_b32          v75, v77
@@ -883,15 +1224,29 @@ v_q4_path:
     v_add_nc_u32       v74, v13, v48
     v_add_nc_u32       v77, v75, v48
     v_add_nc_u32       v78, v76, v48
-    s_mov_b32          s91, 0
-.for b, 0, 8
-.if b > 0
-    s_cmp_ge_u32       $(32*b), s85
-    s_cbranch_scc1     vq4_restore
-    ARCH_S_ADD_U32          s8, s8, 18
-    ARCH_S_ADDC_U32         s9, s9, 0
-    ARCH_S_ADD_U32          s91, s91, 18
+.else
+    ARCH_S_ADD_U32     s58, s57, 32
+    s_cmp_ge_u32       s49, s58
+    s_cselect_b32      s62, 0, 1                ; 0 = full tile, 1 = tail tile
+    s_cbranch_scc1     vq4_offs_done
+    v_cmp_gt_u32       vcc_lo, s49, v75
+    s_mov_b32          s58, vcc_lo
+    v_cmp_gt_u32       vcc_lo, s49, v76
+    s_mov_b32          s59, vcc_lo
+    v_cmp_gt_u32       vcc_lo, s49, v77
+    s_mov_b32          s60, vcc_lo
+    v_cmp_gt_u32       vcc_lo, s49, v78
+    s_mov_b32          s61, vcc_lo
+vq4_offs_done:
+    v_add_nc_u32       v75, s64, v11
+    v_add_nc_u32       v76, s64, v13
+    v_add_nc_u32       v77, s64, v73
+    v_add_nc_u32       v78, s64, v74
 .endif
+    s_mov_b32          s91, 0
+    s_call_b64         s[86:87], vq4_load_blk
+.for b, 0, 8
+    ARCH_WAIT_LOAD     0
     s_call_b64         s[86:87], vq4_blk_sub0
 .if ARCH_IS_RDNA35
     v_wmma_f32_16x16x16_f16 v[$(80+16*b):$(87+16*b)], v[40:47], v[16:23], v[$(80+16*b):$(87+16*b)]
@@ -902,7 +1257,17 @@ v_q4_path:
     ARCH_WAIT_DS       0
     v_wmma_f32_16x16x16_f16 v[$(80+16*b):$(87+16*b)], v[48:51], v[24:27], v[$(80+16*b):$(87+16*b)]
 .endif
-    s_call_b64         s[86:87], vq4_blk_sub1
+    s_call_b64         s[86:87], vq4_blk_sub1_deq
+.if b < 7
+    s_cmp_ge_u32       $(32*(b+1)), s85
+    s_cbranch_scc1     vq4_nopref_$(b)
+    ARCH_S_ADD_U32     s8, s8, 18
+    ARCH_S_ADDC_U32    s9, s9, 0
+    ARCH_S_ADD_U32     s91, s91, 18
+    s_call_b64         s[86:87], vq4_load_blk
+vq4_nopref_$(b):
+.endif
+    s_call_b64         s[86:87], vq_lds_common
 .if ARCH_IS_RDNA35
     v_wmma_f32_16x16x16_f16 v[$(88+16*b):$(95+16*b)], v[40:47], v[16:23], v[$(88+16*b):$(95+16*b)]
     ARCH_WAIT_DS       0
@@ -912,13 +1277,21 @@ v_q4_path:
     ARCH_WAIT_DS       0
     v_wmma_f32_16x16x16_f16 v[$(88+16*b):$(95+16*b)], v[48:51], v[24:27], v[$(88+16*b):$(95+16*b)]
 .endif
+.if b < 7
+    s_cmp_ge_u32       $(32*(b+1)), s85
+    s_cbranch_scc1     vq4_restore
+.endif
 .endfor
 vq4_restore:
-    ARCH_S_SUB_U32          s8, s8, s91
-    ARCH_S_SUBB_U32         s9, s9, 0
+    ARCH_S_SUB_U32     s8, s8, s91
+    ARCH_S_SUBB_U32    s9, s9, 0
     s_branch           wmma2_done
 
-vq4_blk_sub0:
+vq4_load_blk:
+.if !\is_sparse
+    s_cmp_eq_u32       s62, 0
+    s_cbranch_scc0     vq4_load_tail
+.endif
     s_clause           0x7
     global_load_u16    v58, v11, s[8:9] offset:0
     global_load_u16    v59, v13, s[8:9] offset:0
@@ -928,7 +1301,33 @@ vq4_blk_sub0:
     global_load_b32    v63, v74, s[8:9] offset:0
     global_load_b32    v64, v77, s[8:9] offset:0
     global_load_b32    v65, v78, s[8:9] offset:0
-    ARCH_WAIT_LOAD     0
+    s_setpc_b64        s[86:87]
+.if !\is_sparse
+vq4_load_tail:
+    v_dual_mov_b32     v58, 0 :: v_dual_mov_b32 v59, 0
+    v_dual_mov_b32     v60, 0 :: v_dual_mov_b32 v61, 0
+    v_dual_mov_b32     v62, 0 :: v_dual_mov_b32 v63, 0
+    v_dual_mov_b32     v64, 0 :: v_dual_mov_b32 v65, 0
+    s_and_saveexec_b32 s65, s58
+    global_load_u16    v58, v11, s[8:9] offset:0
+    global_load_b32    v62, v73, s[8:9] offset:0
+    s_mov_b32          exec_lo, s65
+    s_and_saveexec_b32 s65, s59
+    global_load_u16    v59, v13, s[8:9] offset:0
+    global_load_b32    v63, v74, s[8:9] offset:0
+    s_mov_b32          exec_lo, s65
+    s_and_saveexec_b32 s65, s60
+    global_load_u16    v60, v75, s[8:9] offset:0
+    global_load_b32    v64, v77, s[8:9] offset:0
+    s_mov_b32          exec_lo, s65
+    s_and_saveexec_b32 s65, s61
+    global_load_u16    v61, v76, s[8:9] offset:0
+    global_load_b32    v65, v78, s[8:9] offset:0
+    s_mov_b32          exec_lo, s65
+    s_setpc_b64        s[86:87]
+.endif
+
+vq4_blk_sub0:
     v_pack_b32_f16     v58, v58, v58
     v_pack_b32_f16     v59, v59, v59
     v_pack_b32_f16     v60, v60, v60
@@ -937,43 +1336,13 @@ vq4_blk_sub0:
     fa_v_dequant_q4_one v63, v59, 0, v34, v35
     fa_v_dequant_q4_one v64, v60, 0, v36, v37
     fa_v_dequant_q4_one v65, v61, 0, v38, v39
-    s_branch           vq4_lds_common
+    s_branch           vq_lds_common
 
-vq4_blk_sub1:
+vq4_blk_sub1_deq:
     fa_v_dequant_q4_one v62, v58, 4, v32, v33
     fa_v_dequant_q4_one v63, v59, 4, v34, v35
     fa_v_dequant_q4_one v64, v60, 4, v36, v37
     fa_v_dequant_q4_one v65, v61, 4, v38, v39
-
-vq4_lds_common:
-    v_perm_b32         v40, v34, v32, s67
-    v_perm_b32         v41, v34, v32, s68
-    v_perm_b32         v42, v35, v33, s67
-    v_perm_b32         v43, v35, v33, s68
-    ds_store_b32       v10, v40 offset:0
-    ds_store_b32       v10, v41 offset:80
-    ds_store_b32       v10, v42 offset:160
-    ds_store_b32       v10, v43 offset:240
-    v_perm_b32         v44, v38, v36, s67
-    v_perm_b32         v45, v38, v36, s68
-    v_perm_b32         v46, v39, v37, s67
-    v_perm_b32         v47, v39, v37, s68
-    ds_store_b32       v10, v44 offset:32
-    ds_store_b32       v10, v45 offset:112
-    ds_store_b32       v10, v46 offset:192
-    ds_store_b32       v10, v47 offset:272
-    ARCH_WAIT_DS       0
-.if ARCH_IS_RDNA35
-    ds_load_b128       v[40:43], v9 offset:0
-    ds_load_b128       v[44:47], v9 offset:16
-    ds_load_b128       v[48:51], v9 offset:32
-    ds_load_b128       v[52:55], v9 offset:48
-    ARCH_WAIT_DS       2
-.else
-    ds_load_b128       v[40:43], v9 offset:0
-    ds_load_b128       v[48:51], v9 offset:32
-    ARCH_WAIT_DS       1
-.endif
     s_setpc_b64        s[86:87]
 .endm
 

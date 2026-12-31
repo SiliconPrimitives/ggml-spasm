@@ -16,7 +16,7 @@
 .ifndef FA_SPARSE
     .set FA_SPARSE, 0
 .endif
-.set FA_HAS_Q4, (FA_SPARSE && !FA_IS_512)
+.set FA_HAS_Q4, (!FA_F16_ONLY)
 
 .include "arch/ops.inc"
 .wg_dims 3
@@ -108,11 +108,12 @@ mask_load_tail:
     s_mov_b32          s71, 0xfedcba98
     s_mov_b32          s72, 0x3fb8aa3b          ; LOG2_E
     s_mov_b32          s73, 0xc038aa3b          ; -2 * LOG2_E
-.if FA_HAS_Q4
+.if !FA_F16_ONLY
     s_mov_b32          s101, 0x64646464         ; FP16 1024.0 magic byte
     s_mov_b32          s102, 0x04010400         ; perm lo2
     s_mov_b32          s103, 0x04030402         ; perm hi2
     s_mov_b32          s104, 0xe408e408         ; {-1032.0h, -1032.0h} for Q4_0
+    s_mov_b32          s105, 0xe480e480         ; {-1152.0h, -1152.0h} for Q8_0
 .endif
 
 .if FA_IS_512
@@ -442,17 +443,26 @@ q_preload_done:
     ARCH_WAIT_DS       0
     s_cmp_eq_u32       s48, 0
     s_cbranch_scc1     kv_dhalf_done
+    s_mov_b32          s59, 512
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
-    s_mov_b32          s59, 512
-    s_mov_b32          s60, 272
-    s_cselect_b32      s59, s59, s60            ; 256*2 (F16) or 8*34 (Q8_0)
+    s_cselect_b32      s59, s59, 272            ; 256*2 (F16) or 8*34 (Q8_0)
+.if FA_HAS_Q4
+    s_and_b32          s58, s27, 1024
+    s_cmp_eq_u32       s58, 0
+    s_cselect_b32      s59, s59, 144            ; 8*18 (Q4_0)
+.endif
     ARCH_S_ADD_U32          s6, s6, s59
     ARCH_S_ADDC_U32         s7, s7, 0
+    s_mov_b32          s59, 512
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
-    s_mov_b32          s59, 512
-    s_cselect_b32      s59, s59, s60
+    s_cselect_b32      s59, s59, 272
+.if FA_HAS_Q4
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
+    s_cselect_b32      s59, s59, 144
+.endif
     ARCH_S_ADD_U32          s8, s8, s59
     ARCH_S_ADDC_U32         s9, s9, 0
 kv_dhalf_done:
@@ -491,12 +501,12 @@ kv_dhalf_done:
     v_lshlrev_b32      v48, 4, v3               ; half * 16
     v_add_nc_u32       v8, v8, v48              ; RDNA 4: half=0 reads 0..7, half=1 reads 8..15
 .endif
-    ; K offsets: F16 uses v6 = lane_m*k_nb1 + half*16; Q8_0 uses v6 = lane_m*k_nb1, v7 = v6 + 2 + half*8
+    ; K offsets: F16 uses v6 = lane_m*k_nb1 + half*16; Q8_0/Q4_0 uses v6 = lane_m*k_nb1, v7 = v6 + 2 + half*8
     v_mul_lo_u32       v6, v2, s36              ; lane_m * k_nb1
     v_lshlrev_b32      v48, 3, v3               ; half * 8
     v_add_nc_u32       v7, 2, v48
-    v_add_nc_u32       v7, v6, v7               ; Q8_0 K qs offset
-    s_and_b32          s58, s27, 16
+    v_add_nc_u32       v7, v6, v7               ; Q8_0/Q4_0 K qs offset
+    s_and_b32          s58, s27, $(FA_HAS_Q4 ? 1040 : 16)
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc0     k_off_done
     v_lshlrev_b32      v48, 4, v3               ; half * 16
@@ -710,7 +720,7 @@ mask_skip_done:
     fa_wmma_k_f16_tail FA_SPARSE, 1
     fa_wmma_k_q8_path FA_SPARSE, FA_HAS_Q4
   .if FA_HAS_Q4
-    fa_wmma_k_q4_path
+    fa_wmma_k_q4_path FA_SPARSE
   .endif
 .endif
 wmma1_done:
@@ -1008,7 +1018,7 @@ o_rescale_done:
   .endif
     fa_wmma_v_q8_path FA_SPARSE, FA_HAS_Q4
   .if FA_HAS_Q4
-    fa_wmma_v_q4_path
+    fa_wmma_v_q4_path FA_SPARSE
   .endif
 .endif
 wmma2_done:
