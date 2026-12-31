@@ -323,31 +323,25 @@
 .endif
 .endm
 
-; Convert 4x signed i8 in src_reg * v1 (dl) -> 2x packed BF16 in (dst_lo, dst_hi) using perm_s = 0x07060302.
-.macro IQ_I8X4_TO_BF16X2 src_reg, dst_lo, dst_hi, perm_s
-.for _p, 0, 2
-    v_bfe_i32          v4, \src_reg, $(_p * 16), 8
-    v_cvt_f32_i32      v4, v4
-    v_mul_f32          v4, v4, v1
-    v_add_nc_u32       v4, 0x7fff, v4
-    v_bfe_i32          v5, \src_reg, $(_p * 16 + 8), 8
-    v_cvt_f32_i32      v5, v5
-    v_mul_f32          v5, v5, v1
-    v_add_nc_u32       v5, 0x7fff, v5
-.if _p == 0
-    v_perm_b32         \dst_lo, v5, v4, \perm_s
-.else
-    v_perm_b32         \dst_hi, v5, v4, \perm_s
-.endif
-.endr
+; Convert 4x signed i8 in src_reg * packed_f16(v1) -> 2x packed FP16 in (dst_lo, dst_hi)
+; using magic FP16 constants: s54=0x64646464, s55=0x04010400, s56=0x04030402, s57=0xe480e480 (-1152.0h).
+.macro IQ_I8X4_TO_F16X2 src_reg, dst_lo, dst_hi
+    v_xor_b32          v4, 0x80808080, \src_reg
+    v_perm_b32         \dst_lo, s54, v4, s55
+    v_perm_b32         \dst_hi, s54, v4, s56
+    v_pk_add_f16       \dst_lo, \dst_lo, s57
+    v_pk_add_f16       \dst_hi, \dst_hi, s57
+    v_pk_mul_f16       \dst_lo, \dst_lo, v1
+    v_pk_mul_f16       \dst_hi, \dst_hi, v1
 .endm
 
-; Convert 16x signed i8 in v[w0..w0+3] * v1 -> 16x BF16 -> 2x ds_store_b128.
-.macro IQ_STORE_A_BF16 w0, perm_s, st0_v, st1_v, off0, off1
-    IQ_I8X4_TO_BF16X2  v\w0,       v6, v7, \perm_s
-    IQ_I8X4_TO_BF16X2  v$(\w0+1),  v8, v9, \perm_s
+; Convert 16x signed i8 in v[w0..w0+3] * v1 (F32 dl) -> 16x FP16 -> 2x ds_store_b128.
+.macro IQ_STORE_A_F16 w0, st0_v, st1_v, off0, off1
+    v_cvt_pk_rtz_f16_f32 v1, v1, v1
+    IQ_I8X4_TO_F16X2   v\w0,       v6, v7
+    IQ_I8X4_TO_F16X2   v$(\w0+1),  v8, v9
     ds_store_b128      \st0_v, v[6:9] offset:$(\off0)
-    IQ_I8X4_TO_BF16X2  v$(\w0+2),  v6, v7, \perm_s
-    IQ_I8X4_TO_BF16X2  v$(\w0+3),  v8, v9, \perm_s
+    IQ_I8X4_TO_F16X2   v$(\w0+2),  v6, v7
+    IQ_I8X4_TO_F16X2   v$(\w0+3),  v8, v9
     ds_store_b128      \st1_v, v[6:9] offset:$(\off1)
 .endm

@@ -15,7 +15,10 @@
     ARCH_WAIT_KM       0
 
     IQ_INIT_CONSTS     s40, s41, s42, s43, v12, v96, v97
-    s_mov_b32          s51, 0x07060302                         ; BF16 pack perm
+    s_mov_b32          s54, 0x64646464
+    s_mov_b32          s55, 0x04010400
+    s_mov_b32          s56, 0x04030402
+    s_mov_b32          s57, 0xe480e480
     s_lshr_b32         s32, s22, 3                             ; n_sb = K / 256
 
 sb_loop:
@@ -30,25 +33,14 @@ ib_loop:
     global_load_b128   v[88:91], v11, s[18:19] offset:32 $(ARCH_SCOPE_CU)
     global_load_b128   v[92:95], v11, s[18:19] offset:48 $(ARCH_SCOPE_CU)
     IQ_SCALE_AND_SIGN  s33, v96, v97, v98, 16, 17, 18, 19, 20, s40, s41, s42, 4
-    IQ_STORE_A_BF16    20, s51, v13, v13, 0, 16
+    IQ_STORE_A_F16     20, v13, v13, 0, 16
 
     ARCH_WAIT_LOAD     0
-.for _p, 0, 4
-    v_add_nc_u32       v$(80+_p*2),   0x7fff, v$(80+_p*2)
-    v_add_nc_u32       v$(81+_p*2),   0x7fff, v$(81+_p*2)
-    v_perm_b32         v$(6+_p), v$(81+_p*2), v$(80+_p*2), s51
-.endr
-    ds_store_b128      v13, v[6:9] offset:5120
-.for _p, 0, 4
-    v_add_nc_u32       v$(88+_p*2),   0x7fff, v$(88+_p*2)
-    v_add_nc_u32       v$(89+_p*2),   0x7fff, v$(89+_p*2)
-    v_perm_b32         v$(6+_p), v$(89+_p*2), v$(88+_p*2), s51
-.endr
-    ds_store_b128      v13, v[6:9] offset:5136
+    MM4_64_PACK_STORE_B src_base=80, lds_off=5120
 
     ARCH_WAIT_DS       0
     ARCH_BARRIER
-    MM4_64_WMMA_BODY   lds_off=0, is_bf16=1
+    MM4_64_WMMA_BODY   lds_off=0, is_bf16=0
     ARCH_BARRIER
 
     ARCH_S_ADD_U32     s18, s18, 128
