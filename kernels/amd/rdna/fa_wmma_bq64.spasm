@@ -185,7 +185,14 @@ q_lds_done:
     v_mul_lo_u32       v12, v48, s36            ; kr * k_nb1
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     k_off_q8
+    s_and_b32          s58, s27, 1024
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     k_off_f16
+    v_and_b32          v50, 1, v49              ; Q4_0: rel = {0, 6, 0, 6}
+    v_mul_lo_u32       v50, v50, 6
+    s_branch           k_off_f16
+k_off_q8:
     v_lshlrev_b32      v50, 3, v49              ; Q8_0: rel = {0, 8, 16, 22}
     v_cmp_eq_u32       vcc_lo, 3, v49
     v_add_nc_u32       v51, -2, v50
@@ -206,7 +213,17 @@ k_off_f16:
     v_lshlrev_b32      v52, 4, v49              ; c_v * 16B (8 F16 = b128)
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v_off_q8
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     v_off_f16
+    v_lshrrev_b32      v52, 2, v49              ; Q4_0: (c_v>>2)*18 + ((c_v&1)?6:0)
+    v_mul_lo_u32       v52, v52, 18
+    v_and_b32          v53, 1, v49
+    v_mul_lo_u32       v53, v53, 6
+    v_add_nc_u32       v52, v52, v53
+    s_branch           v_off_f16
+v_off_q8:
     v_lshrrev_b32      v52, 2, v49              ; Q8_0: (c_v>>2)*34 + rel(c_v&3)
     v_mul_lo_u32       v52, v52, 34
     v_and_b32          v53, 3, v49
@@ -290,6 +307,9 @@ mask_skip_done:
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc0     k_load_q8
+    s_and_b32          s58, s27, 1024
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     k_load_q4
 .for i, 0, $(FA_N_K_CHUNKS)
     .set _r, 16 + i * 4 + (i / 4) * 8 + (i / 6) * 8
     v_add_nc_u32       v50, $(i*32), v49
@@ -318,11 +338,45 @@ k_load_q8:
     s_cbranch_scc1     k_loads_issued
 .endif
 .endr
+    s_branch           k_loads_issued
+k_load_q4:
+.for i, 0, $(FA_N_K_CHUNKS)
+    .set _r, 16 + i * 4 + (i / 4) * 8 + (i / 6) * 8
+    v_add_nc_u32       v50, $(i*32), v49
+    v_cmp_gt_u32       vcc_lo, s16, v50
+    s_and_b32          s58, vcc_lo, s66
+    s_and_saveexec_b32 s65, s58
+    global_load_b96    v[$(_r):$(_r+2)], v12, s[6:7] offset:$(i*18)
+    s_mov_b32          exec_lo, s65
+.if i < (FA_N_K_CHUNKS - 1)
+    s_cmp_ge_u32       $((i+1)*32), s16
+    s_cbranch_scc1     k_loads_issued
+.endif
+.endr
 k_loads_issued:
     ARCH_WAIT_LOAD     0
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     k_dequant_q8
+    s_and_b32          s58, s27, 1024
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     k_dequant_done
+    v_and_b32          v65, 1, v0
+    v_cmp_ne_u32       vcc_lo, 0, v65
+    v_mov_b32          v65, 0x07060504
+    v_cndmask_b32      v64, 0x05040302, v65, vcc_lo
+    v_and_b32          v68, 2, v0
+    v_lshlrev_b32      v68, 1, v68
+.for i, 0, $(FA_N_K_CHUNKS)
+    .set _r, 16 + i * 4 + (i / 4) * 8 + (i / 6) * 8
+    fa35w_q4_dequant_fast v$(_r), v$(_r+1), v$(_r+2), v$(_r+3), v64, v68, v65, v66, v67
+.if i < (FA_N_K_CHUNKS - 1)
+    s_cmp_ge_u32       $((i+1)*32), s16
+    s_cbranch_scc1     k_dequant_done
+.endif
+.endr
+    s_branch           k_dequant_done
+k_dequant_q8:
     v_and_b32          v65, 3, v0
     v_cmp_eq_u32       vcc_lo, 3, v65
     v_mov_b32          v65, 0x07060504
@@ -554,6 +608,9 @@ bias_apply_done:
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc0     v_load_q8
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v_load_q4
 .for i, 0, $(FA_N_V_CHUNKS)
     .set _r, 32 + i * 8 + (i / 2) * 8
     v_add_nc_u32       v51, $(i*64), v50
@@ -592,6 +649,26 @@ v_load_q8:
     s_cbranch_scc1     v_loads_issued
 .endif
 .endr
+    s_branch           v_loads_issued
+v_load_q4:
+.for i, 0, $(FA_N_V_CHUNKS)
+    .set _r, 32 + i * 8 + (i / 2) * 8
+    v_add_nc_u32       v51, $(i*64), v50
+    v_cmp_gt_u32       vcc_lo, s17, v51
+    s_mov_b32          s58, vcc_lo
+    s_and_b32          s59, s58, s74
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r):$(_r+2)], v14, s[8:9] offset:$(i*36)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s75
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+4):$(_r+6)], v15, s[8:9] offset:$(i*36)
+    s_mov_b32          exec_lo, s65
+.if i < (FA_N_V_CHUNKS - 1)
+    s_cmp_ge_u32       $((i+1)*64), s17
+    s_cbranch_scc1     v_loads_issued
+.endif
+.endr
 v_loads_issued:
 
     fa35w_rowmax_softmax
@@ -604,7 +681,27 @@ o_rescale_done:
     ARCH_WAIT_LOAD     0
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v_dequant_q8
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     v_dequant_done
+    v_and_b32          v49, 1, v0
+    v_cmp_ne_u32       vcc_lo, 0, v49
+    v_mov_b32          v49, 0x07060504
+    v_cndmask_b32      v48, 0x05040302, v49, vcc_lo
+    v_and_b32          v52, 2, v0
+    v_lshlrev_b32      v52, 1, v52
+.for i, 0, $(FA_N_V_CHUNKS)
+    .set _r, 32 + i * 8 + (i / 2) * 8
+    fa35w_q4_dequant_fast v$(_r),   v$(_r+1), v$(_r+2), v$(_r+3), v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v$(_r+4), v$(_r+5), v$(_r+6), v$(_r+7), v48, v52, v49, v50, v51
+.if i < (FA_N_V_CHUNKS - 1)
+    s_cmp_ge_u32       $((i+1)*64), s17
+    s_cbranch_scc1     v_dequant_done
+.endif
+.endr
+    s_branch           v_dequant_done
+v_dequant_q8:
     v_and_b32          v49, 3, v0
     v_cmp_eq_u32       vcc_lo, 3, v49
     v_mov_b32          v49, 0x07060504

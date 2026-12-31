@@ -236,6 +236,33 @@ mask_load_tail:
     v_pk_mul_f16       \r3, \r3, \sc_v
 .endm
 
+.macro fa35w_q4_dequant_to s0, s1, s2, d0, d1, d2, d3, sel_v, sh_v, sc_v, pa_v, pb_v
+    v_mov_b32_dpp      \sc_v, \s0 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+    v_pack_b32_f16     \sc_v, \sc_v, \sc_v
+    v_perm_b32         \pa_v, \s1, \s0, \sel_v
+    v_perm_b32         \pb_v, \s2, \s1, \sel_v
+    v_lshrrev_b32      \pa_v, \sh_v, \pa_v
+    v_lshrrev_b32      \pb_v, \sh_v, \pb_v
+    v_and_b32          \pa_v, 0x0f0f0f0f, \pa_v
+    v_and_b32          \pb_v, 0x0f0f0f0f, \pb_v
+    v_perm_b32         \d0, s101, \pa_v, s102
+    v_perm_b32         \d1, s101, \pa_v, s103
+    v_perm_b32         \d2, s101, \pb_v, s102
+    v_perm_b32         \d3, s101, \pb_v, s103
+    v_pk_add_f16       \d0, \d0, 0xe408e408
+    v_pk_add_f16       \d1, \d1, 0xe408e408
+    v_pk_add_f16       \d2, \d2, 0xe408e408
+    v_pk_add_f16       \d3, \d3, 0xe408e408
+    v_pk_mul_f16       \d0, \d0, \sc_v
+    v_pk_mul_f16       \d1, \d1, \sc_v
+    v_pk_mul_f16       \d2, \d2, \sc_v
+    v_pk_mul_f16       \d3, \d3, \sc_v
+.endm
+
+.macro fa35w_q4_dequant_fast r0, r1, r2, r3, sel_v, sh_v, sc_v, pa_v, pb_v
+    fa35w_q4_dequant_to \r0, \r1, \r2, \r0, \r1, \r2, \r3, \sel_v, \sh_v, \sc_v, \pa_v, \pb_v
+.endm
+
 .macro fa35w_scale_scores has_prescale
 .if \has_prescale
     s_cmp_lg_u32       s100, 0

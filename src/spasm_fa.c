@@ -931,27 +931,17 @@ enum ggml_status op_flash_attn_ext_ex(
         ((!k_q8 && !k_q4) || (dk % 32u == 0u)) &&
         ((!v_q8 && !v_q4) || (dv % 32u == 0u));
 
-    const bool k_quant = k_q8 || k_q4;
-    const bool v_quant = v_q8 || v_q4;
-    const bool can_dequant_quant_kv =
-        (nq >= (bctx->has_wmma_rdna4 ? 64u : 16u) || ((k_q4 || v_q4) && nq >= 2u)) &&
-        (k_quant || v_quant) &&
-        !k_bf16 && !v_bf16 &&
-        (!k_quant || (dk % 32u == 0u && k->ne[2] <= 65535 && k->nb[1] <= (size_t)UINT32_MAX && k->nb[2] <= (size_t)UINT32_MAX)) &&
-        (!v_quant || (dv % 32u == 0u && v->ne[2] <= 65535 && v->nb[1] <= (size_t)UINT32_MAX && v->nb[2] <= (size_t)UINT32_MAX));
-
     const bool has_fa_wmma_unified =
         SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=128,FA_LDS_BYTES=10304,FA_SWAP_XY=1,FA_Q_IN_VGPR=1,FA_BIAS_FAST=1") != NULL &&
         SPASM_KD(bctx, "fa_wmma_bq64", "FA_D_MAX=256,FA_LDS_BYTES=54528,FA_SWAP_XY=0,FA_Q_IN_VGPR=0,FA_BIAS_FAST=0") != NULL &&
         SPASM_K(bctx, "flash_attn_wmma_512") != NULL &&
         dk <= 512u && dv <= 512u &&
-        !k_bf16 && !v_bf16 && ((!k_q4 && !v_q4) || can_dequant_quant_kv);
+        !k_bf16 && !v_bf16;
 
     const bool can_wmma =
-        (has_fa_wmma_unified || (bctx->has_wmma_rdna4 && need_576)) &&
+        (has_fa_wmma_unified || (bctx->has_wmma_rdna4 && need_576 && !any_ext)) &&
         (dk <= 576u && dv <= 512u) &&
-        (!need_576 || !any_ext || can_dequant_quant_kv) &&
-        ((!k_q4 && !v_q4) || can_dequant_quant_kv) &&
+        (!need_576 || !any_ext) &&
         (nq >= 16u || (nq >= 2u && !can_gqa8 && (hq * b >= 16u || nq >= 4u))) &&
         ((dk <= 128u && dv <= 128u && !k_q8 && !v_q8 && !k_q4 && !v_q4)
             ? ((dk % 8u == 0u) && (dv % 8u == 0u))
@@ -967,122 +957,13 @@ enum ggml_status op_flash_attn_ext_ex(
                        (uint64_t)16u * bias_indices->nb[1] + (uint64_t)nkv * 4u <= (uint64_t)UINT32_MAX));
 
     if (can_wmma) {
-        bool use_f16_wmma = !any_ext;
-        if (can_dequant_quant_kv) {
-            const bool k_eq_v = k_quant && v_quant &&
-                k->type == v->type &&
-                tensor_va(k) == tensor_va(v) &&
-                dk == dv &&
-                k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3] &&
-                k->nb[1] == v->nb[1] && k->nb[2] == v->nb[2] && k->nb[3] == v->nb[3];
-            const uint64_t k_f16_nb2 = (uint64_t)dk * (uint64_t)nkv * 2u;
-            const uint64_t k_f16_nb3 = k_f16_nb2 * (uint64_t)k->ne[2];
-            const uint64_t v_f16_nb2 = (uint64_t)dv * (uint64_t)nkv * 2u;
-            const uint64_t v_f16_nb3 = v_f16_nb2 * (uint64_t)v->ne[2];
-            const uint64_t k_bytes   = k_quant ? (k_f16_nb3 * (uint64_t)k->ne[3]) : 0u;
-            const uint64_t v_off     = (k_bytes + 255u) & ~(uint64_t)255u;
-            const uint64_t v_bytes   = (v_quant && !k_eq_v) ? (v_f16_nb3 * (uint64_t)v->ne[3]) : 0u;
-            const uint64_t need_bytes = v_off + v_bytes;
-            const uint64_t max_dequant_bytes = bctx->has_wmma_rdna4 ? (640u << 20) : (1280u << 20);
-            if (need_bytes > 0u && need_bytes <= max_dequant_bytes &&
-                (!k_quant || (k_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
-                (!v_quant || (v_f16_nb3 <= (uint64_t)UINT32_MAX && (uint64_t)nkv * 64u <= (uint64_t)UINT32_MAX)) &&
-                claim_q8_1_scratch(bctx, (size_t)need_bytes)) {
-                bctx->q8_1_valid = false;
-                bctx->moe_tiles_valid = false;
-                const bool saved_nb = bctx->next_no_barrier;
-                bool dispatched_any = false;
-                if (k_quant) {
-                    const uint32_t k_blks = dk / 32u;
-                    const uint32_t k_gy   = (k_blks + 15u) / 16u;
-                    const uint64_t dst_k  = bctx->q8_1_scratch_va;
-                    struct spasm_kslot * k_dq_kern = k_q4 ? SPASM_K(bctx, "cpy_q4_0_f16") : SPASM_K(bctx, "cpy_q8_0_f16");
-                    for (int64_t i3 = 0; i3 < k->ne[3]; i3++) {
-                        struct ka_cpy cka = {
-                            .ptr_src = tensor_va(k) + (uint64_t)i3 * (uint64_t)k->nb[3],
-                            .ptr_dst = dst_k + (uint64_t)i3 * k_f16_nb3,
-                            .n       = k_blks,
-                            .src_nb0 = 0u,
-                            .dst_nb0 = 0u,
-                            .src_nb1 = (uint32_t)k->nb[1],
-                            .dst_nb1 = dk * 2u,
-                            .src_nb2 = (uint32_t)k->nb[2],
-                            .dst_nb2 = (uint32_t)k_f16_nb2,
-                            .pad     = {0u, 0u, 0u, 0u, 0u},
-                        };
-                        bctx->next_no_barrier = dispatched_any ? true : saved_nb;
-                        enum ggml_status st = dispatch_async(
-                            bctx, k_dq_kern,
-                            nkv * 64u, k_gy, (uint32_t)k->ne[2],
-                            64u, 1u, 1u,
-                            0u, &cka, sizeof(cka)
-                        );
-                        if (st != GGML_STATUS_SUCCESS) {
-                            return st;
-                        }
-                        dispatched_any = true;
-                    }
-                    ka.ptr_k  = dst_k;
-                    ka.k_nb1  = dk * 2u;
-                    ka.k_nb2  = (uint32_t)k_f16_nb2;
-                    ka.k_nb3  = (uint32_t)k_f16_nb3;
-                    ka.flags &= ~(16u | 1024u | (0xfu << 16));
-                }
-                if (k_eq_v) {
-                    ka.ptr_v  = ka.ptr_k;
-                    ka.v_nb1  = ka.k_nb1;
-                    ka.v_nb2  = ka.k_nb2;
-                    ka.v_nb3  = ka.k_nb3;
-                    ka.flags &= ~(32u | 2048u | (0xfu << 20));
-                } else if (v_quant) {
-                    const uint32_t v_blks = dv / 32u;
-                    const uint32_t v_gy   = (v_blks + 15u) / 16u;
-                    const uint64_t dst_v  = bctx->q8_1_scratch_va + v_off;
-                    struct spasm_kslot * v_dq_kern = v_q4 ? SPASM_K(bctx, "cpy_q4_0_f16") : SPASM_K(bctx, "cpy_q8_0_f16");
-                    for (int64_t i3 = 0; i3 < v->ne[3]; i3++) {
-                        struct ka_cpy cka = {
-                            .ptr_src = tensor_va(v) + (uint64_t)i3 * (uint64_t)v->nb[3],
-                            .ptr_dst = dst_v + (uint64_t)i3 * v_f16_nb3,
-                            .n       = v_blks,
-                            .src_nb0 = 0u,
-                            .dst_nb0 = 0u,
-                            .src_nb1 = (uint32_t)v->nb[1],
-                            .dst_nb1 = dv * 2u,
-                            .src_nb2 = (uint32_t)v->nb[2],
-                            .dst_nb2 = (uint32_t)v_f16_nb2,
-                            .pad     = {0u, 0u, 0u, 0u, 0u},
-                        };
-                        bctx->next_no_barrier = dispatched_any ? true : saved_nb;
-                        enum ggml_status st = dispatch_async(
-                            bctx, v_dq_kern,
-                            nkv * 64u, v_gy, (uint32_t)v->ne[2],
-                            64u, 1u, 1u,
-                            0u, &cka, sizeof(cka)
-                        );
-                        if (st != GGML_STATUS_SUCCESS) {
-                            return st;
-                        }
-                        dispatched_any = true;
-                    }
-                    ka.ptr_v  = dst_v;
-                    ka.v_nb1  = dv * 2u;
-                    ka.v_nb2  = (uint32_t)v_f16_nb2;
-                    ka.v_nb3  = (uint32_t)v_f16_nb3;
-                    ka.flags &= ~(32u | 2048u | (0xfu << 20));
-                }
-                bctx->next_no_barrier = false;
-                use_f16_wmma = true;
-            }
-        }
         struct spasm_kslot * kern;
-        if ((k_q4 || v_q4) && !use_f16_wmma) {
-            kern = NULL;
-        } else if (need_576) {
-            kern = (use_f16_wmma && bctx->has_wmma_rdna4) ? SPASM_KR4(bctx, "flash_attn_f16_wmma_576") : NULL;
+        if (need_576) {
+            kern = bctx->has_wmma_rdna4 ? SPASM_KR4(bctx, "flash_attn_f16_wmma_576") : NULL;
         } else {
-            /* Unified RDNA 3.5 / RDNA 4 WMMA FA kernels handle F16, Q8_0, and mixed F16/Q8_0 KV */
+            /* Unified RDNA 3.5 / RDNA 4 WMMA FA kernels handle F16, Q8_0, Q4_0, and all mixed KV on-the-fly */
             kern = need_512
-                ? ((use_f16_wmma && nq >= 32u && SPASM_K(bctx, "flash_attn_wmma_512_bq32") != NULL)
+                ? ((nq >= 32u && SPASM_K(bctx, "flash_attn_wmma_512_bq32") != NULL)
                     ? SPASM_K(bctx, "flash_attn_wmma_512_bq32")
                     : SPASM_K(bctx, "flash_attn_wmma_512"))
                 : ((dk <= 128u && dv <= 128u)

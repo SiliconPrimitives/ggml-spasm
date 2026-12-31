@@ -54,6 +54,7 @@
     s_mov_b32          s51, s98                 ; iq3 (0..b-1)
 
     fa35w_consts
+    fa35w_q8_consts
     fa35w_head_alibi_ptrs
 
     ; Q preload: wave d_half loads 16 rows x 256 F32 -> LDS [0..16639], stride 1040B
@@ -132,7 +133,20 @@ q_lds_done:
     v_mul_lo_u32       v12, v48, s36            ; k_r0 * k_nb1
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     k512_off_q8
+    s_and_b32          s58, s27, 1024
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     k512_off_f16
+    v_lshrrev_b32      v50, 2, v49              ; Q4_0: (k_c>>2)*18 + ((k_c&1)?6:0) + d_half*144
+    v_mul_lo_u32       v50, v50, 18
+    v_and_b32          v51, 1, v49
+    v_mul_lo_u32       v51, v51, 6
+    v_add_nc_u32       v50, v50, v51
+    s_mul_i32          s58, s48, 144
+    v_add_nc_u32       v12, v12, v50
+    v_add_nc_u32       v12, s58, v12
+    s_branch           k512_off_done
+k512_off_q8:
     v_lshrrev_b32      v50, 2, v49
     v_mul_lo_u32       v50, v50, 34
     v_and_b32          v51, 3, v49
@@ -163,7 +177,17 @@ k512_off_done:
     v_lshlrev_b32      v52, 4, v49              ; c_v * 16B
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v512_off_q8
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     v512_off_f16
+    v_and_b32          v52, 1, v49              ; Q4_0: ((c_v&1)?6:0) + d_half*144
+    v_mul_lo_u32       v52, v52, 6
+    s_mul_i32          s58, s48, 144
+    v_add_nc_u32       v14, v14, v52
+    v_add_nc_u32       v14, s58, v14
+    s_branch           v512_off_done
+v512_off_q8:
     v_lshlrev_b32      v52, 3, v49
     v_cmp_eq_u32       vcc_lo, 3, v49
     v_add_nc_u32       v53, -2, v52
@@ -248,6 +272,9 @@ mask_skip_done:
     s_and_b32          s58, s27, 16
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc0     k512_pass_q8
+    s_and_b32          s58, s27, 1024
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     k512_pass_q4
 .for j, 0, 8
     v_cmp_gt_u32       vcc_lo, s19, v78
     s_and_saveexec_b32 s66, vcc_lo
@@ -261,6 +288,30 @@ mask_skip_done:
     ARCH_WAIT_LOAD     0
 .for j, 0, 8
     ds_store_b128      v11, v[$(40+j*4):$(43+j*4)] offset:$(j*1088)
+.endr
+    s_branch           k512_pass_done
+k512_pass_q4:
+.for j, 0, 8
+    v_cmp_gt_u32       vcc_lo, s19, v78
+    s_and_saveexec_b32 s66, vcc_lo
+    global_load_b96    v[$(40+j*3):$(42+j*3)], v77, s[6:7] offset:0
+    s_mov_b32          exec_lo, s66
+.if j < 7
+    v_add_nc_u32       v77, s84, v77
+    v_add_nc_u32       v78, 4, v78
+.endif
+.endr
+    ARCH_WAIT_LOAD     0
+    v_and_b32          v69, 1, v1
+    v_cmp_ne_u32       vcc_lo, 0, v69
+    v_mov_b32          v69, 0x07060504
+    v_cndmask_b32      v68, 0x05040302, v69, vcc_lo
+    v_and_b32          v79, 2, v1
+    v_lshlrev_b32      v79, 1, v79
+.for j, 0, 8
+    .set _s, 40 + j * 3
+    fa35w_q4_dequant_to v$(_s), v$(_s+1), v$(_s+2), v64, v65, v66, v67, v68, v79, v69, v70, v71
+    ds_store_b128      v11, v[64:67] offset:$(j*1088)
 .endr
     s_branch           k512_pass_done
 k512_pass_q8:
@@ -324,6 +375,9 @@ k512_pass_done:
     s_and_b32          s59, s27, 16
     s_cmp_eq_u32       s59, 0
     s_cselect_b32      s58, s58, 68
+    s_and_b32          s59, s27, 1024
+    s_cmp_eq_u32       s59, 0
+    s_cselect_b32      s58, s58, 36
     ARCH_S_ADD_U32          s6, s6, s58
     ARCH_S_ADDC_U32         s7, s7, 0
     v_add_nc_u32       v7, 128, v7
@@ -398,7 +452,10 @@ o_rescale_done:
     s_mov_b32          s95, 128
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
-    s_cselect_b32      s95, s95, 68             ; v_pass_step = 128 (F16) or 68 (Q8)
+    s_cselect_b32      s95, s95, 68             ; v_pass_step = 128 (F16) or 68 (Q8) or 36 (Q4)
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
+    s_cselect_b32      s95, s95, 36
 
 .for p, 0, 4
     ARCH_S_ADD_U32          s90, s74, $(p*64)
@@ -460,6 +517,9 @@ v512_load_deq_store:
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
     s_cbranch_scc0     v512_sub_q8
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v512_sub_q4
 .for h, 0, 2
     .set _r, 32 + h * 24
     .set _foff, h * 64
@@ -486,6 +546,36 @@ v512_load_deq_store:
     s_and_b32          s59, s58, s89
     s_and_saveexec_b32 s65, s59
     global_load_b128   v[$(_r+12):$(_r+15)], v55, s[8:9] offset:$(_foff)
+    s_mov_b32          exec_lo, s65
+.endr
+    s_branch           v512_sub_loads_issued
+v512_sub_q4:
+.for h, 0, 2
+    .set _r, 32 + h * 24
+    .set _qoff, h * 18
+.if h == 1
+    ARCH_S_ADD_U32          s58, s90, 32
+    s_cmp_ge_u32       s58, s17
+    s_cbranch_scc1     v512_sub_loads_issued
+.endif
+    v_add_nc_u32       v52, $(h*32), v79
+    v_cmp_gt_u32       vcc_lo, s17, v52
+    s_mov_b32          s58, vcc_lo
+    s_and_b32          s59, s58, s86
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r):$(_r+2)], v14, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s87
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+4):$(_r+6)], v15, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s88
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+8):$(_r+10)], v54, s[8:9] offset:$(_qoff)
+    s_mov_b32          exec_lo, s65
+    s_and_b32          s59, s58, s89
+    s_and_saveexec_b32 s65, s59
+    global_load_b96    v[$(_r+12):$(_r+14)], v55, s[8:9] offset:$(_qoff)
     s_mov_b32          exec_lo, s65
 .endr
     s_branch           v512_sub_loads_issued
@@ -522,7 +612,29 @@ v512_sub_loads_issued:
     ARCH_WAIT_LOAD     0
     s_and_b32          s58, s27, 32
     s_cmp_eq_u32       s58, 0
+    s_cbranch_scc0     v512_sub_deq_q8
+    s_and_b32          s58, s27, 2048
+    s_cmp_eq_u32       s58, 0
     s_cbranch_scc1     v512_sub_deq_done
+    v_and_b32          v49, 1, v1
+    v_cmp_ne_u32       vcc_lo, 0, v49
+    v_mov_b32          v49, 0x07060504
+    v_cndmask_b32      v48, 0x05040302, v49, vcc_lo
+    v_and_b32          v52, 2, v1
+    v_lshlrev_b32      v52, 1, v52
+    fa35w_q4_dequant_fast v32, v33, v34, v35, v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v36, v37, v38, v39, v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v40, v41, v42, v43, v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v44, v45, v46, v47, v48, v52, v49, v50, v51
+    ARCH_S_ADD_U32          s58, s90, 32
+    s_cmp_ge_u32       s58, s17
+    s_cbranch_scc1     v512_sub_deq_done
+    fa35w_q4_dequant_fast v56, v57, v58, v59, v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v60, v61, v62, v63, v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v64, v65, v66, v67, v48, v52, v49, v50, v51
+    fa35w_q4_dequant_fast v68, v69, v70, v71, v48, v52, v49, v50, v51
+    s_branch           v512_sub_deq_done
+v512_sub_deq_q8:
     v_and_b32          v49, 3, v1
     v_cmp_eq_u32       vcc_lo, 3, v49
     v_mov_b32          v49, 0x07060504
