@@ -502,6 +502,7 @@ enum ggml_status op_flash_attn_ext_ex(
                                rk2 >= 8u && (rk2 % 8u) == 0u && rv2 >= 8u && (rv2 % 8u) == 0u);
     const bool can_fa_r35_gqa8 =
         (gqa8_f16_kv || gqa8_q8_kv || gqa8_k8v4_kv || gqa8_k4v4_kv) &&
+        (!bctx->has_wmma_rdna4 || dk <= 128u) &&
         !has_bias && !q_f16 &&
         nq == 1u &&
         gqa8_rk_ok &&
@@ -584,6 +585,7 @@ enum ggml_status op_flash_attn_ext_ex(
     const bool gqa6_k4v4_kv = k_q4 && v_q4 && SPASM_KD(bctx, "fa_k8v4_k4v4_gqa_vec", "GQA=6,IS_K4V4=1,HAS_D512=0,HAS_BIAS=0") != NULL;
     const bool can_fa_r35_gqa6 =
         (gqa6_f16_kv || gqa6_q8_kv || gqa6_k8v4_kv || gqa6_k4v4_kv) &&
+        (!bctx->has_wmma_rdna4 || dk <= 128u) &&
         !has_bias && !q_f16 &&
         nq == 1u &&
         rk2 == 6u && rv2 == 6u &&
@@ -665,6 +667,7 @@ enum ggml_status op_flash_attn_ext_ex(
     const bool gqa3_quant_kv = gqa3_q8_kv || gqa3_k8v4_kv || gqa3_k4v4_kv;
     const bool can_fa_r35_gqa3 =
         (gqa3_f16_kv || gqa3_quant_kv) &&
+        (!bctx->has_wmma_rdna4 || dk <= 128u) &&
         !q_f16 &&
         nq == 1u &&
         rk2 == rv2 && (rk2 == 3u || (rk2 == 2u && gqa3_quant_kv && !has_bias) || (rk2 == 6u && (gqa3_quant_kv || dk == 128u))) &&
