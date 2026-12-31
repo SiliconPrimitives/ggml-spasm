@@ -125,14 +125,12 @@ enum ggml_status op_binary_f32(
     const uint32_t nb_b0  = (src1->ne[0] == 1) ? 0u : (uint32_t)src1->nb[0];
     const uint32_t grid_x = align_up_u32(ne0, 64u);
     const bool can_2d_y =
-        dst->ne[1] <= 65535 &&
         (src1->ne[1] == 1 || src1->ne[1] == dst->ne[1]) &&
         src0->nb[1] <= (size_t)UINT32_MAX &&
         src1->nb[1] <= (size_t)UINT32_MAX &&
         dst->nb[1]  <= (size_t)UINT32_MAX;
     const bool can_3d_yz =
         can_2d_y &&
-        dst->ne[2] <= 65535 &&
         (src1->ne[2] == 1 || src1->ne[2] == dst->ne[2]) &&
         src0->nb[2] <= (size_t)UINT32_MAX &&
         src1->nb[2] <= (size_t)UINT32_MAX &&
@@ -151,87 +149,134 @@ enum ggml_status op_binary_f32(
                 src0->nb[1] == (size_t)ne0 * sizeof(float) &&
                 dst->nb[1]  == (size_t)ne0 * sizeof(float) &&
                 (int64_t)ne0 * dst->ne[1] <= (int64_t)UINT32_MAX;
-            const uint32_t n_vec4 = flat_01 ? (uint32_t)(((int64_t)ne0 * dst->ne[1]) >> 2) : (ne0 >> 2);
-            const uint32_t ne1_eff = flat_01 ? 1u : (uint32_t)dst->ne[1];
-            const uint32_t n_wg_x  = (n_vec4 + 255u) / 256u;
-            struct ka_binop_bcast0 ka = {
-                .ptr_a  = base_a + (uint64_t)i3  * src0->nb[3],
-                .ptr_b  = base_b + (uint64_t)i13 * src1->nb[3],
-                .ptr_c  = base_c + (uint64_t)i3  * dst->nb[3],
-                .n_vec4 = n_vec4,
-                .op_id  = op_id,
-                .nb_a1  = flat_01 ? 0u : (uint32_t)src0->nb[1],
-                .nb_b1  = (flat_01 || src1->ne[1] == 1) ? 0u : (uint32_t)src1->nb[1],
-                .nb_c1  = flat_01 ? 0u : (uint32_t)dst->nb[1],
-                .nb_a2  = (uint32_t)src0->nb[2],
-                .nb_b2  = (src1->ne[2] == 1) ? 0u : (uint32_t)src1->nb[2],
-                .nb_c2  = (uint32_t)dst->nb[2],
-                .pad    = {0u, 0u},
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, SPASM_K(bctx, "binop_bcast0_vec_f32"),
-                n_wg_x * 64u, ne1_eff, (uint32_t)dst->ne[2],
-                64u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t i2 = 0; i2 < dst->ne[2]; i2 += 65535) {
+                const uint32_t c2 = (uint32_t)((dst->ne[2] - i2 > 65535) ? 65535 : (dst->ne[2] - i2));
+                const int64_t i12 = (src1->ne[2] == 1) ? 0 : i2;
+                if (flat_01) {
+                    const uint32_t n_vec4 = (uint32_t)(((int64_t)ne0 * dst->ne[1]) >> 2);
+                    const uint32_t n_wg_x = (n_vec4 + 255u) / 256u;
+                    struct ka_binop_bcast0 ka = {
+                        .ptr_a  = base_a + (uint64_t)i2  * src0->nb[2] + (uint64_t)i3  * src0->nb[3],
+                        .ptr_b  = base_b + (uint64_t)i12 * src1->nb[2] + (uint64_t)i13 * src1->nb[3],
+                        .ptr_c  = base_c + (uint64_t)i2  * dst->nb[2]  + (uint64_t)i3  * dst->nb[3],
+                        .n_vec4 = n_vec4,
+                        .op_id  = op_id,
+                        .nb_a1  = 0u,
+                        .nb_b1  = 0u,
+                        .nb_c1  = 0u,
+                        .nb_a2  = (uint32_t)src0->nb[2],
+                        .nb_b2  = (src1->ne[2] == 1) ? 0u : (uint32_t)src1->nb[2],
+                        .nb_c2  = (uint32_t)dst->nb[2],
+                        .pad    = {0u, 0u},
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, SPASM_K(bctx, "binop_bcast0_vec_f32"),
+                        n_wg_x * 64u, 1u, c2,
+                        64u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                } else {
+                    const uint32_t n_vec4 = ne0 >> 2;
+                    const uint32_t n_wg_x = (n_vec4 + 255u) / 256u;
+                    for (int64_t i1 = 0; i1 < dst->ne[1]; i1 += 65535) {
+                        const uint32_t c1 = (uint32_t)((dst->ne[1] - i1 > 65535) ? 65535 : (dst->ne[1] - i1));
+                        const int64_t i11 = (src1->ne[1] == 1) ? 0 : i1;
+                        struct ka_binop_bcast0 ka = {
+                            .ptr_a  = base_a + (uint64_t)i1  * src0->nb[1] + (uint64_t)i2  * src0->nb[2] + (uint64_t)i3  * src0->nb[3],
+                            .ptr_b  = base_b + (uint64_t)i11 * src1->nb[1] + (uint64_t)i12 * src1->nb[2] + (uint64_t)i13 * src1->nb[3],
+                            .ptr_c  = base_c + (uint64_t)i1  * dst->nb[1]  + (uint64_t)i2  * dst->nb[2]  + (uint64_t)i3  * dst->nb[3],
+                            .n_vec4 = n_vec4,
+                            .op_id  = op_id,
+                            .nb_a1  = (uint32_t)src0->nb[1],
+                            .nb_b1  = (src1->ne[1] == 1) ? 0u : (uint32_t)src1->nb[1],
+                            .nb_c1  = (uint32_t)dst->nb[1],
+                            .nb_a2  = (uint32_t)src0->nb[2],
+                            .nb_b2  = (src1->ne[2] == 1) ? 0u : (uint32_t)src1->nb[2],
+                            .nb_c2  = (uint32_t)dst->nb[2],
+                            .pad    = {0u, 0u},
+                        };
+                        enum ggml_status st = dispatch_async(
+                            bctx, SPASM_K(bctx, "binop_bcast0_vec_f32"),
+                            n_wg_x * 64u, c1, c2,
+                            64u, 1u, 1u,
+                            0u, &ka, sizeof(ka)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                    }
+                }
             }
             continue;
         }
         if (can_3d_yz) {
-            struct ka_binary ka = {
-                .ptr_a = base_a + (uint64_t)i3  * src0->nb[3],
-                .ptr_b = base_b + (uint64_t)i13 * src1->nb[3],
-                .ptr_c = base_c + (uint64_t)i3  * dst->nb[3],
-                .n     = ne0,
-                .nb_a  = (uint32_t)src0->nb[0],
-                .nb_b  = nb_b0,
-                .nb_c  = (uint32_t)dst->nb[0],
-                .nb_a1 = (uint32_t)src0->nb[1],
-                .nb_b1 = (src1->ne[1] == 1) ? 0u : (uint32_t)src1->nb[1],
-                .nb_c1 = (uint32_t)dst->nb[1],
-                .nb_a2 = (uint32_t)src0->nb[2],
-                .nb_b2 = (src1->ne[2] == 1) ? 0u : (uint32_t)src1->nb[2],
-                .nb_c2 = (uint32_t)dst->nb[2],
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, kern,
-                grid_x, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
-                64u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t i2 = 0; i2 < dst->ne[2]; i2 += 65535) {
+                const uint32_t c2 = (uint32_t)((dst->ne[2] - i2 > 65535) ? 65535 : (dst->ne[2] - i2));
+                const int64_t i12 = (src1->ne[2] == 1) ? 0 : i2;
+                for (int64_t i1 = 0; i1 < dst->ne[1]; i1 += 65535) {
+                    const uint32_t c1 = (uint32_t)((dst->ne[1] - i1 > 65535) ? 65535 : (dst->ne[1] - i1));
+                    const int64_t i11 = (src1->ne[1] == 1) ? 0 : i1;
+                    struct ka_binary ka = {
+                        .ptr_a = base_a + (uint64_t)i1  * src0->nb[1] + (uint64_t)i2  * src0->nb[2] + (uint64_t)i3  * src0->nb[3],
+                        .ptr_b = base_b + (uint64_t)i11 * src1->nb[1] + (uint64_t)i12 * src1->nb[2] + (uint64_t)i13 * src1->nb[3],
+                        .ptr_c = base_c + (uint64_t)i1  * dst->nb[1]  + (uint64_t)i2  * dst->nb[2]  + (uint64_t)i3  * dst->nb[3],
+                        .n     = ne0,
+                        .nb_a  = (uint32_t)src0->nb[0],
+                        .nb_b  = nb_b0,
+                        .nb_c  = (uint32_t)dst->nb[0],
+                        .nb_a1 = (uint32_t)src0->nb[1],
+                        .nb_b1 = (src1->ne[1] == 1) ? 0u : (uint32_t)src1->nb[1],
+                        .nb_c1 = (uint32_t)dst->nb[1],
+                        .nb_a2 = (uint32_t)src0->nb[2],
+                        .nb_b2 = (src1->ne[2] == 1) ? 0u : (uint32_t)src1->nb[2],
+                        .nb_c2 = (uint32_t)dst->nb[2],
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, kern,
+                        grid_x, c1, c2,
+                        64u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                }
             }
             continue;
         }
         for (int64_t i2 = 0; i2 < dst->ne[2]; i2++) {
             const int64_t i12 = i2 % src1->ne[2];
             if (can_2d_y) {
-                struct ka_binary ka = {
-                    .ptr_a = base_a + (uint64_t)i2  * src0->nb[2] + (uint64_t)i3  * src0->nb[3],
-                    .ptr_b = base_b + (uint64_t)i12 * src1->nb[2] + (uint64_t)i13 * src1->nb[3],
-                    .ptr_c = base_c + (uint64_t)i2  * dst->nb[2]  + (uint64_t)i3  * dst->nb[3],
-                    .n     = ne0,
-                    .nb_a  = (uint32_t)src0->nb[0],
-                    .nb_b  = nb_b0,
-                    .nb_c  = (uint32_t)dst->nb[0],
-                    .nb_a1 = (uint32_t)src0->nb[1],
-                    .nb_b1 = (src1->ne[1] == 1) ? 0u : (uint32_t)src1->nb[1],
-                    .nb_c1 = (uint32_t)dst->nb[1],
-                    .nb_a2 = 0u,
-                    .nb_b2 = 0u,
-                    .nb_c2 = 0u,
-                };
-                enum ggml_status st = dispatch_async(
-                    bctx, kern,
-                    grid_x, (uint32_t)dst->ne[1], 1u,
-                    64u, 1u, 1u,
-                    0u, &ka, sizeof(ka)
-                );
-                if (st != GGML_STATUS_SUCCESS) {
-                    return st;
+                for (int64_t i1 = 0; i1 < dst->ne[1]; i1 += 65535) {
+                    const uint32_t c1 = (uint32_t)((dst->ne[1] - i1 > 65535) ? 65535 : (dst->ne[1] - i1));
+                    const int64_t i11 = (src1->ne[1] == 1) ? 0 : i1;
+                    struct ka_binary ka = {
+                        .ptr_a = base_a + (uint64_t)i1  * src0->nb[1] + (uint64_t)i2  * src0->nb[2] + (uint64_t)i3  * src0->nb[3],
+                        .ptr_b = base_b + (uint64_t)i11 * src1->nb[1] + (uint64_t)i12 * src1->nb[2] + (uint64_t)i13 * src1->nb[3],
+                        .ptr_c = base_c + (uint64_t)i1  * dst->nb[1]  + (uint64_t)i2  * dst->nb[2]  + (uint64_t)i3  * dst->nb[3],
+                        .n     = ne0,
+                        .nb_a  = (uint32_t)src0->nb[0],
+                        .nb_b  = nb_b0,
+                        .nb_c  = (uint32_t)dst->nb[0],
+                        .nb_a1 = (uint32_t)src0->nb[1],
+                        .nb_b1 = (src1->ne[1] == 1) ? 0u : (uint32_t)src1->nb[1],
+                        .nb_c1 = (uint32_t)dst->nb[1],
+                        .nb_a2 = 0u,
+                        .nb_b2 = 0u,
+                        .nb_c2 = 0u,
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, kern,
+                        grid_x, c1, 1u,
+                        64u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
                 }
                 continue;
             }
@@ -330,34 +375,39 @@ static enum ggml_status op_unary_2p_f32(
     const uint32_t ne0    = (uint32_t)dst->ne[0];
     const uint32_t gx     = align_up_u32(ne0, 64u);
     const bool can_3d =
-        dst->ne[1] <= 65535 && dst->ne[2] <= 65535 &&
         src0->nb[1] <= (size_t)UINT32_MAX && dst->nb[1] <= (size_t)UINT32_MAX &&
         src0->nb[2] <= (size_t)UINT32_MAX && dst->nb[2] <= (size_t)UINT32_MAX;
 
     for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
         if (can_3d) {
-            struct ka_clamp ka = {
-                .ptr_src = base_s + (uint64_t)i3 * src0->nb[3],
-                .ptr_dst = base_d + (uint64_t)i3 * dst->nb[3],
-                .n       = ne0,
-                .src_nb0 = (uint32_t)src0->nb[0],
-                .dst_nb0 = (uint32_t)dst->nb[0],
-                .src_nb1 = (uint32_t)src0->nb[1],
-                .dst_nb1 = (uint32_t)dst->nb[1],
-                .src_nb2 = (uint32_t)src0->nb[2],
-                .dst_nb2 = (uint32_t)dst->nb[2],
-                .min_val = p0,
-                .max_val = p1,
-                .pad     = {0, 0, 0},
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, kern,
-                gx, (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
-                64u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t i2 = 0; i2 < dst->ne[2]; i2 += 65535) {
+                const uint32_t c2 = (uint32_t)((dst->ne[2] - i2 > 65535) ? 65535 : (dst->ne[2] - i2));
+                for (int64_t i1 = 0; i1 < dst->ne[1]; i1 += 65535) {
+                    const uint32_t c1 = (uint32_t)((dst->ne[1] - i1 > 65535) ? 65535 : (dst->ne[1] - i1));
+                    struct ka_clamp ka = {
+                        .ptr_src = base_s + (uint64_t)i1 * src0->nb[1] + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                        .ptr_dst = base_d + (uint64_t)i1 * dst->nb[1]  + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3],
+                        .n       = ne0,
+                        .src_nb0 = (uint32_t)src0->nb[0],
+                        .dst_nb0 = (uint32_t)dst->nb[0],
+                        .src_nb1 = (uint32_t)src0->nb[1],
+                        .dst_nb1 = (uint32_t)dst->nb[1],
+                        .src_nb2 = (uint32_t)src0->nb[2],
+                        .dst_nb2 = (uint32_t)dst->nb[2],
+                        .min_val = p0,
+                        .max_val = p1,
+                        .pad     = {0, 0, 0},
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, kern,
+                        gx, c1, c2,
+                        64u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
+                }
             }
             continue;
         }
@@ -517,7 +567,6 @@ enum ggml_status dispatch_cpy_like_3d(
             ? ((((uint32_t)ne0 + 3u) / 4u) * 64u)
             : align_up_u32((uint32_t)ne0, 64u));
     const bool can_3d_chunk =
-        ne1 <= 65535 &&
         s_nb1 <= (uint64_t)UINT32_MAX &&
         s_nb2 <= (uint64_t)UINT32_MAX &&
         d_nb1 <= (uint64_t)UINT32_MAX &&
@@ -527,26 +576,29 @@ enum ggml_status dispatch_cpy_like_3d(
         if (can_3d_chunk) {
             for (int64_t i2 = 0; i2 < ne2; i2 += 65535) {
                 const uint32_t chunk_z = (uint32_t)((ne2 - i2 > 65535) ? 65535 : (ne2 - i2));
-                struct ka_cpy ka = {
-                    .ptr_src = base_s + (uint64_t)i2 * s_nb2 + (uint64_t)i3 * s_nb3,
-                    .ptr_dst = base_d + (uint64_t)i2 * d_nb2 + (uint64_t)i3 * d_nb3,
-                    .n       = (uint32_t)ne0,
-                    .src_nb0 = (uint32_t)s_nb0,
-                    .dst_nb0 = (uint32_t)d_nb0,
-                    .src_nb1 = (uint32_t)s_nb1,
-                    .dst_nb1 = (uint32_t)d_nb1,
-                    .src_nb2 = (uint32_t)s_nb2,
-                    .dst_nb2 = (uint32_t)d_nb2,
-                    .pad     = {0, 0, 0, 0, 0},
-                };
-                enum ggml_status st = dispatch_async(
-                    bctx, kern,
-                    grid_x, (uint32_t)ne1, chunk_z,
-                    64u, 1u, 1u,
-                    0u, &ka, sizeof(ka)
-                );
-                if (st != GGML_STATUS_SUCCESS) {
-                    return st;
+                for (int64_t i1 = 0; i1 < ne1; i1 += 65535) {
+                    const uint32_t chunk_y = (uint32_t)((ne1 - i1 > 65535) ? 65535 : (ne1 - i1));
+                    struct ka_cpy ka = {
+                        .ptr_src = base_s + (uint64_t)i1 * s_nb1 + (uint64_t)i2 * s_nb2 + (uint64_t)i3 * s_nb3,
+                        .ptr_dst = base_d + (uint64_t)i1 * d_nb1 + (uint64_t)i2 * d_nb2 + (uint64_t)i3 * d_nb3,
+                        .n       = (uint32_t)ne0,
+                        .src_nb0 = (uint32_t)s_nb0,
+                        .dst_nb0 = (uint32_t)d_nb0,
+                        .src_nb1 = (uint32_t)s_nb1,
+                        .dst_nb1 = (uint32_t)d_nb1,
+                        .src_nb2 = (uint32_t)s_nb2,
+                        .dst_nb2 = (uint32_t)d_nb2,
+                        .pad     = {0, 0, 0, 0, 0},
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, kern,
+                        grid_x, chunk_y, chunk_z,
+                        64u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
                 }
             }
             continue;
@@ -2780,7 +2832,6 @@ enum ggml_status op_set_rows(
     }
 
     const bool can_2d =
-        src0->ne[2] <= 65535 &&
         (src1->ne[1] == 1 || src1->ne[1] == src0->ne[2]) &&
         s_nb2 <= (size_t)UINT32_MAX &&
         dst->nb[2]  <= (size_t)UINT32_MAX &&
@@ -2789,27 +2840,31 @@ enum ggml_status op_set_rows(
     for (int64_t i3 = 0; i3 < src0->ne[3]; i3++) {
         const int64_t i12 = i3 % src1->ne[2];
         if (can_2d) {
-            struct ka_set_rows ka = {
-                .ptr_src = base_s + (uint64_t)i3  * s_nb3,
-                .ptr_idx = base_i + (uint64_t)i12 * src1->nb[2],
-                .ptr_dst = base_d + (uint64_t)i3  * dst->nb[3],
-                .ne00    = ne00,
-                .src_nb1 = (uint32_t)s_nb1,
-                .dst_nb1 = (uint32_t)dst->nb[1],
-                .idx_nb0 = (uint32_t)src1->nb[0],
-                .src_nb2 = (uint32_t)s_nb2,
-                .dst_nb2 = (uint32_t)dst->nb[2],
-                .idx_nb1 = (src1->ne[1] > 1) ? (uint32_t)src1->nb[1] : 0u,
-                .pad     = {0, 0, 0},
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, kern,
-                nrows * 32u, (uint32_t)src0->ne[2], 1u,
-                32u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t i2 = 0; i2 < src0->ne[2]; i2 += 65535) {
+                const uint32_t c2 = (uint32_t)((src0->ne[2] - i2 > 65535) ? 65535 : (src0->ne[2] - i2));
+                const int64_t i11 = (src1->ne[1] == 1) ? 0 : i2;
+                struct ka_set_rows ka = {
+                    .ptr_src = base_s + (uint64_t)i2  * s_nb2     + (uint64_t)i3  * s_nb3,
+                    .ptr_idx = base_i + (uint64_t)i11 * src1->nb[1] + (uint64_t)i12 * src1->nb[2],
+                    .ptr_dst = base_d + (uint64_t)i2  * dst->nb[2]  + (uint64_t)i3  * dst->nb[3],
+                    .ne00    = ne00,
+                    .src_nb1 = (uint32_t)s_nb1,
+                    .dst_nb1 = (uint32_t)dst->nb[1],
+                    .idx_nb0 = (uint32_t)src1->nb[0],
+                    .src_nb2 = (uint32_t)s_nb2,
+                    .dst_nb2 = (uint32_t)dst->nb[2],
+                    .idx_nb1 = (src1->ne[1] > 1) ? (uint32_t)src1->nb[1] : 0u,
+                    .pad     = {0, 0, 0},
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, kern,
+                    nrows * 32u, c2, 1u,
+                    32u, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
             }
             continue;
         }
@@ -3766,7 +3821,6 @@ enum ggml_status op_rope(
     const uint64_t base_f = src2 ? tensor_va(src2) : 0u;
 
     const bool can_2d =
-        src0->ne[2] <= 65535 &&
         src0->nb[2] <= (size_t)UINT32_MAX &&
         dst->nb[2]  <= (size_t)UINT32_MAX &&
         src1->nb[0] <= (size_t)UINT32_MAX;
@@ -3787,36 +3841,39 @@ enum ggml_status op_rope(
         }
         for (int64_t i3 = 0; i3 < src0->ne[3]; i3++) {
             if (can_2d) {
-                struct ka_mrope ka = {
-                    .ptr_src         = base_s + (uint64_t)i3 * src0->nb[3],
-                    .ptr_dst         = base_d + (uint64_t)i3 * dst->nb[3],
-                    .ptr_pos         = base_p,
-                    .ptr_ff          = base_f,
-                    .ne0             = ne0,
-                    .n_dims          = (uint32_t)n_dims,
-                    .n_offs          = (uint32_t)n_offs,
-                    .flags           = mflags,
-                    .src_nb1         = (uint32_t)src0->nb[1],
-                    .dst_nb1         = (uint32_t)dst->nb[1],
-                    .freq_scale      = freq_scale,
-                    .log2_th_scale   = log2_th_scale,
-                    .src_nb2         = (uint32_t)src0->nb[2],
-                    .dst_nb2         = (uint32_t)dst->nb[2],
-                    .pos_nb0         = (uint32_t)src1->nb[0],
-                    .pos_plane_bytes = pos_plane_bytes,
-                    .sec0            = sec0,
-                    .sec1            = sec1,
-                    .sec2            = sec2,
-                    .sect_dims       = sect_dims,
-                };
-                enum ggml_status st = dispatch_async(
-                    bctx, SPASM_K(bctx, "mrope_f32"),
-                    n_head * 32u, (uint32_t)src0->ne[2], 1u,
-                    32u, 1u, 1u,
-                    0u, &ka, sizeof(ka)
-                );
-                if (st != GGML_STATUS_SUCCESS) {
-                    return st;
+                for (int64_t i2 = 0; i2 < src0->ne[2]; i2 += 65535) {
+                    const uint32_t c2 = (uint32_t)((src0->ne[2] - i2 > 65535) ? 65535 : (src0->ne[2] - i2));
+                    struct ka_mrope ka = {
+                        .ptr_src         = base_s + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                        .ptr_dst         = base_d + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3],
+                        .ptr_pos         = base_p + (uint64_t)i2 * src1->nb[0],
+                        .ptr_ff          = base_f,
+                        .ne0             = ne0,
+                        .n_dims          = (uint32_t)n_dims,
+                        .n_offs          = (uint32_t)n_offs,
+                        .flags           = mflags,
+                        .src_nb1         = (uint32_t)src0->nb[1],
+                        .dst_nb1         = (uint32_t)dst->nb[1],
+                        .freq_scale      = freq_scale,
+                        .log2_th_scale   = log2_th_scale,
+                        .src_nb2         = (uint32_t)src0->nb[2],
+                        .dst_nb2         = (uint32_t)dst->nb[2],
+                        .pos_nb0         = (uint32_t)src1->nb[0],
+                        .pos_plane_bytes = pos_plane_bytes,
+                        .sec0            = sec0,
+                        .sec1            = sec1,
+                        .sec2            = sec2,
+                        .sect_dims       = sect_dims,
+                    };
+                    enum ggml_status st = dispatch_async(
+                        bctx, SPASM_K(bctx, "mrope_f32"),
+                        n_head * 32u, c2, 1u,
+                        32u, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) {
+                        return st;
+                    }
                 }
                 continue;
             }
@@ -3897,36 +3954,39 @@ enum ggml_status op_rope(
 
     for (int64_t i3 = 0; i3 < src0->ne[3]; i3++) {
         if (can_2d) {
-            struct ka_rope ka = {
-                .ptr_src       = base_s + (uint64_t)i3 * src0->nb[3],
-                .ptr_dst       = base_d + (uint64_t)i3 * dst->nb[3],
-                .ptr_pos       = base_p,
-                .ptr_ff        = base_f,
-                .ne0           = ne0,
-                .n_dims        = (uint32_t)n_dims,
-                .n_offs        = (uint32_t)n_offs,
-                .flags         = flags,
-                .src_nb1       = (uint32_t)src0->nb[1],
-                .dst_nb1       = (uint32_t)dst->nb[1],
-                .freq_scale    = freq_scale,
-                .log2_th_scale = log2_th_scale,
-                .src_nb2       = (uint32_t)src0->nb[2],
-                .dst_nb2       = (uint32_t)dst->nb[2],
-                .pos_nb0       = (uint32_t)src1->nb[0],
-                .pad           = 0u,
-                .ext_factor    = ext_factor,
-                .mscale_eff    = mscale_eff,
-                .corr_low      = corr_low,
-                .inv_corr_span = inv_corr_span,
-            };
-            enum ggml_status st = dispatch_async(
-                bctx, SPASM_K(bctx, "rope_f32"),
-                n_head * 32u, (uint32_t)src0->ne[2], 1u,
-                32u, 1u, 1u,
-                0u, &ka, sizeof(ka)
-            );
-            if (st != GGML_STATUS_SUCCESS) {
-                return st;
+            for (int64_t i2 = 0; i2 < src0->ne[2]; i2 += 65535) {
+                const uint32_t c2 = (uint32_t)((src0->ne[2] - i2 > 65535) ? 65535 : (src0->ne[2] - i2));
+                struct ka_rope ka = {
+                    .ptr_src       = base_s + (uint64_t)i2 * src0->nb[2] + (uint64_t)i3 * src0->nb[3],
+                    .ptr_dst       = base_d + (uint64_t)i2 * dst->nb[2]  + (uint64_t)i3 * dst->nb[3],
+                    .ptr_pos       = base_p + (uint64_t)i2 * src1->nb[0],
+                    .ptr_ff        = base_f,
+                    .ne0           = ne0,
+                    .n_dims        = (uint32_t)n_dims,
+                    .n_offs        = (uint32_t)n_offs,
+                    .flags         = flags,
+                    .src_nb1       = (uint32_t)src0->nb[1],
+                    .dst_nb1       = (uint32_t)dst->nb[1],
+                    .freq_scale    = freq_scale,
+                    .log2_th_scale = log2_th_scale,
+                    .src_nb2       = (uint32_t)src0->nb[2],
+                    .dst_nb2       = (uint32_t)dst->nb[2],
+                    .pos_nb0       = (uint32_t)src1->nb[0],
+                    .pad           = 0u,
+                    .ext_factor    = ext_factor,
+                    .mscale_eff    = mscale_eff,
+                    .corr_low      = corr_low,
+                    .inv_corr_span = inv_corr_span,
+                };
+                enum ggml_status st = dispatch_async(
+                    bctx, SPASM_K(bctx, "rope_f32"),
+                    n_head * 32u, c2, 1u,
+                    32u, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+                if (st != GGML_STATUS_SUCCESS) {
+                    return st;
+                }
             }
             continue;
         }
