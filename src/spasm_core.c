@@ -249,18 +249,33 @@ struct spasm_kslot * spasm_kslot_lookup(
     for (uint32_t probe = 0; probe < SPASM_KSLOT_HT_SIZE; probe++) {
         struct spasm_kslot * s = &bctx->kslots[(idx + probe) & SPASM_KSLOT_HT_MASK];
         if (!s->name) {
+            struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
+            bool exists = true;
+            if (dctx && dctx->ctx && dctx->pack && dctx->model[0]) {
+                char probe_path[256];
+                spasm_text * probe_txt = NULL;
+                snprintf(probe_path, sizeof(probe_path), "%s.spasm", name);
+                exists = (spasm_pack_read(dctx->ctx, dctx->pack, dctx->model, probe_path, &probe_txt) == SPASM_OK);
+                if (!exists) {
+                    snprintf(probe_path, sizeof(probe_path), "%s.spcl", name);
+                    exists = (spasm_pack_read(dctx->ctx, dctx->pack, dctx->model, probe_path, &probe_txt) == SPASM_OK);
+                }
+                if (probe_txt) {
+                    spasm_text_destroy(probe_txt);
+                }
+            }
             s->name    = name;
             s->defines = defines;
             s->kern    = NULL;
-            s->failed  = false;
+            s->failed  = !exists;
             bctx->kslot_count++;
-            return s;
+            return exists ? s : NULL;
         }
         bool name_eq = (s->name == name) || (strcmp(s->name, name) == 0);
         bool def_eq  = (s->defines == defines) ||
                        (s->defines && defines && strcmp(s->defines, defines) == 0);
         if (name_eq && def_eq) {
-            return s;
+            return s->failed ? NULL : s;
         }
     }
     fprintf(stderr, "ggml-spasm: SPASM_KSLOT_HT_SIZE exceeded looking up %s\n", name);
@@ -307,7 +322,8 @@ bool ensure_q8_1_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_bytes
         bctx->moe_tiles_valid = false;
     }
     size_t alloc_bytes = need_bytes < (4u << 20) ? (4u << 20) : ((need_bytes + 4095u) & ~(size_t)4095u);
-    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, SPASM_MEM_DEVICE_VISIBLE, &bctx->q8_1_scratch);
+    spasm_mem_kind mkind = arch_is_nv(bctx->dev_ctx->arch) ? SPASM_MEM_DEVICE : SPASM_MEM_DEVICE_VISIBLE;
+    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, mkind, &bctx->q8_1_scratch);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: q8_1 scratch alloc(%zu) failed (%d): %s\n",
                 alloc_bytes, (int)st, spasm_last_error());
@@ -360,7 +376,8 @@ bool ensure_q8_1_glu_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_b
         bctx->q8_1_glu_valid        = false;
     }
     size_t alloc_bytes = need_bytes < (512u << 10) ? (512u << 10) : ((need_bytes + 4095u) & ~(size_t)4095u);
-    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, SPASM_MEM_DEVICE_VISIBLE, &bctx->q8_1_glu_scratch);
+    spasm_mem_kind mkind = arch_is_nv(bctx->dev_ctx->arch) ? SPASM_MEM_DEVICE : SPASM_MEM_DEVICE_VISIBLE;
+    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, mkind, &bctx->q8_1_glu_scratch);
     if (st != SPASM_OK) {
         return false;
     }
@@ -388,7 +405,8 @@ bool ensure_src1_f32_scratch(struct spasm_ggml_backend_ctx * bctx, size_t need_b
         bctx->src1_f32_scratch_size = 0;
     }
     size_t alloc_bytes = need_bytes < (1u << 20) ? (1u << 20) : ((need_bytes + 4095u) & ~(size_t)4095u);
-    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, SPASM_MEM_DEVICE_VISIBLE, &bctx->src1_f32_scratch);
+    spasm_mem_kind mkind = arch_is_nv(bctx->dev_ctx->arch) ? SPASM_MEM_DEVICE : SPASM_MEM_DEVICE_VISIBLE;
+    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, mkind, &bctx->src1_f32_scratch);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: src1_f32 scratch alloc(%zu) failed (%d): %s\n",
                 alloc_bytes, (int)st, spasm_last_error());
@@ -418,7 +436,8 @@ bool ensure_dflash2_dyn_scratch(struct spasm_ggml_backend_ctx * bctx, size_t nee
         bctx->dflash2_dyn_scratch_size = 0;
     }
     size_t alloc_bytes = need_bytes < (256u << 10) ? (256u << 10) : ((need_bytes + 4095u) & ~(size_t)4095u);
-    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, SPASM_MEM_DEVICE_VISIBLE, &bctx->dflash2_dyn_scratch);
+    spasm_mem_kind mkind = arch_is_nv(bctx->dev_ctx->arch) ? SPASM_MEM_DEVICE : SPASM_MEM_DEVICE_VISIBLE;
+    spasm_status st = spasm_buffer_alloc(bctx->dev_ctx->dev, alloc_bytes, mkind, &bctx->dflash2_dyn_scratch);
     if (st != SPASM_OK) {
         return false;
     }
@@ -821,6 +840,8 @@ static enum spasm_repack_layout select_repack_layout(
     enum spasm_repack_layout layout = SPASM_REPACK_NONE;
     if (arch_is_rdna(dctx->arch)) {
         layout = SPASM_REPACK_T16;
+    } else if (arch_is_nv(dctx->arch)) {
+        return SPASM_REPACK_NONE;
     } else {
         layout = SPASM_REPACK_CPU_K16;
     }
@@ -879,6 +900,67 @@ static void * spasm_buf_get_base(ggml_backend_buffer_t buffer) {
     return (void *)(uintptr_t)bctx->gpu_va;
 }
 
+static bool ensure_dma_staging(struct spasm_ggml_device_ctx * dctx);
+
+static bool spasm_dma_upload_vram(
+    struct spasm_ggml_device_ctx * dctx,
+    uint64_t dst_va,
+    const void * data,
+    size_t size
+) {
+    if (size == 0) {
+        return true;
+    }
+    if (!ensure_dma_staging(dctx)) {
+        return false;
+    }
+    const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
+    void * staging_host = spasm_buffer_host_ptr(dctx->dma_staging);
+    size_t done = 0;
+    while (done < size) {
+        size_t chunk = size - done;
+        if (chunk > SPASM_DMA_STAGING_BYTES) {
+            chunk = SPASM_DMA_STAGING_BYTES;
+        }
+        memcpy(staging_host, (const char *)data + done, chunk);
+        if (spasm_dctx_dma_copy(dctx, dst_va + (uint64_t)done, staging_va, chunk) != SPASM_OK) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+static bool spasm_dma_memset_vram(
+    struct spasm_ggml_device_ctx * dctx,
+    uint64_t dst_va,
+    uint8_t value,
+    size_t size
+) {
+    if (size == 0) {
+        return true;
+    }
+    if (!ensure_dma_staging(dctx)) {
+        return false;
+    }
+    const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
+    void * staging_host = spasm_buffer_host_ptr(dctx->dma_staging);
+    size_t fill_sz = size < SPASM_DMA_STAGING_BYTES ? size : SPASM_DMA_STAGING_BYTES;
+    memset(staging_host, value, fill_sz);
+    size_t done = 0;
+    while (done < size) {
+        size_t chunk = size - done;
+        if (chunk > SPASM_DMA_STAGING_BYTES) {
+            chunk = SPASM_DMA_STAGING_BYTES;
+        }
+        if (spasm_dctx_dma_copy(dctx, dst_va + (uint64_t)done, staging_va, chunk) != SPASM_OK) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
 static void spasm_buf_memset_tensor(
     ggml_backend_buffer_t buffer,
     struct ggml_tensor * tensor,
@@ -892,6 +974,12 @@ static void spasm_buf_memset_tensor(
                              (uint64_t)(uintptr_t)tensor->data + (uint64_t)(offset + size));
     spasm_kpool_invalidate_dev_range(bctx->dev_ctx, (uint64_t)(uintptr_t)tensor->data + (uint64_t)offset,
                                      (uint64_t)(uintptr_t)tensor->data + (uint64_t)(offset + size));
+    if (spasm_buffer_host_ptr(bctx->buf) == NULL) {
+        if (!spasm_dma_memset_vram(bctx->dev_ctx, bctx->gpu_va + (uint64_t)buf_off, value, size)) {
+            fprintf(stderr, "ggml-spasm: DMA memset_tensor failed: %s\n", spasm_last_error());
+        }
+        return;
+    }
     spasm_status st = spasm_buffer_memset(bctx->buf, buf_off, value, size);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: memset_tensor failed (%d): %s\n",
@@ -955,6 +1043,15 @@ static void spasm_buf_set_tensor(
 
     spasm_repack_clear_range(dctx, va, va + (uint64_t)size);
     spasm_kpool_invalidate_dev_range(dctx, va, va + (uint64_t)size);
+    if (spasm_buffer_host_ptr(bctx->buf) == NULL) {
+        if (!spasm_dma_upload_vram(dctx, bctx->gpu_va + (uint64_t)buf_off, data, size)) {
+            fprintf(stderr, "ggml-spasm: DMA set_tensor failed: %s\n", spasm_last_error());
+        }
+        if (pmode == 1 && (now_us() - pt0) > 100.0) {
+            fprintf(stderr, "  DMA set_tensor %s size=%zu time=%.1f us\n", tensor->name, size, now_us() - pt0);
+        }
+        return;
+    }
     spasm_status st = spasm_buffer_upload(bctx->buf, buf_off, data, size);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: set_tensor failed (%d): %s\n",
@@ -1083,9 +1180,11 @@ static void spasm_buf_get_tensor(
         }
     }
 
-    /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM by copying VRAM -> coherent GTT via hardware SDMA.
-     * On RDNA 3.5 APUs, buffers live in CPU-cached GTT system RAM so direct memcpy is much faster. */
-    if (!arch_is_unified_cpu_mem(bctx->dev_ctx->arch) && size >= 256u && ensure_dma_staging(bctx->dev_ctx)) {
+    /* Avoid slow x86 CPU reads from WC PCIe BAR VRAM (and support non-CPU-mapped pure VRAM on NVIDIA)
+     * by copying VRAM -> coherent host staging via hardware DMA. */
+    const bool force_dma = (spasm_buffer_host_ptr(bctx->buf) == NULL);
+    if ((force_dma || (!arch_is_unified_cpu_mem(bctx->dev_ctx->arch) && size >= 256u)) &&
+        size > 0 && ensure_dma_staging(bctx->dev_ctx)) {
         struct spasm_ggml_device_ctx * dctx = bctx->dev_ctx;
         const uint64_t staging_va = spasm_buffer_gpu_va(dctx->dma_staging);
         const void * staging_host = spasm_buffer_host_ptr(dctx->dma_staging);
@@ -1204,6 +1303,12 @@ static bool spasm_buf_cpy_tensor(
 static void spasm_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     struct spasm_ggml_buffer_ctx * bctx = (struct spasm_ggml_buffer_ctx *)buffer->context;
     spasm_kpool_invalidate_dev_range(bctx->dev_ctx, bctx->gpu_va, bctx->gpu_va + (uint64_t)bctx->size);
+    if (spasm_buffer_host_ptr(bctx->buf) == NULL) {
+        if (!spasm_dma_memset_vram(bctx->dev_ctx, bctx->gpu_va, value, bctx->size)) {
+            fprintf(stderr, "ggml-spasm: DMA buffer clear failed: %s\n", spasm_last_error());
+        }
+        return;
+    }
     spasm_status st = spasm_buffer_memset(bctx->buf, 0, value, bctx->size);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: buffer clear failed (%d): %s\n",
@@ -1406,7 +1511,8 @@ static ggml_backend_buffer_t spasm_buft_alloc_buffer(ggml_backend_buffer_type_t 
         return NULL;
     }
 
-    spasm_status st = spasm_buffer_alloc(dctx->dev, size, SPASM_MEM_DEVICE_VISIBLE, &bctx->buf);
+    spasm_mem_kind mkind = arch_is_nv(dctx->arch) ? SPASM_MEM_DEVICE : SPASM_MEM_DEVICE_VISIBLE;
+    spasm_status st = spasm_buffer_alloc(dctx->dev, size, mkind, &bctx->buf);
     if (st != SPASM_OK) {
         fprintf(stderr, "ggml-spasm: alloc_buffer(%zu) failed (%d): %s\n",
                 size, (int)st, spasm_last_error());
@@ -1700,7 +1806,7 @@ static void spasm_backend_set_tensor_2d_async(
      * roundtrips and never bumps pending_dispatches on host->device input copies.
      * On discrete GPUs, use direct upload when idle for small transfers (<= 64 KB). */
     if (arch_is_unified_cpu_mem(dctx->arch) ||
-        (bctx->pending_dispatches == 0 && !bctx->dma_pending && total <= 65536u)) {
+        (!arch_is_nv(dctx->arch) && bctx->pending_dispatches == 0 && !bctx->dma_pending && total <= 65536u)) {
         if (bctx->pending_dispatches > 0 || bctx->dma_pending) {
             spasm_backend_synchronize(backend);
         }
@@ -2189,7 +2295,7 @@ static void spasm_dev_get_memory(ggml_backend_dev_t dev, size_t * free_mem, size
 
 static enum ggml_backend_dev_type spasm_dev_get_type(ggml_backend_dev_t dev) {
     struct spasm_ggml_device_ctx * dctx = (struct spasm_ggml_device_ctx *)dev->context;
-    return arch_is_rdna(dctx->arch) ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    return arch_is_gpu(dctx->arch) ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
 static void spasm_dev_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
@@ -2701,6 +2807,8 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
                 arch = GGML_SPASM_UARCH_RDNA35;
             } else if (strcmp(uarch_str, "rdna4") == 0) {
                 arch = GGML_SPASM_UARCH_RDNA4;
+            } else if (strcmp(uarch_str, "sm75") == 0) {
+                arch = GGML_SPASM_UARCH_NV_SM75;
             } else {
                 arch = GGML_SPASM_UARCH_PORTABLE;
             }
@@ -2720,6 +2828,9 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             }
             spasm_ctx_device_get_u64(g_reg_ctx.ctx, i, SPASM_PROP_VRAM_BYTES, &dctx->vram_total);
             spasm_ctx_device_get_str(g_reg_ctx.ctx, i, SPASM_PROP_MODEL, dctx->model, sizeof(dctx->model));
+            if (!dctx->model[0]) {
+                snprintf(dctx->model, sizeof(dctx->model), "%s", uarch_str);
+            }
             spasm_ctx_device_get_str(g_reg_ctx.ctx, i, SPASM_PROP_PCI_BUS_ID, dctx->pci_bus_id, sizeof(dctx->pci_bus_id));
 
             snprintf(dctx->name, sizeof(dctx->name), "SPASM%zu", slot);
@@ -2727,10 +2838,12 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
             snprintf(dctx->description, sizeof(dctx->description),
                      "SPASM %s (%s, %u %s, %s)",
                      arch_is_rdna35(dctx->arch) ? "RDNA3.5"
-                         : (arch_is_rdna4(dctx->arch) ? "RDNA4" : "Portable"),
+                         : (arch_is_rdna4(dctx->arch) ? "RDNA4"
+                             : (arch_is_nv(dctx->arch) ? "Turing" : "Portable")),
                      dctx->model[0] ? dctx->model : uarch_str, dctx->cu_count,
-                     arch_is_rdna(dctx->arch) ? "CUs" : "threads",
-                     dctx->pci_bus_id[0] ? dctx->pci_bus_id : (arch_is_rdna(dctx->arch) ? "kfd" : "cpu"));
+                     arch_is_nv(dctx->arch) ? "SMs" : (arch_is_rdna(dctx->arch) ? "CUs" : "threads"),
+                     dctx->pci_bus_id[0] ? dctx->pci_bus_id
+                         : (arch_is_nv(dctx->arch) ? "nvrm" : (arch_is_rdna(dctx->arch) ? "kfd" : "cpu")));
 
             struct ggml_backend_device * gdev = &g_reg_ctx.devices[slot];
             gdev->iface   = spasm_dev_i;

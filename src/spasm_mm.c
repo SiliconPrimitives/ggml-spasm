@@ -142,7 +142,7 @@ static enum ggml_status op_mul_mat_portable(
     // 256-element superblock quants (Q3_K / Q4_K / Q5_K / Q6_K / IQ4_XS): use SoA Q8_K
     // (1 f32 scale + 16x i32 bsums per 256 elems) so the entire 256-elem inner loop stays
     // in pure integer vpdpbusd + vpmulld + vpaddd with 1 FP32 convert per 256 elements!
-    if (can_3d_base && (K & 255) == 0) {
+    if (arch_is_portable(bctx->dev_ctx->arch) && can_3d_base && (K & 255) == 0) {
         const bool is_tiled = (N >= 8);
         const bool use_cpu_repack =
             !arch_is_rdna(bctx->dev_ctx->arch) &&
@@ -278,7 +278,7 @@ static enum ggml_status op_mul_mat_portable(
     // Quantized Q8_1 VNNI:
     // - Q8_0: all N >= 1 (IS_TILED=1 BM=2xBN=8 tile8-packed for N >= 8, IS_TILED=0 2-row VNNI decode for N < 8).
     // - Other 32/64-elem quants: N >= 8 tiled VNNI (`mm_q8_1_tiled_vnni`, BN=16/8).
-    if (can_3d_base && (N >= 8 || src0->type == GGML_TYPE_Q8_0)) {
+    if (arch_is_portable(bctx->dev_ctx->arch) && can_3d_base && (N >= 8 || src0->type == GGML_TYPE_Q8_0)) {
         struct spasm_kslot * vnni_kern = NULL;
         bool vnni_bm2 = false;
         const bool is_q8_0_decode = (src0->type == GGML_TYPE_Q8_0 && N < 8);
@@ -1929,7 +1929,7 @@ enum ggml_status op_mul_mat_gate_up_glu_t16(
     uint32_t op_id,
     bool merged_gate_up
 ) {
-    if (!arch_is_rdna(bctx->dev_ctx->arch)) {
+    if (arch_is_portable(bctx->dev_ctx->arch)) {
         if (op_id != 2u || dst->ne[1] >= 8) return GGML_STATUS_FAILED;
         const int64_t K = w_gate->ne[0];
         const int64_t M = dst->ne[0];

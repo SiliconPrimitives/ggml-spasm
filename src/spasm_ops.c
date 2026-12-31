@@ -1259,7 +1259,9 @@ enum ggml_status op_cpy(
 
     /* Fast path: both contiguous */
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
-        if (kern == SPASM_KD(bctx, "cpy_scalar", "OP=f32_f32") && n_elem >= 4096 && (n_elem % 4096) == 0) {
+        const bool vec_aligned = !arch_is_nv(bctx->dev_ctx->arch) ||
+            (((base_s | base_d) & 15u) == 0u);
+        if (kern == SPASM_KD(bctx, "cpy_scalar", "OP=f32_f32") && vec_aligned && n_elem >= 4096 && (n_elem % 4096) == 0) {
             struct ka_cpy ka = {
                 .ptr_src = base_s,
                 .ptr_dst = base_d,
@@ -1592,7 +1594,9 @@ static enum ggml_status spasm_copy_f32_va(
     if (n_elem == 0u || src_va == dst_va) {
         return GGML_STATUS_SUCCESS;
     }
-    if (n_elem >= 4096u && (n_elem % 4096u) == 0u && SPASM_K(bctx, "cpy_f32_vec")) {
+    const bool vec_aligned = !arch_is_nv(bctx->dev_ctx->arch) ||
+        (((src_va | dst_va) & 15u) == 0u);
+    if (vec_aligned && n_elem >= 4096u && (n_elem % 4096u) == 0u && SPASM_K(bctx, "cpy_f32_vec")) {
         struct ka_cpy cka = {
             .ptr_src = src_va,
             .ptr_dst = dst_va,
@@ -2544,7 +2548,19 @@ enum ggml_status op_soft_max(
         dst->nb[2]  <= (size_t)UINT32_MAX &&
         (!src1 || ((src1->ne[2] == 1 || src1->ne[2] == src0->ne[2]) && src1->nb[2] <= (size_t)UINT32_MAX));
 
-    const bool use_wg256 = (ne00 >= 256u && (uint64_t)nrows * 256u <= (uint64_t)UINT32_MAX);
+    const bool wg256_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+        ((base_s | base_d) & 15u) == 0u &&
+        ((src0->nb[1] | dst->nb[1]) & 15u) == 0u &&
+        (src0->ne[2] <= 1 || ((src0->nb[2] | dst->nb[2]) & 15u) == 0u) &&
+        (src0->ne[3] <= 1 || ((src0->nb[3] | dst->nb[3]) & 15u) == 0u) &&
+        (!src1 || src1->type == GGML_TYPE_F16 || (
+            (base_m & 15u) == 0u &&
+            (src1->nb[1] & 15u) == 0u &&
+            (ne12 <= 1 || (src1->nb[2] & 15u) == 0u) &&
+            (ne13 <= 1 || (src1->nb[3] & 15u) == 0u)
+        ))
+    );
+    const bool use_wg256 = (wg256_aligned && ne00 >= 256u && (uint64_t)nrows * 256u <= (uint64_t)UINT32_MAX);
     struct spasm_kslot * sm_kern = use_wg256 ? SPASM_K(bctx, "soft_max_f32_wg256") : SPASM_K(bctx, "soft_max_f32");
     const uint32_t sm_wg   = use_wg256 ? 256u : 32u;
 
@@ -2689,7 +2705,13 @@ enum ggml_status op_get_rows(
 
     for (int64_t i3 = 0; i3 < src1->ne[2]; i3++) {
         if (can_3d_i2) {
-            const bool use_vec = (ne00 >= 4096u && (ne00 % 4096u) == 0u);
+            const bool vec_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+                ((base_s | base_d) & 15u) == 0u &&
+                ((src0->nb[1] | dst->nb[1]) & 15u) == 0u &&
+                (src1->ne[1] <= 1 || ((src0->nb[2] | dst->nb[2]) & 15u) == 0u) &&
+                (src1->ne[2] <= 1 || ((src0->nb[3] | dst->nb[3]) & 15u) == 0u)
+            );
+            const bool use_vec = (vec_aligned && ne00 >= 4096u && (ne00 % 4096u) == 0u);
             struct spasm_kslot * dk  = use_vec ? SPASM_K(bctx, "get_rows_f32_vec") : kern;
             const uint32_t dgx = use_vec ? ((ne00 / 4096u) * 256u) : col_gx;
             const uint16_t dwg = use_vec ? 256u : 64u;

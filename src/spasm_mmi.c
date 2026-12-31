@@ -411,6 +411,7 @@ static enum ggml_status op_mul_mat_id_portable(
     // 1..8-column tiles so each expert weight row is unpacked ONCE per tile, and caches quantized B
     // across `ffn_gate_exps` -> `ffn_up_exps`!
     const bool can_cpu_grp =
+        arch_is_portable(bctx->dev_ctx->arch) &&
         n_experts >= 1 && n_experts <= 4096 &&
         b->nb[0] == sizeof(float) &&
         dst->nb[0] == sizeof(float) &&
@@ -1589,7 +1590,7 @@ enum ggml_status op_mul_mat_id_gate_up_swiglu(
     struct ggml_tensor * dst,
     bool merged_gate_up
 ) {
-    if (!arch_is_rdna(bctx->dev_ctx->arch)) {
+    if (arch_is_portable(bctx->dev_ctx->arch)) {
         const int64_t K         = w_gate->ne[0];
         const int64_t M         = dst->ne[0];
         const int64_t n_experts = w_gate->ne[2];

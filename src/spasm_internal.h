@@ -27,6 +27,7 @@ enum ggml_spasm_uarch {
     GGML_SPASM_UARCH_RDNA35   = 1,
     GGML_SPASM_UARCH_RDNA4    = 2,
     GGML_SPASM_UARCH_PORTABLE = 3,
+    GGML_SPASM_UARCH_NV_SM75  = 4,
 };
 
 #include <inttypes.h>
@@ -2679,6 +2680,18 @@ static inline bool arch_is_rdna4(enum ggml_spasm_uarch arch) {
 
 static inline bool arch_is_rdna(enum ggml_spasm_uarch arch) {
     return arch == GGML_SPASM_UARCH_RDNA35 || arch == GGML_SPASM_UARCH_RDNA4;
+}
+
+static inline bool arch_is_nv(enum ggml_spasm_uarch arch) {
+    return arch == GGML_SPASM_UARCH_NV_SM75;
+}
+
+static inline bool arch_is_gpu(enum ggml_spasm_uarch arch) {
+    return arch_is_rdna(arch) || arch_is_nv(arch);
+}
+
+static inline bool arch_is_portable(enum ggml_spasm_uarch arch) {
+    return arch == GGML_SPASM_UARCH_PORTABLE;
 }
 
 static inline bool arch_is_unified_cpu_mem(enum ggml_spasm_uarch arch) {

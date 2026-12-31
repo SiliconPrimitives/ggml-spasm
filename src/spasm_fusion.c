@@ -5846,7 +5846,7 @@ static bool match_dense_gate_up_glu_t16_sink(
     int out_skip_idxs[2],
     int * out_n_skip
 ) {
-    const bool is_cpu = !arch_is_rdna(bctx->dev_ctx->arch);
+    const bool is_cpu = arch_is_portable(bctx->dev_ctx->arch);
     if (is_cpu) {
         const char * e = getenv("SPASM_FUSE_DENSE_GU");
         if (e && e[0] == '0') return false;
@@ -6165,7 +6165,7 @@ static bool match_mmid_gate_up_swiglu_sink(
     const int64_t K      = w_gate->ne[0];
     const int64_t n_used = ids->ne[0];
     const int64_t n_tok  = ids->ne[1];
-    const bool is_cpu    = !arch_is_rdna(bctx->dev_ctx->arch);
+    const bool is_cpu    = arch_is_portable(bctx->dev_ctx->arch);
     if (is_cpu) {
         const bool ok_q8k = ((K & 255) == 0) && (
             w_gate->type == GGML_TYPE_Q2_K || w_gate->type == GGML_TYPE_Q3_K ||
