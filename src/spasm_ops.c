@@ -480,6 +480,22 @@ enum ggml_status dispatch_cpy_like_3d(
         ne2 = ne3; s_nb2 = s_nb3; d_nb2 = d_nb3;
         ne3 = 1;
     }
+    /* Collapse interior size-1 or contiguous dim1*dim2 axes so large ne3 uses 3D chunked grid */
+    if (ne3 > 1 && ne1 == 1) {
+        ne1 = ne2; s_nb1 = s_nb2; d_nb1 = d_nb2;
+        ne2 = ne3; s_nb2 = s_nb3; d_nb2 = d_nb3;
+        ne3 = 1;
+    }
+    if (ne3 > 1 && ne2 == 1) {
+        ne2 = ne3; s_nb2 = s_nb3; d_nb2 = d_nb3;
+        ne3 = 1;
+    }
+    if (ne3 > 1 && ne1 > 1 && ne2 > 1 &&
+        s_nb2 == (uint64_t)ne1 * s_nb1 && d_nb2 == (uint64_t)ne1 * d_nb1) {
+        ne1 = ne1 * ne2;
+        ne2 = ne3; s_nb2 = s_nb3; d_nb2 = d_nb3;
+        ne3 = 1;
+    }
 
     if (kern == SPASM_KD(bctx, "cpy_scalar", "OP=f32_f32") &&
         s_nb1 == sizeof(float) && s_nb0 > sizeof(float) &&
@@ -1415,8 +1431,41 @@ enum ggml_status op_norm_f32_ex(
     uint32_t eff_nrows   = nrows;
     int64_t  eff_ne2     = src0->ne[2];
     int64_t  eff_ne3     = src0->ne[3];
+    size_t   eff_src_nb1 = src0->nb[1];
+    size_t   eff_dst_nb1 = dst->nb[1];
     size_t   eff_src_nb2 = src0->nb[2];
     size_t   eff_dst_nb2 = dst->nb[2];
+
+    /* Collapse [ne0, 1, ne2, ne3] or contiguous-dim12 when ne2 > 65535 into grid.x (single dispatch) */
+    if (eff_ne2 > 65535 &&
+        eff_src_nb2 <= (size_t)UINT32_MAX && eff_dst_nb2 <= (size_t)UINT32_MAX) {
+        if (eff_nrows == 1u && (uint64_t)eff_ne2 <= (uint64_t)UINT32_MAX / 256u) {
+            eff_nrows   = (uint32_t)eff_ne2;
+            eff_src_nb1 = eff_src_nb2;
+            eff_dst_nb1 = eff_dst_nb2;
+            eff_ne2     = 1;
+            eff_src_nb2 = 0;
+            eff_dst_nb2 = 0;
+        } else if (src0->nb[2] == (size_t)src0->ne[1] * src0->nb[1] &&
+                   dst->nb[2]  == (size_t)dst->ne[1]  * dst->nb[1] &&
+                   (uint64_t)src0->ne[1] * (uint64_t)src0->ne[2] <= (uint64_t)UINT32_MAX / 256u) {
+            eff_nrows   = (uint32_t)(src0->ne[1] * src0->ne[2]);
+            eff_ne2     = 1;
+            eff_src_nb2 = 0;
+            eff_dst_nb2 = 0;
+        }
+    }
+
+    /* Collapse [ne0, 1, 1, ne3] or contiguous-dim123 when ne3 > 65535 into grid.x (single dispatch) */
+    if (eff_ne3 > 65535 &&
+        src0->nb[3] <= (size_t)UINT32_MAX && dst->nb[3] <= (size_t)UINT32_MAX) {
+        if (eff_nrows == 1u && eff_ne2 == 1 && (uint64_t)eff_ne3 <= (uint64_t)UINT32_MAX / 256u) {
+            eff_nrows   = (uint32_t)eff_ne3;
+            eff_src_nb1 = src0->nb[3];
+            eff_dst_nb1 = dst->nb[3];
+            eff_ne3     = 1;
+        }
+    }
 
     /* Collapse 4D [ne0, ne1, 1, ne3] or contiguous-dim12 [ne0, ne1, ne2, ne3] into a single 2D dispatch */
     if (eff_ne3 > 1 && eff_ne3 <= 65535 &&
@@ -1442,7 +1491,15 @@ enum ggml_status op_norm_f32_ex(
         eff_src_nb2 <= (size_t)UINT32_MAX &&
         eff_dst_nb2 <= (size_t)UINT32_MAX;
 
-    const bool use_rms_w32 = (kern == SPASM_K(bctx, "rms_norm_f32") && (ne00 <= 512u || (eff_nrows <= 4u && ne00 <= 4096u)));
+    const bool norm_vec4_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+        ((base_s | base_d) & 15u) == 0u &&
+        (eff_nrows <= 1u || ((eff_src_nb1 | eff_dst_nb1) & 15u) == 0u) &&
+        (eff_ne2 <= 1 || ((eff_src_nb2 | eff_dst_nb2) & 15u) == 0u) &&
+        (eff_ne3 <= 1 || ((src0->nb[3] | dst->nb[3]) & 15u) == 0u)
+    );
+    const uint32_t force_scalar = norm_vec4_aligned ? 0u : 1u;
+
+    const bool use_rms_w32 = (kern == SPASM_K(bctx, "rms_norm_f32") && (!norm_vec4_aligned || ne00 <= 512u || (eff_nrows <= 4u && ne00 <= 4096u)));
     struct spasm_kslot * dispatch_kern = use_rms_w32 ? SPASM_K(bctx, "rms_norm_f32_w32") : kern;
     const uint32_t wg_x = use_rms_w32 ? 128u : ((kern == SPASM_K(bctx, "rms_norm_f32")) ? 256u : 32u);
     const uint32_t gx   = use_rms_w32 ? (((eff_nrows + 3u) / 4u) * 128u) : (eff_nrows * wg_x);
@@ -1454,14 +1511,14 @@ enum ggml_status op_norm_f32_ex(
                 .ptr_dst    = base_d + (uint64_t)i3 * dst->nb[3],
                 .ne00       = ne00,
                 .eps        = eps,
-                .src_nb1    = (uint32_t)src0->nb[1],
-                .dst_nb1    = (uint32_t)dst->nb[1],
+                .src_nb1    = (uint32_t)eff_src_nb1,
+                .dst_nb1    = (uint32_t)eff_dst_nb1,
                 .inv_ne00   = inv_ne00,
                 .src_nb2    = (uint32_t)eff_src_nb2,
                 .dst_nb2    = (uint32_t)eff_dst_nb2,
                 .pad        = eff_nrows,
                 .post_scale = post_scale,
-                .pad2       = {0u, 0u, 0u},
+                .pad2       = {force_scalar, 0u, 0u},
             };
             enum ggml_status st = dispatch_async(
                 bctx, dispatch_kern,
@@ -1487,7 +1544,7 @@ enum ggml_status op_norm_f32_ex(
                 .dst_nb2    = 0u,
                 .pad        = nrows,
                 .post_scale = post_scale,
-                .pad2       = {0u, 0u, 0u},
+                .pad2       = {force_scalar, 0u, 0u},
             };
             enum ggml_status st = dispatch_async(
                 bctx, dispatch_kern,
@@ -3370,6 +3427,14 @@ enum ggml_status op_gated_delta_net_ex(
         ? state_out_override
         : (base_d + (uint64_t)(S_v * H * n_tokens * n_seqs) * sizeof(float));
 
+    const bool gdn_vec4_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+        ((base_q | base_k | base_s | base_d | state_out_base) & 15u) == 0u &&
+        ((src_q->nb[1] | src_q->nb[2] | src_q->nb[3] |
+          src_k->nb[1] | src_k->nb[2] | src_k->nb[3] |
+          src_state->nb[3]) & 15u) == 0u &&
+        (!kda || (((base_g | src_g->nb[1] | src_g->nb[2] | src_g->nb[3]) & 15u) == 0u))
+    );
+
     const bool use_prefill = arch_is_rdna(bctx->dev_ctx->arch) &&
         (K == 1 && S_v == 128 && !kda && keep == 0 && n_tokens >= 16);
 
@@ -3423,7 +3488,7 @@ enum ggml_status op_gated_delta_net_ex(
                 .pgb_nb2       = src_pgb ? (uint32_t)src_pgb->nb[2] : 0u,
                 .pad           = 0u,
             };
-            const bool use_128_ext = (S_v == 128 && SPASM_K(bctx, "gated_delta_net_128_ext_f32") != NULL);
+            const bool use_128_ext = (S_v == 128 && gdn_vec4_aligned && SPASM_K(bctx, "gated_delta_net_128_ext_f32") != NULL);
             enum ggml_status st = dispatch_async(
                 bctx, use_128_ext ? SPASM_K(bctx, "gated_delta_net_128_ext_f32") : SPASM_K(bctx, "gated_delta_net_ext_f32"),
                 use_128_ext ? 1024u : ((uint32_t)S_v * 32u), (uint32_t)H, 1u,
@@ -3439,10 +3504,11 @@ enum ggml_status op_gated_delta_net_ex(
         }
     }
 
+    const bool use_128 = (S_v == 128 && gdn_vec4_aligned);
     struct spasm_kslot * kern = use_prefill ? SPASM_K(bctx, "gated_delta_net_128_prefill_f32")
-                        : (S_v == 128) ? SPASM_K(bctx, "gated_delta_net_128_f32") : SPASM_K(bctx, "gated_delta_net_gen_f32");
-    const uint32_t grid_x = use_prefill ? 512u : ((S_v == 128) ? 1024u : ((uint32_t)S_v * 32u));
-    const uint16_t wg_x   = (S_v == 128) ? 128u : 32u;
+                        : use_128 ? SPASM_K(bctx, "gated_delta_net_128_f32") : SPASM_K(bctx, "gated_delta_net_gen_f32");
+    const uint32_t grid_x = use_prefill ? 512u : (use_128 ? 1024u : ((uint32_t)S_v * 32u));
+    const uint16_t wg_x   = (use_prefill || use_128) ? 128u : 32u;
 
     for (int64_t seq = 0; seq < n_seqs; seq++) {
         const int64_t iq3 = seq / rq3;
@@ -7104,7 +7170,14 @@ enum ggml_status op_top_k_f32(
     const uint64_t base_d = tensor_va(dst);
 
     /* Fast streaming b128 register-resident Wave32 TOP_K for k <= 32 and large rows (ne0 >= 2048) */
+    const bool smallk_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+        (base_s & 15u) == 0u &&
+        (dst->ne[1] <= 1 || (src0->nb[1] & 15u) == 0u) &&
+        (dst->ne[2] <= 1 || (src0->nb[2] & 15u) == 0u) &&
+        (dst->ne[3] <= 1 || (src0->nb[3] & 15u) == 0u)
+    );
     if (SPASM_K(bctx, "top_k_smallk_f32") != NULL &&
+        smallk_aligned &&
         k >= 1u && k <= 32u && ne0 >= 2048u && k <= ne0 &&
         (uint64_t)ne0 * sizeof(float) <= (uint64_t)UINT32_MAX &&
         dst->ne[1] <= 65535 && dst->ne[2] <= 65535 &&

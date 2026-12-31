@@ -16,6 +16,7 @@ kernel rms_norm_f32_w32(
     dst_nb2: u32,
     nrows: u32,
     post_scale: f32,
+    force_scalar: u32,
 ) {
     let i2 = gid.y;
     let r_end = min((gid.x + 1) * 4, nrows);
@@ -26,7 +27,20 @@ kernel rms_norm_f32_w32(
         let d = row_ptr2d(ptr_dst, row, dst_nb1, i2, dst_nb2);
 
         if const W == 32 {
-            if ne00 == 128 {
+            if force_scalar != 0 {
+                let mut acc = splat(0.0);
+                for base in 0..ne00 step W {
+                    let m = (splat(base) + lane_id()) < splat(ne00);
+                    let x = vload_masked(s + base, m, 0.0);
+                    acc = fma(x, x, acc);
+                }
+                let sc = splat(rsqrt(fma(reduce_sum(acc), inv_ne00, eps)) * post_scale);
+                for base in 0..ne00 step W {
+                    let m = (splat(base) + lane_id()) < splat(ne00);
+                    let x = vload_masked(s + base, m, 0.0);
+                    vstore_masked(d + base, x * sc, m);
+                }
+            } else if ne00 == 128 {
                 let (a0, a1, a2, a3) = vload4(s);
                 let mut acc = a0 * a0;
                 acc = fma(a1, a1, acc); acc = fma(a2, a2, acc); acc = fma(a3, a3, acc);
