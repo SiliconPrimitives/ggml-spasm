@@ -15,27 +15,28 @@ Summary highlights on AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB VRAM, 210 W pow
 | Qwen3.8-27B | Speculative (`MTP n=6`, short) | 67.49 | 65.75 | **`72.41`** | +7.3% |
 | Inkling-2-Mini | Prefill (`pp2048`, `d=0`) | 2,088.4 | 1,905.4 | **`2,745.0`** | +31.4% |
 | Inkling-2-Mini | Decode (`tg128`, `d=0`) | 63.67 | 62.47 | **`81.37`** | +27.8% |
-| Inkling-2-Mini | Decode (`tg128`, `d=256K`) | 34.13 | 36.33 | **`41.49`** | +14.2% |
+| Inkling-2-Mini | Decode (`tg128`, `d=256K`) | 34.13 | 36.33 | **`42.41`** | +16.7% |
 | Inkling-2-Mini | Vision (`mmproj`, `896×896`) | 791.6 ms | 692.2 ms | **`601.4 ms`** | +15.1% |
 | Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 892.6 | 852.0 | **`1,156.2`** | +29.5% |
 | Gemma-4-31B | Decode (`tg128`, `d=0`) | 27.13 | 28.40 | **`30.68`** | +8.0% |
-| Gemma-4-31B | Decode (`tg128`, `d=256K`) | 14.33 | TDR | **`16.59`** | +15.8% |
+| Gemma-4-31B | Decode (`tg128`, `d=256K`) | 14.33 | TDR | **`17.64`** | +23.1% |
 | Gemma-4-31B | Speculative (`MTP n=6`, short) | 77.61 | 78.92 | **`97.87`** | +24.0% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`) | 2,420.4 | 2,293.4 | **`2,915.9`** | +20.5% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=256K`) | 1,808.0 | 1,677.3 | **`2,398.6`** | +32.7% |
 | Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 60.61 | 98.95 | **`113.25`** | +14.5% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`) | 39.02 | 84.58 | **`98.90`** | +16.9% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=256K`) | 23.62 | 76.11 | **`96.44`** | +26.7% |
 | Qwen4-35B-A3B | Speculative (`MTP n=2`, short) | 104.00 | 129.35 | **`131.47`** | +1.6% |
+| Qwen4-35B-A3B | Vision (`mmproj`, `896×896`) | 760.0 ms | 513.8 ms | **`457.5 ms`** | +12.3% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 1,319.7 | 1,067.0 | **`1,391.6`** | +5.4% |
 | Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 31.80 | 34.66 | **`38.57`** | +11.3% |
 | Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, long) | 70.96 | 50.27 | **`90.79`** | +27.9% |
 | Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`) | 1,915.3 ms | 1,750.7 ms | **`1,478.8 ms`** | +18.4% |
-| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=0`) | 2,563.7 | 2,429.6 | **`3,500.8`** | +36.6% |
+| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=0`) | 2,563.7 | 2,429.6 | **`3,481.5`** | +35.8% |
 | NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=256K`) | 590.5 | 578.0 | **`1,354.0`** | +129.3% |
-| NemoChonk-Nano-95B-A7B | Decode (`tg128`, `d=0`) | 68.07 | 79.45 | **`94.51`** | +19.0% |
+| NemoChonk-Nano-95B-A7B | Decode (`tg128`, `d=0`) | 68.07 | 79.45 | **`98.57`** | +24.1% |
 | NemoChonk-Nano-95B-A7B | Decode (`tg32`, `d=1M`) | 22.19 | 28.37 | **`50.19`** | +76.9% |
 | NemoChonk-Nano-95B-A7B | Vision (`mmproj`, `896×896`) | 1,094.0 ms | 1,106.3 ms | **`909.0 ms`** | +20.4% |
 
-SPASM wins **86 / 106 (81.1%)** head-to-head cells across the standardized 6-model RDNA 4 `q8_0` suite (**30 / 37** prefill, **32 / 37** decode, **11 / 12** `llama-server` plain, **8 / 12** speculative, **5 / 8** vision). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for the complete per-model RDNA 4 (`gfx1201`) tables, KV cache quantization sweeps, 210 W vs. 300 W power scaling notes, and numerical fidelity (PPL & KLD).
+SPASM wins **89 / 106 (84.0%)** head-to-head cells across the standardized 6-model RDNA 4 `q8_0` suite (**28 / 37** prefill, **36 / 37** decode, **11 / 12** `llama-server` plain, **8 / 12** speculative, **6 / 8** vision). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for the complete per-model RDNA 4 (`gfx1201`) tables, KV cache quantization sweeps, 210 W vs. 300 W power scaling notes, and numerical fidelity (PPL & KLD).
 
 ### RDNA 3.5 APU Highlights (`AMD Radeon 890M`, `gfx1150`)
 
@@ -53,28 +54,29 @@ Summary highlights on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs, 64 GiB L
 | Inkling-2-Mini | Vision (`mmproj`, `896×896`) | 3,574.6 ms | 3,187.4 ms | **`2,395.2 ms`** | +33.1% |
 | Gemma-4-31B | Prefill (`pp2048`, `d=0`) | 95.4 | 106.8 | **`154.6`** | +44.7% |
 | Gemma-4-31B | Decode (`tg128`, `d=0`) | 4.79 | 5.06 | **`5.16`** | +2.0% |
-| Gemma-4-31B | Decode (`tg128`, `d=256K`) | 2.51 | TDR | **`2.92`** | +16.3% |
+| Gemma-4-31B | Decode (`tg128`, `d=256K`) | 2.51 | TDR | **`2.98`** | +18.7% |
 | Gemma-4-31B | Speculative (`MTP n=6`, long) | 14.67 | 13.86 | **`19.90`** | +35.7% |
 | Qwen4-35B-A3B | Prefill (`pp2048`, `d=0`) | 487.2 | 564.2 | **`722.3`** | +28.0% |
-| Qwen4-35B-A3B | Prefill (`pp2048`, `d=128K`) | 298.6 | 360.9 | **`529.2`** | +46.6% |
+| Qwen4-35B-A3B | Prefill (`pp2048`, `d=256K`) | 245.4 | 304.3 | **`449.8`** | +47.8% |
 | Qwen4-35B-A3B | Decode (`tg128`, `d=0`) | 22.21 | 24.89 | **`25.07`** | +0.7% |
-| Qwen4-35B-A3B | Decode (`tg128`, `d=128K`) | 6.97 | 21.09 | **`23.89`** | +13.3% |
+| Qwen4-35B-A3B | Decode (`tg128`, `d=256K`) | 3.51 | 18.88 | **`23.13`** | +22.5% |
+| Qwen4-35B-A3B | Vision (`mmproj`, `896×896`) | 3,095.6 ms | 2,784.1 ms | **`2,296.0 ms`** | +21.3% |
 | Muse-Glimmer-1.5-30B | Prefill (`pp2048`, `d=0`) | 118.6 | 130.9 | **`190.1`** | +45.3% |
 | Muse-Glimmer-1.5-30B | Decode (`tg128`, `d=0`) | 5.93 | 6.26 | **`6.41`** | +2.4% |
 | Muse-Glimmer-1.5-30B | Speculative (`DFlash2 n=15`, short) | 14.55 | 9.41 | **`18.39`** | +26.4% |
 | Muse-Glimmer-1.5-30B | Vision (`mmproj`, `896×896`) | 17,780.9 ms | 13,128.5 ms | **`10,177.2 ms`** | +29.0% |
-| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=0`) | 270.6 | 282.2 | **`344.5`** | +22.1% |
+| NemoChonk-Nano-95B-A7B | Prefill (`pp2048`, `d=0`) | 270.6 | 282.2 | **`372.9`** | +32.1% |
 | NemoChonk-Nano-95B-A7B | Prefill (`pp512`, `d=1M`) | 16.8 | 57.8 | **`116.1`** | +101.0% |
-| NemoChonk-Nano-95B-A7B | Decode (`tg128`, `d=0`) | 20.64 | 23.88 | **`24.45`** | +2.4% |
+| NemoChonk-Nano-95B-A7B | Decode (`tg128`, `d=0`) | 20.64 | 23.88 | **`24.47`** | +2.5% |
 | NemoChonk-Nano-95B-A7B | Decode (`tg32`, `d=1M`) | 4.68 | 8.98 | **`14.25`** | +58.7% |
 | NemoChonk-Nano-95B-A7B | Vision (`mmproj`, `896×896`) | 8,244.3 ms | 7,231.7 ms | **`6,199.8 ms`** | +16.6% |
 
-On RDNA 3.5, SPASM wins **98 / 106 (92.5%)** head-to-head cells across the standardized 6-model `q8_0` suite (**36 / 37** prefill, **35 / 37** decode, **12 / 12** `llama-server` plain, **9 / 12** speculative, **6 / 8** vision), with zero OOMs up to `256K` / `1M` and CPU-referenced KL divergence matching or beating ROCm and Vulkan across prefill and decode. See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables, KV cache quantization sweeps (`f16` / `q8_0` / `k8v4` / `k4v4`), and full PPL/KLD fidelity verification.
+On RDNA 3.5, SPASM wins **102 / 106 (96.2%)** head-to-head cells across the standardized 6-model `q8_0` suite (**37 / 37** prefill, **36 / 37** decode, **12 / 12** `llama-server` plain, **9 / 12** speculative, **8 / 8** vision), with zero OOMs or timeouts up to `256K` / `1M` and CPU-referenced KL divergence matching or beating ROCm and Vulkan across prefill and decode. See [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for the complete RDNA 3.5 (`gfx1150`) tables, KV cache quantization sweeps (`f16` / `q8_0` / `k8v4` / `k4v4`), and full PPL/KLD fidelity verification.
 
 ## Repository Layout
 
 - `src/` - Modular GGML backend plugin (`libggml-spasm.so`): core runtime/buffers/events/PM4 graph replay cache (`spasm_core.c`), `MUL_MAT` (`spasm_mm.c`), `MUL_MAT_ID` (`spasm_mmi.c`), FlashAttention (`spasm_fa.c`), elementwise/norm/conv/SSM/RoPE ops (`spasm_ops.c`), graph fusion pass (`spasm_fusion.c`), `supports_op` queries (`spasm_supports.c`), and shared internal declarations (`spasm_internal.h`).
-- `kernels/` - 342 hand-written `.spasm` compute kernels (276 native dual-arch RDNA 3.5 + RDNA 4 kernels under `amd/rdna/` using `arch/ops.inc` target overlays, plus 9 RDNA 4-specific and 57 RDNA 3.5-specific kernels; 944 target-checked variants across `manifest.json`) covering GEMV, WMMA GEMM, MoE `MUL_MAT_ID` & zero-LDS fused MoE `gate+up+SwiGLU`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/`SET_ROWS`, norms, activations, fused GDN conv-state+`SSM_CONV`+`SiLU`/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, fused softmax/sigmoid+bias `topk_moe`, fused `shared_expert_gate`, Inkling2 fused conv/ctrl/rel_bias/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops.
+- `kernels/` - 234 hand-written unified dual-arch RDNA 3.5 + RDNA 4 `.spasm` compute kernels under `amd/rdna/` using `arch/ops.inc` target overlays (`419` manifest entries / `2,265` target-checked variants across `manifest.json`) covering GEMV, WMMA GEMM, MoE `MUL_MAT_ID` & zero-LDS fused MoE `gate+up+SwiGLU`, FlashAttention, FWHT Hadamard rotation, single-pass RoPE/`SET_ROWS`, norms, activations, fused GDN conv-state+`SSM_CONV`+`SiLU`/GDN/RWKV/GLA, DeepSeek V4 HC & WMMA/Zero-LDS Lightning Indexer, multi-WG parallel radix `TOP_K`, fused softmax/sigmoid+bias `topk_moe`, fused `shared_expert_gate`, Inkling2 fused conv/ctrl/rel_bias/clip/SITU/mix, vision/audio conv/pool/upscale, sorting, training backward/optimizers, and vectorized elementwise ops.
 - `kernels_pack.S` - Embeds the LZ4-compressed `build/kernels.sppk` (`SPPACK` archive produced by `spasm pack`) directly into `libggml-spasm.so`.
 - `RDNA4-OPTIMIZATION-IDEAS.md` - Concise roadmap of RDNA 4 (`gfx1201`) decode optimization opportunities identified from the roofline and RDNA 3.5 profiling.
 - `tools/check_kernels.py` - Parallel kernel assembler, C→manifest cross-reference, and dual-arch verifier (`make check-kernels`).
@@ -139,14 +141,14 @@ python3 tools/check_kld.py --models qwen38,inkling,gemma4,qwen4,glimmer
 - **Matrix Multiplication (`MUL_MAT`)**:
   - Weight types: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `MXFP4`, `NVFP4`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`.
   - Activation (`src1`) types: `F32`, `F16`, `BF16`.
-  - Decode GEMV (`vec` / `q8_1`, including native RDNA 3.5 Wave64 1-row/wave `F32`/`F16`/`BF16`/`Q8_0`/`Q5_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS` and multi-column `Q8_1` `Q8_0`/`Q4_K`), 16x16x16 INT8 WMMA small-batch `Q4_K`/`Q5_K`/`IQ4_XS` (`_mc` on RDNA 4) and 8-wave LDS-shared-X multi-column `v_dot4` (`_v8` on RDNA 3.5), tiled native FP32 GEMM (`32x32x16`), and double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K` and `Q3_K`).
+  - Decode GEMV (`vec` / `q8_1`, including native RDNA 3.5 Wave64 1-row/wave `F32`/`F16`/`BF16`/`Q8_0`/`Q5_0`/`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS` and multi-column `Q8_1` `Q8_0`/`Q4_K`), 16x16x16 INT8 WMMA small-batch `Q4_K`/`Q5_K`/`IQ4_XS` (`_mc` on RDNA 4) and 8-wave LDS-shared-X multi-column `v_dot4` (`_v8` on RDNA 3.5), tiled native FP32 GEMM (`32x32x16`), double-buffered XOR-swizzled FP16/BF16 WMMA prefill tiles (`64x64x32`, `64x128x32`, `128x64x32`, `128x128x32`, including `Q2_K`, `Q3_K`, and `K%16` F16/BF16 tails), and zero-scratch on-the-fly BF16 WMMA prefill for `IQ1_M`/`IQ2_*`/`IQ3_*`.
 - **Mixture of Experts (`MUL_MAT_ID`)**:
   - Same full weight and activation (`F32`/`F16`/`BF16`) type coverage as `MUL_MAT`.
   - Decode GEMV (including direct-F32 small-K paths and native RDNA 3.5 Wave64 `Q8_0`/`Q6_K`/`IQ4_XS`/`Q2_K` with optional fused expert scale), `grp8` multi-token kernels (including `Q2_K`/`Q3_K` and native RDNA 3.5 Wave64 `Q4_K`/`Q5_K`/`Q5_K K=512`), and expert-grouped FP16 WMMA prefill (`wmma32`, `wmma64` for `MXFP4` and `NVFP4`) with cached tile grouping, optional fused `ADD_ID`, and fused per-expert `src[3]` scale.
 - **FlashAttention (`FLASH_ATTN_EXT`)**:
   - Query (`Q`) types: `F32`, `F16`.
   - KV cache types: `F16`, `BF16`, `F32`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q1_0`, `Q2_0` (including all mixed K/V pairs), with `SET_ROWS` covering `F32`/`F16`/`BF16` inputs to `F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`.
-  - Fast WMMA prefill (`128`, `256`, `512`, `576`) with zero-LDS K (`global_load_b128`) and RDNA 4 hardware-transposed V (`global_load_tr_b128`) in `256`/`512` plus native RDNA 3.5 WMMA prefill (`128`, `256`, `512`) with batched `global_load_b128` K/V prefetch and software-pipelined WMMA, one-shot `Q8_0 -> F16` scratch KV dequant, GQA + query-token-folded WMMA split-KV decode/verify (`256`, `512` on both RDNA 4 and RDNA 3.5, plus F16-direct `256` on RDNA 3.5), native RDNA 3.5 Wave64 sub-group `b128` split-KV F16/Q8_0 GQA decode (`gqa2`/`gqa3`/`gqa4`/`gqa6`), and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
+  - Fast WMMA prefill (`128` including `D%8 <= 128`, `256`, `512`, `576`) with zero-LDS K (`global_load_b128`), RDNA 4 hardware-transposed V (`global_load_tr_b128`) in `256`/`512`, batched `global_load_b128` K/V prefetch and software-pipelined WMMA on RDNA 3.5, zero-scratch on-the-fly `Q4_0`/`Q8_0` WMMA prefill, GQA + query-token-folded WMMA split-KV decode/verify (`256`, `512` across `F16`/`Q8_0`/`Q4_0` with pipelined magic-FP16 unpack on both RDNA 4 and RDNA 3.5), native RDNA 3.5 Wave64 sub-group `b128` split-KV F16/Q8_0 GQA decode (`gqa2`/`gqa3`/`gqa4`/`gqa6`), and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`, `128`, `256`, `512`), plus general streaming paths (`flash_attn_gen_vec`, `flash_attn_large_d`) with arbitrary head dimensions (`DK > 576`, `DV > 512`).
   - Supports split-KV, sparse-KV index compaction + gather WMMA (`n_kv_max`, RDNA 3.5 `256`/`512`), logit softcap, ALiBi, attention sinks, and indexed relative position bias (`has_bias`).
 - **Graph Operations & Fusions**:
   - Norms (`RMS_NORM`, `NORM` / LayerNorm, `GROUP_NORM`, `L2_NORM`), RoPE (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`, `VISION` across `F32`/`F16`/`BF16` with YaRN and `freq_factors`), `SOFT_MAX`, `GET_ROWS` (all 28 types), `SET_ROWS`, `ARGSORT` (LDS bitonic for `ne[0] <= 4096`, multi-pass global bitonic for `ne[0] > 4096`), `TOP_K` (single-dispatch 4-pass MSB radix select), `TOP_K_MASK`, `ARANGE`, `SUM`, `SUM_ROWS`, `MEAN`, `ARGMAX`, `COUNT_EQUAL`, `DIAG`, `ROLL`, `SET`, `ACC`, `OUT_PROD`, `CONCAT` (with flat 2D and 32x32 LDS-tiled transpose paths), `REPEAT`, `PAD`, `PAD_REFLECT_1D`, `FILL`, `SCALE`, `CLAMP`, `TIMESTEP_EMBEDDING`, `CPY` / `CONT` / `DUP` (`F32`/`F16`/`BF16`/`I32`/`I16`/`I8`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`, all same-type quant copies, 32x32 LDS-tiled 2D transpose, and general 4D non-contiguous dst permutations).

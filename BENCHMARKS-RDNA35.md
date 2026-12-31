@@ -2,7 +2,7 @@
 
 Head-to-head benchmarks comparing `llama.cpp`'s **ROCm/HIP**, **Vulkan (RADV)**, and **SPASM** backends on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 6 models (dense, MoE, looped, sparse-attention, speculative, and multimodal vision). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for discrete RDNA 4 (`gfx1201`) results and [APU Memory Configuration](README.md#apu-memory-configuration-linux--kfd) for Linux/KFD UMA carveout guidance.
 
-All head-to-head comparisons standardize on **`q8_0` KV cache** (`-ctk q8_0 -ctv q8_0`). SPASM wins **98 / 106 (92.5%)** head-to-head cells overall: **36 / 37** context-sweep prefill, **35 / 37** context-sweep decode, **12 / 12** `llama-server` plain, **9 / 12** speculative decoding, and **6 / 8** multimodal vision (`mmproj`).
+All head-to-head comparisons standardize on **`q8_0` KV cache** (`-ctk q8_0 -ctv q8_0`). SPASM wins **102 / 106 (96.2%)** head-to-head cells overall: **37 / 37** context-sweep prefill, **36 / 37** context-sweep decode, **12 / 12** `llama-server` plain, **9 / 12** speculative decoding, and **8 / 8** multimodal vision (`mmproj`).
 
 ## At a Glance (`q8_0` KV)
 
@@ -12,10 +12,10 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](#qwen38-27b) | Dense, 48 GDN + 16 full (16.6 GB) | **`183.6`** (+52.3%) | **`5.56`** (+1.8%) | **`11.02`** `MTP (n=6)` (+12.6%) | **`3.44`** @ 256K (+3.9%) |  |
 | [Inkling-2-Mini](#inkling-2-mini) | MoE 8/128, 3× loop + ViT (4.1 GB) | **`429.3`** (+41.3%) | **`21.14`** (+10.1%) | **`20.61`** `DFlash2 (n=2)` (+7.1%) | **`10.14`** @ 256K (+20.7%) | **`2,395 ms`** (+33.1%) |
-| [Gemma-4-31B](#gemma-4-31b) | Dense, 50 SWA + 10 global (18.3 GB) | **`154.6`** (+44.7%) | **`5.16`** (+2.0%) | **`19.90`** `MTP (n=6)` (+35.7%) | **`2.92`** @ 256K (+16.3%) |  |
-| [Qwen4-35B-A3B](#qwen4-35b-a3b) | MoE 8/256, 30 GDN + QSA + ViT (3.2 GB) | **`722.3`** (+28.0%) | **`25.07`** (+0.7%) | `31.60` `MTP (n=2)` (-0.1%) | `13.14` @ 256K (-30.4%) | `18,336 ms` (-84.8%) |
+| [Gemma-4-31B](#gemma-4-31b) | Dense, 50 SWA + 10 global (18.3 GB) | **`154.6`** (+44.7%) | **`5.16`** (+2.0%) | **`19.90`** `MTP (n=6)` (+35.7%) | **`2.98`** @ 256K (+18.7%) |  |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | MoE 8/256, 30 GDN + QSA + ViT (3.2 GB) | **`722.3`** (+28.0%) | **`25.07`** (+0.7%) | `31.60` `MTP (n=2)` (-0.1%) | **`23.13`** @ 256K (+22.5%) | **`2,296 ms`** (+21.3%) |
 | [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b) | Dense, 39 SWA + 13 full + ViT (14.9 GB) | **`190.1`** (+45.3%) | **`6.41`** (+2.4%) | **`18.39`** `DFlash2 (n=15)` (+26.4%) | **`5.54`** @ 256K (+1.8%) | **`10,177 ms`** (+29.0%) |
-| [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b-preview) | MoE 10/512 `IQ2_S`, 32 GDP + ViT (3.1 GB) | **`344.5`** (+22.1%) | **`24.45`** (+2.4%) | **`25.04`** `MTP (n=1)` (+2.8%) | **`14.25`** @ 1M (+58.7%) | **`6,200 ms`** (+16.6%) |
+| [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b-preview) | MoE 10/512 `IQ2_S`, 32 GDP + ViT (3.1 GB) | **`372.9`** (+32.1%) | **`24.47`** (+2.5%) | **`25.04`** `MTP (n=1)` (+2.8%) | **`14.25`** @ 1M (+58.7%) | **`6,200 ms`** (+16.6%) |
 
 ## Test Environment & Methodology
 
@@ -25,7 +25,7 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | CPU / RAM | AMD Ryzen AI 9 HX 370 (12 cores / 24 threads), 64 GiB LPDDR5X-7500 unified RAM (`120.0 GB/s` pin peak; `4 GiB` BIOS carveout / `58.46 GiB` KFD GTT) |
 | OS / Kernel | Fedora Linux 45 (Workstation Edition), Linux `7.3.10-300.fc45.x86_64` |
 | `llama.cpp` | `fb37e36ad` (`b13807`) — ROCm/HIP, Vulkan, and SPASM host binaries all built from the same commit |
-| `ggml-spasm` / `spasm` | `ggml-spasm` `f606324` (`2,241` target checks, RDNA 4→3.5 lowering, native GFX11.5 PM4 queue, KFD interrupt sync, 16-slot PM4 graph replay, load-time `T16` weight repacking, native `Q8_0`/`Q4_0` KV kernels), `spasm` `7a27adc` |
+| `ggml-spasm` / `spasm` | `ggml-spasm` `d602b82` (`2,265` target checks, RDNA 4→3.5 lowering, native GFX11.5 PM4 queue, KFD interrupt sync, 16-slot PM4 graph replay, load-time `T16` weight repacking, on-the-fly `Q4_0`/`Q8_0` FA & `IQ1–IQ3` WMMA), `spasm` `7a27adc` |
 | ROCm / HIP | `rocm-hip-devel` `7.2.2-4.fc45` |
 | Vulkan | Mesa `26.3.2` RADV STRIX1 |
 
@@ -161,7 +161,7 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | 32K* | 47.1 | 59.7 | **`96.5`** | +61.7% | 4.20 | 4.45 | **`4.64`** | +4.3% | 5.95 (78.0%) |
 | 64K* | 32.1 | 41.6 | **`70.7`** | +70.1% | 3.83 | 4.09 | **`4.29`** | +4.9% | 5.55 (77.3%) |
 | 128K* | 19.6 | TDR† | **`46.1`** | +135.4% | 3.26 | TDR† | **`3.71`** | +13.8% | 4.91 (75.6%) |
-| 256K* | 11.0 | TDR† | **`12.8`** | +16.8% | 2.51 | TDR† | **`2.92`** | +16.3% | 3.98 (73.4%) |
+| 256K* | 11.0 | TDR† | **`24.3`** | +121.3% | 2.51 | TDR† | **`2.98`** | +18.7% | 3.98 (74.9%) |
 
 *\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `1.74 GiB` at `32K`, `3.07 GiB` at `64K`, `5.73 GiB` at `128K`, `11.04 GiB` at `256K`). †Vulkan/RADV hit a GPU TDR (`device lost`) at `128K`; `vs Best` compares SPASM against ROCm. †Vulkan/RADV hit a GPU TDR (`device lost`) at `256K`; `vs Best` compares SPASM against ROCm.*
 
@@ -197,12 +197,10 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | 128K | `q8_0` | 5.73 GiB | 46.1 | 3.71 | — |
 | 128K | `k8v4` | 4.38 GiB | 46.3 | **`3.92`** | +5.7% |
 | 128K | `k4v4` | 3.03 GiB | 46.3 | 3.86 | +4.0% |
-| 256K | `f16` | 20.78 GiB | 27.4 | 2.39 | -18.4% |
-| 256K | `q8_0` | 11.04 GiB | 12.9 | **`2.93`** | — |
-| 256K | `k8v4` |  | Timeout† | Timeout† |  |
-| 256K | `k4v4` |  | Timeout† | Timeout† |  |
-
-*†Hit 120 s per-dispatch timeout when dequantized F16 K+V exceeded RDNA 3.5's `1,280 MiB` scratch cap and fell back to scalar `Q4_0` prefill.*
+| 256K | `f16` | 20.78 GiB | 27.4 | 2.39 | -19.8% |
+| 256K | `q8_0` | 11.04 GiB | 24.3 | 2.98 | — |
+| 256K | `k8v4` | 8.45 GiB | 23.6 | 2.99 | +0.3% |
+| 256K | `k4v4` | 5.85 GiB | 23.4 | **`3.09`** | +3.7% |
 
 ---
 
@@ -219,7 +217,7 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | 32K* | 361.2 | 438.2 | **`630.8`** | +43.9% | 16.16 | 23.31 | **`24.82`** | +6.5% | 35.83 (69.3%) |
 | 64K* | 337.3 | 396.7 | **`594.9`** | +49.9% | 11.85 | 22.17 | **`24.32`** | +9.7% | 35.71 (68.1%) |
 | 128K* | 298.6 | 360.9 | **`529.2`** | +46.6% | 6.97 | 21.09 | **`23.89`** | +13.3% | 35.47 (67.4%) |
-| 256K* | 245.4 | **`304.3`** | 233.7 | -23.2% | 3.51 | **`18.88`** | 13.14 | -30.4% | 35.01 (37.5%) |
+| 256K* | 245.4 | 304.3 | **`449.8`** | +47.8% | 3.51 | 18.88 | **`23.13`** | +22.5% | 35.01 (66.1%) |
 
 *\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `0.48 GiB` at `32K`, `0.89 GiB` at `64K`, `1.73 GiB` at `128K`, `3.39 GiB` at `256K`).*
 
@@ -236,8 +234,8 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 
 | Image Size (Total Tokens) | ROCm | Vulkan | SPASM | vs Best |
 | --- | ---: | ---: | ---: | ---: |
-| `448×448` (227 tok) | **`1,123.9 ms`** | 1,158.2 ms | 3,495.1 ms | -67.8% |
-| `896×896` (815 tok) | 3,095.6 ms | **`2,784.1 ms`** | 18,335.7 ms | -84.8% |
+| `448×448` (227 tok) | 1,123.9 ms | 1,158.2 ms | **`881.7 ms`** | +27.5% |
+| `896×896` (815 tok) | 3,095.6 ms | 2,784.1 ms | **`2,296.0 ms`** | +21.3% |
 
 ### KV Cache Quantization (SPASM, `bench_deep_ctx`)
 
@@ -255,10 +253,10 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | 128K | `q8_0` | 1.73 GiB | 524.0 | 24.00 | — |
 | 128K | `k8v4` | 1.42 GiB | 543.6 | **`24.07`** | +0.3% |
 | 128K | `k4v4` | 0.95 GiB | 549.0 | 22.07 | -8.0% |
-| 256K | `f16` | 6.32 GiB | 224.8 | 12.58 | -5.9% |
-| 256K | `q8_0` | 3.39 GiB | 236.5 | **`13.37`** | — |
-| 256K | `k8v4` | 2.77 GiB | 236.2 | 13.26 | -0.8% |
-| 256K | `k4v4` | 1.83 GiB | 239.2 | 12.02 | -10.1% |
+| 256K | `f16` | 6.32 GiB | 414.4 | 21.77 | -5.9% |
+| 256K | `q8_0` | 3.39 GiB | 449.8 | **`23.13`** | — |
+| 256K | `k8v4` | 2.77 GiB | 455.1 | 23.11 | -0.1% |
+| 256K | `k4v4` | 1.83 GiB | 459.4 | 19.79 | -14.4% |
 
 ---
 
@@ -326,12 +324,12 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 
 | Depth | ROCm pp | Vulkan pp | SPASM pp | vs Best | ROCm tg | Vulkan tg | SPASM tg | vs Best | Theo tg (% Theo) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 270.6 | 282.2 | **`344.5`** | +22.1% | 20.64 | 23.88 | **`24.45`** | +2.4% | 38.13 (64.1%) |
-| 8K | 235.0 | 260.0 | **`333.2`** | +28.2% | 19.64 | 23.27 | **`23.91`** | +2.8% | 37.55 (63.7%) |
-| 32K* | 190.6 | 241.4 | **`334.0`** | +38.3% | 18.38 | 22.56 | **`23.44`** | +3.9% | 36.01 (65.1%) |
-| 64K* | 144.4 | 205.8 | **`315.8`** | +53.4% | 16.79 | 21.06 | **`23.11`** | +9.7% | 34.14 (67.7%) |
-| 128K* | 97.3 | 170.6 | **`290.1`** | +70.1% | 14.37 | 19.11 | **`22.18`** | +16.1% | 30.93 (71.7%) |
-| 256K* | 59.8 | 132.9 | **`250.3`** | +88.3% | 11.19 | 16.22 | **`20.56`** | +26.8% | 26.04 (79.0%) |
+| 0 | 270.6 | 282.2 | **`372.9`** | +32.1% | 20.64 | 23.88 | **`24.47`** | +2.5% | 38.13 (64.2%) |
+| 8K | 235.0 | 260.0 | **`359.3`** | +38.2% | 19.64 | 23.27 | **`23.83`** | +2.4% | 37.55 (63.5%) |
+| 32K* | 190.6 | 241.4 | **`363.4`** | +50.5% | 18.38 | 22.56 | **`23.39`** | +3.7% | 36.01 (65.0%) |
+| 64K* | 144.4 | 205.8 | **`342.6`** | +66.5% | 16.79 | 21.06 | **`22.91`** | +8.8% | 34.14 (67.1%) |
+| 128K* | 97.3 | 170.6 | **`304.4`** | +78.4% | 14.37 | 19.11 | **`22.05`** | +15.4% | 30.93 (71.3%) |
+| 256K* | 59.8 | 132.9 | **`264.8`** | +99.2% | 11.19 | 16.22 | **`20.58`** | +26.9% | 26.04 (79.0%) |
 | 1M* | 16.8 | 57.8 | **`116.1`** | +101.0% | 4.68 | 8.98 | **`14.25`** | +58.7% | 13.35 (106.7%) |
 
 *\*Measured with `bench_deep_ctx.cpp` (`q8_0` KV state: `0.22 GiB` at `32K`, `0.39 GiB` at `64K`, `0.72 GiB` at `128K`, `1.39 GiB` at `256K`, `5.39 GiB` at `1M`). `1M*` uses `pp512` / `tg32` at `-ub 128`.*
@@ -356,22 +354,22 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 
 | Depth | KV | State | `pp2048` | `tg128` | vs `q8_0` tg |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 32K | `f16` | 0.37 GiB | 334.9 | 23.46 | -0.6% |
-| 32K | `q8_0` | 0.22 GiB | 333.6 | 23.59 | — |
-| 32K | `k8v4` | 0.19 GiB | 334.8 | 23.55 | -0.2% |
-| 32K | `k4v4` | 0.14 GiB | 335.5 | **`23.69`** | +0.4% |
-| 64K | `f16` | 0.68 GiB | 318.7 | 22.94 | -0.7% |
-| 64K | `q8_0` | 0.39 GiB | 316.4 | 23.10 | — |
-| 64K | `k8v4` | 0.32 GiB | 310.3 | 23.26 | +0.7% |
-| 64K | `k4v4` | 0.23 GiB | 311.2 | **`23.35`** | +1.1% |
-| 128K | `f16` | 1.31 GiB | 288.8 | 21.37 | -3.3% |
-| 128K | `q8_0` | 0.72 GiB | 282.2 | 22.09 | — |
-| 128K | `k8v4` | 0.59 GiB | 291.2 | 22.06 | -0.1% |
-| 128K | `k4v4` | 0.41 GiB | 293.4 | **`22.63`** | +2.4% |
-| 256K | `f16` | 2.56 GiB | 244.7 | 19.42 | -5.3% |
-| 256K | `q8_0` | 1.39 GiB | 249.4 | 20.50 | — |
-| 256K | `k8v4` | 1.14 GiB | 250.7 | 20.70 | +1.0% |
-| 256K | `k4v4` | 0.76 GiB | 244.1 | **`21.10`** | +2.9% |
+| 32K | `f16` | 0.37 GiB | 334.9 | 23.46 | +0.3% |
+| 32K | `q8_0` | 0.22 GiB | 363.4 | 23.39 | — |
+| 32K | `k8v4` | 0.19 GiB | 334.8 | 23.55 | +0.7% |
+| 32K | `k4v4` | 0.14 GiB | 335.5 | **`23.69`** | +1.3% |
+| 64K | `f16` | 0.68 GiB | 318.7 | 22.94 | +0.1% |
+| 64K | `q8_0` | 0.39 GiB | 342.6 | 22.91 | — |
+| 64K | `k8v4` | 0.32 GiB | 310.3 | 23.26 | +1.5% |
+| 64K | `k4v4` | 0.23 GiB | 311.2 | **`23.35`** | +1.9% |
+| 128K | `f16` | 1.31 GiB | 288.8 | 21.37 | -3.1% |
+| 128K | `q8_0` | 0.72 GiB | 304.4 | 22.05 | — |
+| 128K | `k8v4` | 0.59 GiB | 291.2 | 22.06 | +0.0% |
+| 128K | `k4v4` | 0.41 GiB | 293.4 | **`22.63`** | +2.6% |
+| 256K | `f16` | 2.56 GiB | 244.7 | 19.42 | -5.6% |
+| 256K | `q8_0` | 1.39 GiB | 264.8 | 20.58 | — |
+| 256K | `k8v4` | 1.14 GiB | 250.7 | 20.70 | +0.6% |
+| 256K | `k4v4` | 0.76 GiB | 244.1 | **`21.10`** | +2.5% |
 | **1M** | `f16` | 10.08 GiB | 114.2 | 12.17 | -13.7% |
 | **1M** | `q8_0` | 5.39 GiB | 113.6 | 14.10 | — |
 | **1M** | `k8v4` | 4.39 GiB | 117.0 | 14.21 | +0.8% |
