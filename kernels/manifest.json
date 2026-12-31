@@ -320,6 +320,66 @@
     "defines": "MM4_TILE=0,MM4_T16=0"
   },
   {
+    "kernel": "amd/rdna/mm_iq_wmma64.spasm",
+    "name": "mm_iq_wmma64",
+    "defines": "IQ_FMT=0"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma64.spasm",
+    "name": "mm_iq_wmma64",
+    "defines": "IQ_FMT=1"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma64.spasm",
+    "name": "mm_iq_wmma64",
+    "defines": "IQ_FMT=2"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma64.spasm",
+    "name": "mm_iq_wmma64",
+    "defines": "IQ_FMT=3"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma64.spasm",
+    "name": "mm_iq_wmma64",
+    "defines": "IQ_FMT=4"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma64.spasm",
+    "name": "mm_iq_wmma64",
+    "defines": "IQ_FMT=5"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma.spasm",
+    "name": "mm_iq_wmma",
+    "defines": "IQ_FMT=0"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma.spasm",
+    "name": "mm_iq_wmma",
+    "defines": "IQ_FMT=1"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma.spasm",
+    "name": "mm_iq_wmma",
+    "defines": "IQ_FMT=2"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma.spasm",
+    "name": "mm_iq_wmma",
+    "defines": "IQ_FMT=3"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma.spasm",
+    "name": "mm_iq_wmma",
+    "defines": "IQ_FMT=4"
+  },
+  {
+    "kernel": "amd/rdna/mm_iq_wmma.spasm",
+    "name": "mm_iq_wmma",
+    "defines": "IQ_FMT=5"
+  },
+  {
     "kernel": "amd/rdna/mm_iq_lds_w64.spasm",
     "name": "mm_iq_lds_w64",
     "defines": "IS_MMI=1,IQ_TYPE=0"

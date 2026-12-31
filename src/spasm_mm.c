@@ -1010,94 +1010,70 @@ enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* Strip-mined Dequant-to-F16 + FP16 WMMA prefill for IQ1_M / IQ2_* / IQ3_* (N >= 16, K % 256 == 0) */
+    /* On-the-fly BF16 WMMA prefill for IQ1_M / IQ2_* / IQ3_* (N >= 16, K % 256 == 0, zero scratch) */
     if (bias == NULL && bctx->has_wmma_mm &&
-        SPASM_KMMD(bctx, "mm_f16_bf16_wmma64", "MM4_IS_BF16=0") != NULL && SPASM_KMMD(bctx, "mm_f16_bf16_wmma", "MM4_IS_BF16=0") != NULL &&
-        src1->type == GGML_TYPE_F32 && base_b != bctx->src1_f32_scratch_va &&
-        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-        K >= 256 && (K % 256) == 0 && M >= 16 && N >= 16 &&
-        src0->nb[1] <= (size_t)UINT32_MAX &&
-        src1->nb[1] <= (size_t)UINT32_MAX &&
-        dst->nb[1]  <= (size_t)UINT32_MAX &&
-        (uint64_t)K * 2u <= (uint64_t)UINT32_MAX) {
-        struct spasm_kslot * dq_kern = NULL;
-        switch (src0->type) {
-            case GGML_TYPE_IQ3_S:   dq_kern = SPASM_K(bctx, "dequant_iq3_s_f16");   break;
-            case GGML_TYPE_IQ3_XXS: dq_kern = SPASM_K(bctx, "dequant_iq3_xxs_f16"); break;
-            case GGML_TYPE_IQ2_S:   dq_kern = SPASM_K(bctx, "dequant_iq2_s_f16");   break;
-            case GGML_TYPE_IQ2_XS:  dq_kern = SPASM_K(bctx, "dequant_iq2_xs_f16");  break;
-            case GGML_TYPE_IQ2_XXS: dq_kern = SPASM_K(bctx, "dequant_iq2_xxs_f16"); break;
-            case GGML_TYPE_IQ1_M:   dq_kern = SPASM_K(bctx, "dequant_iq1_m_f16");   break;
-            default: break;
+        src1->type == GGML_TYPE_F32 &&
+        K >= 256 && (K % 256) == 0 && M >= 1 && N >= 16 &&
+        src1->ne[2] <= 65535 &&
+        src0->nb[1] <= (size_t)UINT32_MAX && src0->nb[2] <= (size_t)UINT32_MAX &&
+        src1->nb[1] <= (size_t)UINT32_MAX && src1->nb[2] <= (size_t)UINT32_MAX &&
+        dst->nb[1]  <= (size_t)UINT32_MAX && dst->nb[2]  <= (size_t)UINT32_MAX) {
+        const bool use_lg = (M >= 64 && N >= 64);
+        struct spasm_kslot * iq_wmma_kern = NULL;
+        if (use_lg) {
+            switch (src0->type) {
+                case GGML_TYPE_IQ1_M:   iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma", "IQ_FMT=0"); break;
+                case GGML_TYPE_IQ2_S:   iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma", "IQ_FMT=1"); break;
+                case GGML_TYPE_IQ2_XS:  iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma", "IQ_FMT=2"); break;
+                case GGML_TYPE_IQ2_XXS: iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma", "IQ_FMT=3"); break;
+                case GGML_TYPE_IQ3_S:   iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma", "IQ_FMT=4"); break;
+                case GGML_TYPE_IQ3_XXS: iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma", "IQ_FMT=5"); break;
+                default: break;
+            }
+        } else {
+            switch (src0->type) {
+                case GGML_TYPE_IQ1_M:   iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma64", "IQ_FMT=0"); break;
+                case GGML_TYPE_IQ2_S:   iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma64", "IQ_FMT=1"); break;
+                case GGML_TYPE_IQ2_XS:  iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma64", "IQ_FMT=2"); break;
+                case GGML_TYPE_IQ2_XXS: iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma64", "IQ_FMT=3"); break;
+                case GGML_TYPE_IQ3_S:   iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma64", "IQ_FMT=4"); break;
+                case GGML_TYPE_IQ3_XXS: iq_wmma_kern = SPASM_KMMD(bctx, "mm_iq_wmma64", "IQ_FMT=5"); break;
+                default: break;
+            }
         }
-        if (dq_kern != NULL) {
+        if (iq_wmma_kern != NULL) {
             const uint64_t lut_va = iq_lut_va_for_type(bctx->dev_ctx, src0->type);
-            const size_t f16_row_bytes = (size_t)K * 2u;
-            const size_t max_scratch   = 32u * 1024u * 1024u;
-            int64_t chunk_m = (int64_t)(max_scratch / f16_row_bytes);
-            if (chunk_m >= 128) {
-                chunk_m &= ~(int64_t)127;
-            } else if (chunk_m < 64) {
-                chunk_m = 64;
-            }
-            if (chunk_m > M) {
-                chunk_m = M;
-            }
-            if (chunk_m > 65535) {
-                chunk_m = 65535;
-            }
-            const size_t need_bytes = (size_t)chunk_m * f16_row_bytes;
-            if (lut_va != 0u && ensure_src1_f32_scratch(bctx, need_bytes)) {
-                const uint64_t f16_va = bctx->src1_f32_scratch_va;
-                const uint32_t dq_gx  = (uint32_t)(K / 256) * 32u;
-                const int64_t  n_step = 65408;
-                bctx->next_no_barrier = false;
-                for (int64_t row0 = 0; row0 < M; row0 += chunk_m) {
-                    const int64_t cm = (M - row0 > chunk_m) ? chunk_m : (M - row0);
-                    struct ka_dequant_iq_f16 dka = {
-                        .ptr_src = base_a + (uint64_t)row0 * src0->nb[1],
-                        .ptr_dst = f16_va,
-                        .ptr_lut = lut_va,
-                        .src_nb1 = (uint32_t)src0->nb[1],
-                        .dst_nb1 = (uint32_t)f16_row_bytes,
-                        .pad     = {0u, 0u, 0u, 0u, 0u, 0u},
-                    };
-                    enum ggml_status st = dispatch_async(
-                        bctx, dq_kern,
-                        dq_gx, (uint32_t)cm, 1u,
-                        32u, 1u, 1u,
-                        0u, &dka, sizeof(dka)
-                    );
-                    if (st != GGML_STATUS_SUCCESS) {
-                        return st;
-                    }
-                    const bool use_lg = (cm >= 64 && N >= 64);
-                    const uint32_t wmma_bm = use_lg ? 128u : 64u;
-                    const uint32_t wmma_bn = use_lg ? 128u : 64u;
-                    const uint32_t wmma_wg = use_lg ? 256u : 128u;
-                    struct spasm_kslot * wmma_kern = use_lg ? SPASM_KMMD(bctx, "mm_f16_bf16_wmma", "MM4_IS_BF16=0") : SPASM_KMMD(bctx, "mm_f16_bf16_wmma64", "MM4_IS_BF16=0");
-                    const uint32_t wmma_gx = (((uint32_t)cm + wmma_bm - 1u) / wmma_bm) * wmma_wg;
+            if (lut_va != 0u) {
+                const uint32_t wmma_bm = use_lg ? 128u : 64u;
+                const uint32_t wmma_bn = use_lg ? 128u : 64u;
+                const uint32_t wmma_wg = use_lg ? 256u : 128u;
+                const uint32_t wmma_gx = (((uint32_t)M + wmma_bm - 1u) / wmma_bm) * wmma_wg;
+                const uint32_t r2_recip = (r2 > 1) ? (uint32_t)((0x100000000ULL + (uint64_t)r2 - 1ULL) / (uint64_t)r2) : 0u;
+                const int64_t  n_step  = 65408;
+                for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
+                    const int64_t i03 = i3 / r3;
                     for (int64_t n0 = 0; n0 < N; n0 += n_step) {
                         const int64_t chunk_n = (N - n0 > n_step) ? n_step : (N - n0);
                         const uint32_t wmma_gy = ((uint32_t)chunk_n + wmma_bn - 1u) / wmma_bn;
                         struct ka_mul_mat ka = {
-                            .ptr_a    = f16_va,
-                            .ptr_b    = base_b + (uint64_t)n0 * src1->nb[1],
-                            .ptr_c    = base_c + (uint64_t)row0 * sizeof(float) + (uint64_t)n0 * dst->nb[1],
-                            .k        = (uint32_t)(K / 32) | (((K & 16) != 0) ? 0x80000000u : 0u),
-                            .nb01     = (uint32_t)f16_row_bytes,
-                            .nb02     = 0u,
+                            .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
+                            .ptr_b    = base_b + (uint64_t)n0  * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
+                            .ptr_c    = base_c + (uint64_t)n0  * dst->nb[1]  + (uint64_t)i3 * dst->nb[3],
+                            .k        = (uint32_t)(K / 32),
+                            .nb01     = (uint32_t)src0->nb[1],
+                            .nb02     = (uint32_t)src0->nb[2],
                             .nb11     = (uint32_t)src1->nb[1],
-                            .nb12     = 0u,
+                            .nb12     = (uint32_t)src1->nb[2],
                             .nb1      = (uint32_t)dst->nb[1],
-                            .nb2      = 0u,
-                            .r2_shift = 0u,
-                            .m        = (uint32_t)cm,
+                            .nb2      = (uint32_t)dst->nb[2],
+                            .r2_shift = r2_recip,
+                            .m        = (uint32_t)M,
                             .n        = (uint32_t)chunk_n,
+                            .ptr_bias = lut_va,
                         };
-                        st = dispatch_async(
-                            bctx, wmma_kern,
-                            wmma_gx, wmma_gy, 1u,
+                        enum ggml_status st = dispatch_async(
+                            bctx, iq_wmma_kern,
+                            wmma_gx, wmma_gy, (uint32_t)src1->ne[2],
                             (uint16_t)wmma_wg, 1u, 1u,
                             0u, &ka, sizeof(ka)
                         );

@@ -1,0 +1,66 @@
+; Dual-arch RDNA 3.5 / RDNA 4 64x64x32 On-the-Fly BF16 WMMA MUL_MAT IQ* x F32 -> F32
+; Caller defines IQ_FMT (0=IQ1_M, 1=IQ2_S, 2=IQ2_XS, 3=IQ2_XXS, 4=IQ3_S, 5=IQ3_XXS).
+; Uses ka_mul_mat with ptr_lut passed in ptr_bias slot (offset 0x40).
+
+.include "arch/ops.inc"
+.include "inc/mm_wmma64_common.inc"
+.include "inc/iq_wmma_decode.inc"
+
+    MM4_64_PROLOGUE_PTRS
+    s_load_b64         s[44:45], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; ptr_lut
+    v_mul_lo_u32       v10, v6, s23                            ; a_gmem_off
+    v_mov_b32          v12, v5                                 ; a_half (0..1)
+    MM4_64_PROLOGUE_B
+    MM4_64_ZERO_ACC
+    ARCH_WAIT_KM       0
+
+    IQ_INIT_CONSTS     s40, s41, s42, s43, v12, v96, v97
+    s_mov_b32          s51, 0x07060302                         ; BF16 pack perm
+    s_lshr_b32         s32, s22, 3                             ; n_sb = K / 256
+
+sb_loop:
+    IQ_SB_D_ISSUE      v98, v10, 16, 17
+    IQ_SB_D_FINISH     v98, s43, 16, 17
+    s_mov_b32          s33, 0                                  ; ib = 0..7
+ib_loop:
+    IQ_META_LOAD       s33, v10, v12, v96, v97, 16, 17, 18, 19
+    IQ_LUT_LOAD        v96, 16, 17, 20
+    global_load_b128   v[80:83], v11, s[18:19] offset:0  $(ARCH_SCOPE_CU)
+    global_load_b128   v[84:87], v11, s[18:19] offset:16 $(ARCH_SCOPE_CU)
+    global_load_b128   v[88:91], v11, s[18:19] offset:32 $(ARCH_SCOPE_CU)
+    global_load_b128   v[92:95], v11, s[18:19] offset:48 $(ARCH_SCOPE_CU)
+    IQ_SCALE_AND_SIGN  s33, v96, v97, v98, 16, 17, 18, 19, 20, s40, s41, s42, 4
+    IQ_STORE_A_BF16    20, s51, v13, v13, 0, 16
+
+    ARCH_WAIT_LOAD     0
+.for _p, 0, 4
+    v_add_nc_u32       v$(80+_p*2),   0x7fff, v$(80+_p*2)
+    v_add_nc_u32       v$(81+_p*2),   0x7fff, v$(81+_p*2)
+    v_perm_b32         v$(6+_p), v$(81+_p*2), v$(80+_p*2), s51
+.endr
+    ds_store_b128      v13, v[6:9] offset:5120
+.for _p, 0, 4
+    v_add_nc_u32       v$(88+_p*2),   0x7fff, v$(88+_p*2)
+    v_add_nc_u32       v$(89+_p*2),   0x7fff, v$(89+_p*2)
+    v_perm_b32         v$(6+_p), v$(89+_p*2), v$(88+_p*2), s51
+.endr
+    ds_store_b128      v13, v[6:9] offset:5136
+
+    ARCH_WAIT_DS       0
+    ARCH_BARRIER
+    MM4_64_WMMA_BODY   lds_off=0, is_bf16=1
+    ARCH_BARRIER
+
+    ARCH_S_ADD_U32     s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
+    ARCH_S_ADD_U32     s33, s33, 1
+    s_cmp_lt_u32       s33, 8
+    s_cbranch_scc1     ib_loop
+
+    ARCH_S_ADD_U32     s16, s16, IQ_BLK_BYTES
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_SUB_U32     s32, s32, 1
+    s_cmp_gt_u32       s32, 0
+    s_cbranch_scc1     sb_loop
+
+    MM4_64_EPILOGUE

@@ -1,0 +1,75 @@
+; Dual-arch RDNA 3.5 / RDNA 4 Double-Buffered 128x128x32 On-the-Fly BF16 WMMA MUL_MAT IQ* x F32 -> F32
+; Caller defines IQ_FMT (0=IQ1_M, 1=IQ2_S, 2=IQ2_XS, 3=IQ2_XXS, 4=IQ3_S, 5=IQ3_XXS).
+; Uses ka_mul_mat with ptr_lut passed in ptr_bias slot (offset 0x40).
+
+.set MM4_TILE, 0
+.set MM4_T16,  0
+
+.include "arch/ops.inc"
+.include "inc/mm_wmma_common.inc"
+.include "inc/iq_wmma_decode.inc"
+
+    MM4_HEADER
+    MM4_PROLOGUE_PTRS  is_bf16=1
+    s_load_b64         s[44:45], s[0:1], 0x40 $(ARCH_SCOPE_CU) ; ptr_lut
+    v_mul_lo_u32       v10, v3, s23                            ; a_gmem_off
+    v_mov_b32          v11, v2                                 ; a_half (0..1)
+    MM4_PROLOGUE_B_SWIZ
+    MM4_ZERO_ACC
+    ARCH_WAIT_KM       0
+
+    IQ_INIT_CONSTS     s50, s51, s52, s53, v11, v124, v125
+    s_lshr_b32         s12, s22, 3                             ; n_sb = K / 256
+
+    ; Prologue: load superblock 0 scale + subblock 0 into buf 0
+    IQ_SB_D_ISSUE      v126, v10, 128, 129
+    IQ_SB_D_FINISH     v126, s53, 128, 129
+    s_mov_b32          s14, 0
+    IQ_META_LOAD       s14, v10, v11, v124, v125, 128, 129, 130, 131
+    IQ_LUT_LOAD        v124, 128, 129, 132
+    MM4_LOAD_B
+    IQ_SCALE_AND_SIGN  s14, v124, v125, v126, 128, 129, 130, 131, 132, s50, s51, s52, 4
+    IQ_STORE_A_BF16    132, s41, v13, v14, 0, 0
+    MM4_STORE_B_AND_SYNC 0, is_bf16=1
+
+sb_loop:
+    .for _ib, 0, 7
+        .set _cur_buf, (_ib & 1)
+        .set _nxt_buf, (1 - _cur_buf)
+        .set _nxt_ib,  (_ib + 1)
+    s_mov_b32          s14, $(_nxt_ib)
+    IQ_META_LOAD       s14, v10, v11, v124, v125, 128, 129, 130, 131
+    MM4_WMMA_STEP      _cur_buf, is_bf16=1
+    IQ_LUT_LOAD        v124, 128, 129, 132
+    MM4_LOAD_B
+    IQ_SCALE_AND_SIGN  s14, v124, v125, v126, 128, 129, 130, 131, 132, s50, s51, s52, 4
+    IQ_STORE_A_BF16    132, s41, v13, v14, $(_nxt_buf * MM4_BUF_STRIDE), $(_nxt_buf * MM4_BUF_STRIDE)
+        .if _ib < 6
+    MM4_STORE_B_AND_SYNC _nxt_buf, is_bf16=1
+        .else
+    MM4_STORE_B_NO_ADV _nxt_buf, is_bf16=1
+        .endif
+    .endr
+
+    ARCH_S_SUB_U32     s12, s12, 1
+    s_cmp_eq_u32       s12, 0
+    s_cbranch_scc1     tail_buf1
+    ARCH_S_ADD_U32     s16, s16, IQ_BLK_BYTES
+    ARCH_S_ADDC_U32    s17, s17, 0
+    ARCH_S_ADD_U32     s18, s18, 128
+    ARCH_S_ADDC_U32    s19, s19, 0
+    IQ_SB_D_ISSUE      v126, v10, 128, 129
+    MM4_WMMA_STEP      1, is_bf16=1
+    IQ_SB_D_FINISH     v126, s53, 128, 129
+    s_mov_b32          s14, 0
+    IQ_META_LOAD       s14, v10, v11, v124, v125, 128, 129, 130, 131
+    IQ_LUT_LOAD        v124, 128, 129, 132
+    MM4_LOAD_B
+    IQ_SCALE_AND_SIGN  s14, v124, v125, v126, 128, 129, 130, 131, 132, s50, s51, s52, 4
+    IQ_STORE_A_BF16    132, s41, v13, v14, 0, 0
+    MM4_STORE_B_AND_SYNC 0, is_bf16=1
+    s_branch           sb_loop
+
+tail_buf1:
+    MM4_WMMA_STEP      1, is_bf16=1
+    MM4_EPILOGUE
