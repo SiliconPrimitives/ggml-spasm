@@ -86,6 +86,28 @@ kernel quantize_q8_1(
                 let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
                 store(p_do, bitcast_u32(d));
                 store(p_do + 1, packed);
+            } else if const W == 64 {
+                let p_qo = p_qs_row + blk * 32;
+                let p_do = p_ds_row + blk * 2;
+                let m32 = lane_id() < splat(32);
+                let v = vload_masked(p_in, m32, 0.0);
+                let amax = reduce_max(abs(v));
+                let d = amax / 127.0;
+                let mut inv_d: f32 = 0.0;
+                if amax > 0.0 {
+                    inv_d = 127.0 / amax;
+                }
+                let sc = max(min(v * splat(inv_d), splat(127.0)), splat(-127.0));
+                let qf = select(sc < splat(0.0), sc - splat(0.5), sc + splat(0.5));
+                let qi = trunc(qf) as vec<i32>;
+                vstore_masked(p_qo, qi as vec<i8>, m32);
+                let m_lo = lane_id() < splat(16);
+                let m_hi = (!m_lo) && m32;
+                let sum_lo = reduce_sum(select(m_lo, qi, splat(0 as i32)));
+                let sum_hi = reduce_sum(select(m_hi, qi, splat(0 as i32)));
+                let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                store(p_do, bitcast_u32(d));
+                store(p_do + 1, packed);
             } else {
                 let p_qo = p_qs_row + blk * 32;
                 let p_do = p_ds_row + blk * 2;

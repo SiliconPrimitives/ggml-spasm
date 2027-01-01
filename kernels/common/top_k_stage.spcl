@@ -43,8 +43,8 @@ kernel top_k_stage(
 
     let wid = wave_id();
 
-    if const W == 32 {
-        let w_off = wid * 32;
+    if const W >= 32 {
+        let w_off = wid * W;
         let mut k0 = splat(0); let mut i0 = splat(0xffffffff);
         let mut k1 = splat(0); let mut i1 = splat(0xffffffff);
         let mut k2 = splat(0); let mut i2 = splat(0xffffffff);
@@ -103,6 +103,10 @@ kernel top_k_stage(
             let bm8 = pair_better(pk8, pi8, bk, bi); bk = select(bm8, pk8, bk); bi = select(bm8, pi8, bi);
             let pk16 = wave_shuffle_xor(bk, 16); let pi16 = wave_shuffle_xor(bi, 16);
             let bm16 = pair_better(pk16, pi16, bk, bi); bk = select(bm16, pk16, bk); bi = select(bm16, pi16, bi);
+            if const W == 64 {
+                let pk32 = wave_shuffle_xor(bk, 32); let pi32 = wave_shuffle_xor(bi, 32);
+                let bm32 = pair_better(pk32, pi32, bk, bi); bk = select(bm32, pk32, bk); bi = select(bm32, pi32, bi);
+            }
 
             sstore(w_keys, wid, reduce_max(bk));
             sstore(w_idxs, wid, reduce_min(bi));
@@ -110,7 +114,7 @@ kernel top_k_stage(
 
             let mut win_k = sload(w_keys, 0);
             let mut win_i = sload(w_idxs, 0);
-            for w in 1..8 {
+            for w in 1..NUM_WAVES {
                 let wk = sload(w_keys, w);
                 let wi = sload(w_idxs, w);
                 if (wk > win_k) || ((wk == win_k) && (wi < win_i)) {

@@ -76,7 +76,7 @@ fn fa_load_kv_32(
         let p_blk = p_row + (d_off >> 6) * 18;
         let d = splat(load(p_blk as ptr<f16>));
         let p_qs = p_blk + 2 + ((d_off >> 5) & 1) * 8;
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let b = vgather_masked(p_qs, idx >> splat(2), m_all, 0) as vec<u32>;
@@ -524,18 +524,21 @@ kernel fa_gen(
                 let mut dot_v = splat(0.0);
                 let mut d_off: u32 = 0;
                 while d_off < dk {
-                    fa_load_kv_32(pk_row, (flags >> 16) & 15, d_off, dk, iq4_lut, tmp32, wid * 32);
+                    fa_load_kv_32(pk_row, (flags >> 16) & 15, d_off, dk, iq4_lut, tmp32, wid * W);
                     for c in 0..32 step W {
                         let col = d_off + c;
                         if col < dk {
-                            let mask = (splat(col) + lane_id()) < splat(dk);
+                            let mut mask = (splat(col) + lane_id()) < splat(dk);
+                            if const W > 32 {
+                                mask = mask && (lane_id() < splat(32));
+                            }
                             let mut qv = splat(0.0);
                             if (flags & 4096) != 0 {
                                 qv = vload_masked((pq as ptr<f16>) + col, mask, 0.0);
                             } else {
                                 qv = vload_masked((pq as ptr<f32>) + col, mask, 0.0);
                             }
-                            let kv = select(mask, svload(tmp32, wid * 32 + c), splat(0.0));
+                            let kv = select(mask, svload(tmp32, wid * W + c), splat(0.0));
                             dot_v = fma(qv, kv, dot_v);
                         }
                     }
@@ -562,23 +565,39 @@ kernel fa_gen(
                 let pv_row = byte_offset(pv_base, mul_wide(ik, v_nb1));
                 let mut vd_off: u32 = 0;
                 while vd_off < dv {
-                    fa_load_kv_32(pv_row, (flags >> 20) & 15, vd_off, dv, iq4_lut, tmp32, wid * 32);
+                    fa_load_kv_32(pv_row, (flags >> 20) & 15, vd_off, dv, iq4_lut, tmp32, wid * W);
                     for c in 0..32 step W {
                         let col = vd_off + c;
                         if col < dv {
-                            let vv = svload(tmp32, wid * 32 + c);
+                            let vv = svload(tmp32, wid * W + c);
                             if const IS_LARGE_D != 0 {
-                                let mask = (splat(col) + lane_id()) < splat(dv);
+                                let mut mask = (splat(col) + lane_id()) < splat(dv);
+                                if const W > 32 {
+                                    mask = mask && (lane_id() < splat(32));
+                                }
                                 let ov = vload_masked(pd + col, mask, 0.0);
                                 vstore_masked(pd + col, fma(splat(p), vv, ov * splat(alpha)), mask);
-                            } else {
+                            } else if const W <= 32 {
                                 if col + W <= dv {
                                     let ov = svload(o_acc, wid * 512 + col);
                                     svstore(o_acc, wid * 512 + col, fma(splat(p), vv, ov * splat(alpha)));
                                 } else {
                                     for j in col..dv {
                                         let ov_s = sload(o_acc, wid * 512 + j);
-                                        let vv_s = sload(tmp32, wid * 32 + (j - vd_off));
+                                        let vv_s = sload(tmp32, wid * W + (j - vd_off));
+                                        sstore(o_acc, wid * 512 + j, fma(p, vv_s, ov_s * alpha));
+                                    }
+                                }
+                            } else {
+                                if col + W <= dv {
+                                    let m32 = lane_id() < splat(32);
+                                    let ov = svload(o_acc, wid * 512 + col);
+                                    svstore(o_acc, wid * 512 + col, select(m32, fma(splat(p), vv, ov * splat(alpha)), ov));
+                                } else {
+                                    let j_end = min(vd_off + 32, dv);
+                                    for j in col..j_end {
+                                        let ov_s = sload(o_acc, wid * 512 + j);
+                                        let vv_s = sload(tmp32, wid * W + (j - vd_off));
                                         sstore(o_acc, wid * 512 + j, fma(p, vv_s, ov_s * alpha));
                                     }
                                 }

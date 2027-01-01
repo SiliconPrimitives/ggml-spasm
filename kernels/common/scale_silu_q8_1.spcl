@@ -32,7 +32,7 @@ kernel scale_silu_q8_1(
     let p_ds = byte_offset(ptr_ds, mul_wide(row, n_blks * 8));
 
     let wid = wave_id();
-    let s_off = wid * 32;
+    let s_off = wid * W;
     let blk_base = gid.x * 32;
     let vscale = splat(scale_val);
 
@@ -41,14 +41,25 @@ kernel scale_silu_q8_1(
         let blk = blk_base + lb;
         if blk < n_blks {
             let elem_off = blk * 32;
-            for c in 0..32 step W {
-                let x = vload(p_src + elem_off + c) * vscale;
+            if const W > 32 {
+                let m32 = lane_id() < splat(32);
+                let x = vload_masked(p_src + elem_off, m32, 0.0) * vscale;
                 if has_sc {
-                    vstore(p_sc + elem_off + c, x);
+                    vstore_masked(p_sc + elem_off, x, m32);
                 }
                 let y = x / (splat(1.0) + exp(-x));
-                vstore(p_si + elem_off + c, y);
-                svstore(tmp, s_off + c, y);
+                vstore_masked(p_si + elem_off, y, m32);
+                svstore(tmp, s_off, y);
+            } else {
+                for c in 0..32 step W {
+                    let x = vload(p_src + elem_off + c) * vscale;
+                    if has_sc {
+                        vstore(p_sc + elem_off + c, x);
+                    }
+                    let y = x / (splat(1.0) + exp(-x));
+                    vstore(p_si + elem_off + c, y);
+                    svstore(tmp, s_off + c, y);
+                }
             }
             quant_q8_1_soa_blk_from_shared(tmp, s_off, p_qs + elem_off, p_ds + blk * 2);
         }

@@ -26,8 +26,13 @@ kernel cpy_q8_0_q8_0(
             store((pd + off) as ptr<u16>, load((ps + off) as ptr<u16>));
             let s_qs = ps + off + 2;
             let d_qs = pd + off + 2;
-            for c in 0..32 step W {
-                vstore(d_qs + c, vload(s_qs + c));
+            if const W > 32 {
+                let m32 = lane_id() < splat(32);
+                vstore_masked(d_qs, vload_masked(s_qs, m32, 0 as u8), m32);
+            } else {
+                for c in 0..32 step W {
+                    vstore(d_qs + c, vload(s_qs + c));
+                }
             }
         }
         lb = lb + NUM_WAVES;

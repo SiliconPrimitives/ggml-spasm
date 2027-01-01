@@ -27,8 +27,12 @@ kernel cpy_f32_q8_0(
         let blk = blk_base + lb;
         if blk < n {
             let p_in = ps + blk * 32;
-            for c in 0..32 step W {
-                svstore(tmp, s_off + c, vload(p_in + c));
+            if const W > 32 {
+                svstore(tmp, s_off, vload_masked(p_in, lane_id() < splat(32), 0.0));
+            } else {
+                for c in 0..32 step W {
+                    svstore(tmp, s_off + c, vload(p_in + c));
+                }
             }
             quant_q8_0_blk_from_shared(tmp, s_off, pd + blk * 34);
         }

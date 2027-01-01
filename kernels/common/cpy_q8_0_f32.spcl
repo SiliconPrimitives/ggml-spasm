@@ -28,8 +28,12 @@ kernel cpy_q8_0_f32(
         if blk < n {
             dequant_q8_0_blk_to_shared(ps + blk * 34, tmp, s_off);
             let p_out = pd + blk * 32;
-            for c in 0..32 step W {
-                vstore(p_out + c, svload(tmp, s_off + c));
+            if const W > 32 {
+                vstore_masked(p_out, svload(tmp, s_off), lane_id() < splat(32));
+            } else {
+                for c in 0..32 step W {
+                    vstore(p_out + c, svload(tmp, s_off + c));
+                }
             }
         }
         lb = lb + NUM_WAVES;

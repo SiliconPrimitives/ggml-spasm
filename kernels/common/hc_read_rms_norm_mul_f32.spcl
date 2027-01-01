@@ -28,7 +28,7 @@ kernel hc_read_rms_norm_mul_f32(
     let wid = wave_id();
 
     if const (NUM_WAVES * W) == 256 {
-        let wo = wid * 128;
+        let wo = wid * (W * 4);
         let d0 = splat(wo) + (lane_id() << splat(2));
 
         let m0 = d0 < splat(D);

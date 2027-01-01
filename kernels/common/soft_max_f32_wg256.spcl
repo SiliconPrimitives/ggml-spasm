@@ -48,8 +48,8 @@ kernel soft_max_f32_wg256(
 
     if const (NUM_WAVES * W) == 256 {
         if ((ne00 & 3) == 0) && (ne00 <= 4096) {
-            let wo = wid * 128;
-            let l0 = splat(wid * 32) + lane_id();
+            let wo = wid * (W * 4);
+            let l0 = splat(wid * W) + lane_id();
             let m0 = l0 < splat(n_vec4);
             let m1 = (l0 + splat(256)) < splat(n_vec4);
             let m2 = (l0 + splat(512)) < splat(n_vec4);

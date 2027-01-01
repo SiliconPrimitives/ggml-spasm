@@ -14,7 +14,7 @@ kernel cpy_f32_transpose2d(
     d_nb1: u32,
     d_nb2: u32,
 ) {
-    shared tile: [f32; 1056]; // 32 * 33 bank-conflict-free
+    shared tile: [f32; 1057]; // 32 * 33 bank-conflict-free + 1 sink slot for W > 32
 
     let bx_raw = gid.x;
     let by = gid.y;
@@ -98,27 +98,34 @@ kernel cpy_f32_transpose2d(
             vstore_masked(byte_offset(p_dst, mul_wide(c3, d_nb1)), o3, m_x);
         }
     } else {
+        let wid = wave_id();
         for c_off in 0..32 step W {
             let tx = splat(c_off) + lane_id();
-            let m_y = (splat(y0) + tx) < splat(ne1);
-            for r in 0..32 {
+            let in32 = tx < splat(32);
+            let m_y = ((splat(y0) + tx) < splat(ne1)) && in32;
+            let mut r = wid;
+            while r < 32 {
                 let i0 = x0 + r;
                 if i0 < ne0 {
                     let v = vload_masked(byte_offset(p_src, mul_wide(i0, s_nb0)) + c_off, m_y, 0.0);
-                    svstore_at(tile, splat(r * 33) + tx, v);
+                    svstore_at(tile, select(in32, splat(r * 33) + tx, splat(1056)), v);
                 }
+                r = r + NUM_WAVES;
             }
         }
         barrier();
         for c_off in 0..32 step W {
             let tx = splat(c_off) + lane_id();
-            let m_x = (splat(x0) + tx) < splat(ne0);
-            for r in 0..32 {
+            let in32 = tx < splat(32);
+            let m_x = ((splat(x0) + tx) < splat(ne0)) && in32;
+            let mut r = wid;
+            while r < 32 {
                 let i1 = y0 + r;
                 if i1 < ne1 {
-                    let v = svload_at(tile, tx * splat(33) + splat(r));
+                    let v = svload_at(tile, select(in32, tx * splat(33) + splat(r), splat(1056)));
                     vstore_masked(byte_offset(p_dst, mul_wide(i1, d_nb1)) + c_off, v, m_x);
                 }
+                r = r + NUM_WAVES;
             }
         }
     }

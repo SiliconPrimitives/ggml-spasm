@@ -28,7 +28,7 @@ kernel rms_norm_f32(
 
     if const (NUM_WAVES * W) == 256 {
         if ((ne00 & 3) == 0) && (ne00 <= 4096) {
-            let wo = wid * 128;
+            let wo = wid * (W * 4);
             if ne00 == 4096 {
                 let (a0, a1, a2, a3) = vload4(s + wo);
                 let (b0, b1, b2, b3) = vload4(s + (wo + 1024));
@@ -46,7 +46,7 @@ kernel rms_norm_f32(
                 vstore4(d + (wo + 2048), c0 * sc, c1 * sc, c2 * sc, c3 * sc);
                 vstore4(d + (wo + 3072), e0 * sc, e1 * sc, e2 * sc, e3 * sc);
             } else {
-                let l0 = splat(wid * 32) + lane_id();
+                let l0 = splat(wid * W) + lane_id();
                 let m0 = l0 < splat(n_vec4);
                 let m1 = (l0 + splat(256)) < splat(n_vec4);
                 let m2 = (l0 + splat(512)) < splat(n_vec4);
@@ -70,8 +70,8 @@ kernel rms_norm_f32(
             return;
         }
         if ((ne00 & 3) == 0) && (ne00 <= 8192) {
-            let wo = wid * 128;
-            let l0 = splat(wid * 32) + lane_id();
+            let wo = wid * (W * 4);
+            let l0 = splat(wid * W) + lane_id();
             let m4 = (l0 + splat(1024)) < splat(n_vec4);
             let m5 = (l0 + splat(1280)) < splat(n_vec4);
             let m6 = (l0 + splat(1536)) < splat(n_vec4);

@@ -92,9 +92,15 @@ fn init_fp4_lut(lut: shared<i32>) {
 fn dequant_q8_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
     let d = splat(load(p_blk as ptr<f16>));
     let p_qs = (p_blk + 2) as ptr<i8>;
-    for c in 0..32 step W {
-        let q = (vload(p_qs + c) as vec<i32>) as vec<f32>;
-        svstore(dst, dst_off + c, q * d);
+    if const W > 32 {
+        let m32 = lane_id() < splat(32);
+        let q = (vload_masked(p_qs, m32, 0 as i8) as vec<i32>) as vec<f32>;
+        svstore(dst, dst_off, q * d);
+    } else {
+        for c in 0..32 step W {
+            let q = (vload(p_qs + c) as vec<i32>) as vec<f32>;
+            svstore(dst, dst_off + c, q * d);
+        }
     }
 }
 
@@ -111,7 +117,7 @@ fn dequant_q4_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
             svstore(dst, dst_off + 16 + c, hi * d);
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let byte_i = idx & splat(15);
@@ -136,7 +142,7 @@ fn dequant_q4_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
             svstore(dst, dst_off + 16 + c, fma((b >> splat(4)) as vec<f32>, d, dm));
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let byte_i = idx & splat(15);
@@ -164,7 +170,7 @@ fn dequant_q5_0_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
             svstore(dst, dst_off + 16 + c, q_hi * d);
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let byte_i = idx & splat(15);
@@ -195,7 +201,7 @@ fn dequant_q5_1_blk_to_shared(p_blk: ptr<u8>, dst: shared<f32>, dst_off: u32) {
             svstore(dst, dst_off + 16 + c, fma(q_hi, d, dm));
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let byte_i = idx & splat(15);
@@ -222,7 +228,7 @@ fn dequant_iq4_nl_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f3
             svstore(dst, dst_off + 16 + c, q_hi * d);
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let byte_i = idx & splat(15);
@@ -255,7 +261,7 @@ fn dequant_mxfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32
             svstore(dst, dst_off + 16 + c, q_hi * d);
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for c in 0..32 step W {
             let idx = splat(c) + lane_id();
             let byte_i = idx & splat(15);
@@ -295,7 +301,7 @@ fn dequant_nvfp4_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f32
             svstore(dst, dst_off + s * 16 + 8, (svload_at(lut, b >> splat(4)) as vec<f32>) * d);
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for h in 0..2 {
             let d0 = decode_ue4m3(load(p_blk + h * 2) as u32);
             let d1 = decode_ue4m3(load(p_blk + h * 2 + 1) as u32);
@@ -579,7 +585,7 @@ fn dequant_iq4_xs_blk_to_shared(p_blk: ptr<u8>, lut: shared<i32>, dst: shared<f3
             }
         }
     } else {
-        let m_all = lane_id() < splat(W);
+        let m_all = lane_id() < splat(32);
         for s in 0..8 {
             let sc_l = ((load(p_blk + 4 + (s >> 1)) as u32) >> ((s & 1) * 4)) & 15;
             let sc_h = (scales_h >> (s * 2)) & 3;
@@ -797,8 +803,13 @@ fn dequant_iq3_s_blk_to_shared(p_blk: ptr<u8>, p_lut: ptr<u8>, dst: shared<f32>,
 // Q8_0 (34B: f16 d + i8[32] qs)
 fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
     let mut amax: f32 = 0.0;
-    for c in 0..32 step W {
-        amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
+    if const W > 32 {
+        let m32 = lane_id() < splat(32);
+        amax = reduce_max(select(m32, abs(svload(src, src_off)), splat(0.0)));
+    } else {
+        for c in 0..32 step W {
+            amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
+        }
     }
     let d = amax / 127.0;
     let mut inv_d: f32 = 0.0;
@@ -808,19 +819,32 @@ fn quant_q8_0_blk_from_shared(src: shared<f32>, src_off: u32, p_dst: ptr<u8>) {
     store(p_dst as ptr<f16>, d);
     let p_qs = (p_dst + 2) as ptr<i8>;
     let vinv = splat(inv_d);
-    for c in 0..32 step W {
-        let v = svload(src, src_off + c);
+    if const W > 32 {
+        let m32 = lane_id() < splat(32);
+        let v = svload(src, src_off);
         let sc = max(min(v * vinv, splat(127.0)), splat(-127.0));
         let qi = trunc(sc + select(sc >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
-        vstore(p_qs + c, qi as vec<i8>);
+        vstore_masked(p_qs, qi as vec<i8>, m32);
+    } else {
+        for c in 0..32 step W {
+            let v = svload(src, src_off + c);
+            let sc = max(min(v * vinv, splat(127.0)), splat(-127.0));
+            let qi = trunc(sc + select(sc >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
+            vstore(p_qs + c, qi as vec<i8>);
+        }
     }
 }
 
 // SoA Q8_1 (p_qs: i8[32], p_ds: u32[2] = { f32 d, i16 sum_lo16 | (i16 sum_hi16 << 16) })
 fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>, p_ds: ptr<u32>) {
     let mut amax: f32 = 0.0;
-    @unroll for c in 0..32 step W {
-        amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
+    if const W > 32 {
+        let m32 = lane_id() < splat(32);
+        amax = reduce_max(select(m32, abs(svload(src, src_off)), splat(0.0)));
+    } else {
+        @unroll for c in 0..32 step W {
+            amax = max(amax, reduce_max(abs(svload(src, src_off + c))));
+        }
     }
     let d = amax / 127.0;
     let mut inv_d: f32 = 0.0;
@@ -847,7 +871,7 @@ fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>,
             vstore(p_qs + c, qi as vec<i8>);
             sum_hi = sum_hi + reduce_sum(qi);
         }
-    } else {
+    } else if const W == 32 {
         let sc = max(min(svload(src, src_off) * vinv, splat(127.0)), splat(-127.0));
         let neg = sc < splat(0.0);
         let qf = select(neg, sc - splat(0.5), sc + splat(0.5));
@@ -856,6 +880,17 @@ fn quant_q8_1_soa_blk_from_shared(src: shared<f32>, src_off: u32, p_qs: ptr<i8>,
         let m_lo = lane_id() < splat(16);
         sum_lo = reduce_sum(select(m_lo, qi, splat(0 as i32)));
         sum_hi = reduce_sum(select(m_lo, splat(0 as i32), qi));
+    } else {
+        let m32 = lane_id() < splat(32);
+        let sc = max(min(svload(src, src_off) * vinv, splat(127.0)), splat(-127.0));
+        let neg = sc < splat(0.0);
+        let qf = select(neg, sc - splat(0.5), sc + splat(0.5));
+        let qi = trunc(qf) as vec<i32>;
+        vstore_masked(p_qs, qi as vec<i8>, m32);
+        let m_lo = lane_id() < splat(16);
+        let m_hi = (!m_lo) && m32;
+        sum_lo = reduce_sum(select(m_lo, qi, splat(0 as i32)));
+        sum_hi = reduce_sum(select(m_hi, qi, splat(0 as i32)));
     }
     let packed = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
     store(p_ds, bitcast_u32(d));

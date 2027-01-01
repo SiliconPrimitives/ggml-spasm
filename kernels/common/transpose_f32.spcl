@@ -13,7 +13,7 @@ kernel transpose_f32(
     dst_nb1: u32,
     dst_nb2: u32,
 ) {
-    shared tile: [f32; 1056]; // 32 * 33 bank-conflict-free
+    shared tile: [f32; 1057]; // 32 * 33 bank-conflict-free + 1 sink slot for W > 32
 
     let i0_0 = gid.x * 32;
     let i1_0 = gid.y * 32;
@@ -30,7 +30,8 @@ kernel transpose_f32(
     // Phase 1: coalesced loads along i1 -> tile[di1 * 33 + di0]
     for c_off in 0..32 step W {
         let di1 = splat(c_off) + lane_id();
-        let m1 = (splat(i1_0) + di1) < splat(ne1);
+        let in32 = di1 < splat(32);
+        let m1 = ((splat(i1_0) + di1) < splat(ne1)) && in32;
         let lds_col = di1 * splat(33);
         let mut di0 = wid;
         let mut s_row = s_base + c_off;
@@ -38,7 +39,7 @@ kernel transpose_f32(
             let i0 = i0_0 + di0;
             if i0 < ne0 {
                 let v = vload_masked(s_row, m1, 0.0);
-                svstore_at(tile, lds_col + splat(di0), v);
+                svstore_at(tile, select(in32, lds_col + splat(di0), splat(1056)), v);
             }
             di0 = di0 + NUM_WAVES;
             s_row = byte_offset(s_row, s_step);
@@ -49,13 +50,14 @@ kernel transpose_f32(
     // Phase 2: coalesced stores along i0 from tile[di1 * 33 + di0]
     for c_off in 0..32 step W {
         let di0 = splat(c_off) + lane_id();
-        let m0 = (splat(i0_0) + di0) < splat(ne0);
+        let in32 = di0 < splat(32);
+        let m0 = ((splat(i0_0) + di0) < splat(ne0)) && in32;
         let mut di1 = wid;
         let mut d_row = d_base + c_off;
         while di1 < 32 {
             let i1 = i1_0 + di1;
             if i1 < ne1 {
-                let v = svload_at(tile, splat(di1 * 33) + di0);
+                let v = svload_at(tile, select(in32, splat(di1 * 33) + di0, splat(1056)));
                 vstore_masked(d_row, v, m0);
             }
             di1 = di1 + NUM_WAVES;

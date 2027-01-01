@@ -840,7 +840,7 @@ static enum spasm_repack_layout select_repack_layout(
     enum spasm_repack_layout layout = SPASM_REPACK_NONE;
     if (arch_is_rdna(dctx->arch)) {
         layout = SPASM_REPACK_T16;
-    } else if (arch_is_nv(dctx->arch)) {
+    } else if (arch_is_nv(dctx->arch) || arch_is_gcn5(dctx->arch)) {
         return SPASM_REPACK_NONE;
     } else {
         layout = SPASM_REPACK_CPU_K16;
@@ -1537,7 +1537,7 @@ static size_t spasm_buft_get_max_size(ggml_backend_buffer_type_t buft) {
     /* On APUs (unified VRAM carveout + GTT spillover), cap per-buffer size so
      * multi-GiB models pack the fast VRAM carveout first before spilling only
      * the tail into GTT, rather than spilling 100% of a >16 GiB allocation. */
-    if (arch_is_rdna35(dctx->arch) && half > ((size_t)1u << 30)) {
+    if ((arch_is_rdna35(dctx->arch) || arch_is_gcn5(dctx->arch)) && half > ((size_t)1u << 30)) {
         return (size_t)1u << 30;
     }
     return half > 0 ? half : ((size_t)1u << 30);
@@ -2807,6 +2807,8 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
                 arch = GGML_SPASM_UARCH_RDNA35;
             } else if (strcmp(uarch_str, "rdna4") == 0) {
                 arch = GGML_SPASM_UARCH_RDNA4;
+            } else if (strcmp(uarch_str, "gcn5") == 0) {
+                arch = GGML_SPASM_UARCH_GCN5;
             } else if (strcmp(uarch_str, "sm75") == 0) {
                 arch = GGML_SPASM_UARCH_NV_SM75;
             } else {
@@ -2839,11 +2841,12 @@ ggml_backend_reg_t ggml_backend_spasm_reg(void) {
                      "SPASM %s (%s, %u %s, %s)",
                      arch_is_rdna35(dctx->arch) ? "RDNA3.5"
                          : (arch_is_rdna4(dctx->arch) ? "RDNA4"
-                             : (arch_is_nv(dctx->arch) ? "Turing" : "Portable")),
+                             : (arch_is_gcn5(dctx->arch) ? "GCN5"
+                                 : (arch_is_nv(dctx->arch) ? "Turing" : "Portable"))),
                      dctx->model[0] ? dctx->model : uarch_str, dctx->cu_count,
-                     arch_is_nv(dctx->arch) ? "SMs" : (arch_is_rdna(dctx->arch) ? "CUs" : "threads"),
+                     arch_is_nv(dctx->arch) ? "SMs" : (arch_is_amd_gpu(dctx->arch) ? "CUs" : "threads"),
                      dctx->pci_bus_id[0] ? dctx->pci_bus_id
-                         : (arch_is_nv(dctx->arch) ? "nvrm" : (arch_is_rdna(dctx->arch) ? "kfd" : "cpu")));
+                         : (arch_is_nv(dctx->arch) ? "nvrm" : (arch_is_amd_gpu(dctx->arch) ? "kfd" : "cpu")));
 
             struct ggml_backend_device * gdev = &g_reg_ctx.devices[slot];
             gdev->iface   = spasm_dev_i;
