@@ -30,7 +30,7 @@ fn q8_1_sum(packed: u32) -> i32 {
 
 fn dot_q8_0_q8_1_1x1(pa: ptr<u8>, p_qs: ptr<u32>, p_ds: ptr<u32>, n_blks: u32) -> f32 {
     let mut acc = splat(0.0);
-    if const W == 16 {
+    if const HAS_DOT4 && (W == 16) {
         let hi_mask = lane_id() >= splat(8);
         let lo_mask = lane_id() < splat(8);
         let v_flip = splat(0x80808080);
@@ -103,7 +103,7 @@ fn q8_1_2x8_store(
     ds_stride: u32,
     n_blks: u32,
 ) {
-    if const W == 16 {
+    if const HAS_DOT4 && (W == 16) {
         let hi_mask = lane_id() >= splat(8);
         let v_flip = splat(0x80808080);
 
@@ -511,7 +511,7 @@ fn q8_1_1x1_any(
     n_blks: u32,
 ) -> f32 {
     let mut res: f32 = 0.0;
-    if const W == 16 {
+    if const HAS_DOT4 && (W == 16) {
         if ((n_blks & 1) == 0) && (c < n_full) {
             let tile_c0 = head * n + (c & 0xfffffff8);
             let c_in = c & 7;
@@ -580,7 +580,7 @@ kernel mm_q8_1_vnni(
             let p_ds = byte_offset(ptr_ds, mul_wide(c_idx, ds_stride));
             let pc = byte_offset(base_c, mul_wide(col, nb1)) + row0;
 
-            if const W == 16 {
+            if const HAS_DOT4 && (W == 16) {
                 let hi_mask = lane_id() >= splat(8);
                 let lo_mask = lane_id() < splat(8);
                 let v_flip = splat(0x80808080);

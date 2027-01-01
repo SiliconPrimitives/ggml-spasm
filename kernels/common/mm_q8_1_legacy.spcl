@@ -65,7 +65,7 @@ kernel mm_q8_1_legacy(
             let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
             let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
 
-            if const (W == 16) && ((QUANT == "q4_0") || (QUANT == "q5_0")) {
+            if const HAS_DOT4 && (W == 16) && ((QUANT == "q4_0") || (QUANT == "q5_0")) {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let n_blks = k >> 5;
                 let lo8 = lane_id() < splat(8);
@@ -163,7 +163,7 @@ kernel mm_q8_1_legacy(
                         }
                     }
                 }
-            } else if const (W == 16) && ((QUANT == "q4_1") || (QUANT == "q5_1")) {
+            } else if const HAS_DOT4 && (W == 16) && ((QUANT == "q4_1") || (QUANT == "q5_1")) {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let n_blks = k >> 5;
                 let lo8 = lane_id() < splat(8);

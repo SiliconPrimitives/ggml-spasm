@@ -1275,7 +1275,7 @@ enum ggml_status op_cpy(
 
     /* Fast path: both contiguous */
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
-        const bool vec_aligned = !arch_is_nv(bctx->dev_ctx->arch) ||
+        const bool vec_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) ||
             (((base_s | base_d) & 15u) == 0u);
         if (kern == SPASM_KD(bctx, "cpy_scalar", "OP=f32_f32") && vec_aligned && n_elem >= 4096 && (n_elem % 4096) == 0) {
             struct ka_cpy ka = {
@@ -1491,7 +1491,7 @@ enum ggml_status op_norm_f32_ex(
         eff_src_nb2 <= (size_t)UINT32_MAX &&
         eff_dst_nb2 <= (size_t)UINT32_MAX;
 
-    const bool norm_vec4_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+    const bool norm_vec4_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) || (
         ((base_s | base_d) & 15u) == 0u &&
         (eff_nrows <= 1u || ((eff_src_nb1 | eff_dst_nb1) & 15u) == 0u) &&
         (eff_ne2 <= 1 || ((eff_src_nb2 | eff_dst_nb2) & 15u) == 0u) &&
@@ -1651,7 +1651,7 @@ static enum ggml_status spasm_copy_f32_va(
     if (n_elem == 0u || src_va == dst_va) {
         return GGML_STATUS_SUCCESS;
     }
-    const bool vec_aligned = !arch_is_nv(bctx->dev_ctx->arch) ||
+    const bool vec_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) ||
         (((src_va | dst_va) & 15u) == 0u);
     if (vec_aligned && n_elem >= 4096u && (n_elem % 4096u) == 0u && SPASM_K(bctx, "cpy_f32_vec")) {
         struct ka_cpy cka = {
@@ -2605,7 +2605,7 @@ enum ggml_status op_soft_max(
         dst->nb[2]  <= (size_t)UINT32_MAX &&
         (!src1 || ((src1->ne[2] == 1 || src1->ne[2] == src0->ne[2]) && src1->nb[2] <= (size_t)UINT32_MAX));
 
-    const bool wg256_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+    const bool wg256_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) || (
         ((base_s | base_d) & 15u) == 0u &&
         ((src0->nb[1] | dst->nb[1]) & 15u) == 0u &&
         (src0->ne[2] <= 1 || ((src0->nb[2] | dst->nb[2]) & 15u) == 0u) &&
@@ -2762,7 +2762,7 @@ enum ggml_status op_get_rows(
 
     for (int64_t i3 = 0; i3 < src1->ne[2]; i3++) {
         if (can_3d_i2) {
-            const bool vec_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+            const bool vec_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) || (
                 ((base_s | base_d) & 15u) == 0u &&
                 ((src0->nb[1] | dst->nb[1]) & 15u) == 0u &&
                 (src1->ne[1] <= 1 || ((src0->nb[2] | dst->nb[2]) & 15u) == 0u) &&
@@ -3427,7 +3427,7 @@ enum ggml_status op_gated_delta_net_ex(
         ? state_out_override
         : (base_d + (uint64_t)(S_v * H * n_tokens * n_seqs) * sizeof(float));
 
-    const bool gdn_vec4_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+    const bool gdn_vec4_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) || (
         ((base_q | base_k | base_s | base_d | state_out_base) & 15u) == 0u &&
         ((src_q->nb[1] | src_q->nb[2] | src_q->nb[3] |
           src_k->nb[1] | src_k->nb[2] | src_k->nb[3] |
@@ -7170,7 +7170,7 @@ enum ggml_status op_top_k_f32(
     const uint64_t base_d = tensor_va(dst);
 
     /* Fast streaming b128 register-resident Wave32 TOP_K for k <= 32 and large rows (ne0 >= 2048) */
-    const bool smallk_aligned = !arch_is_nv(bctx->dev_ctx->arch) || (
+    const bool smallk_aligned = arch_has_unaligned_vec4(bctx->dev_ctx->arch) || (
         (base_s & 15u) == 0u &&
         (dst->ne[1] <= 1 || (src0->nb[1] & 15u) == 0u) &&
         (dst->ne[2] <= 1 || (src0->nb[2] & 15u) == 0u) &&

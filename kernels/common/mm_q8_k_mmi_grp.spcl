@@ -42,7 +42,7 @@ fn dot_q8_k_mmi_1x1(
     w_buf: shared<f32>,
     lut16: shared<i32>,
 ) -> f32 {
-    if const W == 16 {
+    if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
         let p_qs = p_qs_col as ptr<u32>;
         let hi8 = lane_id() >= splat(8);
         let mut acc = splat(0.0);
@@ -881,7 +881,7 @@ kernel mm_q8_k_mmi_grp(
         let d_stride = n_sbs * 4;
         let bs_stride = n_sbs * 64;
 
-        if const W == 16 {
+        if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
             if cnt == 1 {
                 let c0 = load(p_t + 2);
                 let d0 = load(p_t + 10);

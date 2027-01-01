@@ -199,7 +199,7 @@ kernel mm_q8_1_k(
             let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
             let n_sbs = k >> 8;
 
-            if const (W == 16) && ((QUANT == "q3_k") || (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q6_k")) {
+            if const HAS_DOT4 && (W == 16) && ((QUANT == "q3_k") || (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q6_k")) {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let hi8 = lane_id() >= splat(8);
                 if row0 + 4 <= m {

@@ -177,7 +177,7 @@ kernel mm_q8_k_repack(
     n: u32,
     ptr_a_up: ptr<u8>,
 ) {
-    if const W <= 16 {
+    if const IS_CPU {
         let head = gid.z;
         let head_a = gqa_head_a(head, r2_recip);
         let base_a = byte_offset(ptr_a, mul_wide(head_a, nb02));
@@ -198,7 +198,7 @@ kernel mm_q8_k_repack(
                 let col_start = gid.y * 64;
                 let col_end = min(col_start + 64, n);
 
-                if const W == 16 {
+                if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
                     let mut col0 = col_start;
 
                     // Main BM=16 x BN=8 tile loop: acc0..acc7 stay in 8 ZMMs across all K superblocks!

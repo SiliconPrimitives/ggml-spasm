@@ -81,7 +81,7 @@ kernel mm_q8_1_iq(
             let p_ds_col = byte_offset(ptr_ds, mul_wide(q8_col, k >> 2));
             let pa_head = byte_offset(ptr_a, mul_wide(head_a, nb02));
 
-            if const (W == 16) && (QUANT == "nvfp4") {
+            if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) && (QUANT == "nvfp4") {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let n_blks = k >> 6;
                 let hi8 = lane_id() >= splat(8);
@@ -143,7 +143,7 @@ kernel mm_q8_1_iq(
                         }
                     }
                 }
-            } else if const (W == 16) && (QUANT == "iq4_xs") {
+            } else if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) && (QUANT == "iq4_xs") {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let n_sbs = k >> 8;
                 let hi8 = lane_id() >= splat(8);
@@ -224,7 +224,7 @@ kernel mm_q8_1_iq(
                         }
                     }
                 }
-            } else if const (W == 16) && (QUANT == "iq4_nl") {
+            } else if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) && (QUANT == "iq4_nl") {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let n_blks = k >> 5;
                 let lo8 = lane_id() < splat(8);
@@ -338,7 +338,7 @@ kernel mm_q8_1_iq(
                         }
                     }
                 }
-            } else if const (W == 16) && (QUANT == "mxfp4") {
+            } else if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) && (QUANT == "mxfp4") {
                 let p_qs_u32 = p_qs_col as ptr<u32>;
                 let n_blks = k >> 5;
                 let lo8 = lane_id() < splat(8);

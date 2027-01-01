@@ -225,7 +225,7 @@ fn dot_q8_1_mmi_1x1(
     lut16: shared<i32>,
     tmp16: shared<u32>,
 ) -> f32 {
-    if const W == 16 {
+    if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
         let p_qs = p_qs_col as ptr<u32>;
         let hi8 = lane_id() >= splat(8);
         let lo8 = lane_id() < splat(8);
@@ -788,7 +788,7 @@ kernel mm_q8_1_mmi_grp(
     shared g8: [f32; 8];
     shared u8_buf: [f32; 8];
 
-    if const W != 16 {
+    if const !(HAS_DOT4 && HAS_LUT16_B8 && (W == 16)) {
         if const QUANT == "iq4_nl" {
             init_iq4nl_lut(lut16);
         } else if const (QUANT == "nvfp4") || (QUANT == "mxfp4") {
@@ -805,7 +805,7 @@ kernel mm_q8_1_mmi_grp(
         let pa_up_exp = byte_offset(ptr_a_up, mul_wide(eid, nb02));
         let ds_stride = (k >> 5) * 8;
 
-        if const W == 16 {
+        if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
             if cnt == 1 {
                 let c0 = load(p_t + 2);
                 let d0 = load(p_t + 10);

@@ -20,7 +20,7 @@ fn dot_quant_tail(
     lut16: shared<i32>,
     tmp16: shared<u32>,
 ) -> f32 {
-    if const W == 16 {
+    if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
         let p_qs = p_qs_col as ptr<u32>;
         let hi8 = lane_id() >= splat(8);
         let lo8 = lane_id() < splat(8);
@@ -360,7 +360,7 @@ kernel mm_q8_1_tiled_vnni(
     shared lut16: [i32; 16];
     shared tmp16: [u32; 16];
 
-    if const W != 16 {
+    if const !(HAS_DOT4 && HAS_LUT16_B8 && (W == 16)) {
         if const (QUANT == "iq4_xs") || (QUANT == "iq4_nl") {
             init_iq4nl_lut(lut16);
         } else if const (QUANT == "nvfp4") || (QUANT == "mxfp4") {
@@ -379,7 +379,7 @@ kernel mm_q8_1_tiled_vnni(
         let n_blks = k >> 5;
         let ds_stride = n_blks * 8;
 
-        if const W == 16 {
+        if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
             let hi8 = lane_id() >= splat(8);
             let mut col0 = col_start;
 

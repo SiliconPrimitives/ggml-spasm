@@ -44,7 +44,7 @@ fn dot_q8_k_1x1(
     w_buf: shared<f32>,
     lut16: shared<i32>,
 ) -> f32 {
-    if const W == 16 {
+    if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
         let p_qs = p_qs_col as ptr<u32>;
         let hi8 = lane_id() >= splat(8);
         let mut acc = splat(0.0);
@@ -1016,7 +1016,7 @@ kernel mm_q8_k_vnni(
             let col_start = gid.y * 64;
             let col_end = min(col_start + 64, n);
 
-            if const W == 16 {
+            if const HAS_DOT4 && HAS_LUT16_B8 && (W == 16) {
                 let mut col0 = col_start;
 
                 // Main K-superblock-outer BM=4 x BN=16 pass: all 4 rows share the exact same 5 KB L1D-hot B superblock!

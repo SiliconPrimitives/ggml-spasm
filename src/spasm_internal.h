@@ -2707,6 +2707,27 @@ static inline bool arch_is_unified_cpu_mem(enum ggml_spasm_uarch arch) {
     return arch == GGML_SPASM_UARCH_RDNA35 || arch == GGML_SPASM_UARCH_GCN5 || arch == GGML_SPASM_UARCH_PORTABLE;
 }
 
+/* Hardware capability predicates mirroring `spasm_isa::ArchCaps` */
+static inline bool arch_has_unaligned_vec4(enum ggml_spasm_uarch arch) {
+    return !arch_is_nv(arch);
+}
+
+static inline bool arch_has_fp16_2x(enum ggml_spasm_uarch arch) {
+    return arch_is_gpu(arch);
+}
+
+static inline bool arch_has_gpu_dot4(enum ggml_spasm_uarch arch) {
+    return arch_is_rdna(arch) || arch_is_nv(arch);
+}
+
+static inline bool arch_has_wmma(enum ggml_spasm_uarch arch) {
+    return arch_is_rdna(arch) || arch_is_nv(arch);
+}
+
+static inline uint32_t arch_native_wave_size(enum ggml_spasm_uarch arch) {
+    return arch_is_gcn5(arch) ? 64u : 32u;
+}
+
 
 #define SPASM_K(bctx, lbl)           spasm_kslot_lookup((bctx), (lbl), NULL)
 #define SPASM_KD(bctx, lbl, d)       spasm_kslot_lookup((bctx), (lbl), (d))
