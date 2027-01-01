@@ -20,21 +20,16 @@ fn reduce_sum_4(v: vec<f32>) -> vec<f32> {
     return s1 + wave_shuffle_xor(s1, 1);
 }
 
-// 8-word IDP4A dot product (32 elements = 2 subblocks).
-fn dot4_8w(
+// 4-word IDP4A dot product (16 elements = 1 subblock half), starting from `init`.
+fn dot4_4w_acc(
     w0: vec<u32>, w1: vec<u32>, w2: vec<u32>, w3: vec<u32>,
-    w4: vec<u32>, w5: vec<u32>, w6: vec<u32>, w7: vec<u32>,
     b0: vec<u32>, b1: vec<u32>, b2: vec<u32>, b3: vec<u32>,
-    b4: vec<u32>, b5: vec<u32>, b6: vec<u32>, b7: vec<u32>,
+    init: vec<i32>,
 ) -> vec<i32> {
-    let mut dp = dot4_u8_i8(w0, b0, splat(0 as i32));
+    let mut dp = dot4_u8_i8(w0, b0, init);
     dp = dot4_u8_i8(w1, b1, dp);
     dp = dot4_u8_i8(w2, b2, dp);
-    dp = dot4_u8_i8(w3, b3, dp);
-    dp = dot4_u8_i8(w4, b4, dp);
-    dp = dot4_u8_i8(w5, b5, dp);
-    dp = dot4_u8_i8(w6, b6, dp);
-    return dot4_u8_i8(w7, b7, dp);
+    return dot4_u8_i8(w3, b3, dp);
 }
 
 @waves(8)
@@ -159,24 +154,28 @@ kernel mm_q4k_w32_s4(
         svstore4_at(sm_b_qs, sm_q_off0, q01_0, q01_1, q01_2, q01_3);
         svstore4_at(sm_b_qs, sm_q_off1, q23_0, q23_1, q23_2, q23_3);
         svstore(sm_b_bs, wid * 32, select(lo16, lo_4, wave_shuffle_xor(hi_4, 16)));
-        sstore(sm_b_d, c0, db_l0);
-        sstore(sm_b_d, c1, db_l1);
-        sstore(sm_b_d, c2, db_l2);
-        sstore(sm_b_d, c3, db_l3);
+        let db_v = select(
+            is_ev2,
+            select(is_ev1, splat(db_l0), splat(db_l1)),
+            select(is_ev1, splat(db_l2), splat(db_l3)),
+        );
+        svstore_at(sm_b_d, splat(c0) + t, db_v);
 
         // 2. Single-pass A load & unpack (6 LDG.E.128 total, ZERO reloads!)
+        // Fold +16/+32 into byte_offset(pa_a/pa_b, ...) so lower_nv emits immediate offsets
+        // instead of LICM-hoisting 2 extra vector offset registers.
         let ge2 = t >= splat(2);
         let sh_ev = (t & splat(1)) << splat(4);
         let sh_od = sh_ev | splat(8);
-        let off_qa_a = off_a + splat(16) + (t << splat(5));
-        let off_qa_b = off_b + splat(16) + (t << splat(5));
+        let off_qa_a = off_a + (t << splat(5));
+        let off_qa_b = off_b + (t << splat(5));
 
         let (ha_u, ua0, ua1, ua2) = vgather4_masked(pa_a as ptr<u32>, off_a, m_all, 0);
         let (hb_u, ub0, ub1, ub2) = vgather4_masked(pa_b as ptr<u32>, off_b, m_all, 0);
-        let (qa_a0, qa_a1, qa_a2, qa_a3) = vgather4_masked(pa_a as ptr<u32>, off_qa_a, m_all, 0);
-        let (qb_a0, qb_a1, qb_a2, qb_a3) = vgather4_masked(pa_a as ptr<u32>, off_qa_a + splat(16), m_all, 0);
-        let (qa_b0, qa_b1, qa_b2, qa_b3) = vgather4_masked(pa_b as ptr<u32>, off_qa_b, m_all, 0);
-        let (qb_b0, qb_b1, qb_b2, qb_b3) = vgather4_masked(pa_b as ptr<u32>, off_qa_b + splat(16), m_all, 0);
+        let (qa_a0, qa_a1, qa_a2, qa_a3) = vgather4_masked(byte_offset(pa_a, 16) as ptr<u32>, off_qa_a, m_all, 0);
+        let (qb_a0, qb_a1, qb_a2, qb_a3) = vgather4_masked(byte_offset(pa_a, 32) as ptr<u32>, off_qa_a, m_all, 0);
+        let (qa_b0, qa_b1, qa_b2, qa_b3) = vgather4_masked(byte_offset(pa_b, 16) as ptr<u32>, off_qa_b, m_all, 0);
+        let (qb_b0, qb_b1, qb_b2, qb_b3) = vgather4_masked(byte_offset(pa_b, 32) as ptr<u32>, off_qa_b, m_all, 0);
 
         let da = unpack_f16x2_lo(ha_u);
         let dma = -unpack_f16x2_hi(ha_u);
@@ -242,186 +241,254 @@ kernel mm_q4k_w32_s4(
         a14 = fma(sl14, mv_lfa, fma(sh14, mv_hfa, a14)); b14 = fma(sl14, mv_lfb, fma(sh14, mv_hfb, b14));
         a15 = fma(sl15, mv_lfa, fma(sh15, mv_hfa, a15)); b15 = fma(sl15, mv_lfb, fma(sh15, mv_hfb, b15));
 
-        // 4. Compute 16 cols (2 rows x 16 IDP4As = 32 IDP4As/col, only 2 I2F & 2 FMUL/col!)
+        // 4. Compute 16 cols with word-interleaved 4-way IDP4A ((x,z) then (y,w)) and
+        //    1-column software-pipelined I2F -> FFMA (hides 100% of XU I2F latency).
         let (d0, d1, d2, d3) = svload4_at(sm_b_d, splat(d_base + 0));
+        let mut al = splat(0 as i32); let mut bl = splat(0 as i32);
+        let mut ah = splat(0 as i32); let mut bh = splat(0 as i32);
+        let mut fa_p = splat(0.0); let mut fb_p = splat(0.0);
         let (x0_0, x0_1, x0_2, x0_3) = svload4_at(sm_b_qs, q_base + splat( 0*64 +  0));
-        let (y0_0, y0_1, y0_2, y0_3) = svload4_at(sm_b_qs, q_base + splat( 0*64 + 16));
-        let al0 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x0_0,x0_1,x0_2,x0_3, y0_0,y0_1,y0_2,y0_3);
-        let bl0 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x0_0,x0_1,x0_2,x0_3, y0_0,y0_1,y0_2,y0_3);
         let (z0_0, z0_1, z0_2, z0_3) = svload4_at(sm_b_qs, q_base + splat( 0*64 + 32));
+        al = dot4_u8_i8(wla0, x0_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x0_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z0_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z0_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x0_1, al); bl = dot4_u8_i8(wlb1, x0_1, bl); ah = dot4_u8_i8(wha1, z0_1, ah); bh = dot4_u8_i8(whb1, z0_1, bh);
+        al = dot4_u8_i8(wla2, x0_2, al); bl = dot4_u8_i8(wlb2, x0_2, bl); ah = dot4_u8_i8(wha2, z0_2, ah); bh = dot4_u8_i8(whb2, z0_2, bh);
+        al = dot4_u8_i8(wla3, x0_3, al); bl = dot4_u8_i8(wlb3, x0_3, bl); ah = dot4_u8_i8(wha3, z0_3, ah); bh = dot4_u8_i8(whb3, z0_3, bh);
+        let (y0_0, y0_1, y0_2, y0_3) = svload4_at(sm_b_qs, q_base + splat( 0*64 + 16));
         let (w0_0, w0_1, w0_2, w0_3) = svload4_at(sm_b_qs, q_base + splat( 0*64 + 48));
-        let ah0 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z0_0,z0_1,z0_2,z0_3, w0_0,w0_1,w0_2,w0_3);
-        let bh0 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z0_0,z0_1,z0_2,z0_3, w0_0,w0_1,w0_2,w0_3);
-        a0 = fma((al0 * scla + ah0 * scha) as vec<f32>, da * d0, a0);
-        b0 = fma((bl0 * sclb + bh0 * schb) as vec<f32>, db_r * d0, b0);
+        al = dot4_u8_i8(wla4, y0_0, al); bl = dot4_u8_i8(wlb4, y0_0, bl); ah = dot4_u8_i8(wha4, w0_0, ah); bh = dot4_u8_i8(whb4, w0_0, bh);
+        al = dot4_u8_i8(wla5, y0_1, al); bl = dot4_u8_i8(wlb5, y0_1, bl); ah = dot4_u8_i8(wha5, w0_1, ah); bh = dot4_u8_i8(whb5, w0_1, bh);
+        al = dot4_u8_i8(wla6, y0_2, al); bl = dot4_u8_i8(wlb6, y0_2, bl); ah = dot4_u8_i8(wha6, w0_2, ah); bh = dot4_u8_i8(whb6, w0_2, bh);
+        al = dot4_u8_i8(wla7, y0_3, al); bl = dot4_u8_i8(wlb7, y0_3, bl); ah = dot4_u8_i8(wha7, w0_3, ah); bh = dot4_u8_i8(whb7, w0_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x1_0, x1_1, x1_2, x1_3) = svload4_at(sm_b_qs, q_base + splat( 1*64 +  0));
-        let (y1_0, y1_1, y1_2, y1_3) = svload4_at(sm_b_qs, q_base + splat( 1*64 + 16));
-        let al1 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x1_0,x1_1,x1_2,x1_3, y1_0,y1_1,y1_2,y1_3);
-        let bl1 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x1_0,x1_1,x1_2,x1_3, y1_0,y1_1,y1_2,y1_3);
         let (z1_0, z1_1, z1_2, z1_3) = svload4_at(sm_b_qs, q_base + splat( 1*64 + 32));
+        al = dot4_u8_i8(wla0, x1_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x1_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z1_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z1_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x1_1, al); bl = dot4_u8_i8(wlb1, x1_1, bl); ah = dot4_u8_i8(wha1, z1_1, ah); bh = dot4_u8_i8(whb1, z1_1, bh);
+        al = dot4_u8_i8(wla2, x1_2, al); bl = dot4_u8_i8(wlb2, x1_2, bl); ah = dot4_u8_i8(wha2, z1_2, ah); bh = dot4_u8_i8(whb2, z1_2, bh);
+        al = dot4_u8_i8(wla3, x1_3, al); bl = dot4_u8_i8(wlb3, x1_3, bl); ah = dot4_u8_i8(wha3, z1_3, ah); bh = dot4_u8_i8(whb3, z1_3, bh);
+        a0 = fma(fa_p, da * d0, a0); b0 = fma(fb_p, db_r * d0, b0);
+        let (y1_0, y1_1, y1_2, y1_3) = svload4_at(sm_b_qs, q_base + splat( 1*64 + 16));
         let (w1_0, w1_1, w1_2, w1_3) = svload4_at(sm_b_qs, q_base + splat( 1*64 + 48));
-        let ah1 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z1_0,z1_1,z1_2,z1_3, w1_0,w1_1,w1_2,w1_3);
-        let bh1 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z1_0,z1_1,z1_2,z1_3, w1_0,w1_1,w1_2,w1_3);
-        a1 = fma((al1 * scla + ah1 * scha) as vec<f32>, da * d1, a1);
-        b1 = fma((bl1 * sclb + bh1 * schb) as vec<f32>, db_r * d1, b1);
+        al = dot4_u8_i8(wla4, y1_0, al); bl = dot4_u8_i8(wlb4, y1_0, bl); ah = dot4_u8_i8(wha4, w1_0, ah); bh = dot4_u8_i8(whb4, w1_0, bh);
+        al = dot4_u8_i8(wla5, y1_1, al); bl = dot4_u8_i8(wlb5, y1_1, bl); ah = dot4_u8_i8(wha5, w1_1, ah); bh = dot4_u8_i8(whb5, w1_1, bh);
+        al = dot4_u8_i8(wla6, y1_2, al); bl = dot4_u8_i8(wlb6, y1_2, bl); ah = dot4_u8_i8(wha6, w1_2, ah); bh = dot4_u8_i8(whb6, w1_2, bh);
+        al = dot4_u8_i8(wla7, y1_3, al); bl = dot4_u8_i8(wlb7, y1_3, bl); ah = dot4_u8_i8(wha7, w1_3, ah); bh = dot4_u8_i8(whb7, w1_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x2_0, x2_1, x2_2, x2_3) = svload4_at(sm_b_qs, q_base + splat( 2*64 +  0));
-        let (y2_0, y2_1, y2_2, y2_3) = svload4_at(sm_b_qs, q_base + splat( 2*64 + 16));
-        let al2 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x2_0,x2_1,x2_2,x2_3, y2_0,y2_1,y2_2,y2_3);
-        let bl2 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x2_0,x2_1,x2_2,x2_3, y2_0,y2_1,y2_2,y2_3);
         let (z2_0, z2_1, z2_2, z2_3) = svload4_at(sm_b_qs, q_base + splat( 2*64 + 32));
+        al = dot4_u8_i8(wla0, x2_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x2_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z2_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z2_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x2_1, al); bl = dot4_u8_i8(wlb1, x2_1, bl); ah = dot4_u8_i8(wha1, z2_1, ah); bh = dot4_u8_i8(whb1, z2_1, bh);
+        al = dot4_u8_i8(wla2, x2_2, al); bl = dot4_u8_i8(wlb2, x2_2, bl); ah = dot4_u8_i8(wha2, z2_2, ah); bh = dot4_u8_i8(whb2, z2_2, bh);
+        al = dot4_u8_i8(wla3, x2_3, al); bl = dot4_u8_i8(wlb3, x2_3, bl); ah = dot4_u8_i8(wha3, z2_3, ah); bh = dot4_u8_i8(whb3, z2_3, bh);
+        a1 = fma(fa_p, da * d1, a1); b1 = fma(fb_p, db_r * d1, b1);
+        let (y2_0, y2_1, y2_2, y2_3) = svload4_at(sm_b_qs, q_base + splat( 2*64 + 16));
         let (w2_0, w2_1, w2_2, w2_3) = svload4_at(sm_b_qs, q_base + splat( 2*64 + 48));
-        let ah2 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z2_0,z2_1,z2_2,z2_3, w2_0,w2_1,w2_2,w2_3);
-        let bh2 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z2_0,z2_1,z2_2,z2_3, w2_0,w2_1,w2_2,w2_3);
-        a2 = fma((al2 * scla + ah2 * scha) as vec<f32>, da * d2, a2);
-        b2 = fma((bl2 * sclb + bh2 * schb) as vec<f32>, db_r * d2, b2);
+        al = dot4_u8_i8(wla4, y2_0, al); bl = dot4_u8_i8(wlb4, y2_0, bl); ah = dot4_u8_i8(wha4, w2_0, ah); bh = dot4_u8_i8(whb4, w2_0, bh);
+        al = dot4_u8_i8(wla5, y2_1, al); bl = dot4_u8_i8(wlb5, y2_1, bl); ah = dot4_u8_i8(wha5, w2_1, ah); bh = dot4_u8_i8(whb5, w2_1, bh);
+        al = dot4_u8_i8(wla6, y2_2, al); bl = dot4_u8_i8(wlb6, y2_2, bl); ah = dot4_u8_i8(wha6, w2_2, ah); bh = dot4_u8_i8(whb6, w2_2, bh);
+        al = dot4_u8_i8(wla7, y2_3, al); bl = dot4_u8_i8(wlb7, y2_3, bl); ah = dot4_u8_i8(wha7, w2_3, ah); bh = dot4_u8_i8(whb7, w2_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x3_0, x3_1, x3_2, x3_3) = svload4_at(sm_b_qs, q_base + splat( 3*64 +  0));
-        let (y3_0, y3_1, y3_2, y3_3) = svload4_at(sm_b_qs, q_base + splat( 3*64 + 16));
-        let al3 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x3_0,x3_1,x3_2,x3_3, y3_0,y3_1,y3_2,y3_3);
-        let bl3 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x3_0,x3_1,x3_2,x3_3, y3_0,y3_1,y3_2,y3_3);
         let (z3_0, z3_1, z3_2, z3_3) = svload4_at(sm_b_qs, q_base + splat( 3*64 + 32));
+        al = dot4_u8_i8(wla0, x3_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x3_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z3_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z3_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x3_1, al); bl = dot4_u8_i8(wlb1, x3_1, bl); ah = dot4_u8_i8(wha1, z3_1, ah); bh = dot4_u8_i8(whb1, z3_1, bh);
+        al = dot4_u8_i8(wla2, x3_2, al); bl = dot4_u8_i8(wlb2, x3_2, bl); ah = dot4_u8_i8(wha2, z3_2, ah); bh = dot4_u8_i8(whb2, z3_2, bh);
+        al = dot4_u8_i8(wla3, x3_3, al); bl = dot4_u8_i8(wlb3, x3_3, bl); ah = dot4_u8_i8(wha3, z3_3, ah); bh = dot4_u8_i8(whb3, z3_3, bh);
+        a2 = fma(fa_p, da * d2, a2); b2 = fma(fb_p, db_r * d2, b2);
+        let (y3_0, y3_1, y3_2, y3_3) = svload4_at(sm_b_qs, q_base + splat( 3*64 + 16));
         let (w3_0, w3_1, w3_2, w3_3) = svload4_at(sm_b_qs, q_base + splat( 3*64 + 48));
-        let ah3 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z3_0,z3_1,z3_2,z3_3, w3_0,w3_1,w3_2,w3_3);
-        let bh3 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z3_0,z3_1,z3_2,z3_3, w3_0,w3_1,w3_2,w3_3);
-        a3 = fma((al3 * scla + ah3 * scha) as vec<f32>, da * d3, a3);
-        b3 = fma((bl3 * sclb + bh3 * schb) as vec<f32>, db_r * d3, b3);
+        al = dot4_u8_i8(wla4, y3_0, al); bl = dot4_u8_i8(wlb4, y3_0, bl); ah = dot4_u8_i8(wha4, w3_0, ah); bh = dot4_u8_i8(whb4, w3_0, bh);
+        al = dot4_u8_i8(wla5, y3_1, al); bl = dot4_u8_i8(wlb5, y3_1, bl); ah = dot4_u8_i8(wha5, w3_1, ah); bh = dot4_u8_i8(whb5, w3_1, bh);
+        al = dot4_u8_i8(wla6, y3_2, al); bl = dot4_u8_i8(wlb6, y3_2, bl); ah = dot4_u8_i8(wha6, w3_2, ah); bh = dot4_u8_i8(whb6, w3_2, bh);
+        al = dot4_u8_i8(wla7, y3_3, al); bl = dot4_u8_i8(wlb7, y3_3, bl); ah = dot4_u8_i8(wha7, w3_3, ah); bh = dot4_u8_i8(whb7, w3_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
-        let (d4, d5, d6, d7) = svload4_at(sm_b_d, splat(d_base + 4));
         let (x4_0, x4_1, x4_2, x4_3) = svload4_at(sm_b_qs, q_base + splat( 4*64 +  0));
-        let (y4_0, y4_1, y4_2, y4_3) = svload4_at(sm_b_qs, q_base + splat( 4*64 + 16));
-        let al4 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x4_0,x4_1,x4_2,x4_3, y4_0,y4_1,y4_2,y4_3);
-        let bl4 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x4_0,x4_1,x4_2,x4_3, y4_0,y4_1,y4_2,y4_3);
         let (z4_0, z4_1, z4_2, z4_3) = svload4_at(sm_b_qs, q_base + splat( 4*64 + 32));
+        al = dot4_u8_i8(wla0, x4_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x4_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z4_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z4_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x4_1, al); bl = dot4_u8_i8(wlb1, x4_1, bl); ah = dot4_u8_i8(wha1, z4_1, ah); bh = dot4_u8_i8(whb1, z4_1, bh);
+        al = dot4_u8_i8(wla2, x4_2, al); bl = dot4_u8_i8(wlb2, x4_2, bl); ah = dot4_u8_i8(wha2, z4_2, ah); bh = dot4_u8_i8(whb2, z4_2, bh);
+        al = dot4_u8_i8(wla3, x4_3, al); bl = dot4_u8_i8(wlb3, x4_3, bl); ah = dot4_u8_i8(wha3, z4_3, ah); bh = dot4_u8_i8(whb3, z4_3, bh);
+        a3 = fma(fa_p, da * d3, a3); b3 = fma(fb_p, db_r * d3, b3);
+        let (d4, d5, d6, d7) = svload4_at(sm_b_d, splat(d_base + 4));
+        let (y4_0, y4_1, y4_2, y4_3) = svload4_at(sm_b_qs, q_base + splat( 4*64 + 16));
         let (w4_0, w4_1, w4_2, w4_3) = svload4_at(sm_b_qs, q_base + splat( 4*64 + 48));
-        let ah4 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z4_0,z4_1,z4_2,z4_3, w4_0,w4_1,w4_2,w4_3);
-        let bh4 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z4_0,z4_1,z4_2,z4_3, w4_0,w4_1,w4_2,w4_3);
-        a4 = fma((al4 * scla + ah4 * scha) as vec<f32>, da * d4, a4);
-        b4 = fma((bl4 * sclb + bh4 * schb) as vec<f32>, db_r * d4, b4);
+        al = dot4_u8_i8(wla4, y4_0, al); bl = dot4_u8_i8(wlb4, y4_0, bl); ah = dot4_u8_i8(wha4, w4_0, ah); bh = dot4_u8_i8(whb4, w4_0, bh);
+        al = dot4_u8_i8(wla5, y4_1, al); bl = dot4_u8_i8(wlb5, y4_1, bl); ah = dot4_u8_i8(wha5, w4_1, ah); bh = dot4_u8_i8(whb5, w4_1, bh);
+        al = dot4_u8_i8(wla6, y4_2, al); bl = dot4_u8_i8(wlb6, y4_2, bl); ah = dot4_u8_i8(wha6, w4_2, ah); bh = dot4_u8_i8(whb6, w4_2, bh);
+        al = dot4_u8_i8(wla7, y4_3, al); bl = dot4_u8_i8(wlb7, y4_3, bl); ah = dot4_u8_i8(wha7, w4_3, ah); bh = dot4_u8_i8(whb7, w4_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x5_0, x5_1, x5_2, x5_3) = svload4_at(sm_b_qs, q_base + splat( 5*64 +  0));
-        let (y5_0, y5_1, y5_2, y5_3) = svload4_at(sm_b_qs, q_base + splat( 5*64 + 16));
-        let al5 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x5_0,x5_1,x5_2,x5_3, y5_0,y5_1,y5_2,y5_3);
-        let bl5 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x5_0,x5_1,x5_2,x5_3, y5_0,y5_1,y5_2,y5_3);
         let (z5_0, z5_1, z5_2, z5_3) = svload4_at(sm_b_qs, q_base + splat( 5*64 + 32));
+        al = dot4_u8_i8(wla0, x5_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x5_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z5_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z5_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x5_1, al); bl = dot4_u8_i8(wlb1, x5_1, bl); ah = dot4_u8_i8(wha1, z5_1, ah); bh = dot4_u8_i8(whb1, z5_1, bh);
+        al = dot4_u8_i8(wla2, x5_2, al); bl = dot4_u8_i8(wlb2, x5_2, bl); ah = dot4_u8_i8(wha2, z5_2, ah); bh = dot4_u8_i8(whb2, z5_2, bh);
+        al = dot4_u8_i8(wla3, x5_3, al); bl = dot4_u8_i8(wlb3, x5_3, bl); ah = dot4_u8_i8(wha3, z5_3, ah); bh = dot4_u8_i8(whb3, z5_3, bh);
+        a4 = fma(fa_p, da * d4, a4); b4 = fma(fb_p, db_r * d4, b4);
+        let (y5_0, y5_1, y5_2, y5_3) = svload4_at(sm_b_qs, q_base + splat( 5*64 + 16));
         let (w5_0, w5_1, w5_2, w5_3) = svload4_at(sm_b_qs, q_base + splat( 5*64 + 48));
-        let ah5 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z5_0,z5_1,z5_2,z5_3, w5_0,w5_1,w5_2,w5_3);
-        let bh5 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z5_0,z5_1,z5_2,z5_3, w5_0,w5_1,w5_2,w5_3);
-        a5 = fma((al5 * scla + ah5 * scha) as vec<f32>, da * d5, a5);
-        b5 = fma((bl5 * sclb + bh5 * schb) as vec<f32>, db_r * d5, b5);
+        al = dot4_u8_i8(wla4, y5_0, al); bl = dot4_u8_i8(wlb4, y5_0, bl); ah = dot4_u8_i8(wha4, w5_0, ah); bh = dot4_u8_i8(whb4, w5_0, bh);
+        al = dot4_u8_i8(wla5, y5_1, al); bl = dot4_u8_i8(wlb5, y5_1, bl); ah = dot4_u8_i8(wha5, w5_1, ah); bh = dot4_u8_i8(whb5, w5_1, bh);
+        al = dot4_u8_i8(wla6, y5_2, al); bl = dot4_u8_i8(wlb6, y5_2, bl); ah = dot4_u8_i8(wha6, w5_2, ah); bh = dot4_u8_i8(whb6, w5_2, bh);
+        al = dot4_u8_i8(wla7, y5_3, al); bl = dot4_u8_i8(wlb7, y5_3, bl); ah = dot4_u8_i8(wha7, w5_3, ah); bh = dot4_u8_i8(whb7, w5_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x6_0, x6_1, x6_2, x6_3) = svload4_at(sm_b_qs, q_base + splat( 6*64 +  0));
-        let (y6_0, y6_1, y6_2, y6_3) = svload4_at(sm_b_qs, q_base + splat( 6*64 + 16));
-        let al6 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x6_0,x6_1,x6_2,x6_3, y6_0,y6_1,y6_2,y6_3);
-        let bl6 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x6_0,x6_1,x6_2,x6_3, y6_0,y6_1,y6_2,y6_3);
         let (z6_0, z6_1, z6_2, z6_3) = svload4_at(sm_b_qs, q_base + splat( 6*64 + 32));
+        al = dot4_u8_i8(wla0, x6_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x6_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z6_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z6_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x6_1, al); bl = dot4_u8_i8(wlb1, x6_1, bl); ah = dot4_u8_i8(wha1, z6_1, ah); bh = dot4_u8_i8(whb1, z6_1, bh);
+        al = dot4_u8_i8(wla2, x6_2, al); bl = dot4_u8_i8(wlb2, x6_2, bl); ah = dot4_u8_i8(wha2, z6_2, ah); bh = dot4_u8_i8(whb2, z6_2, bh);
+        al = dot4_u8_i8(wla3, x6_3, al); bl = dot4_u8_i8(wlb3, x6_3, bl); ah = dot4_u8_i8(wha3, z6_3, ah); bh = dot4_u8_i8(whb3, z6_3, bh);
+        a5 = fma(fa_p, da * d5, a5); b5 = fma(fb_p, db_r * d5, b5);
+        let (y6_0, y6_1, y6_2, y6_3) = svload4_at(sm_b_qs, q_base + splat( 6*64 + 16));
         let (w6_0, w6_1, w6_2, w6_3) = svload4_at(sm_b_qs, q_base + splat( 6*64 + 48));
-        let ah6 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z6_0,z6_1,z6_2,z6_3, w6_0,w6_1,w6_2,w6_3);
-        let bh6 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z6_0,z6_1,z6_2,z6_3, w6_0,w6_1,w6_2,w6_3);
-        a6 = fma((al6 * scla + ah6 * scha) as vec<f32>, da * d6, a6);
-        b6 = fma((bl6 * sclb + bh6 * schb) as vec<f32>, db_r * d6, b6);
+        al = dot4_u8_i8(wla4, y6_0, al); bl = dot4_u8_i8(wlb4, y6_0, bl); ah = dot4_u8_i8(wha4, w6_0, ah); bh = dot4_u8_i8(whb4, w6_0, bh);
+        al = dot4_u8_i8(wla5, y6_1, al); bl = dot4_u8_i8(wlb5, y6_1, bl); ah = dot4_u8_i8(wha5, w6_1, ah); bh = dot4_u8_i8(whb5, w6_1, bh);
+        al = dot4_u8_i8(wla6, y6_2, al); bl = dot4_u8_i8(wlb6, y6_2, bl); ah = dot4_u8_i8(wha6, w6_2, ah); bh = dot4_u8_i8(whb6, w6_2, bh);
+        al = dot4_u8_i8(wla7, y6_3, al); bl = dot4_u8_i8(wlb7, y6_3, bl); ah = dot4_u8_i8(wha7, w6_3, ah); bh = dot4_u8_i8(whb7, w6_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x7_0, x7_1, x7_2, x7_3) = svload4_at(sm_b_qs, q_base + splat( 7*64 +  0));
-        let (y7_0, y7_1, y7_2, y7_3) = svload4_at(sm_b_qs, q_base + splat( 7*64 + 16));
-        let al7 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x7_0,x7_1,x7_2,x7_3, y7_0,y7_1,y7_2,y7_3);
-        let bl7 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x7_0,x7_1,x7_2,x7_3, y7_0,y7_1,y7_2,y7_3);
         let (z7_0, z7_1, z7_2, z7_3) = svload4_at(sm_b_qs, q_base + splat( 7*64 + 32));
+        al = dot4_u8_i8(wla0, x7_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x7_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z7_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z7_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x7_1, al); bl = dot4_u8_i8(wlb1, x7_1, bl); ah = dot4_u8_i8(wha1, z7_1, ah); bh = dot4_u8_i8(whb1, z7_1, bh);
+        al = dot4_u8_i8(wla2, x7_2, al); bl = dot4_u8_i8(wlb2, x7_2, bl); ah = dot4_u8_i8(wha2, z7_2, ah); bh = dot4_u8_i8(whb2, z7_2, bh);
+        al = dot4_u8_i8(wla3, x7_3, al); bl = dot4_u8_i8(wlb3, x7_3, bl); ah = dot4_u8_i8(wha3, z7_3, ah); bh = dot4_u8_i8(whb3, z7_3, bh);
+        a6 = fma(fa_p, da * d6, a6); b6 = fma(fb_p, db_r * d6, b6);
+        let (y7_0, y7_1, y7_2, y7_3) = svload4_at(sm_b_qs, q_base + splat( 7*64 + 16));
         let (w7_0, w7_1, w7_2, w7_3) = svload4_at(sm_b_qs, q_base + splat( 7*64 + 48));
-        let ah7 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z7_0,z7_1,z7_2,z7_3, w7_0,w7_1,w7_2,w7_3);
-        let bh7 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z7_0,z7_1,z7_2,z7_3, w7_0,w7_1,w7_2,w7_3);
-        a7 = fma((al7 * scla + ah7 * scha) as vec<f32>, da * d7, a7);
-        b7 = fma((bl7 * sclb + bh7 * schb) as vec<f32>, db_r * d7, b7);
+        al = dot4_u8_i8(wla4, y7_0, al); bl = dot4_u8_i8(wlb4, y7_0, bl); ah = dot4_u8_i8(wha4, w7_0, ah); bh = dot4_u8_i8(whb4, w7_0, bh);
+        al = dot4_u8_i8(wla5, y7_1, al); bl = dot4_u8_i8(wlb5, y7_1, bl); ah = dot4_u8_i8(wha5, w7_1, ah); bh = dot4_u8_i8(whb5, w7_1, bh);
+        al = dot4_u8_i8(wla6, y7_2, al); bl = dot4_u8_i8(wlb6, y7_2, bl); ah = dot4_u8_i8(wha6, w7_2, ah); bh = dot4_u8_i8(whb6, w7_2, bh);
+        al = dot4_u8_i8(wla7, y7_3, al); bl = dot4_u8_i8(wlb7, y7_3, bl); ah = dot4_u8_i8(wha7, w7_3, ah); bh = dot4_u8_i8(whb7, w7_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
-        let (d8, d9, d10, d11) = svload4_at(sm_b_d, splat(d_base + 8));
         let (x8_0, x8_1, x8_2, x8_3) = svload4_at(sm_b_qs, q_base + splat( 8*64 +  0));
-        let (y8_0, y8_1, y8_2, y8_3) = svload4_at(sm_b_qs, q_base + splat( 8*64 + 16));
-        let al8 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x8_0,x8_1,x8_2,x8_3, y8_0,y8_1,y8_2,y8_3);
-        let bl8 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x8_0,x8_1,x8_2,x8_3, y8_0,y8_1,y8_2,y8_3);
         let (z8_0, z8_1, z8_2, z8_3) = svload4_at(sm_b_qs, q_base + splat( 8*64 + 32));
+        al = dot4_u8_i8(wla0, x8_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x8_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z8_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z8_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x8_1, al); bl = dot4_u8_i8(wlb1, x8_1, bl); ah = dot4_u8_i8(wha1, z8_1, ah); bh = dot4_u8_i8(whb1, z8_1, bh);
+        al = dot4_u8_i8(wla2, x8_2, al); bl = dot4_u8_i8(wlb2, x8_2, bl); ah = dot4_u8_i8(wha2, z8_2, ah); bh = dot4_u8_i8(whb2, z8_2, bh);
+        al = dot4_u8_i8(wla3, x8_3, al); bl = dot4_u8_i8(wlb3, x8_3, bl); ah = dot4_u8_i8(wha3, z8_3, ah); bh = dot4_u8_i8(whb3, z8_3, bh);
+        a7 = fma(fa_p, da * d7, a7); b7 = fma(fb_p, db_r * d7, b7);
+        let (d8, d9, d10, d11) = svload4_at(sm_b_d, splat(d_base + 8));
+        let (y8_0, y8_1, y8_2, y8_3) = svload4_at(sm_b_qs, q_base + splat( 8*64 + 16));
         let (w8_0, w8_1, w8_2, w8_3) = svload4_at(sm_b_qs, q_base + splat( 8*64 + 48));
-        let ah8 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z8_0,z8_1,z8_2,z8_3, w8_0,w8_1,w8_2,w8_3);
-        let bh8 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z8_0,z8_1,z8_2,z8_3, w8_0,w8_1,w8_2,w8_3);
-        a8 = fma((al8 * scla + ah8 * scha) as vec<f32>, da * d8, a8);
-        b8 = fma((bl8 * sclb + bh8 * schb) as vec<f32>, db_r * d8, b8);
+        al = dot4_u8_i8(wla4, y8_0, al); bl = dot4_u8_i8(wlb4, y8_0, bl); ah = dot4_u8_i8(wha4, w8_0, ah); bh = dot4_u8_i8(whb4, w8_0, bh);
+        al = dot4_u8_i8(wla5, y8_1, al); bl = dot4_u8_i8(wlb5, y8_1, bl); ah = dot4_u8_i8(wha5, w8_1, ah); bh = dot4_u8_i8(whb5, w8_1, bh);
+        al = dot4_u8_i8(wla6, y8_2, al); bl = dot4_u8_i8(wlb6, y8_2, bl); ah = dot4_u8_i8(wha6, w8_2, ah); bh = dot4_u8_i8(whb6, w8_2, bh);
+        al = dot4_u8_i8(wla7, y8_3, al); bl = dot4_u8_i8(wlb7, y8_3, bl); ah = dot4_u8_i8(wha7, w8_3, ah); bh = dot4_u8_i8(whb7, w8_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x9_0, x9_1, x9_2, x9_3) = svload4_at(sm_b_qs, q_base + splat( 9*64 +  0));
-        let (y9_0, y9_1, y9_2, y9_3) = svload4_at(sm_b_qs, q_base + splat( 9*64 + 16));
-        let al9 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x9_0,x9_1,x9_2,x9_3, y9_0,y9_1,y9_2,y9_3);
-        let bl9 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x9_0,x9_1,x9_2,x9_3, y9_0,y9_1,y9_2,y9_3);
         let (z9_0, z9_1, z9_2, z9_3) = svload4_at(sm_b_qs, q_base + splat( 9*64 + 32));
+        al = dot4_u8_i8(wla0, x9_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x9_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z9_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z9_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x9_1, al); bl = dot4_u8_i8(wlb1, x9_1, bl); ah = dot4_u8_i8(wha1, z9_1, ah); bh = dot4_u8_i8(whb1, z9_1, bh);
+        al = dot4_u8_i8(wla2, x9_2, al); bl = dot4_u8_i8(wlb2, x9_2, bl); ah = dot4_u8_i8(wha2, z9_2, ah); bh = dot4_u8_i8(whb2, z9_2, bh);
+        al = dot4_u8_i8(wla3, x9_3, al); bl = dot4_u8_i8(wlb3, x9_3, bl); ah = dot4_u8_i8(wha3, z9_3, ah); bh = dot4_u8_i8(whb3, z9_3, bh);
+        a8 = fma(fa_p, da * d8, a8); b8 = fma(fb_p, db_r * d8, b8);
+        let (y9_0, y9_1, y9_2, y9_3) = svload4_at(sm_b_qs, q_base + splat( 9*64 + 16));
         let (w9_0, w9_1, w9_2, w9_3) = svload4_at(sm_b_qs, q_base + splat( 9*64 + 48));
-        let ah9 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z9_0,z9_1,z9_2,z9_3, w9_0,w9_1,w9_2,w9_3);
-        let bh9 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z9_0,z9_1,z9_2,z9_3, w9_0,w9_1,w9_2,w9_3);
-        a9 = fma((al9 * scla + ah9 * scha) as vec<f32>, da * d9, a9);
-        b9 = fma((bl9 * sclb + bh9 * schb) as vec<f32>, db_r * d9, b9);
+        al = dot4_u8_i8(wla4, y9_0, al); bl = dot4_u8_i8(wlb4, y9_0, bl); ah = dot4_u8_i8(wha4, w9_0, ah); bh = dot4_u8_i8(whb4, w9_0, bh);
+        al = dot4_u8_i8(wla5, y9_1, al); bl = dot4_u8_i8(wlb5, y9_1, bl); ah = dot4_u8_i8(wha5, w9_1, ah); bh = dot4_u8_i8(whb5, w9_1, bh);
+        al = dot4_u8_i8(wla6, y9_2, al); bl = dot4_u8_i8(wlb6, y9_2, bl); ah = dot4_u8_i8(wha6, w9_2, ah); bh = dot4_u8_i8(whb6, w9_2, bh);
+        al = dot4_u8_i8(wla7, y9_3, al); bl = dot4_u8_i8(wlb7, y9_3, bl); ah = dot4_u8_i8(wha7, w9_3, ah); bh = dot4_u8_i8(whb7, w9_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x10_0, x10_1, x10_2, x10_3) = svload4_at(sm_b_qs, q_base + splat(10*64 +  0));
-        let (y10_0, y10_1, y10_2, y10_3) = svload4_at(sm_b_qs, q_base + splat(10*64 + 16));
-        let al10 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x10_0,x10_1,x10_2,x10_3, y10_0,y10_1,y10_2,y10_3);
-        let bl10 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x10_0,x10_1,x10_2,x10_3, y10_0,y10_1,y10_2,y10_3);
         let (z10_0, z10_1, z10_2, z10_3) = svload4_at(sm_b_qs, q_base + splat(10*64 + 32));
+        al = dot4_u8_i8(wla0, x10_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x10_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z10_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z10_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x10_1, al); bl = dot4_u8_i8(wlb1, x10_1, bl); ah = dot4_u8_i8(wha1, z10_1, ah); bh = dot4_u8_i8(whb1, z10_1, bh);
+        al = dot4_u8_i8(wla2, x10_2, al); bl = dot4_u8_i8(wlb2, x10_2, bl); ah = dot4_u8_i8(wha2, z10_2, ah); bh = dot4_u8_i8(whb2, z10_2, bh);
+        al = dot4_u8_i8(wla3, x10_3, al); bl = dot4_u8_i8(wlb3, x10_3, bl); ah = dot4_u8_i8(wha3, z10_3, ah); bh = dot4_u8_i8(whb3, z10_3, bh);
+        a9 = fma(fa_p, da * d9, a9); b9 = fma(fb_p, db_r * d9, b9);
+        let (y10_0, y10_1, y10_2, y10_3) = svload4_at(sm_b_qs, q_base + splat(10*64 + 16));
         let (w10_0, w10_1, w10_2, w10_3) = svload4_at(sm_b_qs, q_base + splat(10*64 + 48));
-        let ah10 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z10_0,z10_1,z10_2,z10_3, w10_0,w10_1,w10_2,w10_3);
-        let bh10 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z10_0,z10_1,z10_2,z10_3, w10_0,w10_1,w10_2,w10_3);
-        a10 = fma((al10 * scla + ah10 * scha) as vec<f32>, da * d10, a10);
-        b10 = fma((bl10 * sclb + bh10 * schb) as vec<f32>, db_r * d10, b10);
+        al = dot4_u8_i8(wla4, y10_0, al); bl = dot4_u8_i8(wlb4, y10_0, bl); ah = dot4_u8_i8(wha4, w10_0, ah); bh = dot4_u8_i8(whb4, w10_0, bh);
+        al = dot4_u8_i8(wla5, y10_1, al); bl = dot4_u8_i8(wlb5, y10_1, bl); ah = dot4_u8_i8(wha5, w10_1, ah); bh = dot4_u8_i8(whb5, w10_1, bh);
+        al = dot4_u8_i8(wla6, y10_2, al); bl = dot4_u8_i8(wlb6, y10_2, bl); ah = dot4_u8_i8(wha6, w10_2, ah); bh = dot4_u8_i8(whb6, w10_2, bh);
+        al = dot4_u8_i8(wla7, y10_3, al); bl = dot4_u8_i8(wlb7, y10_3, bl); ah = dot4_u8_i8(wha7, w10_3, ah); bh = dot4_u8_i8(whb7, w10_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x11_0, x11_1, x11_2, x11_3) = svload4_at(sm_b_qs, q_base + splat(11*64 +  0));
-        let (y11_0, y11_1, y11_2, y11_3) = svload4_at(sm_b_qs, q_base + splat(11*64 + 16));
-        let al11 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x11_0,x11_1,x11_2,x11_3, y11_0,y11_1,y11_2,y11_3);
-        let bl11 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x11_0,x11_1,x11_2,x11_3, y11_0,y11_1,y11_2,y11_3);
         let (z11_0, z11_1, z11_2, z11_3) = svload4_at(sm_b_qs, q_base + splat(11*64 + 32));
+        al = dot4_u8_i8(wla0, x11_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x11_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z11_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z11_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x11_1, al); bl = dot4_u8_i8(wlb1, x11_1, bl); ah = dot4_u8_i8(wha1, z11_1, ah); bh = dot4_u8_i8(whb1, z11_1, bh);
+        al = dot4_u8_i8(wla2, x11_2, al); bl = dot4_u8_i8(wlb2, x11_2, bl); ah = dot4_u8_i8(wha2, z11_2, ah); bh = dot4_u8_i8(whb2, z11_2, bh);
+        al = dot4_u8_i8(wla3, x11_3, al); bl = dot4_u8_i8(wlb3, x11_3, bl); ah = dot4_u8_i8(wha3, z11_3, ah); bh = dot4_u8_i8(whb3, z11_3, bh);
+        a10 = fma(fa_p, da * d10, a10); b10 = fma(fb_p, db_r * d10, b10);
+        let (y11_0, y11_1, y11_2, y11_3) = svload4_at(sm_b_qs, q_base + splat(11*64 + 16));
         let (w11_0, w11_1, w11_2, w11_3) = svload4_at(sm_b_qs, q_base + splat(11*64 + 48));
-        let ah11 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z11_0,z11_1,z11_2,z11_3, w11_0,w11_1,w11_2,w11_3);
-        let bh11 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z11_0,z11_1,z11_2,z11_3, w11_0,w11_1,w11_2,w11_3);
-        a11 = fma((al11 * scla + ah11 * scha) as vec<f32>, da * d11, a11);
-        b11 = fma((bl11 * sclb + bh11 * schb) as vec<f32>, db_r * d11, b11);
+        al = dot4_u8_i8(wla4, y11_0, al); bl = dot4_u8_i8(wlb4, y11_0, bl); ah = dot4_u8_i8(wha4, w11_0, ah); bh = dot4_u8_i8(whb4, w11_0, bh);
+        al = dot4_u8_i8(wla5, y11_1, al); bl = dot4_u8_i8(wlb5, y11_1, bl); ah = dot4_u8_i8(wha5, w11_1, ah); bh = dot4_u8_i8(whb5, w11_1, bh);
+        al = dot4_u8_i8(wla6, y11_2, al); bl = dot4_u8_i8(wlb6, y11_2, bl); ah = dot4_u8_i8(wha6, w11_2, ah); bh = dot4_u8_i8(whb6, w11_2, bh);
+        al = dot4_u8_i8(wla7, y11_3, al); bl = dot4_u8_i8(wlb7, y11_3, bl); ah = dot4_u8_i8(wha7, w11_3, ah); bh = dot4_u8_i8(whb7, w11_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
-        let (d12, d13, d14, d15) = svload4_at(sm_b_d, splat(d_base + 12));
         let (x12_0, x12_1, x12_2, x12_3) = svload4_at(sm_b_qs, q_base + splat(12*64 +  0));
-        let (y12_0, y12_1, y12_2, y12_3) = svload4_at(sm_b_qs, q_base + splat(12*64 + 16));
-        let al12 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x12_0,x12_1,x12_2,x12_3, y12_0,y12_1,y12_2,y12_3);
-        let bl12 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x12_0,x12_1,x12_2,x12_3, y12_0,y12_1,y12_2,y12_3);
         let (z12_0, z12_1, z12_2, z12_3) = svload4_at(sm_b_qs, q_base + splat(12*64 + 32));
+        al = dot4_u8_i8(wla0, x12_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x12_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z12_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z12_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x12_1, al); bl = dot4_u8_i8(wlb1, x12_1, bl); ah = dot4_u8_i8(wha1, z12_1, ah); bh = dot4_u8_i8(whb1, z12_1, bh);
+        al = dot4_u8_i8(wla2, x12_2, al); bl = dot4_u8_i8(wlb2, x12_2, bl); ah = dot4_u8_i8(wha2, z12_2, ah); bh = dot4_u8_i8(whb2, z12_2, bh);
+        al = dot4_u8_i8(wla3, x12_3, al); bl = dot4_u8_i8(wlb3, x12_3, bl); ah = dot4_u8_i8(wha3, z12_3, ah); bh = dot4_u8_i8(whb3, z12_3, bh);
+        a11 = fma(fa_p, da * d11, a11); b11 = fma(fb_p, db_r * d11, b11);
+        let (d12, d13, d14, d15) = svload4_at(sm_b_d, splat(d_base + 12));
+        let (y12_0, y12_1, y12_2, y12_3) = svload4_at(sm_b_qs, q_base + splat(12*64 + 16));
         let (w12_0, w12_1, w12_2, w12_3) = svload4_at(sm_b_qs, q_base + splat(12*64 + 48));
-        let ah12 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z12_0,z12_1,z12_2,z12_3, w12_0,w12_1,w12_2,w12_3);
-        let bh12 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z12_0,z12_1,z12_2,z12_3, w12_0,w12_1,w12_2,w12_3);
-        a12 = fma((al12 * scla + ah12 * scha) as vec<f32>, da * d12, a12);
-        b12 = fma((bl12 * sclb + bh12 * schb) as vec<f32>, db_r * d12, b12);
+        al = dot4_u8_i8(wla4, y12_0, al); bl = dot4_u8_i8(wlb4, y12_0, bl); ah = dot4_u8_i8(wha4, w12_0, ah); bh = dot4_u8_i8(whb4, w12_0, bh);
+        al = dot4_u8_i8(wla5, y12_1, al); bl = dot4_u8_i8(wlb5, y12_1, bl); ah = dot4_u8_i8(wha5, w12_1, ah); bh = dot4_u8_i8(whb5, w12_1, bh);
+        al = dot4_u8_i8(wla6, y12_2, al); bl = dot4_u8_i8(wlb6, y12_2, bl); ah = dot4_u8_i8(wha6, w12_2, ah); bh = dot4_u8_i8(whb6, w12_2, bh);
+        al = dot4_u8_i8(wla7, y12_3, al); bl = dot4_u8_i8(wlb7, y12_3, bl); ah = dot4_u8_i8(wha7, w12_3, ah); bh = dot4_u8_i8(whb7, w12_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x13_0, x13_1, x13_2, x13_3) = svload4_at(sm_b_qs, q_base + splat(13*64 +  0));
-        let (y13_0, y13_1, y13_2, y13_3) = svload4_at(sm_b_qs, q_base + splat(13*64 + 16));
-        let al13 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x13_0,x13_1,x13_2,x13_3, y13_0,y13_1,y13_2,y13_3);
-        let bl13 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x13_0,x13_1,x13_2,x13_3, y13_0,y13_1,y13_2,y13_3);
         let (z13_0, z13_1, z13_2, z13_3) = svload4_at(sm_b_qs, q_base + splat(13*64 + 32));
+        al = dot4_u8_i8(wla0, x13_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x13_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z13_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z13_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x13_1, al); bl = dot4_u8_i8(wlb1, x13_1, bl); ah = dot4_u8_i8(wha1, z13_1, ah); bh = dot4_u8_i8(whb1, z13_1, bh);
+        al = dot4_u8_i8(wla2, x13_2, al); bl = dot4_u8_i8(wlb2, x13_2, bl); ah = dot4_u8_i8(wha2, z13_2, ah); bh = dot4_u8_i8(whb2, z13_2, bh);
+        al = dot4_u8_i8(wla3, x13_3, al); bl = dot4_u8_i8(wlb3, x13_3, bl); ah = dot4_u8_i8(wha3, z13_3, ah); bh = dot4_u8_i8(whb3, z13_3, bh);
+        a12 = fma(fa_p, da * d12, a12); b12 = fma(fb_p, db_r * d12, b12);
+        let (y13_0, y13_1, y13_2, y13_3) = svload4_at(sm_b_qs, q_base + splat(13*64 + 16));
         let (w13_0, w13_1, w13_2, w13_3) = svload4_at(sm_b_qs, q_base + splat(13*64 + 48));
-        let ah13 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z13_0,z13_1,z13_2,z13_3, w13_0,w13_1,w13_2,w13_3);
-        let bh13 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z13_0,z13_1,z13_2,z13_3, w13_0,w13_1,w13_2,w13_3);
-        a13 = fma((al13 * scla + ah13 * scha) as vec<f32>, da * d13, a13);
-        b13 = fma((bl13 * sclb + bh13 * schb) as vec<f32>, db_r * d13, b13);
+        al = dot4_u8_i8(wla4, y13_0, al); bl = dot4_u8_i8(wlb4, y13_0, bl); ah = dot4_u8_i8(wha4, w13_0, ah); bh = dot4_u8_i8(whb4, w13_0, bh);
+        al = dot4_u8_i8(wla5, y13_1, al); bl = dot4_u8_i8(wlb5, y13_1, bl); ah = dot4_u8_i8(wha5, w13_1, ah); bh = dot4_u8_i8(whb5, w13_1, bh);
+        al = dot4_u8_i8(wla6, y13_2, al); bl = dot4_u8_i8(wlb6, y13_2, bl); ah = dot4_u8_i8(wha6, w13_2, ah); bh = dot4_u8_i8(whb6, w13_2, bh);
+        al = dot4_u8_i8(wla7, y13_3, al); bl = dot4_u8_i8(wlb7, y13_3, bl); ah = dot4_u8_i8(wha7, w13_3, ah); bh = dot4_u8_i8(whb7, w13_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x14_0, x14_1, x14_2, x14_3) = svload4_at(sm_b_qs, q_base + splat(14*64 +  0));
-        let (y14_0, y14_1, y14_2, y14_3) = svload4_at(sm_b_qs, q_base + splat(14*64 + 16));
-        let al14 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x14_0,x14_1,x14_2,x14_3, y14_0,y14_1,y14_2,y14_3);
-        let bl14 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x14_0,x14_1,x14_2,x14_3, y14_0,y14_1,y14_2,y14_3);
         let (z14_0, z14_1, z14_2, z14_3) = svload4_at(sm_b_qs, q_base + splat(14*64 + 32));
+        al = dot4_u8_i8(wla0, x14_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x14_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z14_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z14_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x14_1, al); bl = dot4_u8_i8(wlb1, x14_1, bl); ah = dot4_u8_i8(wha1, z14_1, ah); bh = dot4_u8_i8(whb1, z14_1, bh);
+        al = dot4_u8_i8(wla2, x14_2, al); bl = dot4_u8_i8(wlb2, x14_2, bl); ah = dot4_u8_i8(wha2, z14_2, ah); bh = dot4_u8_i8(whb2, z14_2, bh);
+        al = dot4_u8_i8(wla3, x14_3, al); bl = dot4_u8_i8(wlb3, x14_3, bl); ah = dot4_u8_i8(wha3, z14_3, ah); bh = dot4_u8_i8(whb3, z14_3, bh);
+        a13 = fma(fa_p, da * d13, a13); b13 = fma(fb_p, db_r * d13, b13);
+        let (y14_0, y14_1, y14_2, y14_3) = svload4_at(sm_b_qs, q_base + splat(14*64 + 16));
         let (w14_0, w14_1, w14_2, w14_3) = svload4_at(sm_b_qs, q_base + splat(14*64 + 48));
-        let ah14 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z14_0,z14_1,z14_2,z14_3, w14_0,w14_1,w14_2,w14_3);
-        let bh14 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z14_0,z14_1,z14_2,z14_3, w14_0,w14_1,w14_2,w14_3);
-        a14 = fma((al14 * scla + ah14 * scha) as vec<f32>, da * d14, a14);
-        b14 = fma((bl14 * sclb + bh14 * schb) as vec<f32>, db_r * d14, b14);
+        al = dot4_u8_i8(wla4, y14_0, al); bl = dot4_u8_i8(wlb4, y14_0, bl); ah = dot4_u8_i8(wha4, w14_0, ah); bh = dot4_u8_i8(whb4, w14_0, bh);
+        al = dot4_u8_i8(wla5, y14_1, al); bl = dot4_u8_i8(wlb5, y14_1, bl); ah = dot4_u8_i8(wha5, w14_1, ah); bh = dot4_u8_i8(whb5, w14_1, bh);
+        al = dot4_u8_i8(wla6, y14_2, al); bl = dot4_u8_i8(wlb6, y14_2, bl); ah = dot4_u8_i8(wha6, w14_2, ah); bh = dot4_u8_i8(whb6, w14_2, bh);
+        al = dot4_u8_i8(wla7, y14_3, al); bl = dot4_u8_i8(wlb7, y14_3, bl); ah = dot4_u8_i8(wha7, w14_3, ah); bh = dot4_u8_i8(whb7, w14_3, bh);
+        fa_p = (al * scla + ah * scha) as vec<f32>; fb_p = (bl * sclb + bh * schb) as vec<f32>;
 
         let (x15_0, x15_1, x15_2, x15_3) = svload4_at(sm_b_qs, q_base + splat(15*64 +  0));
-        let (y15_0, y15_1, y15_2, y15_3) = svload4_at(sm_b_qs, q_base + splat(15*64 + 16));
-        let al15 = dot4_8w(wla0,wla1,wla2,wla3,wla4,wla5,wla6,wla7, x15_0,x15_1,x15_2,x15_3, y15_0,y15_1,y15_2,y15_3);
-        let bl15 = dot4_8w(wlb0,wlb1,wlb2,wlb3,wlb4,wlb5,wlb6,wlb7, x15_0,x15_1,x15_2,x15_3, y15_0,y15_1,y15_2,y15_3);
         let (z15_0, z15_1, z15_2, z15_3) = svload4_at(sm_b_qs, q_base + splat(15*64 + 32));
+        al = dot4_u8_i8(wla0, x15_0, splat(0 as i32)); bl = dot4_u8_i8(wlb0, x15_0, splat(0 as i32)); ah = dot4_u8_i8(wha0, z15_0, splat(0 as i32)); bh = dot4_u8_i8(whb0, z15_0, splat(0 as i32));
+        al = dot4_u8_i8(wla1, x15_1, al); bl = dot4_u8_i8(wlb1, x15_1, bl); ah = dot4_u8_i8(wha1, z15_1, ah); bh = dot4_u8_i8(whb1, z15_1, bh);
+        al = dot4_u8_i8(wla2, x15_2, al); bl = dot4_u8_i8(wlb2, x15_2, bl); ah = dot4_u8_i8(wha2, z15_2, ah); bh = dot4_u8_i8(whb2, z15_2, bh);
+        al = dot4_u8_i8(wla3, x15_3, al); bl = dot4_u8_i8(wlb3, x15_3, bl); ah = dot4_u8_i8(wha3, z15_3, ah); bh = dot4_u8_i8(whb3, z15_3, bh);
+        a14 = fma(fa_p, da * d14, a14); b14 = fma(fb_p, db_r * d14, b14);
+        let (y15_0, y15_1, y15_2, y15_3) = svload4_at(sm_b_qs, q_base + splat(15*64 + 16));
         let (w15_0, w15_1, w15_2, w15_3) = svload4_at(sm_b_qs, q_base + splat(15*64 + 48));
-        let ah15 = dot4_8w(wha0,wha1,wha2,wha3,wha4,wha5,wha6,wha7, z15_0,z15_1,z15_2,z15_3, w15_0,w15_1,w15_2,w15_3);
-        let bh15 = dot4_8w(whb0,whb1,whb2,whb3,whb4,whb5,whb6,whb7, z15_0,z15_1,z15_2,z15_3, w15_0,w15_1,w15_2,w15_3);
-        a15 = fma((al15 * scla + ah15 * scha) as vec<f32>, da * d15, a15);
-        b15 = fma((bl15 * sclb + bh15 * schb) as vec<f32>, db_r * d15, b15);
+        al = dot4_u8_i8(wla4, y15_0, al); bl = dot4_u8_i8(wlb4, y15_0, bl); ah = dot4_u8_i8(wha4, w15_0, ah); bh = dot4_u8_i8(whb4, w15_0, bh);
+        al = dot4_u8_i8(wla5, y15_1, al); bl = dot4_u8_i8(wlb5, y15_1, bl); ah = dot4_u8_i8(wha5, w15_1, ah); bh = dot4_u8_i8(whb5, w15_1, bh);
+        al = dot4_u8_i8(wla6, y15_2, al); bl = dot4_u8_i8(wlb6, y15_2, bl); ah = dot4_u8_i8(wha6, w15_2, ah); bh = dot4_u8_i8(whb6, w15_2, bh);
+        al = dot4_u8_i8(wla7, y15_3, al); bl = dot4_u8_i8(wlb7, y15_3, bl); ah = dot4_u8_i8(wha7, w15_3, ah); bh = dot4_u8_i8(whb7, w15_3, bh);
+        a15 = fma((al * scla + ah * scha) as vec<f32>, da * d15, a15);
+        b15 = fma((bl * sclb + bh * schb) as vec<f32>, db_r * d15, b15);
 
         pa_a = byte_offset(pa_a, 144);
         pa_b = byte_offset(pa_b, 144);

@@ -2280,6 +2280,11 @@
     "defines": ""
   },
   {
+    "kernel": "common/mm_q4k_w32_64x64.spcl",
+    "name": "mm_q4k_w32_64x64",
+    "defines": ""
+  },
+  {
     "kernel": "common/mm_q6k_w32_s4.spcl",
     "name": "mm_q6k_w32_s4",
     "defines": ""
