@@ -13,40 +13,22 @@ include "inc/mm_q8_1_dot.spcl";
 
 const QUANT: str = "q4_k";
 
-// Accumulate 2 superblocks (512 elems: lanes 0..31 = sb, lanes 32..63 = sb+1) of Q4_K from preloaded `raw`.
-fn eval_q4k_2sb(
-    hdr_a: u32, u0_a: u32, u1_a: u32, u2_a: u32,
-    hdr_b: u32, u0_b: u32, u1_b: u32, u2_b: u32,
+// Accumulate 2 superblocks (512 elems: lanes 0..31 = sb, lanes 32..63 = sb+1) of Q4_K from preloaded L1$ headers + `raw`.
+fn eval_q4k_2sb_v(
+    hdr: vec<u32>, u0: vec<u32>, u1: vec<u32>, u2: vec<u32>,
     raw: vec<u32>,
     b_lo0: vec<f32>, b_lo1: vec<f32>, b_lo2: vec<f32>, b_lo3: vec<f32>, bsum_lo: vec<f32>,
     b_hi0: vec<f32>, b_hi1: vec<f32>, b_hi2: vec<f32>, b_hi3: vec<f32>, bsum_hi: vec<f32>,
-    hi_sb: mask,
     hi_pair: mask,
     sh_lo: vec<u32>,
     sh_hi: vec<u32>,
     acc: vec<f32>,
 ) -> vec<f32> {
-    let hdr_v = select(hi_sb, splat(hdr_b), splat(hdr_a));
-    let d = unpack_f16x2_lo(hdr_v);
-    let dm = unpack_f16x2_hi(hdr_v);
+    let d = unpack_f16x2_lo(hdr);
+    let dm = unpack_f16x2_hi(hdr);
 
-    let sc0_a = u0_a & 0x3f3f3f3f;
-    let mv0_a = u1_a & 0x3f3f3f3f;
-    let sc1_a = (u2_a & 0x0f0f0f0f) | ((u0_a >> 2) & 0x30303030);
-    let mv1_a = ((u2_a >> 4) & 0x0f0f0f0f) | ((u1_a >> 2) & 0x30303030);
-
-    let sc0_b = u0_b & 0x3f3f3f3f;
-    let mv0_b = u1_b & 0x3f3f3f3f;
-    let sc1_b = (u2_b & 0x0f0f0f0f) | ((u0_b >> 2) & 0x30303030);
-    let mv1_b = ((u2_b >> 4) & 0x0f0f0f0f) | ((u1_b >> 2) & 0x30303030);
-
-    let sc0 = select(hi_sb, splat(sc0_b), splat(sc0_a));
-    let sc1 = select(hi_sb, splat(sc1_b), splat(sc1_a));
-    let mv0 = select(hi_sb, splat(mv0_b), splat(mv0_a));
-    let mv1 = select(hi_sb, splat(mv1_b), splat(mv1_a));
-
-    let sc_w = select(hi_pair, sc1, sc0);
-    let mv_w = select(hi_pair, mv1, mv0);
+    let sc_w = select(hi_pair, (u2 & splat(0x0f0f0f0f)) | ((u0 >> splat(2)) & splat(0x30303030)), u0 & splat(0x3f3f3f3f));
+    let mv_w = select(hi_pair, ((u2 >> splat(4)) & splat(0x0f0f0f0f)) | ((u1 >> splat(2)) & splat(0x30303030)), u1 & splat(0x3f3f3f3f));
     let dl_lo = d * (((sc_w >> sh_lo) & splat(0xff)) as vec<f32>);
     let dl_hi = d * (((sc_w >> sh_hi) & splat(0xff)) as vec<f32>);
     let ml_lo = dm * (((mv_w >> sh_lo) & splat(0xff)) as vec<f32>);
@@ -117,14 +99,12 @@ fn eval_q4k_1sb(
     return fma(-ml_hi, bsum_hi, a3);
 }
 
-fn eval_q5k_2sb(
-    hdr_a: u32, u0_a: u32, u1_a: u32, u2_a: u32,
-    hdr_b: u32, u0_b: u32, u1_b: u32, u2_b: u32,
+fn eval_q5k_2sb_v(
+    hdr: vec<u32>, u0: vec<u32>, u1: vec<u32>, u2: vec<u32>,
     raw: vec<u32>,
     qh32: vec<u32>,
     b_lo0: vec<f32>, b_lo1: vec<f32>, b_lo2: vec<f32>, b_lo3: vec<f32>, bsum_lo: vec<f32>,
     b_hi0: vec<f32>, b_hi1: vec<f32>, b_hi2: vec<f32>, b_hi3: vec<f32>, bsum_hi: vec<f32>,
-    hi_sb: mask,
     hi_pair: mask,
     sh_lo: vec<u32>,
     sh_hi: vec<u32>,
@@ -132,22 +112,11 @@ fn eval_q5k_2sb(
     qh_sh_hi: vec<u32>,
     acc: vec<f32>,
 ) -> vec<f32> {
-    let hdr_v = select(hi_sb, splat(hdr_b), splat(hdr_a));
-    let d = unpack_f16x2_lo(hdr_v);
-    let dm = unpack_f16x2_hi(hdr_v);
+    let d = unpack_f16x2_lo(hdr);
+    let dm = unpack_f16x2_hi(hdr);
 
-    let sc0_a = u0_a & 0x3f3f3f3f;
-    let mv0_a = u1_a & 0x3f3f3f3f;
-    let sc1_a = (u2_a & 0x0f0f0f0f) | ((u0_a >> 2) & 0x30303030);
-    let mv1_a = ((u2_a >> 4) & 0x0f0f0f0f) | ((u1_a >> 2) & 0x30303030);
-
-    let sc0_b = u0_b & 0x3f3f3f3f;
-    let mv0_b = u1_b & 0x3f3f3f3f;
-    let sc1_b = (u2_b & 0x0f0f0f0f) | ((u0_b >> 2) & 0x30303030);
-    let mv1_b = ((u2_b >> 4) & 0x0f0f0f0f) | ((u1_b >> 2) & 0x30303030);
-
-    let sc_w = select(hi_pair, select(hi_sb, splat(sc1_b), splat(sc1_a)), select(hi_sb, splat(sc0_b), splat(sc0_a)));
-    let mv_w = select(hi_pair, select(hi_sb, splat(mv1_b), splat(mv1_a)), select(hi_sb, splat(mv0_b), splat(mv0_a)));
+    let sc_w = select(hi_pair, (u2 & splat(0x0f0f0f0f)) | ((u0 >> splat(2)) & splat(0x30303030)), u0 & splat(0x3f3f3f3f));
+    let mv_w = select(hi_pair, ((u2 >> splat(4)) & splat(0x0f0f0f0f)) | ((u1 >> splat(2)) & splat(0x30303030)), u1 & splat(0x3f3f3f3f));
     let dl_lo = d * (((sc_w >> sh_lo) & splat(0xff)) as vec<f32>);
     let dl_hi = d * (((sc_w >> sh_hi) & splat(0xff)) as vec<f32>);
     let ml_lo = dm * (((mv_w >> sh_lo) & splat(0xff)) as vec<f32>);
@@ -226,6 +195,53 @@ fn eval_q5k_1sb(
     let a2 = fma(dot_hi, dl_hi, a1);
     let a3 = fma(-ml_lo, bsum_lo, a2);
     return fma(-ml_hi, bsum_hi, a3);
+}
+
+// Accumulate 2 Q6_K superblocks (512 elems, 2 elems/lane via u16) from preloaded values.
+fn eval_q6k_2sb(
+    d_a: f32,
+    d_b: f32,
+    hi_sb: mask,
+    qla: vec<u32>,
+    qlb: vec<u32>,
+    qh_v: vec<u32>,
+    sw0: vec<u32>,
+    sw1: vec<u32>,
+    sh_hi16: vec<u32>,
+    b0a: vec<f32>, b0b: vec<f32>,
+    b1a: vec<f32>, b1b: vec<f32>,
+    b2a: vec<f32>, b2b: vec<f32>,
+    b3a: vec<f32>, b3b: vec<f32>,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let d_v = select(hi_sb, splat(d_b), splat(d_a));
+    let s_lo = sw0 >> sh_hi16;
+    let s_hi = sw1 >> sh_hi16;
+    let sc0 = (((s_lo << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+    let sc1 = (((s_lo << splat(8)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+    let sc2 = (((s_hi << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+    let sc3 = (((s_hi << splat(8)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+
+    let qla_hi = qla >> splat(8);
+    let qlb_hi = qlb >> splat(8);
+    let qh_hi = qh_v >> splat(8);
+
+    let q0a = (((qla & splat(15)) | ((qh_v & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q0b = (((qla_hi & splat(15)) | ((qh_hi & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q1a = (((qlb & splat(15)) | (((qh_v >> splat(2)) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q1b = (((qlb_hi & splat(15)) | (((qh_hi >> splat(2)) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q2a = ((((qla >> splat(4)) & splat(15)) | (((qh_v >> splat(4)) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q2b = ((((qla_hi >> splat(4)) & splat(15)) | (((qh_hi >> splat(4)) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q3a = ((((qlb >> splat(4)) & splat(15)) | (((qh_v >> splat(6)) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+    let q3b = ((((qlb_hi >> splat(4)) & splat(15)) | (((qh_hi >> splat(6)) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+
+    let p0 = fma(q0a, b0a, q0b * b0b);
+    let p1 = fma(q1a, b1a, q1b * b1b);
+    let p2 = fma(q2a, b2a, q2b * b2b);
+    let p3 = fma(q3a, b3a, q3b * b3b);
+    let s0 = fma(p0, sc0, p1 * sc1);
+    let s1 = fma(p2, sc2, p3 * sc3);
+    return fma(s0 + s1, d_v, acc);
 }
 
 // Accumulate 1 Q6_K superblock from preloaded `ql_a`, `ql_b`, `qh_v`, `sw0`, `sw1`, `d`.
@@ -307,9 +323,11 @@ kernel mm_f32_w64_gemv(
                 let qh_sh_hi = qh_sh_lo | splat(1);
 
                 let mut sb_bytes: u32 = 144;
+                let mut hdr_off2 = select(hi_sb, splat(144), splat(0));
                 let mut q_off2 = select(hi_sb, splat(144 + 16), splat(16)) + (l32 << splat(2));
                 if const QUANT == "q5_k" {
                     sb_bytes = 176;
+                    hdr_off2 = select(hi_sb, splat(176), splat(0));
                     q_off2 = select(hi_sb, splat(176 + 48), splat(48)) + (l32 << splat(2));
                 }
 
@@ -326,7 +344,7 @@ kernel mm_f32_w64_gemv(
                     let mut sb: u32 = 0;
 
                     while sb + 2 <= n_sbs {
-                        // Load 512 F32 activations in 2 coalesced dwordx4 loads + hoist ALL 4 rows' weights!
+                        // Coalesced B loads + hoisted 4-row weights + L1$-coalesced dwordx4 headers (0 SMEM queue stalls!)
                         let (b_lo0, b_lo1, b_lo2, b_lo3) = vgather4_masked(pb_k, e_lo2, m_all, 0.0);
                         let (b_hi0, b_hi1, b_hi2, b_hi3) = vgather4_masked(pb_k + 32, e_lo2, m_all, 0.0);
                         let raw0 = vgather_masked(p0 as ptr<u32>, q_off2, m_all, 0);
@@ -334,46 +352,37 @@ kernel mm_f32_w64_gemv(
                         let raw2 = vgather_masked(p2 as ptr<u32>, q_off2, m_all, 0);
                         let raw3 = vgather_masked(p3 as ptr<u32>, q_off2, m_all, 0);
 
-                        let bsum_lo = (b_lo0 + b_lo1) + (b_lo2 + b_lo3);
-                        let bsum_hi = (b_hi0 + b_hi1) + (b_hi2 + b_hi3);
-
                         if const QUANT == "q4_k" {
-                            let h0a = load(p0 as ptr<u32>); let u00a = load((p0 + 4) as ptr<u32>); let u01a = load((p0 + 8) as ptr<u32>); let u02a = load((p0 + 12) as ptr<u32>);
-                            let h0b = load((p0 + 144) as ptr<u32>); let u00b = load((p0 + 148) as ptr<u32>); let u01b = load((p0 + 152) as ptr<u32>); let u02b = load((p0 + 156) as ptr<u32>);
-                            acc0 = eval_q4k_2sb(h0a, u00a, u01a, u02a, h0b, u00b, u01b, u02b, raw0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, acc0);
+                            let (h0, u00, u01, u02) = vgather4_masked(p0 as ptr<u32>, hdr_off2, m_all, 0);
+                            let (h1, u10, u11, u12) = vgather4_masked(p1 as ptr<u32>, hdr_off2, m_all, 0);
+                            let (h2, u20, u21, u22) = vgather4_masked(p2 as ptr<u32>, hdr_off2, m_all, 0);
+                            let (h3, u30, u31, u32) = vgather4_masked(p3 as ptr<u32>, hdr_off2, m_all, 0);
 
-                            let h1a = load(p1 as ptr<u32>); let u10a = load((p1 + 4) as ptr<u32>); let u11a = load((p1 + 8) as ptr<u32>); let u12a = load((p1 + 12) as ptr<u32>);
-                            let h1b = load((p1 + 144) as ptr<u32>); let u10b = load((p1 + 148) as ptr<u32>); let u11b = load((p1 + 152) as ptr<u32>); let u12b = load((p1 + 156) as ptr<u32>);
-                            acc1 = eval_q4k_2sb(h1a, u10a, u11a, u12a, h1b, u10b, u11b, u12b, raw1, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, acc1);
+                            let bsum_lo = (b_lo0 + b_lo1) + (b_lo2 + b_lo3);
+                            let bsum_hi = (b_hi0 + b_hi1) + (b_hi2 + b_hi3);
 
-                            let h2a = load(p2 as ptr<u32>); let u20a = load((p2 + 4) as ptr<u32>); let u21a = load((p2 + 8) as ptr<u32>); let u22a = load((p2 + 12) as ptr<u32>);
-                            let h2b = load((p2 + 144) as ptr<u32>); let u20b = load((p2 + 148) as ptr<u32>); let u21b = load((p2 + 152) as ptr<u32>); let u22b = load((p2 + 156) as ptr<u32>);
-                            acc2 = eval_q4k_2sb(h2a, u20a, u21a, u22a, h2b, u20b, u21b, u22b, raw2, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, acc2);
-
-                            let h3a = load(p3 as ptr<u32>); let u30a = load((p3 + 4) as ptr<u32>); let u31a = load((p3 + 8) as ptr<u32>); let u32a = load((p3 + 12) as ptr<u32>);
-                            let h3b = load((p3 + 144) as ptr<u32>); let u30b = load((p3 + 148) as ptr<u32>); let u31b = load((p3 + 152) as ptr<u32>); let u32b = load((p3 + 156) as ptr<u32>);
-                            acc3 = eval_q4k_2sb(h3a, u30a, u31a, u32a, h3b, u30b, u31b, u32b, raw3, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, acc3);
+                            acc0 = eval_q4k_2sb_v(h0, u00, u01, u02, raw0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, acc0);
+                            acc1 = eval_q4k_2sb_v(h1, u10, u11, u12, raw1, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, acc1);
+                            acc2 = eval_q4k_2sb_v(h2, u20, u21, u22, raw2, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, acc2);
+                            acc3 = eval_q4k_2sb_v(h3, u30, u31, u32, raw3, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, acc3);
                         } else {
                             let qh0 = vgather_masked(p0 as ptr<u32>, qh_off2, m_all, 0);
                             let qh1 = vgather_masked(p1 as ptr<u32>, qh_off2, m_all, 0);
                             let qh2 = vgather_masked(p2 as ptr<u32>, qh_off2, m_all, 0);
                             let qh3 = vgather_masked(p3 as ptr<u32>, qh_off2, m_all, 0);
 
-                            let h0a = load(p0 as ptr<u32>); let u00a = load((p0 + 4) as ptr<u32>); let u01a = load((p0 + 8) as ptr<u32>); let u02a = load((p0 + 12) as ptr<u32>);
-                            let h0b = load((p0 + 176) as ptr<u32>); let u00b = load((p0 + 180) as ptr<u32>); let u01b = load((p0 + 184) as ptr<u32>); let u02b = load((p0 + 188) as ptr<u32>);
-                            acc0 = eval_q5k_2sb(h0a, u00a, u01a, u02a, h0b, u00b, u01b, u02b, raw0, qh0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc0);
+                            let (h0, u00, u01, u02) = vgather4_masked(p0 as ptr<u32>, hdr_off2, m_all, 0);
+                            let (h1, u10, u11, u12) = vgather4_masked(p1 as ptr<u32>, hdr_off2, m_all, 0);
+                            let (h2, u20, u21, u22) = vgather4_masked(p2 as ptr<u32>, hdr_off2, m_all, 0);
+                            let (h3, u30, u31, u32) = vgather4_masked(p3 as ptr<u32>, hdr_off2, m_all, 0);
 
-                            let h1a = load(p1 as ptr<u32>); let u10a = load((p1 + 4) as ptr<u32>); let u11a = load((p1 + 8) as ptr<u32>); let u12a = load((p1 + 12) as ptr<u32>);
-                            let h1b = load((p1 + 176) as ptr<u32>); let u10b = load((p1 + 180) as ptr<u32>); let u11b = load((p1 + 184) as ptr<u32>); let u12b = load((p1 + 188) as ptr<u32>);
-                            acc1 = eval_q5k_2sb(h1a, u10a, u11a, u12a, h1b, u10b, u11b, u12b, raw1, qh1, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc1);
+                            let bsum_lo = (b_lo0 + b_lo1) + (b_lo2 + b_lo3);
+                            let bsum_hi = (b_hi0 + b_hi1) + (b_hi2 + b_hi3);
 
-                            let h2a = load(p2 as ptr<u32>); let u20a = load((p2 + 4) as ptr<u32>); let u21a = load((p2 + 8) as ptr<u32>); let u22a = load((p2 + 12) as ptr<u32>);
-                            let h2b = load((p2 + 176) as ptr<u32>); let u20b = load((p2 + 180) as ptr<u32>); let u21b = load((p2 + 184) as ptr<u32>); let u22b = load((p2 + 188) as ptr<u32>);
-                            acc2 = eval_q5k_2sb(h2a, u20a, u21a, u22a, h2b, u20b, u21b, u22b, raw2, qh2, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc2);
-
-                            let h3a = load(p3 as ptr<u32>); let u30a = load((p3 + 4) as ptr<u32>); let u31a = load((p3 + 8) as ptr<u32>); let u32a = load((p3 + 12) as ptr<u32>);
-                            let h3b = load((p3 + 176) as ptr<u32>); let u30b = load((p3 + 180) as ptr<u32>); let u31b = load((p3 + 184) as ptr<u32>); let u32b = load((p3 + 188) as ptr<u32>);
-                            acc3 = eval_q5k_2sb(h3a, u30a, u31a, u32a, h3b, u30b, u31b, u32b, raw3, qh3, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc3);
+                            acc0 = eval_q5k_2sb_v(h0, u00, u01, u02, raw0, qh0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc0);
+                            acc1 = eval_q5k_2sb_v(h1, u10, u11, u12, raw1, qh1, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc1);
+                            acc2 = eval_q5k_2sb_v(h2, u20, u21, u22, raw2, qh2, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc2);
+                            acc3 = eval_q5k_2sb_v(h3, u30, u31, u32, raw3, qh3, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc3);
                         }
                         p0 = p0 + sb_bytes * 2;
                         p1 = p1 + sb_bytes * 2;
@@ -418,14 +427,12 @@ kernel mm_f32_w64_gemv(
                                 let bsum_lo = (b_lo0 + b_lo1) + (b_lo2 + b_lo3);
                                 let bsum_hi = (b_hi0 + b_hi1) + (b_hi2 + b_hi3);
                                 if const QUANT == "q4_k" {
-                                    let ha = load(p0 as ptr<u32>); let u0a = load((p0 + 4) as ptr<u32>); let u1a = load((p0 + 8) as ptr<u32>); let u2a = load((p0 + 12) as ptr<u32>);
-                                    let hb = load((p0 + 144) as ptr<u32>); let u0b = load((p0 + 148) as ptr<u32>); let u1b = load((p0 + 152) as ptr<u32>); let u2b = load((p0 + 156) as ptr<u32>);
-                                    acc = eval_q4k_2sb(ha, u0a, u1a, u2a, hb, u0b, u1b, u2b, raw0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, acc);
+                                    let (h0, u00, u01, u02) = vgather4_masked(p0 as ptr<u32>, hdr_off2, m_all, 0);
+                                    acc = eval_q4k_2sb_v(h0, u00, u01, u02, raw0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, acc);
                                 } else {
                                     let qh0 = vgather_masked(p0 as ptr<u32>, qh_off2, m_all, 0);
-                                    let ha = load(p0 as ptr<u32>); let u0a = load((p0 + 4) as ptr<u32>); let u1a = load((p0 + 8) as ptr<u32>); let u2a = load((p0 + 12) as ptr<u32>);
-                                    let hb = load((p0 + 176) as ptr<u32>); let u0b = load((p0 + 180) as ptr<u32>); let u1b = load((p0 + 184) as ptr<u32>); let u2b = load((p0 + 188) as ptr<u32>);
-                                    acc = eval_q5k_2sb(ha, u0a, u1a, u2a, hb, u0b, u1b, u2b, raw0, qh0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_sb, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc);
+                                    let (h0, u00, u01, u02) = vgather4_masked(p0 as ptr<u32>, hdr_off2, m_all, 0);
+                                    acc = eval_q5k_2sb_v(h0, u00, u01, u02, raw0, qh0, b_lo0, b_lo1, b_lo2, b_lo3, bsum_lo, b_hi0, b_hi1, b_hi2, b_hi3, bsum_hi, hi_pair, sh_lo, sh_hi, qh_sh_lo, qh_sh_hi, acc);
                                 }
                                 p0 = p0 + sb_bytes * 2;
                                 pb_k = pb_k + 512;
@@ -448,6 +455,18 @@ kernel mm_f32_w64_gemv(
                 }
             } else if const QUANT == "q6_k" {
                 let n_sbs = k >> 8;
+                // 2-SB coalesced u16 layout (lanes 0..31 = sb, lanes 32..63 = sb+1; 2x fewer VMEM ops!)
+                let l32 = l & splat(31);
+                let h2 = l32 >> splat(4);        // 0..1 (128-elem half)
+                let j2 = l32 & splat(15);        // 0..15 (covers 2*j2 and 2*j2+1)
+                let sb_off = select(hi_sb, splat(210), splat(0));
+                let ql2_off = sb_off + (h2 << splat(6)) + (j2 << splat(1));
+                let qh2_off = sb_off + splat(128) + (h2 << splat(5)) + (j2 << splat(1));
+                let sw2_off = sb_off + splat(192) + (h2 << splat(3));
+                let sh2_hi16 = (j2 >> splat(3)) << splat(3);
+                let b2_off = (select(hi_sb, splat(256), splat(0)) + (h2 << splat(7)) + (j2 << splat(1))) << splat(2);
+
+                // 1-SB tail layout
                 let h = l >> splat(5);
                 let j = l & splat(31);
                 let ql_off = (h << splat(6)) | j;
@@ -465,49 +484,94 @@ kernel mm_f32_w64_gemv(
                     let mut acc2 = splat(0.0);
                     let mut acc3 = splat(0.0);
                     let mut pb_k = pb_col;
+                    let mut sb: u32 = 0;
 
-                    for sb in 0..n_sbs {
+                    while sb + 2 <= n_sbs {
+                        let b0a = vgather_masked(pb_k,      b2_off, m_all, 0.0);
+                        let b0b = vgather_masked(pb_k + 1,  b2_off, m_all, 0.0);
+                        let b1a = vgather_masked(pb_k + 32, b2_off, m_all, 0.0);
+                        let b1b = vgather_masked(pb_k + 33, b2_off, m_all, 0.0);
+                        let b2a = vgather_masked(pb_k + 64, b2_off, m_all, 0.0);
+                        let b2b = vgather_masked(pb_k + 65, b2_off, m_all, 0.0);
+                        let b3a = vgather_masked(pb_k + 96, b2_off, m_all, 0.0);
+                        let b3b = vgather_masked(pb_k + 97, b2_off, m_all, 0.0);
+
+                        // Hoist ALL 4 rows' u16 ql_a/ql_b/qh + scales + K$ f16 d-scales together!
+                        let qla0 = vgather_masked(p0 as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qlb0 = vgather_masked((p0 + 32) as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qh0  = vgather_masked(p0 as ptr<u16>, qh2_off, m_all, 0 as u16) as vec<u32>;
+                        let sw00 = vgather_masked(p0 as ptr<u32>, sw2_off, m_all, 0);
+                        let sw01 = vgather_masked((p0 + 4) as ptr<u32>, sw2_off, m_all, 0);
+
+                        let qla1 = vgather_masked(p1 as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qlb1 = vgather_masked((p1 + 32) as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qh1  = vgather_masked(p1 as ptr<u16>, qh2_off, m_all, 0 as u16) as vec<u32>;
+                        let sw10 = vgather_masked(p1 as ptr<u32>, sw2_off, m_all, 0);
+                        let sw11 = vgather_masked((p1 + 4) as ptr<u32>, sw2_off, m_all, 0);
+
+                        let qla2 = vgather_masked(p2 as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qlb2 = vgather_masked((p2 + 32) as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qh2  = vgather_masked(p2 as ptr<u16>, qh2_off, m_all, 0 as u16) as vec<u32>;
+                        let sw20 = vgather_masked(p2 as ptr<u32>, sw2_off, m_all, 0);
+                        let sw21 = vgather_masked((p2 + 4) as ptr<u32>, sw2_off, m_all, 0);
+
+                        let qla3 = vgather_masked(p3 as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qlb3 = vgather_masked((p3 + 32) as ptr<u16>, ql2_off, m_all, 0 as u16) as vec<u32>;
+                        let qh3  = vgather_masked(p3 as ptr<u16>, qh2_off, m_all, 0 as u16) as vec<u32>;
+                        let sw30 = vgather_masked(p3 as ptr<u32>, sw2_off, m_all, 0);
+                        let sw31 = vgather_masked((p3 + 4) as ptr<u32>, sw2_off, m_all, 0);
+
+                        let d0a = load((p0 + 208) as ptr<f16>); let d0b = load((p0 + 418) as ptr<f16>);
+                        let d1a = load((p1 + 208) as ptr<f16>); let d1b = load((p1 + 418) as ptr<f16>);
+                        let d2a = load((p2 + 208) as ptr<f16>); let d2b = load((p2 + 418) as ptr<f16>);
+                        let d3a = load((p3 + 208) as ptr<f16>); let d3b = load((p3 + 418) as ptr<f16>);
+
+                        acc0 = eval_q6k_2sb(d0a, d0b, hi_sb, qla0, qlb0, qh0, sw00, sw01, sh2_hi16, b0a, b0b, b1a, b1b, b2a, b2b, b3a, b3b, acc0);
+                        acc1 = eval_q6k_2sb(d1a, d1b, hi_sb, qla1, qlb1, qh1, sw10, sw11, sh2_hi16, b0a, b0b, b1a, b1b, b2a, b2b, b3a, b3b, acc1);
+                        acc2 = eval_q6k_2sb(d2a, d2b, hi_sb, qla2, qlb2, qh2, sw20, sw21, sh2_hi16, b0a, b0b, b1a, b1b, b2a, b2b, b3a, b3b, acc2);
+                        acc3 = eval_q6k_2sb(d3a, d3b, hi_sb, qla3, qlb3, qh3, sw30, sw31, sh2_hi16, b0a, b0b, b1a, b1b, b2a, b2b, b3a, b3b, acc3);
+
+                        p0 = p0 + 420; p1 = p1 + 420; p2 = p2 + 420; p3 = p3 + 420;
+                        pb_k = pb_k + 512;
+                        sb = sb + 2;
+                    }
+                    if sb < n_sbs {
                         let b0 = vgather_masked(pb_k, b_off0, m_all, 0.0);
                         let b1 = vgather_masked(pb_k + 32, b_off0, m_all, 0.0);
                         let b2 = vgather_masked(pb_k + 64, b_off0, m_all, 0.0);
                         let b3 = vgather_masked(pb_k + 96, b_off0, m_all, 0.0);
 
-                        // Hoist ALL 4 rows' ql_a, ql_b, qh, scales in parallel!
                         let qla0 = vgather_masked(p0, ql_off, m_all, 0) as vec<u32>;
                         let qlb0 = vgather_masked(p0 + 32, ql_off, m_all, 0) as vec<u32>;
                         let qh0  = vload(p0 + 128) as vec<u32>;
                         let sw00 = vgather_masked((p0 + 192) as ptr<u32>, sw_off, m_all, 0);
                         let sw01 = vgather_masked((p0 + 196) as ptr<u32>, sw_off, m_all, 0);
+                        let d0 = load((p0 + 208) as ptr<f16>);
+                        acc0 = eval_q6k_preloaded(d0, qla0, qlb0, qh0, sw00, sw01, sh_hi16, b0, b1, b2, b3, acc0);
 
                         let qla1 = vgather_masked(p1, ql_off, m_all, 0) as vec<u32>;
                         let qlb1 = vgather_masked(p1 + 32, ql_off, m_all, 0) as vec<u32>;
                         let qh1  = vload(p1 + 128) as vec<u32>;
                         let sw10 = vgather_masked((p1 + 192) as ptr<u32>, sw_off, m_all, 0);
                         let sw11 = vgather_masked((p1 + 196) as ptr<u32>, sw_off, m_all, 0);
+                        let d1 = load((p1 + 208) as ptr<f16>);
+                        acc1 = eval_q6k_preloaded(d1, qla1, qlb1, qh1, sw10, sw11, sh_hi16, b0, b1, b2, b3, acc1);
 
                         let qla2 = vgather_masked(p2, ql_off, m_all, 0) as vec<u32>;
                         let qlb2 = vgather_masked(p2 + 32, ql_off, m_all, 0) as vec<u32>;
                         let qh2  = vload(p2 + 128) as vec<u32>;
                         let sw20 = vgather_masked((p2 + 192) as ptr<u32>, sw_off, m_all, 0);
                         let sw21 = vgather_masked((p2 + 196) as ptr<u32>, sw_off, m_all, 0);
+                        let d2 = load((p2 + 208) as ptr<f16>);
+                        acc2 = eval_q6k_preloaded(d2, qla2, qlb2, qh2, sw20, sw21, sh_hi16, b0, b1, b2, b3, acc2);
 
                         let qla3 = vgather_masked(p3, ql_off, m_all, 0) as vec<u32>;
                         let qlb3 = vgather_masked(p3 + 32, ql_off, m_all, 0) as vec<u32>;
                         let qh3  = vload(p3 + 128) as vec<u32>;
                         let sw30 = vgather_masked((p3 + 192) as ptr<u32>, sw_off, m_all, 0);
                         let sw31 = vgather_masked((p3 + 196) as ptr<u32>, sw_off, m_all, 0);
-
-                        let d0 = load((p0 + 208) as ptr<f16>);
-                        acc0 = eval_q6k_preloaded(d0, qla0, qlb0, qh0, sw00, sw01, sh_hi16, b0, b1, b2, b3, acc0);
-                        let d1 = load((p1 + 208) as ptr<f16>);
-                        acc1 = eval_q6k_preloaded(d1, qla1, qlb1, qh1, sw10, sw11, sh_hi16, b0, b1, b2, b3, acc1);
-                        let d2 = load((p2 + 208) as ptr<f16>);
-                        acc2 = eval_q6k_preloaded(d2, qla2, qlb2, qh2, sw20, sw21, sh_hi16, b0, b1, b2, b3, acc2);
                         let d3 = load((p3 + 208) as ptr<f16>);
                         acc3 = eval_q6k_preloaded(d3, qla3, qlb3, qh3, sw30, sw31, sh_hi16, b0, b1, b2, b3, acc3);
-
-                        p0 = p0 + 210; p1 = p1 + 210; p2 = p2 + 210; p3 = p3 + 210;
-                        pb_k = pb_k + 256;
                     }
                     store(pc, reduce_sum(acc0));
                     store(pc + 1, reduce_sum(acc1));

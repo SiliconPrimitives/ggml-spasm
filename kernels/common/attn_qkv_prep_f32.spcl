@@ -51,7 +51,8 @@ kernel attn_qkv_prep_f32(
     pad0: u32,
     pad1: u32,
 ) {
-    shared buf: [f32; 512];
+    // +2 scratch slots (512..513) for clamped OOB lanes in vectorized RoPE rotation
+    shared buf: [f32; 514];
 
     // Pack per-head mode bits into ONE scalar `cfg`:
     //   bit 0: do_rms, bit 1: do_w, bit 2: do_rope, bits 3..4: dst_type, bits 5..7: fwht_code
@@ -107,75 +108,89 @@ kernel attn_qkv_prep_f32(
 
         if (flags & 512) == 0 {
             let pos_f = (load(pp) as f32) * freq_scale;
-            for i in 0..half {
-                let mut th_ext = pos_f * exp2(log2_th_scale * (i as f32));
-                if (flags & 128) != 0 {
-                    th_ext = th_ext * rcp(load(ptr_ff + i));
+            let has_ff = (flags & 128) != 0;
+            let has_yarn = (flags & 256) != 0;
+            let is_normal = (flags & 32768) != 0;
+            let ext_factor = bitcast_f32(p0);
+            let mscale_eff = bitcast_f32(p1);
+            let corr_low = bitcast_f32(p2);
+            let inv_corr_span = bitcast_f32(p3);
+
+            for base in 0..half step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(half);
+                let idxf = idx as vec<f32>;
+                let mut th_ext = splat(pos_f) * exp2(splat(log2_th_scale) * idxf);
+                if has_ff {
+                    th_ext = th_ext * rcp(vload_masked(ptr_ff + base, m, 1.0));
                 }
                 let mut th = th_ext;
-                if (flags & 256) != 0 {
-                    let ramp = 1.0 - min(max(((i as f32) - bitcast_f32(p2)) * bitcast_f32(p3), 0.0), 1.0);
-                    let th_int = th_ext * freq_scale;
-                    th = fma(ramp * bitcast_f32(p0), th_ext - th_int, th_int);
+                if has_yarn {
+                    let ramp = splat(1.0) - min(max((idxf - splat(corr_low)) * splat(inv_corr_span), splat(0.0)), splat(1.0));
+                    let th_int = th_ext * splat(freq_scale);
+                    th = fma(ramp * splat(ext_factor), th_ext - th_int, th_int);
                 }
-                let c_v = cos(th) * bitcast_f32(p1);
-                let s_v = sin(th) * bitcast_f32(p1);
-                let mut i0 = i;
-                let mut i1 = i + half;
-                if (flags & 32768) != 0 {
-                    i0 = i << 1;
-                    i1 = i0 + 1;
+                let c_v = cos(th) * splat(mscale_eff);
+                let s_v = sin(th) * splat(mscale_eff);
+                let mut i0 = idx;
+                let mut i1 = idx + splat(half);
+                if is_normal {
+                    i0 = idx << splat(1);
+                    i1 = i0 + splat(1);
                 }
-                let a = sload(buf, i0);
-                let b = sload(buf, i1);
-                sstore(buf, i0, a * c_v - b * s_v);
-                sstore(buf, i1, a * s_v + b * c_v);
+                let i0_s = select(m, i0, splat(512));
+                let i1_s = select(m, i1, splat(513));
+                let a = svload_at(buf, i0_s);
+                let b = svload_at(buf, i1_s);
+                svstore_at(buf, i0_s, fma(-b, s_v, a * c_v));
+                svstore_at(buf, i1_s, fma(a, s_v, b * c_v));
             }
         } else {
             let pos0 = (load(pp) as f32) * freq_scale;
             let pos1 = (load(byte_offset(pp, pos_plane_bytes)) as f32) * freq_scale;
             let pos2 = (load(byte_offset(pp, pos_plane_bytes * 2)) as f32) * freq_scale;
             let pos3 = (load(byte_offset(pp, pos_plane_bytes * 3)) as f32) * freq_scale;
+            let has_ff = (flags & 128) != 0;
+            let is_imrope = (flags & 1024) != 0;
+            let s01 = p0 + p1;
+            let s012 = s01 + p2;
+            let s0_3 = p0 * 3;
+            let s1_3 = p1 * 3;
+            let s2_3 = p2 * 3;
 
-            for i in 0..half {
-                let mut im = i;
+            for base in 0..half step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(half);
+                let mut im = select(m, idx, splat(0));
                 if p3 > 0 {
-                    while im >= p3 {
-                        im = im - p3;
+                    while mask_any(im >= splat(p3)) {
+                        im = select(im >= splat(p3), im - splat(p3), im);
                     }
                 }
-                let mut pos_sel = pos3;
-                if (flags & 1024) != 0 {
-                    let mut rem = im;
-                    while rem >= 3 {
-                        rem = rem - 3;
-                    }
-                    if (rem == 0) && (im < p0 * 3) {
-                        pos_sel = pos0;
-                    } else if (rem == 1) && (im < p1 * 3) {
-                        pos_sel = pos1;
-                    } else if (rem == 2) && (im < p2 * 3) {
-                        pos_sel = pos2;
-                    }
+                let mut pos_sel = splat(pos3);
+                if is_imrope {
+                    let q3 = mul_hi(im, splat(0xaaaaaaab)) >> splat(1);
+                    let rem = im - q3 * splat(3);
+                    pos_sel = select((rem == splat(0)) && (im < splat(s0_3)), splat(pos0), pos_sel);
+                    pos_sel = select((rem == splat(1)) && (im < splat(s1_3)), splat(pos1), pos_sel);
+                    pos_sel = select((rem == splat(2)) && (im < splat(s2_3)), splat(pos2), pos_sel);
                 } else {
-                    if im < p0 {
-                        pos_sel = pos0;
-                    } else if im < p0 + p1 {
-                        pos_sel = pos1;
-                    } else if im < p0 + p1 + p2 {
-                        pos_sel = pos2;
-                    }
+                    pos_sel = select(im < splat(s012), splat(pos2), pos_sel);
+                    pos_sel = select(im < splat(s01), splat(pos1), pos_sel);
+                    pos_sel = select(im < splat(p0), splat(pos0), pos_sel);
                 }
-                let mut th = pos_sel * exp2(log2_th_scale * (i as f32));
-                if (flags & 128) != 0 {
-                    th = th * rcp(load(ptr_ff + i));
+                let mut th = pos_sel * exp2(splat(log2_th_scale) * (idx as vec<f32>));
+                if has_ff {
+                    th = th * rcp(vload_masked(ptr_ff + base, m, 1.0));
                 }
                 let c_v = cos(th);
                 let s_v = sin(th);
-                let a = sload(buf, i);
-                let b = sload(buf, i + half);
-                sstore(buf, i, a * c_v - b * s_v);
-                sstore(buf, i + half, a * s_v + b * c_v);
+                let i0_s = select(m, idx, splat(512));
+                let i1_s = select(m, idx + splat(half), splat(513));
+                let a = svload_at(buf, i0_s);
+                let b = svload_at(buf, i1_s);
+                svstore_at(buf, i0_s, fma(-b, s_v, a * c_v));
+                svstore_at(buf, i1_s, fma(a, s_v, b * c_v));
             }
         }
     }

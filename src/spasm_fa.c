@@ -179,9 +179,23 @@ enum ggml_status op_flash_attn_ext_ex(
             }
         }
 
+        struct spasm_kslot * kd_dec = SPASM_KD(bctx, "fa_gen", "IS_LARGE_D=0");
+        if (arch_is_gcn5(bctx->dev_ctx->arch) &&
+            !has_bias &&
+            k_tid == 0 && v_tid == 0 &&
+            (flags & 4096u) == 0u &&
+            ((dk == 64u && dv == 64u) || (dk == 128u && dv == 128u) || (dk == 256u && dv == 256u))) {
+            const char * defs_d = (dk == 64u) ? "D_HEAD=64" : (dk == 128u ? "D_HEAD=128" : "D_HEAD=256");
+            struct spasm_kslot * kd_fast = SPASM_KD(bctx, "fa_w64_decode_f16", defs_d);
+            if (kd_fast != NULL) {
+                kd_dec = kd_fast;
+            }
+        }
+
         const uint64_t base_wgs = (uint64_t)nq * (uint64_t)hq * (uint64_t)b;
         uint32_t n_splits = 1u;
-        if (nkv >= 256u && base_wgs < 256u) {
+        const uint32_t min_split_nkv = (arch_is_gcn5(bctx->dev_ctx->arch) && base_wgs >= 28u) ? 1024u : 256u;
+        if (nkv >= min_split_nkv && base_wgs < 256u) {
             const uint32_t target_wgs = (nkv >= 4096u) ? 512u : 256u;
             uint32_t max_by_kv = nkv / 64u;
             if (max_by_kv > 64u) max_by_kv = 64u;
@@ -205,7 +219,7 @@ enum ggml_status op_flash_attn_ext_ex(
                 ka_sp.partial_bytes = partial_bytes;
 
                 enum ggml_status st = dispatch_async(
-                    bctx, SPASM_KD(bctx, "fa_gen", "IS_LARGE_D=0"),
+                    bctx, kd_dec,
                     nq * n_splits * 128u, hq, b,
                     128u, 1u, 1u,
                     0u, &ka_sp, sizeof(ka_sp)
@@ -222,7 +236,7 @@ enum ggml_status op_flash_attn_ext_ex(
             }
         }
         return dispatch_async(
-            bctx, SPASM_KD(bctx, "fa_gen", "IS_LARGE_D=0"),
+            bctx, kd_dec,
             nq * 128u, hq, b,
             128u, 1u, 1u,
             0u, &ka, sizeof(ka)

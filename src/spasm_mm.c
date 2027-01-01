@@ -152,16 +152,22 @@ static enum ggml_status op_mul_mat_portable(
             src1->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
             (uint64_t)M * 4u <= (uint64_t)UINT32_MAX &&
             (uint64_t)N * (uint64_t)dst->nb[1] <= (uint64_t)UINT32_MAX;
+        const bool use_w64_128x64 =
+            can_w64_gemm &&
+            M >= 128 &&
+            src0->nb[1] <= (size_t)(UINT32_MAX / 128u);
         struct spasm_kslot * w64_kern = NULL;
-        bool is_gemm_64x64 = false;
+        uint32_t gemm_bm = 0u;
         if (can_w64_gemm) {
+            const char * kname = use_w64_128x64 ? "mm_fp16x2_w64_128x64" : "mm_fp16x2_w64_64x64";
+            const uint32_t cand_bm = use_w64_128x64 ? 128u : 64u;
             switch (src0->type) {
-                case GGML_TYPE_Q4_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q4_k"); is_gemm_64x64 = true; } break;
-                case GGML_TYPE_Q5_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q5_k"); is_gemm_64x64 = true; } break;
-                case GGML_TYPE_Q6_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q6_k"); is_gemm_64x64 = true; } break;
-                case GGML_TYPE_Q8_0: if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q8_0"); is_gemm_64x64 = true; } break;
-                case GGML_TYPE_Q4_0: if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q4_0"); is_gemm_64x64 = true; } break;
-                case GGML_TYPE_F16:  if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=f16");  is_gemm_64x64 = true; } break;
+                case GGML_TYPE_Q4_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, kname, "QUANT=q4_k"); gemm_bm = cand_bm; } break;
+                case GGML_TYPE_Q5_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, kname, "QUANT=q5_k"); gemm_bm = cand_bm; } break;
+                case GGML_TYPE_Q6_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, kname, "QUANT=q6_k"); gemm_bm = cand_bm; } break;
+                case GGML_TYPE_Q8_0: if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, kname, "QUANT=q8_0"); gemm_bm = cand_bm; } break;
+                case GGML_TYPE_Q4_0: if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, kname, "QUANT=q4_0"); gemm_bm = cand_bm; } break;
+                case GGML_TYPE_F16:  if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, kname, "QUANT=f16");  gemm_bm = cand_bm; } break;
                 default: break;
             }
         }
@@ -177,8 +183,9 @@ static enum ggml_status op_mul_mat_portable(
             }
         }
         if (w64_kern != NULL) {
-            const uint32_t wg_x = is_gemm_64x64 ? 256u : 128u;
-            const uint32_t bm   = is_gemm_64x64 ? 64u  : 8u;
+            const bool is_gemm = (gemm_bm != 0u);
+            const uint32_t wg_x = is_gemm ? 256u : 128u;
+            const uint32_t bm   = is_gemm ? gemm_bm : 8u;
             const uint32_t gx   = (((uint32_t)M + bm - 1u) / bm) * wg_x;
             for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                 const int64_t i03 = i3 / r3;
@@ -200,7 +207,7 @@ static enum ggml_status op_mul_mat_portable(
                         .n        = (uint32_t)chunk_n,
                         .ptr_bias = 0u,
                     };
-                    const uint32_t gy = is_gemm_64x64 ? (((uint32_t)chunk_n + 63u) / 64u) : (uint32_t)chunk_n;
+                    const uint32_t gy = is_gemm ? (((uint32_t)chunk_n + 63u) / 64u) : (uint32_t)chunk_n;
                     enum ggml_status st = dispatch_async(
                         bctx, w64_kern,
                         gx, gy, (uint32_t)src1->ne[2],

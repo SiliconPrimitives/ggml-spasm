@@ -1,0 +1,311 @@
+// Portable Wave64 (`W == 64`) Register-Resident FlashAttention-2 Decode Kernel for F16 KV + F32 Q
+// Drop-in ABI match for `fa_gen` (`ka_flash_attn`) supporting mask, ALiBi, softcap, sinks, and split-KV.
+// Defines: D_HEAD = 64 | 128 | 256
+// Geometry: @waves(4) -> on Wave64 (gfx90c): NUM_WAVES = 2 (128 threads/WG), ~20-28 VGPRs, 2.1 KiB LDS!
+// Launch: grid = (nq * n_splits * 128, hq, b), wg = (128, 1, 1)
+
+include "inc/reduce.spcl";
+
+const D_HEAD: u32 = 128;
+
+fn udiv_u32_d(num: u32, den: u32) -> u32 {
+    let mut q = ((num as f32) * rcp(den as f32)) as u32;
+    let mut prod = q * den;
+    if num < prod {
+        q = q - 1;
+        prod = prod - den;
+    }
+    if (num - prod) >= den {
+        q = q + 1;
+    }
+    return q;
+}
+
+@waves(4)
+kernel fa_w64_decode_f16(
+    ptr_q: ptr<u8>,
+    ptr_k: ptr<u8>,
+    ptr_v: ptr<u8>,
+    ptr_mask: ptr<f16>,
+    ptr_sinks: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    dk: u32,
+    dv: u32,
+    nq: u32,
+    nkv: u32,
+    hq: u32,
+    rk2: u32,
+    rv2: u32,
+    rk3: u32,
+    rv3: u32,
+    hm: u32,
+    bm: u32,
+    flags: u32,
+    scale: f32,
+    logit_softcap: f32,
+    alibi_k0: f32,
+    alibi_k1: f32,
+    n_head_log2: u32,
+    q_nb1: u32,
+    q_nb2: u32,
+    q_nb3: u32,
+    k_nb1: u32,
+    k_nb2: u32,
+    k_nb3: u32,
+    v_nb1: u32,
+    v_nb2: u32,
+    v_nb3: u32,
+    m_nb1: u32,
+    m_nb2: u32,
+    m_nb3: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    dst_nb3: u32,
+    n_splits: u32,
+    split_kv: u32,
+    partial_bytes: u32,
+    pad: u32,
+    ptr_bias_tbl: ptr<f32>,
+    ptr_bias_idx: ptr<u32>,
+    bt_nb1: u32,
+    bt_nb2: u32,
+    bi_nb1: u32,
+    pad2: u32,
+) {
+    if const W == 64 {
+        // 2 waves x D_HEAD f32 + wave m/l + wg scalars -> <= 2.1 KiB LDS!
+        shared o_acc: [f32; 512];
+        shared w_m: [f32; 2];
+        shared w_l: [f32; 2];
+        shared wg_f: [f32; 1];
+        shared wg_u: [u32; 2];
+
+        let wid = wave_id(); // 0..1
+        let mut iq1 = gid.x;
+        let mut split_id: u32 = 0;
+        let is_split = (flags & 64) != 0;
+        if is_split {
+            iq1 = udiv_u32_d(gid.x, n_splits);
+            split_id = gid.x - iq1 * n_splits;
+        }
+
+        if wid == 0 {
+            let mut slope: f32 = 1.0;
+            if (flags & 8) != 0 {
+                if gid.y < n_head_log2 {
+                    slope = exp2(alibi_k0 * ((gid.y + 1) as f32));
+                } else {
+                    slope = exp2(alibi_k1 * (((gid.y - n_head_log2) * 2 + 1) as f32));
+                }
+            }
+            sstore(wg_f, 0, slope);
+            let mut s_st: u32 = 0;
+            let mut s_en = nkv;
+            if is_split {
+                s_st = split_id * split_kv;
+                s_en = s_st + split_kv;
+                if s_en > nkv {
+                    s_en = nkv;
+                }
+            }
+            sstore(wg_u, 0, s_st);
+            sstore(wg_u, 1, s_en);
+        }
+        barrier();
+
+        let pq = byte_offset(ptr_q, mul_wide(iq1, q_nb1) + mul_wide(gid.y, q_nb2) + mul_wide(gid.z, q_nb3)) as ptr<f32>;
+        let pk_base = byte_offset(ptr_k, mul_wide(udiv_u32_d(gid.y, rk2), k_nb2) + mul_wide(udiv_u32_d(gid.z, rk3), k_nb3));
+        let pv_base = byte_offset(ptr_v, mul_wide(udiv_u32_d(gid.y, rv2), v_nb2) + mul_wide(udiv_u32_d(gid.z, rv3), v_nb3));
+
+        let has_mask = (flags & 1) != 0;
+        let has_softcap = (flags & 2) != 0;
+        let mut pm = ptr_mask;
+        if has_mask {
+            let im2 = gid.y - udiv_u32_d(gid.y, hm) * hm;
+            let im3 = gid.z - udiv_u32_d(gid.z, bm) * bm;
+            pm = byte_offset(ptr_mask, mul_wide(iq1, m_nb1) + mul_wide(im2, m_nb2) + mul_wide(im3, m_nb3));
+        }
+
+        let mut pd = byte_offset(ptr_dst, mul_wide(gid.y, dst_nb1) + mul_wide(iq1, dst_nb2) + mul_wide(gid.z, dst_nb3));
+        if is_split {
+            let slot = ((gid.z * hq + gid.y) * nq + iq1) * n_splits + split_id;
+            pd = byte_offset(ptr_dst, mul_wide(slot, partial_bytes));
+        }
+
+        let q0 = vload(pq);
+        let mut q1 = splat(0.0);
+        let mut q2 = splat(0.0);
+        let mut q3 = splat(0.0);
+        if const D_HEAD >= 128 {
+            q1 = vload(pq + 64);
+        }
+        if const D_HEAD == 256 {
+            q2 = vload(pq + 128);
+            q3 = vload(pq + 192);
+        }
+
+        let mut o0 = splat(0.0);
+        let mut o1 = splat(0.0);
+        let mut o2 = splat(0.0);
+        let mut o3 = splat(0.0);
+        let mut m_val: f32 = bitcast_f32(0xff800000);
+        let mut l_val: f32 = 0.0;
+
+        let slope = sload(wg_f, 0);
+        let ik_start = sload(wg_u, 0);
+        let ik_end = sload(wg_u, 1);
+        let neg_inf = bitcast_f32(0xff800000);
+        let mut chunk = ik_start;
+
+        while chunk < ik_end {
+            let mut chunk_end = chunk + 64;
+            if chunk_end > ik_end {
+                chunk_end = ik_end;
+            }
+            let mut chunk_active = true;
+            if has_mask {
+                let m_in = (splat(chunk) + lane_id()) < splat(chunk_end);
+                let mv64 = vload_masked(pm + chunk, m_in, neg_inf);
+                chunk_active = mask_any(m_in && (bitcast_u32(mv64) != splat(0xff800000)));
+            }
+            if chunk_active {
+                let mut ik = chunk + wid;
+                let mut pk_f = byte_offset(pk_base, mul_wide(ik, k_nb1)) as ptr<f16>;
+                let mut pv_f = byte_offset(pv_base, mul_wide(ik, v_nb1)) as ptr<f16>;
+                let k_step = k_nb1 * 2;
+                let v_step = v_nb1 * 2;
+
+                while ik < chunk_end {
+                    let mut skip = false;
+                    let mut bias_sum: f32 = 0.0;
+                    if has_mask {
+                        let mv = load(pm + ik);
+                        if bitcast_u32(mv) == 0xff800000 {
+                            skip = true;
+                        } else {
+                            bias_sum = mv * slope;
+                        }
+                    }
+                    if !skip {
+                        let k0 = vload(pk_f);
+                        let mut dot = q0 * k0;
+                        if const D_HEAD >= 128 {
+                            let k1 = vload(pk_f + 64);
+                            dot = fma(q1, k1, dot);
+                        }
+                        if const D_HEAD == 256 {
+                            let k2 = vload(pk_f + 128);
+                            let k3 = vload(pk_f + 192);
+                            dot = fma(q3, k3, fma(q2, k2, dot));
+                        }
+                        let mut s = reduce_sum(dot) * scale;
+                        if has_softcap {
+                            s = logit_softcap * tanh(s);
+                        }
+                        s = s + bias_sum;
+
+                        if bitcast_u32(s) != 0xff800000 {
+                            let m_new = max(m_val, s);
+                            let mut alpha: f32 = 0.0;
+                            if bitcast_u32(m_val) != 0xff800000 {
+                                alpha = exp(m_val - m_new);
+                            }
+                            let p = exp(s - m_new);
+                            l_val = fma(l_val, alpha, p);
+                            m_val = m_new;
+
+                            let va = splat(alpha);
+                            let vp = splat(p);
+                            let v0 = vload(pv_f);
+                            if const D_HEAD == 64 {
+                                o0 = fma(vp, v0, o0 * va);
+                            } else if const D_HEAD == 128 {
+                                let v1 = vload(pv_f + 64);
+                                o0 = fma(vp, v0, o0 * va);
+                                o1 = fma(vp, v1, o1 * va);
+                            } else {
+                                let v1 = vload(pv_f + 64);
+                                let v2 = vload(pv_f + 128);
+                                let v3 = vload(pv_f + 192);
+                                o0 = fma(vp, v0, o0 * va);
+                                o1 = fma(vp, v1, o1 * va);
+                                o2 = fma(vp, v2, o2 * va);
+                                o3 = fma(vp, v3, o3 * va);
+                            }
+                        }
+                    }
+                    ik = ik + 2;
+                    pk_f = byte_offset(pk_f, k_step);
+                    pv_f = byte_offset(pv_f, v_step);
+                }
+            }
+            chunk = chunk_end;
+        }
+
+        // Merge 2 waves via LDS
+        let ob = wid * 256;
+        svstore(o_acc, ob, o0);
+        if const D_HEAD >= 128 {
+            svstore(o_acc, ob + 64, o1);
+        }
+        if const D_HEAD == 256 {
+            svstore(o_acc, ob + 128, o2);
+            svstore(o_acc, ob + 192, o3);
+        }
+        sstore(w_m, wid, m_val);
+        sstore(w_l, wid, l_val);
+        barrier();
+
+        if wid == 0 {
+            let m0 = sload(w_m, 0);
+            let m1 = sload(w_m, 1);
+            let l0 = sload(w_l, 0);
+            let l1 = sload(w_l, 1);
+
+            let mut m_tot: f32 = bitcast_f32(0xff800000);
+            if l0 > 0.0 { m_tot = max(m_tot, m0); }
+            if l1 > 0.0 { m_tot = max(m_tot, m1); }
+
+            let mut l_tot: f32 = 0.0;
+            if (!is_split) && ((flags & 4) != 0) {
+                let sink_val = load(ptr_sinks + gid.y);
+                m_tot = max(m_tot, sink_val);
+                l_tot = exp(sink_val - m_tot);
+            }
+            let mut sc0: f32 = 0.0;
+            if l0 > 0.0 {
+                sc0 = exp(m0 - m_tot);
+                l_tot = fma(l0, sc0, l_tot);
+            }
+            let mut sc1: f32 = 0.0;
+            if l1 > 0.0 {
+                sc1 = exp(m1 - m_tot);
+                l_tot = fma(l1, sc1, l_tot);
+            }
+
+            let mut norm: f32 = 1.0;
+            let mut out_p = pd;
+            if is_split {
+                store(pd, m_tot);
+                store(pd + 1, l_tot);
+                out_p = pd + 2;
+            } else {
+                norm = 0.0;
+                if l_tot > 0.0 {
+                    norm = 1.0 / l_tot;
+                }
+            }
+            let vs0 = splat(sc0 * norm);
+            let vs1 = splat(sc1 * norm);
+
+            vstore(out_p, fma(svload(o_acc, 256), vs1, o0 * vs0));
+            if const D_HEAD >= 128 {
+                vstore(out_p + 64, fma(svload(o_acc, 320), vs1, o1 * vs0));
+            }
+            if const D_HEAD == 256 {
+                vstore(out_p + 128, fma(svload(o_acc, 384), vs1, o2 * vs0));
+                vstore(out_p + 192, fma(svload(o_acc, 448), vs1, o3 * vs0));
+            }
+        }
+    }
+}

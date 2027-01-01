@@ -3,11 +3,13 @@
 //
 // Geometry: @waves(8) -> on Wave64 (gfx90c): NUM_WAVES = 4 (256 threads/WG), 2x2 wave grid:
 //   - BM = 64 rows, BN = 64 cols, BK = 64 elems (= 32 packed f16x2 u32s)
-//   - 16-lane-per-row 100% coalesced staging for both A and B (4 hoisted rows/thread)
-//   - Each Wave64 computes 32x32 (8x8 lanes x 4x4 thread tile = 16 FP32 accumulators/lane)
-//   - 17.0 KiB LDS (sm_a: 64x34 u32, sm_b: 64x34 u32, stride-34 avoids ds_read_b128 bank conflicts)
+//   - 19.25 KiB LDS total -> 3 WGs/CU (12 Wave64s/CU = 3 Wave64s/SIMD at <= 84 VGPRs):
+//       * sm_a, sm_b: 64 x 36 u32 (36 mod 32 = 4 -> 0-way bank conflicts on every ds_read_b128!)
+//       * sm_hdr: 64 x 4 u32 (1 KiB) + sm_d: 64 f32 (256 B) for once-per-superblock K-quant headers
+//   - Fully hoisted DRAM bursts (all 4 B cols + all 4 A rows behind one s_waitcnt vmcnt(0))
+//   - Clamped in-bounds offsets + all-true `m_all` mask -> zero EXEC mask overhead inside the K loop
+//   - Interleaved double-buffered B LDS prefetch in inner MMA loop (hides ds_read_b128 behind 15 hfma2s)
 //   - Reads F32 activations directly (zero activation quantization pass!)
-//   - 512 `v_pk_fma_f16` (2048 FLOPs) per BK=64 tile, folded into FP32 every 64 elements.
 //
 // Defines: QUANT = "q4_k" | "q5_k" | "q6_k" | "q8_0" | "q4_0" | "f16"
 // Launch: grid = (ceil(M / 64) * 256, ceil(N / 64), ne12), wg = (256, 1, 1)
@@ -34,9 +36,13 @@ kernel mm_fp16x2_w64_64x64(
     ptr_bias: ptr<f32>,
 ) {
     if const HAS_FP16_2X && (W == 64) {
-        // 17.0 KiB LDS total (stride 34 u32 = 32 active + 2 pad)
-        shared sm_a: [u32; 2176];
-        shared sm_b: [u32; 2176];
+        // 20.0 KiB LDS total -> 3 WGs/CU (12 Wave64s/CU):
+        //   sm_a, sm_b: 64 x 36 u32 (stride 36 -> 0-way bank conflicts on every ds_read_b128!)
+        //   sm_hdr, sm_hdr2: 256 u32 each (1 KiB) for once-per-superblock pre-unpacked scales
+        shared sm_a: [u32; 2304];
+        shared sm_b: [u32; 2304];
+        shared sm_hdr: [u32; 256];
+        shared sm_hdr2: [u32; 256];
 
         let head = gid.z;
         let head_a = gqa_head_a(head, r2_shift);
@@ -48,11 +54,12 @@ kernel mm_fp16x2_w64_64x64(
         let wm = wid >> 1;             // 0..1 (2 waves on M)
         let wn = wid & 1;              // 0..1 (2 waves on N)
         let l = lane_id();             // 0..63
+        let m_all = l < splat(64);
         let tid = splat(wid * 64) + l; // 0..255
 
-        // Coalesced 16-lane-per-row staging: 16 rows x 16 lanes = 256 threads, loop 4x for 64 rows!
+        // Coalesced 16-lane-per-row staging: 16 rows x 16 lanes = 256 threads, 4 rows/thread = 64 rows
         let st_r0 = tid >> splat(4); // 0..15
-        let st_c = tid & splat(15);  // 0..15 (16 contiguous lanes along K!)
+        let st_c = tid & splat(15);  // 0..15 (16 contiguous lanes along K)
 
         let row_base = gid.x * 64;
         let col_base = gid.y * 64;
@@ -62,293 +69,514 @@ kernel mm_fp16x2_w64_64x64(
         let pa_tile = byte_offset(base_a, mul_wide(safe_a0, nb01));
         let pb_tile = byte_offset(base_b, mul_wide(safe_b0, nb11));
 
-        // Precompute 4 row/col masks and byte offsets for the 4 hoisted staging rows
-        let ok_a0 = (splat(row_base) + st_r0) < splat(m);
-        let ok_a1 = (splat(row_base + 16) + st_r0) < splat(m);
-        let ok_a2 = (splat(row_base + 32) + st_r0) < splat(m);
-        let ok_a3 = (splat(row_base + 48) + st_r0) < splat(m);
-        let oa0 = select(ok_a0, st_r0, splat(0)) * splat(nb01);
-        let oa1 = select(ok_a1, st_r0 + splat(16), splat(0)) * splat(nb01);
-        let oa2 = select(ok_a2, st_r0 + splat(32), splat(0)) * splat(nb01);
-        let oa3 = select(ok_a3, st_r0 + splat(48), splat(0)) * splat(nb01);
+        // Clamped strictly in-bounds row/col byte offsets (OOB rows/cols read safe row 0; epilogue masks stores)
+        let mut a_c_off = splat(0);
+        if const (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q6_k") {
+            a_c_off = st_c << splat(1); // 2 bytes/lane x 16 lanes = 32 contiguous bytes
+        } else if const QUANT == "f16" {
+            a_c_off = st_c << splat(3); // 8 bytes/lane x 16 lanes = 128 contiguous bytes
+        }
+        let oa0 = select((splat(row_base) + st_r0) < splat(m), st_r0, splat(0)) * splat(nb01) + a_c_off;
+        let oa1 = select((splat(row_base + 16) + st_r0) < splat(m), st_r0 + splat(16), splat(0)) * splat(nb01) + a_c_off;
+        let oa2 = select((splat(row_base + 32) + st_r0) < splat(m), st_r0 + splat(32), splat(0)) * splat(nb01) + a_c_off;
+        let oa3 = select((splat(row_base + 48) + st_r0) < splat(m), st_r0 + splat(48), splat(0)) * splat(nb01) + a_c_off;
 
-        let ok_b0 = (splat(col_base) + st_r0) < splat(n);
-        let ok_b1 = (splat(col_base + 16) + st_r0) < splat(n);
-        let ok_b2 = (splat(col_base + 32) + st_r0) < splat(n);
-        let ok_b3 = (splat(col_base + 48) + st_r0) < splat(n);
-        let bk_off = st_c << splat(4); // st_c * 4 f32s * 4B = 16B stride across 16 contiguous lanes!
-        let ob0 = select(ok_b0, st_r0, splat(0)) * splat(nb11) + bk_off;
-        let ob1 = select(ok_b1, st_r0 + splat(16), splat(0)) * splat(nb11) + bk_off;
-        let ob2 = select(ok_b2, st_r0 + splat(32), splat(0)) * splat(nb11) + bk_off;
-        let ob3 = select(ok_b3, st_r0 + splat(48), splat(0)) * splat(nb11) + bk_off;
+        let bk_off = st_c << splat(4); // st_c * 16B (4 f32s/lane x 16 contiguous lanes = 256B burst)
+        let ob0 = select((splat(col_base) + st_r0) < splat(n), st_r0, splat(0)) * splat(nb11) + bk_off;
+        let ob1 = select((splat(col_base + 16) + st_r0) < splat(n), st_r0 + splat(16), splat(0)) * splat(nb11) + bk_off;
+        let ob2 = select((splat(col_base + 32) + st_r0) < splat(n), st_r0 + splat(32), splat(0)) * splat(nb11) + bk_off;
+        let ob3 = select((splat(col_base + 48) + st_r0) < splat(n), st_r0 + splat(48), splat(0)) * splat(nb11) + bk_off;
 
-        // Shared write offsets (stride 34 u32)
-        let sm_row0 = st_r0 * splat(34);
+        // Shared write offsets (stride 36 u32 -> 16 rows = 576 u32)
+        let sm_row0 = st_r0 * splat(36);
         let sm_b_off0 = sm_row0 + (st_c << splat(1));
         let sm_a_off0 = sm_row0 + st_c;
 
-        // Compute thread tile: 8x8 lanes per Wave64, each lane computes 4x4 outputs (stride 8)
-        let lr = l & splat(7);
-        let lc = l >> splat(3);
-        let r_sm0 = (splat(wm * 32) + lr) * splat(34);
-        let c_sm0 = (splat(wn * 32) + lc) * splat(34);
+        // Once-per-superblock header staging offsets (256 threads = 64 rows x 4 u32 words)
+        let hdr_row = tid >> splat(2); // 0..63
+        let hdr_w_off = (tid & splat(3)) << splat(2);
+        let hdr_off = select((splat(row_base) + hdr_row) < splat(m), hdr_row, splat(0)) * splat(nb01) + hdr_w_off;
+
+        // Compute thread tile: 8x8 lanes per Wave64, each lane computes 4x4 outputs (stride 8 rows/cols = 288 u32)
+        let r_sm0 = (splat(wm * 32) + (l & splat(7))) * splat(36);
+        let c_sm0 = (splat(wn * 32) + (l >> splat(3))) * splat(36);
 
         let mut c00 = splat(0.0); let mut c01 = splat(0.0); let mut c02 = splat(0.0); let mut c03 = splat(0.0);
         let mut c10 = splat(0.0); let mut c11 = splat(0.0); let mut c12 = splat(0.0); let mut c13 = splat(0.0);
         let mut c20 = splat(0.0); let mut c21 = splat(0.0); let mut c22 = splat(0.0); let mut c23 = splat(0.0);
         let mut c30 = splat(0.0); let mut c31 = splat(0.0); let mut c32 = splat(0.0); let mut c33 = splat(0.0);
 
-        let n_k64 = k >> 6;
         let mut pb_cur = pb_tile;
-        let mut pa_cur = pa_tile;
 
-        for kb in 0..n_k64 {
-            // ---- Coalesced B staging: 4 hoisted dwordx4 loads (16 contiguous lanes = 256B burst!) ----
-            let (b00, b01, b02, b03) = vgather4_masked(pb_cur, ob0, ok_b0, 0.0);
-            let (b10, b11, b12, b13) = vgather4_masked(pb_cur, ob1, ok_b1, 0.0);
-            let (b20, b21, b22, b23) = vgather4_masked(pb_cur, ob2, ok_b2, 0.0);
-            let (b30, b31, b32, b33) = vgather4_masked(pb_cur, ob3, ok_b3, 0.0);
-            svstore_at(sm_b, sm_b_off0,                   pack_f16x2(b00, b01));
-            svstore_at(sm_b, sm_b_off0 + splat(1),        pack_f16x2(b02, b03));
-            svstore_at(sm_b, sm_b_off0 + splat(544),      pack_f16x2(b10, b11));
-            svstore_at(sm_b, sm_b_off0 + splat(545),      pack_f16x2(b12, b13));
-            svstore_at(sm_b, sm_b_off0 + splat(1088),     pack_f16x2(b20, b21));
-            svstore_at(sm_b, sm_b_off0 + splat(1089),     pack_f16x2(b22, b23));
-            svstore_at(sm_b, sm_b_off0 + splat(1632),     pack_f16x2(b30, b31));
-            svstore_at(sm_b, sm_b_off0 + splat(1633),     pack_f16x2(b32, b33));
-            pb_cur = pb_cur + 64;
+        if const (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q6_k") {
+            let n_sbs = k >> 8;
+            let mut sb_bytes: u32 = 144;
+            let mut qs_base: u32 = 16;
+            if const QUANT == "q5_k" {
+                sb_bytes = 176;
+                qs_base = 48;
+            }
+            if const QUANT == "q6_k" {
+                sb_bytes = 210;
+            }
+            let mut p_sb = pa_tile;
 
-            // ---- Coalesced A staging (64 rows x 64 elems -> 64 x 32 packed f16x2 in sm_a) ----
-            if const (QUANT == "q4_k") || (QUANT == "q5_k") {
-                let sb = kb >> 2;
-                let pair = kb & 3;
-                let mut sb_bytes: u32 = 144;
-                let mut qs_base: u32 = 16;
-                if const QUANT == "q5_k" {
-                    sb_bytes = 176;
-                    qs_base = 48;
-                }
-                let p_sb = pa_tile + sb * sb_bytes;
-                let p_qs = p_sb + qs_base + pair * 32;
-                let q_c = st_c << splat(1); // 2 bytes/lane x 16 lanes = 32 contiguous bytes!
-                let sh_lo = splat((pair & 1) * 16);
-                let sh_hi = splat((pair & 1) * 16 + 8);
-                let hsh_lo = splat(pair * 2);
-                let hsh_hi = splat(pair * 2 + 1);
-
-                @unroll for ri in 0..4 {
-                    let mut oa = oa0;
-                    let mut oka = ok_a0;
-                    if const ri == 1 { oa = oa1; oka = ok_a1; }
-                    if const ri == 2 { oa = oa2; oka = ok_a2; }
-                    if const ri == 3 { oa = oa3; oka = ok_a3; }
-
-                    let (ha_u, ua0, ua1, ua2) = vgather4_masked(p_sb as ptr<u32>, oa, oka, 0);
-                    let raw16 = vgather_masked(p_qs as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-
+            for sb in 0..n_sbs {
+                // ---- Stage & pre-unpack ALL 64 rows' superblock headers ONCE per 256 K-elements ----
+                if const (QUANT == "q4_k") || (QUANT == "q5_k") {
+                    let hw = vgather_masked(p_sb as ptr<u32>, hdr_off, m_all, 0);
+                    svstore_at(sm_hdr, tid, hw);
+                    barrier();
+                    // Each of the 4 threads per row pre-unpacks its own pair's (dl_lo, dl_hi) & (nml_lo, nml_hi)!
+                    let (ha_u, ua0, ua1, ua2) = svload4_at(sm_hdr, tid & splat(252));
                     let da = unpack_f16x2_lo(ha_u);
                     let dma = unpack_f16x2_hi(ha_u);
-                    let mut sc_w = splat(0);
-                    let mut mv_w = splat(0);
-                    if pair < 2 {
-                        sc_w = ua0 & splat(0x3f3f3f3f);
-                        mv_w = ua1 & splat(0x3f3f3f3f);
+                    let hi_p = (tid & splat(2)) != splat(0);
+                    let odd_p = (tid & splat(1)) != splat(0);
+                    let sc_w0 = select(
+                        hi_p,
+                        (ua2 & splat(0x0f0f0f0f)) | ((ua0 >> splat(2)) & splat(0x30303030)),
+                        ua0 & splat(0x3f3f3f3f),
+                    );
+                    let mv_w0 = select(
+                        hi_p,
+                        ((ua2 >> splat(4)) & splat(0x0f0f0f0f)) | ((ua1 >> splat(2)) & splat(0x30303030)),
+                        ua1 & splat(0x3f3f3f3f),
+                    );
+                    let sc_w = select(odd_p, sc_w0 >> splat(16), sc_w0);
+                    let mv_w = select(odd_p, mv_w0 >> splat(16), mv_w0);
+                    let dl_pk = pack_f16x2(
+                        da * ((sc_w & splat(0xff)) as vec<f32>),
+                        da * (((sc_w >> splat(8)) & splat(0xff)) as vec<f32>),
+                    );
+                    let nml_pk = pack_f16x2(
+                        -(dma * ((mv_w & splat(0xff)) as vec<f32>)),
+                        -(dma * (((mv_w >> splat(8)) & splat(0xff)) as vec<f32>)),
+                    );
+                    barrier();
+                    svstore_at(sm_hdr, tid, dl_pk);
+                    svstore_at(sm_hdr2, tid, nml_pk);
+                } else {
+                    // Q6_K: 256 threads load 64x4 u32 scales into sm_hdr and 64 f16 d-scales into sm_hdr2 (replicated x4 for shared hdr_pair index)
+                    let sw = vgather_masked((p_sb + 192) as ptr<u32>, hdr_off, m_all, 0);
+                    let dv = vgather_masked((p_sb + 208) as ptr<f16>, hdr_off - ((tid & splat(3)) << splat(2)), m_all, 0.0);
+                    svstore_at(sm_hdr, tid, sw);
+                    svstore_at(sm_hdr2, tid, bitcast_u32(dv));
+                }
+                barrier();
+
+                // Accumulate packed f16x2 across all 4 pairs (= 256 elems), fold into FP32 ONCE per superblock!
+                let mut h00 = splat(0); let mut h01 = splat(0); let mut h02 = splat(0); let mut h03 = splat(0);
+                let mut h10 = splat(0); let mut h11 = splat(0); let mut h12 = splat(0); let mut h13 = splat(0);
+                let mut h20 = splat(0); let mut h21 = splat(0); let mut h22 = splat(0); let mut h23 = splat(0);
+                let mut h30 = splat(0); let mut h31 = splat(0); let mut h32 = splat(0); let mut h33 = splat(0);
+
+                for pair in 0..4 {
+                    // ---- 1. Hoist ALL 4 B quads + ALL 4 rows of A behind ONE vmcnt(0)! ----
+                    let (b00, b01, b02, b03) = vgather4_masked(pb_cur, ob0, m_all, 0.0);
+                    let (b10, b11, b12, b13) = vgather4_masked(pb_cur, ob1, m_all, 0.0);
+                    let (b20, b21, b22, b23) = vgather4_masked(pb_cur, ob2, m_all, 0.0);
+                    let (b30, b31, b32, b33) = vgather4_masked(pb_cur, ob3, m_all, 0.0);
+                    pb_cur = pb_cur + 64;
+
+                    if const (QUANT == "q4_k") || (QUANT == "q5_k") {
+                        let p_qs = p_sb + qs_base + pair * 32;
+                        let raw0 = vgather_masked(p_qs as ptr<u16>, oa0, m_all, 0 as u16) as vec<u32>;
+                        let raw1 = vgather_masked(p_qs as ptr<u16>, oa1, m_all, 0 as u16) as vec<u32>;
+                        let raw2 = vgather_masked(p_qs as ptr<u16>, oa2, m_all, 0 as u16) as vec<u32>;
+                        let raw3 = vgather_masked(p_qs as ptr<u16>, oa3, m_all, 0 as u16) as vec<u32>;
+
+                        let mut qh0 = splat(0);
+                        let mut qh1 = splat(0);
+                        let mut qh2 = splat(0);
+                        let mut qh3 = splat(0);
+                        if const QUANT == "q5_k" {
+                            let p_qh = (p_sb + 16) as ptr<u16>;
+                            qh0 = vgather_masked(p_qh, oa0, m_all, 0 as u16) as vec<u32>;
+                            qh1 = vgather_masked(p_qh, oa1, m_all, 0 as u16) as vec<u32>;
+                            qh2 = vgather_masked(p_qh, oa2, m_all, 0 as u16) as vec<u32>;
+                            qh3 = vgather_masked(p_qh, oa3, m_all, 0 as u16) as vec<u32>;
+                        }
+
+                        // Pack & store B to sm_b (stride 36)
+                        svstore_at(sm_b, sm_b_off0,               pack_f16x2(b00, b01));
+                        svstore_at(sm_b, sm_b_off0 + splat(1),    pack_f16x2(b02, b03));
+                        svstore_at(sm_b, sm_b_off0 + splat(576),  pack_f16x2(b10, b11));
+                        svstore_at(sm_b, sm_b_off0 + splat(577),  pack_f16x2(b12, b13));
+                        svstore_at(sm_b, sm_b_off0 + splat(1152), pack_f16x2(b20, b21));
+                        svstore_at(sm_b, sm_b_off0 + splat(1153), pack_f16x2(b22, b23));
+                        svstore_at(sm_b, sm_b_off0 + splat(1728), pack_f16x2(b30, b31));
+                        svstore_at(sm_b, sm_b_off0 + splat(1729), pack_f16x2(b32, b33));
+
+                        // Hoist all 4 rows' pre-unpacked packed-f16x2 scales from LDS behind ONE lgkmcnt(0)!
+                        let hdr_pair = ((tid >> splat(4)) << splat(2)) + splat(pair);
+                        let dl_pk0 = svload_at(sm_hdr,  hdr_pair);
+                        let nm_pk0 = svload_at(sm_hdr2, hdr_pair);
+                        let dl_pk1 = svload_at(sm_hdr,  hdr_pair + splat(64));
+                        let nm_pk1 = svload_at(sm_hdr2, hdr_pair + splat(64));
+                        let dl_pk2 = svload_at(sm_hdr,  hdr_pair + splat(128));
+                        let nm_pk2 = svload_at(sm_hdr2, hdr_pair + splat(128));
+                        let dl_pk3 = svload_at(sm_hdr,  hdr_pair + splat(192));
+                        let nm_pk3 = svload_at(sm_hdr2, hdr_pair + splat(192));
+
+                        let hsh_lo = splat(pair * 2);
+                        let hsh_hi = splat(pair * 2 + 1);
+
+                        @unroll for ri in 0..4 {
+                            let mut raw16 = raw0;
+                            let mut qh16 = qh0;
+                            let mut dl_pk = dl_pk0;
+                            let mut nm_pk = nm_pk0;
+                            if const ri == 1 { raw16 = raw1; qh16 = qh1; dl_pk = dl_pk1; nm_pk = nm_pk1; }
+                            if const ri == 2 { raw16 = raw2; qh16 = qh2; dl_pk = dl_pk2; nm_pk = nm_pk2; }
+                            if const ri == 3 { raw16 = raw3; qh16 = qh3; dl_pk = dl_pk3; nm_pk = nm_pk3; }
+
+                            let dl_lo = unpack_f16x2_lo(dl_pk);
+                            let dl_hi = unpack_f16x2_hi(dl_pk);
+                            let nml_lo = unpack_f16x2_lo(nm_pk);
+                            let nml_hi = unpack_f16x2_hi(nm_pk);
+
+                            let mut q_lo0 = raw16 & splat(15);
+                            let mut q_hi0 = (raw16 >> splat(4)) & splat(15);
+                            let mut q_lo1 = (raw16 >> splat(8)) & splat(15);
+                            let mut q_hi1 = raw16 >> splat(12);
+                            if const QUANT == "q5_k" {
+                                let h0 = qh16 & splat(0xff);
+                                let h1 = qh16 >> splat(8);
+                                q_lo0 = q_lo0 | (((h0 >> hsh_lo) & splat(1)) << splat(4));
+                                q_hi0 = q_hi0 | (((h0 >> hsh_hi) & splat(1)) << splat(4));
+                                q_lo1 = q_lo1 | (((h1 >> hsh_lo) & splat(1)) << splat(4));
+                                q_hi1 = q_hi1 | (((h1 >> hsh_hi) & splat(1)) << splat(4));
+                            }
+                            let dst_lo = sm_a_off0 + splat(ri * 576);
+                            svstore_at(sm_a, dst_lo,            pack_f16x2(fma(q_lo0 as vec<f32>, dl_lo, nml_lo), fma(q_lo1 as vec<f32>, dl_lo, nml_lo)));
+                            svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(fma(q_hi0 as vec<f32>, dl_hi, nml_hi), fma(q_hi1 as vec<f32>, dl_hi, nml_hi)));
+                        }
                     } else {
-                        sc_w = (ua2 & splat(0x0f0f0f0f)) | ((ua0 >> splat(2)) & splat(0x30303030));
-                        mv_w = ((ua2 >> splat(4)) & splat(0x0f0f0f0f)) | ((ua1 >> splat(2)) & splat(0x30303030));
+                        // Q6_K: hoist B + rows 0..1 together, flush B, then rows 2..3
+                        let h = pair >> 1;
+                        let hi_q = pair & 1;
+                        let p_ql0 = (p_sb + h * 64) as ptr<u16>;
+                        let p_ql1 = (p_sb + h * 64 + 32) as ptr<u16>;
+                        let p_qh  = (p_sb + 128 + h * 32) as ptr<u16>;
+
+                        let ql0_0 = vgather_masked(p_ql0, oa0, m_all, 0 as u16) as vec<u32>;
+                        let ql1_0 = vgather_masked(p_ql1, oa0, m_all, 0 as u16) as vec<u32>;
+                        let qh_0  = vgather_masked(p_qh,  oa0, m_all, 0 as u16) as vec<u32>;
+                        let ql0_1 = vgather_masked(p_ql0, oa1, m_all, 0 as u16) as vec<u32>;
+                        let ql1_1 = vgather_masked(p_ql1, oa1, m_all, 0 as u16) as vec<u32>;
+                        let qh_1  = vgather_masked(p_qh,  oa1, m_all, 0 as u16) as vec<u32>;
+
+                        svstore_at(sm_b, sm_b_off0,               pack_f16x2(b00, b01));
+                        svstore_at(sm_b, sm_b_off0 + splat(1),    pack_f16x2(b02, b03));
+                        svstore_at(sm_b, sm_b_off0 + splat(576),  pack_f16x2(b10, b11));
+                        svstore_at(sm_b, sm_b_off0 + splat(577),  pack_f16x2(b12, b13));
+                        svstore_at(sm_b, sm_b_off0 + splat(1152), pack_f16x2(b20, b21));
+                        svstore_at(sm_b, sm_b_off0 + splat(1153), pack_f16x2(b22, b23));
+                        svstore_at(sm_b, sm_b_off0 + splat(1728), pack_f16x2(b30, b31));
+                        svstore_at(sm_b, sm_b_off0 + splat(1729), pack_f16x2(b32, b33));
+
+                        let ql0_2 = vgather_masked(p_ql0, oa2, m_all, 0 as u16) as vec<u32>;
+                        let ql1_2 = vgather_masked(p_ql1, oa2, m_all, 0 as u16) as vec<u32>;
+                        let qh_2  = vgather_masked(p_qh,  oa2, m_all, 0 as u16) as vec<u32>;
+                        let ql0_3 = vgather_masked(p_ql0, oa3, m_all, 0 as u16) as vec<u32>;
+                        let ql1_3 = vgather_masked(p_ql1, oa3, m_all, 0 as u16) as vec<u32>;
+                        let qh_3  = vgather_masked(p_qh,  oa3, m_all, 0 as u16) as vec<u32>;
+
+                        let lsh = splat(hi_q * 4);
+                        let hsh0 = splat(hi_q * 4);
+                        let hsh1 = splat(hi_q * 4 + 2);
+                        let hdr_pair = ((tid >> splat(4)) << splat(2)) + splat(pair);
+                        let is_hi8 = (tid & splat(8)) != splat(0);
+
+                        @unroll for ri in 0..4 {
+                            let d = bitcast_f32(svload_at(sm_hdr2, hdr_pair + splat(ri * 64)));
+                            let sc_word = svload_at(sm_hdr, hdr_pair + splat(ri * 64));
+                            let sc_b = select(is_hi8, sc_word >> splat(8), sc_word);
+                            let sc0 = (((sc_b << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+                            let sc1 = (((sc_b << splat(8)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+                            let dl0 = d * sc0;
+                            let dl1 = d * sc1;
+
+                            let mut ql0 = ql0_0;
+                            let mut ql1 = ql1_0;
+                            let mut qh  = qh_0;
+                            if const ri == 1 { ql0 = ql0_1; ql1 = ql1_1; qh = qh_1; }
+                            if const ri == 2 { ql0 = ql0_2; ql1 = ql1_2; qh = qh_2; }
+                            if const ri == 3 { ql0 = ql0_3; ql1 = ql1_3; qh = qh_3; }
+
+                            let q0_0 = ((((ql0 >> lsh) & splat(15)) | (((qh >> hsh0) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+                            let q0_1 = (((((ql0 >> splat(8)) >> lsh) & splat(15)) | ((((qh >> splat(8)) >> hsh0) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+                            let q1_0 = ((((ql1 >> lsh) & splat(15)) | (((qh >> hsh1) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+                            let q1_1 = (((((ql1 >> splat(8)) >> lsh) & splat(15)) | ((((qh >> splat(8)) >> hsh1) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
+
+                            let dst_lo = sm_a_off0 + splat(ri * 576);
+                            svstore_at(sm_a, dst_lo,            pack_f16x2(q0_0 * dl0, q0_1 * dl0));
+                            svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q1_0 * dl1, q1_1 * dl1));
+                        }
                     }
-                    let dl_lo = da * (((sc_w >> sh_lo) & splat(0xff)) as vec<f32>);
-                    let dl_hi = da * (((sc_w >> sh_hi) & splat(0xff)) as vec<f32>);
-                    let nml_lo = -(dma * (((mv_w >> sh_lo) & splat(0xff)) as vec<f32>));
-                    let nml_hi = -(dma * (((mv_w >> sh_hi) & splat(0xff)) as vec<f32>));
 
-                    let mut q_lo0 = raw16 & splat(15);
-                    let mut q_hi0 = (raw16 >> splat(4)) & splat(15);
-                    let mut q_lo1 = (raw16 >> splat(8)) & splat(15);
-                    let mut q_hi1 = raw16 >> splat(12);
-                    if const QUANT == "q5_k" {
-                        let qh16 = vgather_masked((p_sb + 16) as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-                        let h0 = qh16 & splat(0xff);
-                        let h1 = qh16 >> splat(8);
-                        q_lo0 = q_lo0 | (((h0 >> hsh_lo) & splat(1)) << splat(4));
-                        q_hi0 = q_hi0 | (((h0 >> hsh_hi) & splat(1)) << splat(4));
-                        q_lo1 = q_lo1 | (((h1 >> hsh_lo) & splat(1)) << splat(4));
-                        q_hi1 = q_hi1 | (((h1 >> hsh_hi) & splat(1)) << splat(4));
+                    barrier();
+
+                    // ---- 2. Inner 4x4 Packed-FP16x2 MMA (0-way bank conflicts + double-buffered B prefetch!) ----
+                    @unroll for kp in 0..8 {
+                        let k4 = splat(kp * 4);
+                        let (a0_0, a0_1, a0_2, a0_3) = svload4_at(sm_a, r_sm0 + k4);
+                        let (a1_0, a1_1, a1_2, a1_3) = svload4_at(sm_a, r_sm0 + splat(288) + k4);
+                        let (a2_0, a2_1, a2_2, a2_3) = svload4_at(sm_a, r_sm0 + splat(576) + k4);
+                        let (a3_0, a3_1, a3_2, a3_3) = svload4_at(sm_a, r_sm0 + splat(864) + k4);
+
+                        let (b0_0, b0_1, b0_2, b0_3) = svload4_at(sm_b, c_sm0 + k4);
+                        h00 = hfma2(a0_0, b0_0, h00);
+                        let (b1_0, b1_1, b1_2, b1_3) = svload4_at(sm_b, c_sm0 + splat(288) + k4);
+                        h10 = hfma2(a1_0, b0_0, h10); h20 = hfma2(a2_0, b0_0, h20); h30 = hfma2(a3_0, b0_0, h30);
+                        h00 = hfma2(a0_1, b0_1, h00); h10 = hfma2(a1_1, b0_1, h10); h20 = hfma2(a2_1, b0_1, h20); h30 = hfma2(a3_1, b0_1, h30);
+                        h00 = hfma2(a0_2, b0_2, h00); h10 = hfma2(a1_2, b0_2, h10); h20 = hfma2(a2_2, b0_2, h20); h30 = hfma2(a3_2, b0_2, h30);
+                        h00 = hfma2(a0_3, b0_3, h00); h10 = hfma2(a1_3, b0_3, h10); h20 = hfma2(a2_3, b0_3, h20); h30 = hfma2(a3_3, b0_3, h30);
+
+                        h01 = hfma2(a0_0, b1_0, h01);
+                        let (b2_0, b2_1, b2_2, b2_3) = svload4_at(sm_b, c_sm0 + splat(576) + k4);
+                        h11 = hfma2(a1_0, b1_0, h11); h21 = hfma2(a2_0, b1_0, h21); h31 = hfma2(a3_0, b1_0, h31);
+                        h01 = hfma2(a0_1, b1_1, h01); h11 = hfma2(a1_1, b1_1, h11); h21 = hfma2(a2_1, b1_1, h21); h31 = hfma2(a3_1, b1_1, h31);
+                        h01 = hfma2(a0_2, b1_2, h01); h11 = hfma2(a1_2, b1_2, h11); h21 = hfma2(a2_2, b1_2, h21); h31 = hfma2(a3_2, b1_2, h31);
+                        h01 = hfma2(a0_3, b1_3, h01); h11 = hfma2(a1_3, b1_3, h11); h21 = hfma2(a2_3, b1_3, h21); h31 = hfma2(a3_3, b1_3, h31);
+
+                        h02 = hfma2(a0_0, b2_0, h02);
+                        let (b3_0, b3_1, b3_2, b3_3) = svload4_at(sm_b, c_sm0 + splat(864) + k4);
+                        h12 = hfma2(a1_0, b2_0, h12); h22 = hfma2(a2_0, b2_0, h22); h32 = hfma2(a3_0, b2_0, h32);
+                        h02 = hfma2(a0_1, b2_1, h02); h12 = hfma2(a1_1, b2_1, h12); h22 = hfma2(a2_1, b2_1, h22); h32 = hfma2(a3_1, b2_1, h32);
+                        h02 = hfma2(a0_2, b2_2, h02); h12 = hfma2(a1_2, b2_2, h12); h22 = hfma2(a2_2, b2_2, h22); h32 = hfma2(a3_2, b2_2, h32);
+                        h02 = hfma2(a0_3, b2_3, h02); h12 = hfma2(a1_3, b2_3, h12); h22 = hfma2(a2_3, b2_3, h22); h32 = hfma2(a3_3, b2_3, h32);
+
+                        h03 = hfma2(a0_0, b3_0, h03); h13 = hfma2(a1_0, b3_0, h13); h23 = hfma2(a2_0, b3_0, h23); h33 = hfma2(a3_0, b3_0, h33);
+                        h03 = hfma2(a0_1, b3_1, h03); h13 = hfma2(a1_1, b3_1, h13); h23 = hfma2(a2_1, b3_1, h23); h33 = hfma2(a3_1, b3_1, h33);
+                        h03 = hfma2(a0_2, b3_2, h03); h13 = hfma2(a1_2, b3_2, h13); h23 = hfma2(a2_2, b3_2, h23); h33 = hfma2(a3_2, b3_2, h33);
+                        h03 = hfma2(a0_3, b3_3, h03); h13 = hfma2(a1_3, b3_3, h13); h23 = hfma2(a2_3, b3_3, h23); h33 = hfma2(a3_3, b3_3, h33);
                     }
-                    let dst_lo = sm_a_off0 + splat(ri * 544);
-                    svstore_at(sm_a, dst_lo,            pack_f16x2(fma(q_lo0 as vec<f32>, dl_lo, nml_lo), fma(q_lo1 as vec<f32>, dl_lo, nml_lo)));
-                    svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(fma(q_hi0 as vec<f32>, dl_hi, nml_hi), fma(q_hi1 as vec<f32>, dl_hi, nml_hi)));
+
+                    barrier();
                 }
-            } else if const QUANT == "q6_k" {
-                let sb = kb >> 2;
-                let pair = kb & 3;
-                let h = pair >> 1;      // 0..1 (which 128-elem half)
-                let hi_q = pair & 1;    // 0 -> qi=0,1 (lo nib); 1 -> qi=2,3 (hi nib)
-                let p_sb = pa_tile + sb * 210;
-                let q_c = st_c << splat(1); // 2 bytes/lane x 16 lanes = 32 contiguous bytes!
-                let sc_half = st_c >> splat(3); // 0 for elems 0..15, 1 for elems 16..31
-                let lsh = splat(hi_q * 4);
-                let hsh0 = splat(hi_q * 4);
-                let hsh1 = splat(hi_q * 4 + 2);
 
-                @unroll for ri in 0..4 {
-                    let mut oa = oa0;
-                    let mut oka = ok_a0;
-                    if const ri == 1 { oa = oa1; oka = ok_a1; }
-                    if const ri == 2 { oa = oa2; oka = ok_a2; }
-                    if const ri == 3 { oa = oa3; oka = ok_a3; }
+                // Fold packed f16x2 accumulators into FP32 ONCE per 256-elem superblock!
+                c00 = c00 + unpack_f16x2_lo(h00) + unpack_f16x2_hi(h00);
+                c01 = c01 + unpack_f16x2_lo(h01) + unpack_f16x2_hi(h01);
+                c02 = c02 + unpack_f16x2_lo(h02) + unpack_f16x2_hi(h02);
+                c03 = c03 + unpack_f16x2_lo(h03) + unpack_f16x2_hi(h03);
+                c10 = c10 + unpack_f16x2_lo(h10) + unpack_f16x2_hi(h10);
+                c11 = c11 + unpack_f16x2_lo(h11) + unpack_f16x2_hi(h11);
+                c12 = c12 + unpack_f16x2_lo(h12) + unpack_f16x2_hi(h12);
+                c13 = c13 + unpack_f16x2_lo(h13) + unpack_f16x2_hi(h13);
+                c20 = c20 + unpack_f16x2_lo(h20) + unpack_f16x2_hi(h20);
+                c21 = c21 + unpack_f16x2_lo(h21) + unpack_f16x2_hi(h21);
+                c22 = c22 + unpack_f16x2_lo(h22) + unpack_f16x2_hi(h22);
+                c23 = c23 + unpack_f16x2_lo(h23) + unpack_f16x2_hi(h23);
+                c30 = c30 + unpack_f16x2_lo(h30) + unpack_f16x2_hi(h30);
+                c31 = c31 + unpack_f16x2_lo(h31) + unpack_f16x2_hi(h31);
+                c32 = c32 + unpack_f16x2_lo(h32) + unpack_f16x2_hi(h32);
+                c33 = c33 + unpack_f16x2_lo(h33) + unpack_f16x2_hi(h33);
 
-                    let d = vgather_masked((p_sb + 208) as ptr<f16>, oa, oka, 0.0);
-                    let sc0 = (vgather_masked((p_sb + 192 + pair * 4) as ptr<i8>, oa + sc_half, oka, 0 as i8) as vec<i32>) as vec<f32>;
-                    let sc1 = (vgather_masked((p_sb + 192 + pair * 4 + 2) as ptr<i8>, oa + sc_half, oka, 0 as i8) as vec<i32>) as vec<f32>;
-                    let dl0 = d * sc0;
-                    let dl1 = d * sc1;
-
-                    let ql0 = vgather_masked((p_sb + h * 64) as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-                    let ql1 = vgather_masked((p_sb + h * 64 + 32) as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-                    let qh  = vgather_masked((p_sb + 128 + h * 32) as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-
-                    let q0_0 = ((((ql0 >> lsh) & splat(15)) | (((qh >> hsh0) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
-                    let q0_1 = (((((ql0 >> splat(8)) >> lsh) & splat(15)) | ((((qh >> splat(8)) >> hsh0) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
-                    let q1_0 = ((((ql1 >> lsh) & splat(15)) | (((qh >> hsh1) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
-                    let q1_1 = (((((ql1 >> splat(8)) >> lsh) & splat(15)) | ((((qh >> splat(8)) >> hsh1) & splat(3)) << splat(4))) as vec<f32>) - splat(32.0);
-
-                    let dst_lo = sm_a_off0 + splat(ri * 544);
-                    svstore_at(sm_a, dst_lo,            pack_f16x2(q0_0 * dl0, q0_1 * dl0));
-                    svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q1_0 * dl1, q1_1 * dl1));
-                }
-            } else if const QUANT == "q8_0" {
-                let q_c = st_c << splat(1); // 2 i8s/lane x 16 lanes = 32 contiguous bytes
-                @unroll for ri in 0..4 {
-                    let mut oa = oa0;
-                    let mut oka = ok_a0;
-                    if const ri == 1 { oa = oa1; oka = ok_a1; }
-                    if const ri == 2 { oa = oa2; oka = ok_a2; }
-                    if const ri == 3 { oa = oa3; oka = ok_a3; }
-
-                    let d0 = vgather_masked(pa_cur as ptr<f16>, oa, oka, 0.0);
-                    let d1 = vgather_masked((pa_cur + 34) as ptr<f16>, oa, oka, 0.0);
-                    let w0 = vgather_masked((pa_cur + 2) as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-                    let w1 = vgather_masked((pa_cur + 36) as ptr<u16>, oa + q_c, oka, 0 as u16) as vec<u32>;
-                    let q00 = (((w0 << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
-                    let q01 = (((w0 << splat(16)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
-                    let q10 = (((w1 << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
-                    let q11 = (((w1 << splat(16)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
-
-                    let dst_lo = sm_a_off0 + splat(ri * 544);
-                    svstore_at(sm_a, dst_lo,            pack_f16x2(q00 * d0, q01 * d0));
-                    svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q10 * d1, q11 * d1));
-                }
-                pa_cur = pa_cur + 68;
-            } else if const QUANT == "q4_0" {
-                let is_hi = (st_c >> splat(3)) != splat(0);
-                let b_c = (st_c & splat(7)) << splat(1); // 2 bytes/lane x 8 lanes = 16 contiguous bytes
-                let nsh = select(is_hi, splat(4), splat(0));
-                @unroll for ri in 0..4 {
-                    let mut oa = oa0;
-                    let mut oka = ok_a0;
-                    if const ri == 1 { oa = oa1; oka = ok_a1; }
-                    if const ri == 2 { oa = oa2; oka = ok_a2; }
-                    if const ri == 3 { oa = oa3; oka = ok_a3; }
-
-                    let d0 = vgather_masked(pa_cur as ptr<f16>, oa, oka, 0.0);
-                    let d1 = vgather_masked((pa_cur + 18) as ptr<f16>, oa, oka, 0.0);
-                    let w0 = vgather_masked((pa_cur + 2) as ptr<u16>, oa + b_c, oka, 0 as u16) as vec<u32>;
-                    let w1 = vgather_masked((pa_cur + 20) as ptr<u16>, oa + b_c, oka, 0 as u16) as vec<u32>;
-                    let q00 = (((w0 >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
-                    let q01 = ((((w0 >> splat(8)) >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
-                    let q10 = (((w1 >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
-                    let q11 = ((((w1 >> splat(8)) >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
-
-                    let dst_lo = sm_a_off0 + splat(ri * 544);
-                    svstore_at(sm_a, dst_lo,            pack_f16x2(q00 * d0, q01 * d0));
-                    svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q10 * d1, q11 * d1));
-                }
-                pa_cur = pa_cur + 36;
-            } else {
-                // F16: 16 contiguous lanes x 2 u32 (8B) = 128B coalesced burst!
-                let f_c = st_c << splat(3); // st_c * 8B
-                let h00 = vgather_masked(pa_cur as ptr<u32>, oa0 + f_c, ok_a0, 0);
-                let h01 = vgather_masked((pa_cur + 4) as ptr<u32>, oa0 + f_c, ok_a0, 0);
-                let h10 = vgather_masked(pa_cur as ptr<u32>, oa1 + f_c, ok_a1, 0);
-                let h11 = vgather_masked((pa_cur + 4) as ptr<u32>, oa1 + f_c, ok_a1, 0);
-                let h20 = vgather_masked(pa_cur as ptr<u32>, oa2 + f_c, ok_a2, 0);
-                let h21 = vgather_masked((pa_cur + 4) as ptr<u32>, oa2 + f_c, ok_a2, 0);
-                let h30 = vgather_masked(pa_cur as ptr<u32>, oa3 + f_c, ok_a3, 0);
-                let h31 = vgather_masked((pa_cur + 4) as ptr<u32>, oa3 + f_c, ok_a3, 0);
-                svstore_at(sm_a, sm_b_off0,               h00);
-                svstore_at(sm_a, sm_b_off0 + splat(1),    h01);
-                svstore_at(sm_a, sm_b_off0 + splat(544),  h10);
-                svstore_at(sm_a, sm_b_off0 + splat(545),  h11);
-                svstore_at(sm_a, sm_b_off0 + splat(1088), h20);
-                svstore_at(sm_a, sm_b_off0 + splat(1089), h21);
-                svstore_at(sm_a, sm_b_off0 + splat(1632), h30);
-                svstore_at(sm_a, sm_b_off0 + splat(1633), h31);
-                pa_cur = pa_cur + 128;
+                p_sb = p_sb + sb_bytes;
             }
+        } else {
+            // Q8_0, Q4_0, F16: 64-elem tile loop with fully hoisted B + A loads
+            let n_k64 = k >> 6;
+            let mut pa_cur = pa_tile;
 
-            barrier();
+            for kb in 0..n_k64 {
+                let (b00, b01, b02, b03) = vgather4_masked(pb_cur, ob0, m_all, 0.0);
+                let (b10, b11, b12, b13) = vgather4_masked(pb_cur, ob1, m_all, 0.0);
+                let (b20, b21, b22, b23) = vgather4_masked(pb_cur, ob2, m_all, 0.0);
+                let (b30, b31, b32, b33) = vgather4_masked(pb_cur, ob3, m_all, 0.0);
+                pb_cur = pb_cur + 64;
 
-            // ---- Inner 4x4 Packed-FP16x2 (`hfma2` / `v_pk_fma_f16`) MMA over BK = 64 (32 f16x2) ----
-            let mut h00 = splat(0); let mut h01 = splat(0); let mut h02 = splat(0); let mut h03 = splat(0);
-            let mut h10 = splat(0); let mut h11 = splat(0); let mut h12 = splat(0); let mut h13 = splat(0);
-            let mut h20 = splat(0); let mut h21 = splat(0); let mut h22 = splat(0); let mut h23 = splat(0);
-            let mut h30 = splat(0); let mut h31 = splat(0); let mut h32 = splat(0); let mut h33 = splat(0);
+                if const QUANT == "q8_0" {
+                    let q_c = st_c << splat(1);
+                    let d0_0 = vgather_masked(pa_cur as ptr<f16>, oa0, m_all, 0.0);
+                    let d1_0 = vgather_masked((pa_cur + 34) as ptr<f16>, oa0, m_all, 0.0);
+                    let w0_0 = vgather_masked((pa_cur + 2) as ptr<u16>, oa0 + q_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_0 = vgather_masked((pa_cur + 36) as ptr<u16>, oa0 + q_c, m_all, 0 as u16) as vec<u32>;
 
-            @unroll for kp in 0..8 {
-                let k4 = splat(kp * 4);
-                let (a0_0, a0_1, a0_2, a0_3) = svload4_at(sm_a, r_sm0 + k4);
-                let (a1_0, a1_1, a1_2, a1_3) = svload4_at(sm_a, r_sm0 + splat(272) + k4);
-                let (a2_0, a2_1, a2_2, a2_3) = svload4_at(sm_a, r_sm0 + splat(544) + k4);
-                let (a3_0, a3_1, a3_2, a3_3) = svload4_at(sm_a, r_sm0 + splat(816) + k4);
+                    let d0_1 = vgather_masked(pa_cur as ptr<f16>, oa1, m_all, 0.0);
+                    let d1_1 = vgather_masked((pa_cur + 34) as ptr<f16>, oa1, m_all, 0.0);
+                    let w0_1 = vgather_masked((pa_cur + 2) as ptr<u16>, oa1 + q_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_1 = vgather_masked((pa_cur + 36) as ptr<u16>, oa1 + q_c, m_all, 0 as u16) as vec<u32>;
 
-                let (b0_0, b0_1, b0_2, b0_3) = svload4_at(sm_b, c_sm0 + k4);
-                h00 = hfma2(a0_0, b0_0, h00); h10 = hfma2(a1_0, b0_0, h10); h20 = hfma2(a2_0, b0_0, h20); h30 = hfma2(a3_0, b0_0, h30);
-                h00 = hfma2(a0_1, b0_1, h00); h10 = hfma2(a1_1, b0_1, h10); h20 = hfma2(a2_1, b0_1, h20); h30 = hfma2(a3_1, b0_1, h30);
-                h00 = hfma2(a0_2, b0_2, h00); h10 = hfma2(a1_2, b0_2, h10); h20 = hfma2(a2_2, b0_2, h20); h30 = hfma2(a3_2, b0_2, h30);
-                h00 = hfma2(a0_3, b0_3, h00); h10 = hfma2(a1_3, b0_3, h10); h20 = hfma2(a2_3, b0_3, h20); h30 = hfma2(a3_3, b0_3, h30);
+                    let d0_2 = vgather_masked(pa_cur as ptr<f16>, oa2, m_all, 0.0);
+                    let d1_2 = vgather_masked((pa_cur + 34) as ptr<f16>, oa2, m_all, 0.0);
+                    let w0_2 = vgather_masked((pa_cur + 2) as ptr<u16>, oa2 + q_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_2 = vgather_masked((pa_cur + 36) as ptr<u16>, oa2 + q_c, m_all, 0 as u16) as vec<u32>;
 
-                let (b1_0, b1_1, b1_2, b1_3) = svload4_at(sm_b, c_sm0 + splat(272) + k4);
-                h01 = hfma2(a0_0, b1_0, h01); h11 = hfma2(a1_0, b1_0, h11); h21 = hfma2(a2_0, b1_0, h21); h31 = hfma2(a3_0, b1_0, h31);
-                h01 = hfma2(a0_1, b1_1, h01); h11 = hfma2(a1_1, b1_1, h11); h21 = hfma2(a2_1, b1_1, h21); h31 = hfma2(a3_1, b1_1, h31);
-                h01 = hfma2(a0_2, b1_2, h01); h11 = hfma2(a1_2, b1_2, h11); h21 = hfma2(a2_2, b1_2, h21); h31 = hfma2(a3_2, b1_2, h31);
-                h01 = hfma2(a0_3, b1_3, h01); h11 = hfma2(a1_3, b1_3, h11); h21 = hfma2(a2_3, b1_3, h21); h31 = hfma2(a3_3, b1_3, h31);
+                    let d0_3 = vgather_masked(pa_cur as ptr<f16>, oa3, m_all, 0.0);
+                    let d1_3 = vgather_masked((pa_cur + 34) as ptr<f16>, oa3, m_all, 0.0);
+                    let w0_3 = vgather_masked((pa_cur + 2) as ptr<u16>, oa3 + q_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_3 = vgather_masked((pa_cur + 36) as ptr<u16>, oa3 + q_c, m_all, 0 as u16) as vec<u32>;
 
-                let (b2_0, b2_1, b2_2, b2_3) = svload4_at(sm_b, c_sm0 + splat(544) + k4);
-                h02 = hfma2(a0_0, b2_0, h02); h12 = hfma2(a1_0, b2_0, h12); h22 = hfma2(a2_0, b2_0, h22); h32 = hfma2(a3_0, b2_0, h32);
-                h02 = hfma2(a0_1, b2_1, h02); h12 = hfma2(a1_1, b2_1, h12); h22 = hfma2(a2_1, b2_1, h22); h32 = hfma2(a3_1, b2_1, h32);
-                h02 = hfma2(a0_2, b2_2, h02); h12 = hfma2(a1_2, b2_2, h12); h22 = hfma2(a2_2, b2_2, h22); h32 = hfma2(a3_2, b2_2, h32);
-                h02 = hfma2(a0_3, b2_3, h02); h12 = hfma2(a1_3, b2_3, h12); h22 = hfma2(a2_3, b2_3, h22); h32 = hfma2(a3_3, b2_3, h32);
+                    svstore_at(sm_b, sm_b_off0,               pack_f16x2(b00, b01));
+                    svstore_at(sm_b, sm_b_off0 + splat(1),    pack_f16x2(b02, b03));
+                    svstore_at(sm_b, sm_b_off0 + splat(576),  pack_f16x2(b10, b11));
+                    svstore_at(sm_b, sm_b_off0 + splat(577),  pack_f16x2(b12, b13));
+                    svstore_at(sm_b, sm_b_off0 + splat(1152), pack_f16x2(b20, b21));
+                    svstore_at(sm_b, sm_b_off0 + splat(1153), pack_f16x2(b22, b23));
+                    svstore_at(sm_b, sm_b_off0 + splat(1728), pack_f16x2(b30, b31));
+                    svstore_at(sm_b, sm_b_off0 + splat(1729), pack_f16x2(b32, b33));
 
-                let (b3_0, b3_1, b3_2, b3_3) = svload4_at(sm_b, c_sm0 + splat(816) + k4);
-                h03 = hfma2(a0_0, b3_0, h03); h13 = hfma2(a1_0, b3_0, h13); h23 = hfma2(a2_0, b3_0, h23); h33 = hfma2(a3_0, b3_0, h33);
-                h03 = hfma2(a0_1, b3_1, h03); h13 = hfma2(a1_1, b3_1, h13); h23 = hfma2(a2_1, b3_1, h23); h33 = hfma2(a3_1, b3_1, h33);
-                h03 = hfma2(a0_2, b3_2, h03); h13 = hfma2(a1_2, b3_2, h13); h23 = hfma2(a2_2, b3_2, h23); h33 = hfma2(a3_2, b3_2, h33);
-                h03 = hfma2(a0_3, b3_3, h03); h13 = hfma2(a1_3, b3_3, h13); h23 = hfma2(a2_3, b3_3, h23); h33 = hfma2(a3_3, b3_3, h33);
+                    @unroll for ri in 0..4 {
+                        let mut d0 = d0_0; let mut d1 = d1_0; let mut w0 = w0_0; let mut w1 = w1_0;
+                        if const ri == 1 { d0 = d0_1; d1 = d1_1; w0 = w0_1; w1 = w1_1; }
+                        if const ri == 2 { d0 = d0_2; d1 = d1_2; w0 = w0_2; w1 = w1_2; }
+                        if const ri == 3 { d0 = d0_3; d1 = d1_3; w0 = w0_3; w1 = w1_3; }
+                        let q00 = (((w0 << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+                        let q01 = (((w0 << splat(16)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+                        let q10 = (((w1 << splat(24)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+                        let q11 = (((w1 << splat(16)) as vec<i32>) >> splat(24 as i32)) as vec<f32>;
+                        let dst_lo = sm_a_off0 + splat(ri * 576);
+                        svstore_at(sm_a, dst_lo,            pack_f16x2(q00 * d0, q01 * d0));
+                        svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q10 * d1, q11 * d1));
+                    }
+                    pa_cur = pa_cur + 68;
+                } else if const QUANT == "q4_0" {
+                    let b_c = (st_c & splat(7)) << splat(1);
+                    let nsh = (st_c & splat(8)) >> splat(1);
+
+                    let d0_0 = vgather_masked(pa_cur as ptr<f16>, oa0, m_all, 0.0);
+                    let d1_0 = vgather_masked((pa_cur + 18) as ptr<f16>, oa0, m_all, 0.0);
+                    let w0_0 = vgather_masked((pa_cur + 2) as ptr<u16>, oa0 + b_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_0 = vgather_masked((pa_cur + 20) as ptr<u16>, oa0 + b_c, m_all, 0 as u16) as vec<u32>;
+
+                    let d0_1 = vgather_masked(pa_cur as ptr<f16>, oa1, m_all, 0.0);
+                    let d1_1 = vgather_masked((pa_cur + 18) as ptr<f16>, oa1, m_all, 0.0);
+                    let w0_1 = vgather_masked((pa_cur + 2) as ptr<u16>, oa1 + b_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_1 = vgather_masked((pa_cur + 20) as ptr<u16>, oa1 + b_c, m_all, 0 as u16) as vec<u32>;
+
+                    let d0_2 = vgather_masked(pa_cur as ptr<f16>, oa2, m_all, 0.0);
+                    let d1_2 = vgather_masked((pa_cur + 18) as ptr<f16>, oa2, m_all, 0.0);
+                    let w0_2 = vgather_masked((pa_cur + 2) as ptr<u16>, oa2 + b_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_2 = vgather_masked((pa_cur + 20) as ptr<u16>, oa2 + b_c, m_all, 0 as u16) as vec<u32>;
+
+                    let d0_3 = vgather_masked(pa_cur as ptr<f16>, oa3, m_all, 0.0);
+                    let d1_3 = vgather_masked((pa_cur + 18) as ptr<f16>, oa3, m_all, 0.0);
+                    let w0_3 = vgather_masked((pa_cur + 2) as ptr<u16>, oa3 + b_c, m_all, 0 as u16) as vec<u32>;
+                    let w1_3 = vgather_masked((pa_cur + 20) as ptr<u16>, oa3 + b_c, m_all, 0 as u16) as vec<u32>;
+
+                    svstore_at(sm_b, sm_b_off0,               pack_f16x2(b00, b01));
+                    svstore_at(sm_b, sm_b_off0 + splat(1),    pack_f16x2(b02, b03));
+                    svstore_at(sm_b, sm_b_off0 + splat(576),  pack_f16x2(b10, b11));
+                    svstore_at(sm_b, sm_b_off0 + splat(577),  pack_f16x2(b12, b13));
+                    svstore_at(sm_b, sm_b_off0 + splat(1152), pack_f16x2(b20, b21));
+                    svstore_at(sm_b, sm_b_off0 + splat(1153), pack_f16x2(b22, b23));
+                    svstore_at(sm_b, sm_b_off0 + splat(1728), pack_f16x2(b30, b31));
+                    svstore_at(sm_b, sm_b_off0 + splat(1729), pack_f16x2(b32, b33));
+
+                    @unroll for ri in 0..4 {
+                        let mut d0 = d0_0; let mut d1 = d1_0; let mut w0 = w0_0; let mut w1 = w1_0;
+                        if const ri == 1 { d0 = d0_1; d1 = d1_1; w0 = w0_1; w1 = w1_1; }
+                        if const ri == 2 { d0 = d0_2; d1 = d1_2; w0 = w0_2; w1 = w1_2; }
+                        if const ri == 3 { d0 = d0_3; d1 = d1_3; w0 = w0_3; w1 = w1_3; }
+                        let q00 = (((w0 >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
+                        let q01 = ((((w0 >> splat(8)) >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
+                        let q10 = (((w1 >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
+                        let q11 = ((((w1 >> splat(8)) >> nsh) & splat(15)) as vec<f32>) - splat(8.0);
+                        let dst_lo = sm_a_off0 + splat(ri * 576);
+                        svstore_at(sm_a, dst_lo,            pack_f16x2(q00 * d0, q01 * d0));
+                        svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q10 * d1, q11 * d1));
+                    }
+                    pa_cur = pa_cur + 36;
+                } else {
+                    let h00 = vgather_masked(pa_cur as ptr<u32>, oa0, m_all, 0);
+                    let h01 = vgather_masked((pa_cur + 4) as ptr<u32>, oa0, m_all, 0);
+                    let h10 = vgather_masked(pa_cur as ptr<u32>, oa1, m_all, 0);
+                    let h11 = vgather_masked((pa_cur + 4) as ptr<u32>, oa1, m_all, 0);
+                    let h20 = vgather_masked(pa_cur as ptr<u32>, oa2, m_all, 0);
+                    let h21 = vgather_masked((pa_cur + 4) as ptr<u32>, oa2, m_all, 0);
+                    let h30 = vgather_masked(pa_cur as ptr<u32>, oa3, m_all, 0);
+                    let h31 = vgather_masked((pa_cur + 4) as ptr<u32>, oa3, m_all, 0);
+
+                    svstore_at(sm_b, sm_b_off0,               pack_f16x2(b00, b01));
+                    svstore_at(sm_b, sm_b_off0 + splat(1),    pack_f16x2(b02, b03));
+                    svstore_at(sm_b, sm_b_off0 + splat(576),  pack_f16x2(b10, b11));
+                    svstore_at(sm_b, sm_b_off0 + splat(577),  pack_f16x2(b12, b13));
+                    svstore_at(sm_b, sm_b_off0 + splat(1152), pack_f16x2(b20, b21));
+                    svstore_at(sm_b, sm_b_off0 + splat(1153), pack_f16x2(b22, b23));
+                    svstore_at(sm_b, sm_b_off0 + splat(1728), pack_f16x2(b30, b31));
+                    svstore_at(sm_b, sm_b_off0 + splat(1729), pack_f16x2(b32, b33));
+
+                    svstore_at(sm_a, sm_b_off0,               h00);
+                    svstore_at(sm_a, sm_b_off0 + splat(1),    h01);
+                    svstore_at(sm_a, sm_b_off0 + splat(576),  h10);
+                    svstore_at(sm_a, sm_b_off0 + splat(577),  h11);
+                    svstore_at(sm_a, sm_b_off0 + splat(1152), h20);
+                    svstore_at(sm_a, sm_b_off0 + splat(1153), h21);
+                    svstore_at(sm_a, sm_b_off0 + splat(1728), h30);
+                    svstore_at(sm_a, sm_b_off0 + splat(1729), h31);
+                    pa_cur = pa_cur + 128;
+                }
+
+                barrier();
+
+                let mut h00 = splat(0); let mut h01 = splat(0); let mut h02 = splat(0); let mut h03 = splat(0);
+                let mut h10 = splat(0); let mut h11 = splat(0); let mut h12 = splat(0); let mut h13 = splat(0);
+                let mut h20 = splat(0); let mut h21 = splat(0); let mut h22 = splat(0); let mut h23 = splat(0);
+                let mut h30 = splat(0); let mut h31 = splat(0); let mut h32 = splat(0); let mut h33 = splat(0);
+
+                @unroll for kp in 0..8 {
+                    let k4 = splat(kp * 4);
+                    let (a0_0, a0_1, a0_2, a0_3) = svload4_at(sm_a, r_sm0 + k4);
+                    let (a1_0, a1_1, a1_2, a1_3) = svload4_at(sm_a, r_sm0 + splat(288) + k4);
+                    let (a2_0, a2_1, a2_2, a2_3) = svload4_at(sm_a, r_sm0 + splat(576) + k4);
+                    let (a3_0, a3_1, a3_2, a3_3) = svload4_at(sm_a, r_sm0 + splat(864) + k4);
+
+                    let (b0_0, b0_1, b0_2, b0_3) = svload4_at(sm_b, c_sm0 + k4);
+                    h00 = hfma2(a0_0, b0_0, h00);
+                    let (b1_0, b1_1, b1_2, b1_3) = svload4_at(sm_b, c_sm0 + splat(288) + k4);
+                    h10 = hfma2(a1_0, b0_0, h10); h20 = hfma2(a2_0, b0_0, h20); h30 = hfma2(a3_0, b0_0, h30);
+                    h00 = hfma2(a0_1, b0_1, h00); h10 = hfma2(a1_1, b0_1, h10); h20 = hfma2(a2_1, b0_1, h20); h30 = hfma2(a3_1, b0_1, h30);
+                    h00 = hfma2(a0_2, b0_2, h00); h10 = hfma2(a1_2, b0_2, h10); h20 = hfma2(a2_2, b0_2, h20); h30 = hfma2(a3_2, b0_2, h30);
+                    h00 = hfma2(a0_3, b0_3, h00); h10 = hfma2(a1_3, b0_3, h10); h20 = hfma2(a2_3, b0_3, h20); h30 = hfma2(a3_3, b0_3, h30);
+
+                    h01 = hfma2(a0_0, b1_0, h01);
+                    let (b2_0, b2_1, b2_2, b2_3) = svload4_at(sm_b, c_sm0 + splat(576) + k4);
+                    h11 = hfma2(a1_0, b1_0, h11); h21 = hfma2(a2_0, b1_0, h21); h31 = hfma2(a3_0, b1_0, h31);
+                    h01 = hfma2(a0_1, b1_1, h01); h11 = hfma2(a1_1, b1_1, h11); h21 = hfma2(a2_1, b1_1, h21); h31 = hfma2(a3_1, b1_1, h31);
+                    h01 = hfma2(a0_2, b1_2, h01); h11 = hfma2(a1_2, b1_2, h11); h21 = hfma2(a2_2, b1_2, h21); h31 = hfma2(a3_2, b1_2, h31);
+                    h01 = hfma2(a0_3, b1_3, h01); h11 = hfma2(a1_3, b1_3, h11); h21 = hfma2(a2_3, b1_3, h21); h31 = hfma2(a3_3, b1_3, h31);
+
+                    h02 = hfma2(a0_0, b2_0, h02);
+                    let (b3_0, b3_1, b3_2, b3_3) = svload4_at(sm_b, c_sm0 + splat(864) + k4);
+                    h12 = hfma2(a1_0, b2_0, h12); h22 = hfma2(a2_0, b2_0, h22); h32 = hfma2(a3_0, b2_0, h32);
+                    h02 = hfma2(a0_1, b2_1, h02); h12 = hfma2(a1_1, b2_1, h12); h22 = hfma2(a2_1, b2_1, h22); h32 = hfma2(a3_1, b2_1, h32);
+                    h02 = hfma2(a0_2, b2_2, h02); h12 = hfma2(a1_2, b2_2, h12); h22 = hfma2(a2_2, b2_2, h22); h32 = hfma2(a3_2, b2_2, h32);
+                    h02 = hfma2(a0_3, b2_3, h02); h12 = hfma2(a1_3, b2_3, h12); h22 = hfma2(a2_3, b2_3, h22); h32 = hfma2(a3_3, b2_3, h32);
+
+                    h03 = hfma2(a0_0, b3_0, h03); h13 = hfma2(a1_0, b3_0, h13); h23 = hfma2(a2_0, b3_0, h23); h33 = hfma2(a3_0, b3_0, h33);
+                    h03 = hfma2(a0_1, b3_1, h03); h13 = hfma2(a1_1, b3_1, h13); h23 = hfma2(a2_1, b3_1, h23); h33 = hfma2(a3_1, b3_1, h33);
+                    h03 = hfma2(a0_2, b3_2, h03); h13 = hfma2(a1_2, b3_2, h13); h23 = hfma2(a2_2, b3_2, h23); h33 = hfma2(a3_2, b3_2, h33);
+                    h03 = hfma2(a0_3, b3_3, h03); h13 = hfma2(a1_3, b3_3, h13); h23 = hfma2(a2_3, b3_3, h23); h33 = hfma2(a3_3, b3_3, h33);
+                }
+
+                c00 = c00 + unpack_f16x2_lo(h00) + unpack_f16x2_hi(h00);
+                c01 = c01 + unpack_f16x2_lo(h01) + unpack_f16x2_hi(h01);
+                c02 = c02 + unpack_f16x2_lo(h02) + unpack_f16x2_hi(h02);
+                c03 = c03 + unpack_f16x2_lo(h03) + unpack_f16x2_hi(h03);
+                c10 = c10 + unpack_f16x2_lo(h10) + unpack_f16x2_hi(h10);
+                c11 = c11 + unpack_f16x2_lo(h11) + unpack_f16x2_hi(h11);
+                c12 = c12 + unpack_f16x2_lo(h12) + unpack_f16x2_hi(h12);
+                c13 = c13 + unpack_f16x2_lo(h13) + unpack_f16x2_hi(h13);
+                c20 = c20 + unpack_f16x2_lo(h20) + unpack_f16x2_hi(h20);
+                c21 = c21 + unpack_f16x2_lo(h21) + unpack_f16x2_hi(h21);
+                c22 = c22 + unpack_f16x2_lo(h22) + unpack_f16x2_hi(h22);
+                c23 = c23 + unpack_f16x2_lo(h23) + unpack_f16x2_hi(h23);
+                c30 = c30 + unpack_f16x2_lo(h30) + unpack_f16x2_hi(h30);
+                c31 = c31 + unpack_f16x2_lo(h31) + unpack_f16x2_hi(h31);
+                c32 = c32 + unpack_f16x2_lo(h32) + unpack_f16x2_hi(h32);
+                c33 = c33 + unpack_f16x2_lo(h33) + unpack_f16x2_hi(h33);
+
+                barrier();
             }
-
-            // Fold packed f16x2 accumulators into FP32 every BK=64 tile
-            c00 = c00 + unpack_f16x2_lo(h00) + unpack_f16x2_hi(h00);
-            c01 = c01 + unpack_f16x2_lo(h01) + unpack_f16x2_hi(h01);
-            c02 = c02 + unpack_f16x2_lo(h02) + unpack_f16x2_hi(h02);
-            c03 = c03 + unpack_f16x2_lo(h03) + unpack_f16x2_hi(h03);
-            c10 = c10 + unpack_f16x2_lo(h10) + unpack_f16x2_hi(h10);
-            c11 = c11 + unpack_f16x2_lo(h11) + unpack_f16x2_hi(h11);
-            c12 = c12 + unpack_f16x2_lo(h12) + unpack_f16x2_hi(h12);
-            c13 = c13 + unpack_f16x2_lo(h13) + unpack_f16x2_hi(h13);
-            c20 = c20 + unpack_f16x2_lo(h20) + unpack_f16x2_hi(h20);
-            c21 = c21 + unpack_f16x2_lo(h21) + unpack_f16x2_hi(h21);
-            c22 = c22 + unpack_f16x2_lo(h22) + unpack_f16x2_hi(h22);
-            c23 = c23 + unpack_f16x2_lo(h23) + unpack_f16x2_hi(h23);
-            c30 = c30 + unpack_f16x2_lo(h30) + unpack_f16x2_hi(h30);
-            c31 = c31 + unpack_f16x2_lo(h31) + unpack_f16x2_hi(h31);
-            c32 = c32 + unpack_f16x2_lo(h32) + unpack_f16x2_hi(h32);
-            c33 = c33 + unpack_f16x2_lo(h33) + unpack_f16x2_hi(h33);
-
-            barrier();
         }
 
         // ---- Epilogue: scatter 4x4 FP32 output tile to ptr_c ----
+        let lr = l & splat(7);
+        let lc = l >> splat(3);
         let r0 = splat(row_base + wm * 32) + lr;
         let r1 = r0 + splat(8);
         let r2 = r0 + splat(16);

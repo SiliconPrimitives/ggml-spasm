@@ -36,7 +36,8 @@ kernel rope_fused(
     mrope_idx_nb0: u32,
     pad: u32,
 ) {
-    shared buf: [f32; 1024];
+    // +2 scratch slots (1024..1025) for clamped OOB lanes in vectorized RoPE rotation
+    shared buf: [f32; 1026];
 
     let head = gid.x;
     let tok = gid.y;
@@ -97,31 +98,34 @@ kernel rope_fused(
             let corr_low = bitcast_f32(p2);
             let inv_corr_span = bitcast_f32(p3);
 
-            for i in 0..half {
-                let mut th_ext = pos_f * exp2(log2_th_scale * (i as f32));
+            for base in 0..half step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(half);
+                let idxf = idx as vec<f32>;
+                let mut th_ext = splat(pos_f) * exp2(splat(log2_th_scale) * idxf);
                 if has_ff {
-                    th_ext = th_ext * rcp(load(ptr_ff + i));
+                    th_ext = th_ext * rcp(vload_masked(ptr_ff + base, m, 1.0));
                 }
-                let mut th = th_ext * freq_scale;
-                if !has_yarn {
-                    th = th_ext;
-                } else {
-                    let ramp = 1.0 - min(max(((i as f32) - corr_low) * inv_corr_span, 0.0), 1.0);
-                    let th_int = th_ext * freq_scale;
-                    th = fma(ramp * ext_factor, th_ext - th_int, th_int);
+                let mut th = th_ext;
+                if has_yarn {
+                    let ramp = splat(1.0) - min(max((idxf - splat(corr_low)) * splat(inv_corr_span), splat(0.0)), splat(1.0));
+                    let th_int = th_ext * splat(freq_scale);
+                    th = fma(ramp * splat(ext_factor), th_ext - th_int, th_int);
                 }
-                let c_v = cos(th) * mscale_eff;
-                let s_v = sin(th) * mscale_eff;
-                let mut i0 = n_offs + (i << 1);
-                let mut i1 = i0 + 1;
+                let c_v = cos(th) * splat(mscale_eff);
+                let s_v = sin(th) * splat(mscale_eff);
+                let mut i0 = splat(n_offs) + (idx << splat(1));
+                let mut i1 = i0 + splat(1);
                 if is_neox {
-                    i0 = n_offs + i;
-                    i1 = i0 + half;
+                    i0 = splat(n_offs) + idx;
+                    i1 = i0 + splat(half);
                 }
-                let a = sload(buf, i0);
-                let b = sload(buf, i1);
-                sstore(buf, i0, a * c_v - b * s_v);
-                sstore(buf, i1, a * s_v + b * c_v);
+                let i0_s = select(m, i0, splat(1024));
+                let i1_s = select(m, i1, splat(1025));
+                let a = svload_at(buf, i0_s);
+                let b = svload_at(buf, i1_s);
+                svstore_at(buf, i0_s, fma(-b, s_v, a * c_v));
+                svstore_at(buf, i1_s, fma(a, s_v, b * c_v));
             }
         } else {
             let is_imrope = (flags & 1) != 0;
@@ -133,48 +137,45 @@ kernel rope_fused(
             let s01 = p0 + p1;
             let s012 = s01 + p2;
             let s_tot = p3;
+            let s0_3 = p0 * 3;
+            let s1_3 = p1 * 3;
+            let s2_3 = p2 * 3;
 
-            for i in 0..half {
-                let mut im = i;
+            for base in 0..half step W {
+                let idx = splat(base) + lane_id();
+                let m = idx < splat(half);
+                let mut im = select(m, idx, splat(0));
                 if s_tot > 0 {
-                    while im >= s_tot {
-                        im = im - s_tot;
+                    while mask_any(im >= splat(s_tot)) {
+                        im = select(im >= splat(s_tot), im - splat(s_tot), im);
                     }
                 }
-                let mut pos_sel = pos3;
+                let mut pos_sel = splat(pos3);
                 if is_imrope {
-                    let mut rem = im;
-                    while rem >= 3 {
-                        rem = rem - 3;
-                    }
-                    if (rem == 0) && (im < p0 * 3) {
-                        pos_sel = pos0;
-                    } else if (rem == 1) && (im < p1 * 3) {
-                        pos_sel = pos1;
-                    } else if (rem == 2) && (im < p2 * 3) {
-                        pos_sel = pos2;
-                    }
+                    let q3 = mul_hi(im, splat(0xaaaaaaab)) >> splat(1);
+                    let rem = im - q3 * splat(3);
+                    pos_sel = select((rem == splat(0)) && (im < splat(s0_3)), splat(pos0), pos_sel);
+                    pos_sel = select((rem == splat(1)) && (im < splat(s1_3)), splat(pos1), pos_sel);
+                    pos_sel = select((rem == splat(2)) && (im < splat(s2_3)), splat(pos2), pos_sel);
                 } else {
-                    if im < s0 {
-                        pos_sel = pos0;
-                    } else if im < s01 {
-                        pos_sel = pos1;
-                    } else if im < s012 {
-                        pos_sel = pos2;
-                    }
+                    pos_sel = select(im < splat(s012), splat(pos2), pos_sel);
+                    pos_sel = select(im < splat(s01), splat(pos1), pos_sel);
+                    pos_sel = select(im < splat(s0), splat(pos0), pos_sel);
                 }
-                let mut th = pos_sel * exp2(log2_th_scale * (i as f32));
+                let mut th = pos_sel * exp2(splat(log2_th_scale) * (idx as vec<f32>));
                 if has_ff {
-                    th = th * rcp(load(ptr_ff + i));
+                    th = th * rcp(vload_masked(ptr_ff + base, m, 1.0));
                 }
                 let c_v = cos(th);
                 let s_v = sin(th);
-                let i0 = n_offs + i;
-                let i1 = i0 + half;
-                let a = sload(buf, i0);
-                let b = sload(buf, i1);
-                sstore(buf, i0, a * c_v - b * s_v);
-                sstore(buf, i1, a * s_v + b * c_v);
+                let i0 = splat(n_offs) + idx;
+                let i1 = i0 + splat(half);
+                let i0_s = select(m, i0, splat(1024));
+                let i1_s = select(m, i1, splat(1025));
+                let a = svload_at(buf, i0_s);
+                let b = svload_at(buf, i1_s);
+                svstore_at(buf, i0_s, fma(-b, s_v, a * c_v));
+                svstore_at(buf, i1_s, fma(a, s_v, b * c_v));
             }
         }
     }

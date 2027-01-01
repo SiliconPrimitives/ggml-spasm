@@ -1760,6 +1760,21 @@
     "defines": "D_HEAD=128"
   },
   {
+    "kernel": "common/fa_w64_decode_f16.spcl",
+    "name": "fa_w64_decode_f16",
+    "defines": "D_HEAD=64"
+  },
+  {
+    "kernel": "common/fa_w64_decode_f16.spcl",
+    "name": "fa_w64_decode_f16",
+    "defines": "D_HEAD=128"
+  },
+  {
+    "kernel": "common/fa_w64_decode_f16.spcl",
+    "name": "fa_w64_decode_f16",
+    "defines": "D_HEAD=256"
+  },
+  {
     "kernel": "common/mm_q8_1_tiled_vnni.spcl",
     "name": "mm_q8_1_tiled_vnni",
     "defines": "QUANT=q3_k"
@@ -2362,6 +2377,36 @@
   {
     "kernel": "common/mm_fp16x2_w64_64x64.spcl",
     "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=f16"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_128x64.spcl",
+    "name": "mm_fp16x2_w64_128x64",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_128x64.spcl",
+    "name": "mm_fp16x2_w64_128x64",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_128x64.spcl",
+    "name": "mm_fp16x2_w64_128x64",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_128x64.spcl",
+    "name": "mm_fp16x2_w64_128x64",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_128x64.spcl",
+    "name": "mm_fp16x2_w64_128x64",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_128x64.spcl",
+    "name": "mm_fp16x2_w64_128x64",
     "defines": "QUANT=f16"
   }
 ]
