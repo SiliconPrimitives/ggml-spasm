@@ -2408,5 +2408,95 @@
     "kernel": "common/mm_fp16x2_w64_128x64.spcl",
     "name": "mm_fp16x2_w64_128x64",
     "defines": "QUANT=f16"
+  },
+  {
+    "kernel": "common/mmi_f32_w64_gemv.spcl",
+    "name": "mmi_f32_w64_gemv",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mmi_f32_w64_gemv.spcl",
+    "name": "mmi_f32_w64_gemv",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mmi_f32_w64_gemv.spcl",
+    "name": "mmi_f32_w64_gemv",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mmi_f32_w64_gemv.spcl",
+    "name": "mmi_f32_w64_gemv",
+    "defines": "QUANT=iq4_xs"
+  },
+  {
+    "kernel": "common/mmi_f32_w64_gemv.spcl",
+    "name": "mmi_f32_w64_gemv",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mmi_f32_w64_gemv.spcl",
+    "name": "mmi_f32_w64_gemv",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/mmi_fp16x2_w64_64x32.spcl",
+    "name": "mmi_fp16x2_w64_64x32",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mmi_fp16x2_w64_64x32.spcl",
+    "name": "mmi_fp16x2_w64_64x32",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mmi_fp16x2_w64_64x32.spcl",
+    "name": "mmi_fp16x2_w64_64x32",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mmi_fp16x2_w64_64x32.spcl",
+    "name": "mmi_fp16x2_w64_64x32",
+    "defines": "QUANT=iq4_xs"
+  },
+  {
+    "kernel": "common/mmi_fp16x2_w64_64x32.spcl",
+    "name": "mmi_fp16x2_w64_64x32",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mmi_fp16x2_w64_64x32.spcl",
+    "name": "mmi_fp16x2_w64_64x32",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/mmi_q8_1_w32_grp.spcl",
+    "name": "mmi_q8_1_w32_grp",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mmi_q8_1_w32_grp.spcl",
+    "name": "mmi_q8_1_w32_grp",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mmi_q8_1_w32_grp.spcl",
+    "name": "mmi_q8_1_w32_grp",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mmi_q8_1_w32_grp.spcl",
+    "name": "mmi_q8_1_w32_grp",
+    "defines": "QUANT=iq4_xs"
+  },
+  {
+    "kernel": "common/mmi_q8_1_w32_grp.spcl",
+    "name": "mmi_q8_1_w32_grp",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mmi_q8_1_w32_grp.spcl",
+    "name": "mmi_q8_1_w32_grp",
+    "defines": "QUANT=q4_0"
   }
 ]

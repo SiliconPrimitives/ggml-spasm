@@ -129,6 +129,97 @@ kernel gated_delta_net_128_f32(
         vstore4(st_out + 128, s10, s11, s12, s13);
         vstore4(st_out + 256, s20, s21, s22, s23);
         vstore4(st_out + 384, s30, s31, s32, s33);
+    } else if const W == 64 {
+        // Wave64 (GCN 5 / Vega): 2 waves/WG x 8 rows/wave = 16 rows/WG, 16 VGPRs state, 0 LDS!
+        let j0 = (gid.x << 4) + (wave_id() << 3);
+        let st_off = mul_wide(h, 65536);
+        let st_in = byte_offset(byte_offset(ptr_state_in, st_off), j0 << 9);
+        let st_out = byte_offset(byte_offset(ptr_state_out, st_off), j0 << 9);
+
+        let mut pq = q_base;
+        let mut pk = k_base;
+        let mut pv = v_base + j0;
+        let mut pg = g_base;
+        let mut pb = b_base;
+        let mut pa = byte_offset(ptr_attn_out, (h << 9) + (j0 << 2));
+
+        let mut s00 = vload(st_in +   0); let mut s01 = vload(st_in +  64);
+        let mut s10 = vload(st_in + 128); let mut s11 = vload(st_in + 192);
+        let mut s20 = vload(st_in + 256); let mut s21 = vload(st_in + 320);
+        let mut s30 = vload(st_in + 384); let mut s31 = vload(st_in + 448);
+        let mut s40 = vload(st_in + 512); let mut s41 = vload(st_in + 576);
+        let mut s50 = vload(st_in + 640); let mut s51 = vload(st_in + 704);
+        let mut s60 = vload(st_in + 768); let mut s61 = vload(st_in + 832);
+        let mut s70 = vload(st_in + 896); let mut s71 = vload(st_in + 960);
+
+        for t in 0..n_tokens {
+            let v0 = load(pv + 0); let v1 = load(pv + 1);
+            let v2 = load(pv + 2); let v3 = load(pv + 3);
+            let v4 = load(pv + 4); let v5 = load(pv + 5);
+            let v6 = load(pv + 6); let v7 = load(pv + 7);
+            let beta = load(pb);
+
+            let k0 = vload(pk +  0); let k1 = vload(pk + 64);
+            let q0 = vload(pq +  0); let q1 = vload(pq + 64);
+
+            if !is_kda {
+                let eg = splat(exp(load(pg)));
+                s00 = s00 * eg; s01 = s01 * eg; s10 = s10 * eg; s11 = s11 * eg;
+                s20 = s20 * eg; s21 = s21 * eg; s30 = s30 * eg; s31 = s31 * eg;
+                s40 = s40 * eg; s41 = s41 * eg; s50 = s50 * eg; s51 = s51 * eg;
+                s60 = s60 * eg; s61 = s61 * eg; s70 = s70 * eg; s71 = s71 * eg;
+            } else {
+                let eg0 = exp(vload(pg +  0));
+                let eg1 = exp(vload(pg + 64));
+                s00 = s00 * eg0; s01 = s01 * eg1; s10 = s10 * eg0; s11 = s11 * eg1;
+                s20 = s20 * eg0; s21 = s21 * eg1; s30 = s30 * eg0; s31 = s31 * eg1;
+                s40 = s40 * eg0; s41 = s41 * eg1; s50 = s50 * eg0; s51 = s51 * eg1;
+                s60 = s60 * eg0; s61 = s61 * eg1; s70 = s70 * eg0; s71 = s71 * eg1;
+            }
+
+            let d0 = splat((v0 - reduce_sum(fma(s01, k1, s00 * k0))) * beta);
+            let d1 = splat((v1 - reduce_sum(fma(s11, k1, s10 * k0))) * beta);
+            let d2 = splat((v2 - reduce_sum(fma(s21, k1, s20 * k0))) * beta);
+            let d3 = splat((v3 - reduce_sum(fma(s31, k1, s30 * k0))) * beta);
+            let d4 = splat((v4 - reduce_sum(fma(s41, k1, s40 * k0))) * beta);
+            let d5 = splat((v5 - reduce_sum(fma(s51, k1, s50 * k0))) * beta);
+            let d6 = splat((v6 - reduce_sum(fma(s61, k1, s60 * k0))) * beta);
+            let d7 = splat((v7 - reduce_sum(fma(s71, k1, s70 * k0))) * beta);
+
+            s00 = fma(k0, d0, s00); s01 = fma(k1, d0, s01);
+            s10 = fma(k0, d1, s10); s11 = fma(k1, d1, s11);
+            s20 = fma(k0, d2, s20); s21 = fma(k1, d2, s21);
+            s30 = fma(k0, d3, s30); s31 = fma(k1, d3, s31);
+            s40 = fma(k0, d4, s40); s41 = fma(k1, d4, s41);
+            s50 = fma(k0, d5, s50); s51 = fma(k1, d5, s51);
+            s60 = fma(k0, d6, s60); s61 = fma(k1, d6, s61);
+            s70 = fma(k0, d7, s70); s71 = fma(k1, d7, s71);
+
+            store(pa + 0, reduce_sum(fma(s01, q1, s00 * q0)) * scale);
+            store(pa + 1, reduce_sum(fma(s11, q1, s10 * q0)) * scale);
+            store(pa + 2, reduce_sum(fma(s21, q1, s20 * q0)) * scale);
+            store(pa + 3, reduce_sum(fma(s31, q1, s30 * q0)) * scale);
+            store(pa + 4, reduce_sum(fma(s41, q1, s40 * q0)) * scale);
+            store(pa + 5, reduce_sum(fma(s51, q1, s50 * q0)) * scale);
+            store(pa + 6, reduce_sum(fma(s61, q1, s60 * q0)) * scale);
+            store(pa + 7, reduce_sum(fma(s71, q1, s70 * q0)) * scale);
+
+            pq = byte_offset(pq, nbq2);
+            pk = byte_offset(pk, nbk2);
+            pv = byte_offset(pv, nbv2);
+            pg = byte_offset(pg, nbg2);
+            pb = byte_offset(pb, nbb2);
+            pa = byte_offset(pa, attn_tok_stride);
+        }
+
+        vstore(st_out +   0, s00); vstore(st_out +  64, s01);
+        vstore(st_out + 128, s10); vstore(st_out + 192, s11);
+        vstore(st_out + 256, s20); vstore(st_out + 320, s21);
+        vstore(st_out + 384, s30); vstore(st_out + 448, s31);
+        vstore(st_out + 512, s40); vstore(st_out + 576, s41);
+        vstore(st_out + 640, s50); vstore(st_out + 704, s51);
+        vstore(st_out + 768, s60); vstore(st_out + 832, s61);
+        vstore(st_out + 896, s70); vstore(st_out + 960, s71);
     } else if const W == 16 {
         // AVX-512 register-resident 2-row loop: 2 x 8 ZMMs = 16 ZMMs for state (0 stack traffic, 2x q/k/g/beta reuse!)
         let j_base = gid.x << 4;
