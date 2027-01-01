@@ -1730,6 +1730,26 @@
     "defines": "IS_LARGE_D=1"
   },
   {
+    "kernel": "common/fa_w32_prefill.spcl",
+    "name": "fa_w32_prefill",
+    "defines": "D_HEAD=64,KV_F16_ONLY=1"
+  },
+  {
+    "kernel": "common/fa_w32_prefill.spcl",
+    "name": "fa_w32_prefill",
+    "defines": "D_HEAD=64,KV_F16_ONLY=0"
+  },
+  {
+    "kernel": "common/fa_w32_prefill.spcl",
+    "name": "fa_w32_prefill",
+    "defines": "D_HEAD=128,KV_F16_ONLY=1"
+  },
+  {
+    "kernel": "common/fa_w32_prefill.spcl",
+    "name": "fa_w32_prefill",
+    "defines": "D_HEAD=128,KV_F16_ONLY=0"
+  },
+  {
     "kernel": "common/mm_q8_1_tiled_vnni.spcl",
     "name": "mm_q8_1_tiled_vnni",
     "defines": "QUANT=q3_k"

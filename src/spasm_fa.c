@@ -137,6 +137,37 @@ enum ggml_status op_flash_attn_ext_ex(
     }
 
     if (use_gen_vec) {
+        /* Fast tiled Warp32 FlashAttention-2 prefill (NVIDIA Turing / W==32, D <= 128) */
+        const bool can_w32_prefill =
+            arch_is_nv(bctx->dev_ctx->arch) &&
+            !has_bias &&
+            nq >= 8u &&
+            dk > 0u && dk <= 128u &&
+            dv > 0u && dv <= 128u &&
+            k_tid >= 0 && k_tid <= 4 &&
+            v_tid >= 0 && v_tid <= 4 &&
+            ((uint64_t)nkv * k->nb[1] <= (uint64_t)UINT32_MAX) &&
+            ((uint64_t)nkv * v->nb[1] <= (uint64_t)UINT32_MAX) &&
+            ((uint64_t)nq * dst->nb[2] <= (uint64_t)UINT32_MAX) &&
+            (!mask || ((uint64_t)nq * mask->nb[1] + (uint64_t)nkv * 2u <= (uint64_t)UINT32_MAX));
+        if (can_w32_prefill) {
+            const bool is_d64 = (dk <= 64u && dv <= 64u);
+            const bool is_f16 = (k_tid == 0 && v_tid == 0);
+            const char * defs = is_d64
+                ? (is_f16 ? "D_HEAD=64,KV_F16_ONLY=1"  : "D_HEAD=64,KV_F16_ONLY=0")
+                : (is_f16 ? "D_HEAD=128,KV_F16_ONLY=1" : "D_HEAD=128,KV_F16_ONLY=0");
+            struct spasm_kslot * kd = SPASM_KD(bctx, "fa_w32_prefill", defs);
+            if (kd != NULL) {
+                const uint32_t q_tiles = (nq + 31u) / 32u;
+                return dispatch_async(
+                    bctx, kd,
+                    q_tiles * 256u, hq, b,
+                    256u, 1u, 1u,
+                    0u, &ka, sizeof(ka)
+                );
+            }
+        }
+
         const uint64_t base_wgs = (uint64_t)nq * (uint64_t)hq * (uint64_t)b;
         uint32_t n_splits = 1u;
         if (nkv >= 256u && base_wgs < 256u) {

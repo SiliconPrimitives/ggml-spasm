@@ -1,0 +1,558 @@
+// Portable Warp32 (W == 32) Tiled FlashAttention-2 Prefill Kernel (v3: @waves(8), 16 warps/SM)
+// Defines:
+//   D_HEAD      = 64 | 128 (covers any dk <= D_HEAD && dv <= D_HEAD)
+//   KV_F16_ONLY = 1 (F16 K/V fast path) | 0 (F16 / BF16 / F32 / Q8_0 / Q4_0 K/V)
+//
+// Tile geometry (@waves(8) = 256 threads/CTA):
+//   BM_CTA = 32 Q-rows (8 warps x 4 Q-rows/warp)
+//   BN_KV  = 64 KV-cols per tile
+//   Each warp maps 32 lanes as 2 Q-groups (r_g = l>>4) x 16 col-groups (c_g = l&15):
+//     - Phase 1 (S = Q @ K^T): 2 Q-rows x 4 KV-cols = 8 FFMA / 6 LDS (pipelined)
+//     - Phase 2 (O += P @ V):  2 Q-rows x (D_HEAD/16) D-cols = 16 FFMA / 10 LDS (pipelined)
+//   Low register footprint (~96 GPRs) + 28.6 KB SMEM -> 2 CTAs/SM = 16 warps/SM (4 warps/subpartition)
+//   for D=128, and 3 CTAs/SM = 24 warps/SM for D=64!
+//   Launch: grid = (ceil(nq / 32) * 256, hq, b), wg = (256, 1, 1).
+
+const D_HEAD: u32 = 128;
+const KV_F16_ONLY: u32 = 1;
+
+fn udiv_u32(num: u32, den: u32) -> u32 {
+    let mut q = ((num as f32) * rcp(den as f32)) as u32;
+    let mut prod = q * den;
+    if num < prod {
+        q = q - 1;
+        prod = prod - den;
+    }
+    if (num - prod) >= den {
+        q = q + 1;
+    }
+    return q;
+}
+
+fn reduce_max_16(x: vec<f32>) -> vec<f32> {
+    let mut v = max(x, wave_shuffle_xor(x, 8));
+    v = max(v, wave_shuffle_xor(v, 4));
+    v = max(v, wave_shuffle_xor(v, 2));
+    v = max(v, wave_shuffle_xor(v, 1));
+    return v;
+}
+
+fn reduce_sum_16(x: vec<f32>) -> vec<f32> {
+    let mut v = x + wave_shuffle_xor(x, 8);
+    v = v + wave_shuffle_xor(v, 4);
+    v = v + wave_shuffle_xor(v, 2);
+    v = v + wave_shuffle_xor(v, 1);
+    return v;
+}
+
+// Load 16 consecutive elements [d_blk .. d_blk + 16) for two KV rows (l<16 -> row0, l>=16 -> row1).
+// Supports F16 (0), BF16 (1), F32 (2), Q8_0 (3), Q4_0 (4).
+fn load_kv_16x2(
+    p_base: ptr<u8>,
+    nb1: u32,
+    kv_type: u32,
+    j_glb: vec<u32>,
+    d_blk: u32,
+    d_loc: vec<u32>,
+    nkv: u32,
+    d_lim: u32,
+) -> vec<f32> {
+    let d_glb = splat(d_blk) + d_loc;
+    let in_b = (j_glb < splat(nkv)) && (d_glb < splat(d_lim));
+    let safe_j = select(j_glb < splat(nkv), j_glb, splat(0));
+    let row_off = safe_j * splat(nb1);
+
+    let mut out = splat(0.0);
+    if const KV_F16_ONLY != 0 {
+        out = vgather_masked(p_base as ptr<f16>, row_off + (d_glb << splat(1)), in_b, 0.0);
+    } else {
+        if kv_type == 0 {
+            out = vgather_masked(p_base as ptr<f16>, row_off + (d_glb << splat(1)), in_b, 0.0);
+        } else if kv_type == 1 {
+            out = vgather_masked(p_base as ptr<bf16>, row_off + (d_glb << splat(1)), in_b, 0.0);
+        } else if kv_type == 2 {
+            out = vgather_masked(p_base as ptr<f32>, row_off + (d_glb << splat(2)), in_b, 0.0);
+        } else if kv_type == 3 {
+            let blk = d_glb >> splat(5);
+            let in_blk = d_glb & splat(31);
+            let b_off = row_off + blk * splat(34);
+            let d = vgather_masked(p_base as ptr<f16>, b_off, in_b, 0.0);
+            let q = vgather_masked(p_base as ptr<i8>, b_off + splat(2) + in_blk, in_b, 0 as i8) as vec<i32>;
+            out = (q as vec<f32>) * d;
+        } else {
+            let blk = d_glb >> splat(5);
+            let in_blk = d_glb & splat(31);
+            let b_off = row_off + blk * splat(18);
+            let d = vgather_masked(p_base as ptr<f16>, b_off, in_b, 0.0);
+            let byte_v = vgather_masked(p_base, b_off + splat(2) + (in_blk & splat(15)), in_b, 0) as vec<u32>;
+            let nib = select(in_blk >= splat(16), byte_v >> splat(4), byte_v & splat(15));
+            let q = (nib as vec<i32>) - splat(8 as i32);
+            out = (q as vec<f32>) * d;
+        }
+    }
+    return out;
+}
+
+// Load 32 consecutive elements [d_off .. d_off + 32) for a single KV row `p_row` (valid if `row_ok`).
+fn load_v_row_32(
+    p_row: ptr<u8>,
+    kv_type: u32,
+    d_off: u32,
+    d_lim: u32,
+    row_ok: bool,
+) -> vec<f32> {
+    let mut out = splat(0.0);
+    if row_ok {
+        let l = lane_id();
+        let d_glb = splat(d_off) + l;
+        let m = d_glb < splat(d_lim);
+        if const KV_F16_ONLY != 0 {
+            out = vload_masked((p_row as ptr<f16>) + d_off, m, 0.0);
+        } else {
+            if kv_type == 0 {
+                out = vload_masked((p_row as ptr<f16>) + d_off, m, 0.0);
+            } else if kv_type == 1 {
+                out = vload_masked((p_row as ptr<bf16>) + d_off, m, 0.0);
+            } else if kv_type == 2 {
+                out = vload_masked((p_row as ptr<f32>) + d_off, m, 0.0);
+            } else if kv_type == 3 {
+                let p_blk = p_row + (d_off >> 5) * 34;
+                let d = splat(load(p_blk as ptr<f16>));
+                let q = vload_masked((p_blk + 2) as ptr<i8>, m, 0 as i8) as vec<i32>;
+                out = select(m, (q as vec<f32>) * d, splat(0.0));
+            } else {
+                let p_blk = p_row + (d_off >> 5) * 18;
+                let d = splat(load(p_blk as ptr<f16>));
+                let byte_v = vgather_masked(p_blk + 2, l & splat(15), m, 0) as vec<u32>;
+                let nib = select(l >= splat(16), byte_v >> splat(4), byte_v & splat(15));
+                let q = (nib as vec<i32>) - splat(8 as i32);
+                out = select(m, (q as vec<f32>) * d, splat(0.0));
+            }
+        }
+    }
+    return out;
+}
+
+// Advance `j_cur` past any 32x64 KV tiles whose F16 mask entries are all -inf.
+fn skip_masked_tiles(
+    pm_head: ptr<f16>,
+    rok0: mask, rok1: mask,
+    mo0: vec<u32>, mo1: vec<u32>,
+    c_g: vec<u32>,
+    nkv: u32,
+    j_start: u32,
+    has_mask: bool,
+    wg_active: shared<u32>,
+) -> u32 {
+    let mut j_cur = j_start;
+    if has_mask {
+        let wid = wave_id();
+        let mut searching = true;
+        while searching && j_cur < nkv {
+            if wid == 0 {
+                sstore(wg_active, 0, 0);
+            }
+            barrier();
+            let mut any_fin = splat(0) != splat(0);
+            @unroll for ci in 0..4 {
+                let jj = splat(j_cur + ci * 16) + c_g;
+                let jok = jj < splat(nkv);
+                let jb = jj << splat(1);
+                let ok0 = rok0 && jok;
+                let ok1 = rok1 && jok;
+                any_fin = any_fin || (ok0 && (bitcast_u32(vgather_masked(pm_head, mo0 + jb, ok0, bitcast_f32(0xff800000))) != splat(0xff800000)));
+                any_fin = any_fin || (ok1 && (bitcast_u32(vgather_masked(pm_head, mo1 + jb, ok1, bitcast_f32(0xff800000))) != splat(0xff800000)));
+            }
+            if mask_any(any_fin) {
+                sstore(wg_active, 0, 1);
+            }
+            barrier();
+            if sload(wg_active, 0) != 0 {
+                searching = false;
+            } else {
+                j_cur = j_cur + 64;
+            }
+        }
+    }
+    return j_cur;
+}
+
+@waves(8)
+kernel fa_w32_prefill(
+    ptr_q: ptr<u8>,
+    ptr_k: ptr<u8>,
+    ptr_v: ptr<u8>,
+    ptr_mask: ptr<f16>,
+    ptr_sinks: ptr<f32>,
+    ptr_dst: ptr<f32>,
+    dk: u32,
+    dv: u32,
+    nq: u32,
+    nkv: u32,
+    hq: u32,
+    rk2: u32,
+    rv2: u32,
+    rk3: u32,
+    rv3: u32,
+    hm: u32,
+    bm: u32,
+    flags: u32,
+    scale: f32,
+    logit_softcap: f32,
+    alibi_k0: f32,
+    alibi_k1: f32,
+    n_head_log2: u32,
+    q_nb1: u32,
+    q_nb2: u32,
+    q_nb3: u32,
+    k_nb1: u32,
+    k_nb2: u32,
+    k_nb3: u32,
+    v_nb1: u32,
+    v_nb2: u32,
+    v_nb3: u32,
+    m_nb1: u32,
+    m_nb2: u32,
+    m_nb3: u32,
+    dst_nb1: u32,
+    dst_nb2: u32,
+    dst_nb3: u32,
+    n_splits: u32,
+    split_kv: u32,
+    partial_bytes: u32,
+    pad: u32,
+    ptr_bias_tbl: ptr<f32>,
+    ptr_bias_idx: ptr<u32>,
+    bt_nb1: u32,
+    bt_nb2: u32,
+    bi_nb1: u32,
+    pad2: u32,
+) {
+    shared sm_q: [f32; 32 * D_HEAD];
+    shared sm_kv: [f32; 1040];     // K: 16 * 65 = 1040; V: 8 * D_HEAD <= 1024
+    shared sm_p: [f32; 32 * 68];   // 32 Q-rows x 64 KV-cols (stride 68 = 0 bank conflicts)
+    shared wg_active: [u32; 1];
+
+    let wid = wave_id();       // 0..7
+    let l = lane_id();
+    let r_g = l >> splat(4);   // 0..1
+    let c_g = l & splat(15);   // 0..15
+
+    let q_base = gid.x * 32;
+    let ihq = gid.y;
+    let ib = gid.z;
+
+    let pq_head = byte_offset(ptr_q, mul_wide(ihq, q_nb2) + mul_wide(ib, q_nb3));
+    let pk_head = byte_offset(ptr_k, mul_wide(udiv_u32(ihq, rk2), k_nb2) + mul_wide(udiv_u32(ib, rk3), k_nb3));
+    let pv_head = byte_offset(ptr_v, mul_wide(udiv_u32(ihq, rv2), v_nb2) + mul_wide(udiv_u32(ib, rv3), v_nb3));
+    let mut pm_head = ptr_mask;
+    if (flags & 1) != 0 {
+        let im2 = ihq - udiv_u32(ihq, hm) * hm;
+        let im3 = ib - udiv_u32(ib, bm) * bm;
+        pm_head = byte_offset(ptr_mask, mul_wide(im2, m_nb2) + mul_wide(im3, m_nb3));
+    }
+
+    let mut alibi_slope: f32 = 1.0;
+    if (flags & 8) != 0 {
+        if ihq < n_head_log2 {
+            alibi_slope = exp2(alibi_k0 * ((ihq + 1) as f32));
+        } else {
+            alibi_slope = exp2(alibi_k1 * (((ihq - n_head_log2) * 2 + 1) as f32));
+        }
+    }
+
+    let has_mask = (flags & 1) != 0;
+    let has_softcap = (flags & 2) != 0;
+    let k_type = (flags >> 16) & 15;
+    let v_type = (flags >> 20) & 15;
+
+    // 1. Collaboratively load Q tile (32 x D_HEAD): 8 warps x 4 rows/warp
+    let q_f16 = (flags & 4096) != 0;
+    for r_i in 0..4 {
+        let r_loc = wid * 4 + r_i;
+        let r_glb = q_base + r_loc;
+        let row_ok = r_glb < nq;
+        let pq_row = byte_offset(pq_head, mul_wide(min(r_glb, nq - 1), q_nb1));
+        @unroll for d_off in 0..D_HEAD step 32 {
+            let mut qv = splat(0.0);
+            if row_ok {
+                let m = (splat(d_off) + l) < splat(dk);
+                if q_f16 {
+                    qv = vload_masked((pq_row as ptr<f16>) + d_off, m, 0.0);
+                } else {
+                    qv = vload_masked((pq_row as ptr<f32>) + d_off, m, 0.0);
+                }
+            }
+            svstore(sm_q, r_loc * D_HEAD + d_off, qv);
+        }
+    }
+    barrier();
+
+    // Minimal loop-invariant lane coordinates (2 Q-rows per lane!)
+    let rl0 = splat(wid * 4) + (r_g << splat(1));
+    let rg0 = splat(q_base) + rl0;
+    let rok0 = rg0 < splat(nq);
+    let rok1 = (rg0 + splat(1)) < splat(nq);
+    let mo0 = select(rok0, rg0, splat(0)) * splat(m_nb1);
+    let mo1 = select(rok1, rg0 + splat(1), splat(0)) * splat(m_nb1);
+
+    // Bank-conflict-free K-load coordinates: 8 warps x 4 iters x 2 rows = 64 rows,
+    // l<16 and l>=16 differ by 16 in j_loc -> 0 bank conflicts on sm_kv[d_loc*65 + j_loc]
+    let k_jbase_w = splat((wid >> 2) * 32 + (wid & 3) * 4) + (r_g << splat(4));
+    let k_sm_base = c_g * splat(65) + k_jbase_w;
+    let p_sm_base = rl0 * splat(68);
+    let p_wr_base = p_sm_base + c_g;
+
+    // Running online softmax state & O accumulators (2 Q-rows x D_HEAD/16 D-cols = 16 regs for D=128!)
+    let neg_inf = splat(bitcast_f32(0xff800000));
+    let mut m0 = neg_inf; let mut m1 = neg_inf;
+    let mut l0 = splat(0.0); let mut l1 = splat(0.0);
+
+    let mut o0_0 = splat(0.0); let mut o0_1 = splat(0.0); let mut o0_2 = splat(0.0); let mut o0_3 = splat(0.0);
+    let mut o1_0 = splat(0.0); let mut o1_1 = splat(0.0); let mut o1_2 = splat(0.0); let mut o1_3 = splat(0.0);
+    let mut o0_4 = splat(0.0); let mut o0_5 = splat(0.0); let mut o0_6 = splat(0.0); let mut o0_7 = splat(0.0);
+    let mut o1_4 = splat(0.0); let mut o1_5 = splat(0.0); let mut o1_6 = splat(0.0); let mut o1_7 = splat(0.0);
+
+    // 2. Main KV loop
+    let mut j_base = skip_masked_tiles(pm_head, rok0, rok1, mo0, mo1, c_g, nkv, 0, has_mask, wg_active);
+    while j_base < nkv {
+        // Phase 1: S = Q @ K^T (2x4 outer product with 2-stage LDS software pipelining!)
+        let mut s00 = splat(0.0); let mut s01 = splat(0.0); let mut s02 = splat(0.0); let mut s03 = splat(0.0);
+        let mut s10 = splat(0.0); let mut s11 = splat(0.0); let mut s12 = splat(0.0); let mut s13 = splat(0.0);
+
+        let mut d_blk: u32 = 0;
+        while d_blk < dk {
+            @unroll for u in 0..4 {
+                let j_glb = splat(j_base + u) + k_jbase_w;
+                let kv = load_kv_16x2(pk_head, k_nb1, k_type, j_glb, d_blk, c_g, nkv, dk);
+                svstore_at(sm_kv, k_sm_base + splat(u), kv);
+            }
+            barrier();
+
+            let q0_d = rl0 * splat(D_HEAD) + splat(d_blk);
+            let mut qv0 = svload_at(sm_q, q0_d);
+            let mut qv1 = svload_at(sm_q, q0_d + splat(D_HEAD));
+            let mut kv0 = svload_at(sm_kv, c_g);
+            let mut kv1 = svload_at(sm_kv, c_g + splat(16));
+            let mut kv2 = svload_at(sm_kv, c_g + splat(32));
+            let mut kv3 = svload_at(sm_kv, c_g + splat(48));
+
+            @unroll for dl in 0..15 {
+                let nq0 = svload_at(sm_q, q0_d + splat(dl + 1));
+                let nq1 = svload_at(sm_q, q0_d + splat(D_HEAD + dl + 1));
+                let nk0 = svload_at(sm_kv, c_g + splat((dl + 1) * 65));
+                let nk1 = svload_at(sm_kv, c_g + splat((dl + 1) * 65 + 16));
+                let nk2 = svload_at(sm_kv, c_g + splat((dl + 1) * 65 + 32));
+                let nk3 = svload_at(sm_kv, c_g + splat((dl + 1) * 65 + 48));
+
+                s00 = fma(qv0, kv0, s00); s01 = fma(qv0, kv1, s01); s02 = fma(qv0, kv2, s02); s03 = fma(qv0, kv3, s03);
+                s10 = fma(qv1, kv0, s10); s11 = fma(qv1, kv1, s11); s12 = fma(qv1, kv2, s12); s13 = fma(qv1, kv3, s13);
+
+                qv0 = nq0; qv1 = nq1;
+                kv0 = nk0; kv1 = nk1; kv2 = nk2; kv3 = nk3;
+            }
+            s00 = fma(qv0, kv0, s00); s01 = fma(qv0, kv1, s01); s02 = fma(qv0, kv2, s02); s03 = fma(qv0, kv3, s03);
+            s10 = fma(qv1, kv0, s10); s11 = fma(qv1, kv1, s11); s12 = fma(qv1, kv2, s12); s13 = fma(qv1, kv3, s13);
+
+            barrier();
+            d_blk = d_blk + 16;
+        }
+
+        // Scale + softcap + mask + online softmax directly on s00..s13 (only 8 regs!)
+        let v_scale = splat(scale);
+        s00 = s00 * v_scale; s01 = s01 * v_scale; s02 = s02 * v_scale; s03 = s03 * v_scale;
+        s10 = s10 * v_scale; s11 = s11 * v_scale; s12 = s12 * v_scale; s13 = s13 * v_scale;
+
+        if has_softcap {
+            let v_sc = splat(logit_softcap);
+            s00 = v_sc * tanh(s00); s01 = v_sc * tanh(s01); s02 = v_sc * tanh(s02); s03 = v_sc * tanh(s03);
+            s10 = v_sc * tanh(s10); s11 = v_sc * tanh(s11); s12 = v_sc * tanh(s12); s13 = v_sc * tanh(s13);
+        }
+
+        let j0 = splat(j_base) + c_g;
+        let j1 = j0 + splat(16);
+        let j2 = j0 + splat(32);
+        let j3 = j0 + splat(48);
+        let jok0 = j0 < splat(nkv);
+        let jok1 = j1 < splat(nkv);
+        let jok2 = j2 < splat(nkv);
+        let jok3 = j3 < splat(nkv);
+
+        if has_mask {
+            let v_slope = splat(alibi_slope);
+            let jb0 = j0 << splat(1);
+            let jb1 = j1 << splat(1);
+            let jb2 = j2 << splat(1);
+            let jb3 = j3 << splat(1);
+
+            let mv00 = vgather_masked(pm_head, mo0 + jb0, rok0 && jok0, bitcast_f32(0xff800000));
+            let mv01 = vgather_masked(pm_head, mo0 + jb1, rok0 && jok1, bitcast_f32(0xff800000));
+            let mv02 = vgather_masked(pm_head, mo0 + jb2, rok0 && jok2, bitcast_f32(0xff800000));
+            let mv03 = vgather_masked(pm_head, mo0 + jb3, rok0 && jok3, bitcast_f32(0xff800000));
+            s00 = select(bitcast_u32(mv00) == splat(0xff800000), neg_inf, fma(mv00, v_slope, s00));
+            s01 = select(bitcast_u32(mv01) == splat(0xff800000), neg_inf, fma(mv01, v_slope, s01));
+            s02 = select(bitcast_u32(mv02) == splat(0xff800000), neg_inf, fma(mv02, v_slope, s02));
+            s03 = select(bitcast_u32(mv03) == splat(0xff800000), neg_inf, fma(mv03, v_slope, s03));
+
+            let mv10 = vgather_masked(pm_head, mo1 + jb0, rok1 && jok0, bitcast_f32(0xff800000));
+            let mv11 = vgather_masked(pm_head, mo1 + jb1, rok1 && jok1, bitcast_f32(0xff800000));
+            let mv12 = vgather_masked(pm_head, mo1 + jb2, rok1 && jok2, bitcast_f32(0xff800000));
+            let mv13 = vgather_masked(pm_head, mo1 + jb3, rok1 && jok3, bitcast_f32(0xff800000));
+            s10 = select(bitcast_u32(mv10) == splat(0xff800000), neg_inf, fma(mv10, v_slope, s10));
+            s11 = select(bitcast_u32(mv11) == splat(0xff800000), neg_inf, fma(mv11, v_slope, s11));
+            s12 = select(bitcast_u32(mv12) == splat(0xff800000), neg_inf, fma(mv12, v_slope, s12));
+            s13 = select(bitcast_u32(mv13) == splat(0xff800000), neg_inf, fma(mv13, v_slope, s13));
+        } else {
+            s00 = select(jok0, s00, neg_inf); s01 = select(jok1, s01, neg_inf); s02 = select(jok2, s02, neg_inf); s03 = select(jok3, s03, neg_inf);
+            s10 = select(jok0, s10, neg_inf); s11 = select(jok1, s11, neg_inf); s12 = select(jok2, s12, neg_inf); s13 = select(jok3, s13, neg_inf);
+        }
+
+        let tm0 = reduce_max_16(max(max(s00, s01), max(s02, s03)));
+        let tm1 = reduce_max_16(max(max(s10, s11), max(s12, s13)));
+        let mn0 = max(m0, tm0);
+        let mn1 = max(m1, tm1);
+        let vm0 = bitcast_u32(mn0) != splat(0xff800000);
+        let vm1 = bitcast_u32(mn1) != splat(0xff800000);
+
+        let al0 = select((bitcast_u32(m0) != splat(0xff800000)) && vm0, exp(m0 - mn0), splat(0.0));
+        let al1 = select((bitcast_u32(m1) != splat(0xff800000)) && vm1, exp(m1 - mn1), splat(0.0));
+
+        s00 = select((bitcast_u32(s00) != splat(0xff800000)) && vm0, exp(s00 - mn0), splat(0.0));
+        s01 = select((bitcast_u32(s01) != splat(0xff800000)) && vm0, exp(s01 - mn0), splat(0.0));
+        s02 = select((bitcast_u32(s02) != splat(0xff800000)) && vm0, exp(s02 - mn0), splat(0.0));
+        s03 = select((bitcast_u32(s03) != splat(0xff800000)) && vm0, exp(s03 - mn0), splat(0.0));
+        svstore_at(sm_p, p_wr_base,             s00);
+        svstore_at(sm_p, p_wr_base + splat(16), s01);
+        svstore_at(sm_p, p_wr_base + splat(32), s02);
+        svstore_at(sm_p, p_wr_base + splat(48), s03);
+        l0 = fma(l0, al0, reduce_sum_16((s00 + s01) + (s02 + s03)));
+
+        s10 = select((bitcast_u32(s10) != splat(0xff800000)) && vm1, exp(s10 - mn1), splat(0.0));
+        s11 = select((bitcast_u32(s11) != splat(0xff800000)) && vm1, exp(s11 - mn1), splat(0.0));
+        s12 = select((bitcast_u32(s12) != splat(0xff800000)) && vm1, exp(s12 - mn1), splat(0.0));
+        s13 = select((bitcast_u32(s13) != splat(0xff800000)) && vm1, exp(s13 - mn1), splat(0.0));
+        svstore_at(sm_p, p_wr_base + splat(68),      s10);
+        svstore_at(sm_p, p_wr_base + splat(68 + 16), s11);
+        svstore_at(sm_p, p_wr_base + splat(68 + 32), s12);
+        svstore_at(sm_p, p_wr_base + splat(68 + 48), s13);
+        l1 = fma(l1, al1, reduce_sum_16((s10 + s11) + (s12 + s13)));
+        m0 = mn0; m1 = mn1;
+
+        // Rescale O accumulators
+        o0_0 = o0_0 * al0; o0_1 = o0_1 * al0; o0_2 = o0_2 * al0; o0_3 = o0_3 * al0;
+        o1_0 = o1_0 * al1; o1_1 = o1_1 * al1; o1_2 = o1_2 * al1; o1_3 = o1_3 * al1;
+        if const D_HEAD == 128 {
+            o0_4 = o0_4 * al0; o0_5 = o0_5 * al0; o0_6 = o0_6 * al0; o0_7 = o0_7 * al0;
+            o1_4 = o1_4 * al1; o1_5 = o1_5 * al1; o1_6 = o1_6 * al1; o1_7 = o1_7 * al1;
+        }
+
+        // Phase 2: O += P @ V in 8 chunks of 8 KV-rows (8 warps x 1 row/warp!)
+        let mut chunk: u32 = 0;
+        while chunk < 64 {
+            let v_glb = j_base + chunk + wid;
+            let v_ok = v_glb < nkv;
+            let pv_row = byte_offset(pv_head, mul_wide(min(v_glb, nkv - 1), v_nb1));
+            @unroll for d_off in 0..D_HEAD step 32 {
+                let vv = load_v_row_32(pv_row, v_type, d_off, dv, v_ok);
+                svstore(sm_kv, wid * D_HEAD + d_off, vv);
+            }
+            barrier();
+
+            let p_c = p_sm_base + splat(chunk);
+            let mut p0 = svload_at(sm_p, p_c);
+            let mut p1 = svload_at(sm_p, p_c + splat(68));
+            let mut v0 = svload_at(sm_kv, c_g);
+            let mut v1 = svload_at(sm_kv, c_g + splat(16));
+            let mut v2 = svload_at(sm_kv, c_g + splat(32));
+            let mut v3 = svload_at(sm_kv, c_g + splat(48));
+            let mut v4 = splat(0.0); let mut v5 = splat(0.0); let mut v6 = splat(0.0); let mut v7 = splat(0.0);
+            if const D_HEAD == 128 {
+                v4 = svload_at(sm_kv, c_g + splat(64));
+                v5 = svload_at(sm_kv, c_g + splat(80));
+                v6 = svload_at(sm_kv, c_g + splat(96));
+                v7 = svload_at(sm_kv, c_g + splat(112));
+            }
+
+            @unroll for u in 0..7 {
+                let np0 = svload_at(sm_p, p_c + splat(u + 1));
+                let np1 = svload_at(sm_p, p_c + splat(68 + u + 1));
+                let nv0 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD));
+                let nv1 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 16));
+                let nv2 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 32));
+                let nv3 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 48));
+
+                o0_0 = fma(p0, v0, o0_0); o0_1 = fma(p0, v1, o0_1); o0_2 = fma(p0, v2, o0_2); o0_3 = fma(p0, v3, o0_3);
+                o1_0 = fma(p1, v0, o1_0); o1_1 = fma(p1, v1, o1_1); o1_2 = fma(p1, v2, o1_2); o1_3 = fma(p1, v3, o1_3);
+
+                if const D_HEAD == 128 {
+                    let nv4 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 64));
+                    let nv5 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 80));
+                    let nv6 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 96));
+                    let nv7 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 112));
+
+                    o0_4 = fma(p0, v4, o0_4); o0_5 = fma(p0, v5, o0_5); o0_6 = fma(p0, v6, o0_6); o0_7 = fma(p0, v7, o0_7);
+                    o1_4 = fma(p1, v4, o1_4); o1_5 = fma(p1, v5, o1_5); o1_6 = fma(p1, v6, o1_6); o1_7 = fma(p1, v7, o1_7);
+                    v4 = nv4; v5 = nv5; v6 = nv6; v7 = nv7;
+                }
+                p0 = np0; p1 = np1;
+                v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
+            }
+            o0_0 = fma(p0, v0, o0_0); o0_1 = fma(p0, v1, o0_1); o0_2 = fma(p0, v2, o0_2); o0_3 = fma(p0, v3, o0_3);
+            o1_0 = fma(p1, v0, o1_0); o1_1 = fma(p1, v1, o1_1); o1_2 = fma(p1, v2, o1_2); o1_3 = fma(p1, v3, o1_3);
+            if const D_HEAD == 128 {
+                o0_4 = fma(p0, v4, o0_4); o0_5 = fma(p0, v5, o0_5); o0_6 = fma(p0, v6, o0_6); o0_7 = fma(p0, v7, o0_7);
+                o1_4 = fma(p1, v4, o1_4); o1_5 = fma(p1, v5, o1_5); o1_6 = fma(p1, v6, o1_6); o1_7 = fma(p1, v7, o1_7);
+            }
+            barrier();
+            chunk = chunk + 8;
+        }
+
+        j_base = skip_masked_tiles(pm_head, rok0, rok1, mo0, mo1, c_g, nkv, j_base + 64, has_mask, wg_active);
+    }
+
+    // 3. Epilogue: optional sinks + normalize + coalesced store
+    let mut os0 = splat(1.0); let mut os1 = splat(1.0);
+    if (flags & 4) != 0 {
+        let sk = splat(load(ptr_sinks + ihq));
+        let mn0 = max(m0, sk); let mn1 = max(m1, sk);
+        os0 = select(l0 > splat(0.0), exp(m0 - mn0), splat(0.0));
+        os1 = select(l1 > splat(0.0), exp(m1 - mn1), splat(0.0));
+        l0 = fma(l0, os0, exp(sk - mn0));
+        l1 = fma(l1, os1, exp(sk - mn1));
+    }
+
+    let inv0 = select(l0 > splat(0.0), os0 * rcp(l0), splat(0.0));
+    let inv1 = select(l1 > splat(0.0), os1 * rcp(l1), splat(0.0));
+
+    let pd_head = byte_offset(ptr_dst, mul_wide(ihq, dst_nb1) + mul_wide(ib, dst_nb3));
+    let do0 = select(rok0, rg0, splat(0)) * splat(dst_nb2);
+    let do1 = select(rok1, rg0 + splat(1), splat(0)) * splat(dst_nb2);
+
+    let d0 = c_g; let d1 = c_g + splat(16); let d2 = c_g + splat(32); let d3 = c_g + splat(48);
+    let dok0 = d0 < splat(dv); let dok1 = d1 < splat(dv); let dok2 = d2 < splat(dv); let dok3 = d3 < splat(dv);
+    let db0 = d0 << splat(2); let db1 = d1 << splat(2); let db2 = d2 << splat(2); let db3 = d3 << splat(2);
+
+    vscatter_masked(pd_head, do0 + db0, o0_0 * inv0, rok0 && dok0);
+    vscatter_masked(pd_head, do0 + db1, o0_1 * inv0, rok0 && dok1);
+    vscatter_masked(pd_head, do0 + db2, o0_2 * inv0, rok0 && dok2);
+    vscatter_masked(pd_head, do0 + db3, o0_3 * inv0, rok0 && dok3);
+    vscatter_masked(pd_head, do1 + db0, o1_0 * inv1, rok1 && dok0);
+    vscatter_masked(pd_head, do1 + db1, o1_1 * inv1, rok1 && dok1);
+    vscatter_masked(pd_head, do1 + db2, o1_2 * inv1, rok1 && dok2);
+    vscatter_masked(pd_head, do1 + db3, o1_3 * inv1, rok1 && dok3);
+
+    if const D_HEAD == 128 {
+        let d4 = c_g + splat(64); let d5 = c_g + splat(80); let d6 = c_g + splat(96); let d7 = c_g + splat(112);
+        let dok4 = d4 < splat(dv); let dok5 = d5 < splat(dv); let dok6 = d6 < splat(dv); let dok7 = d7 < splat(dv);
+        let db4 = d4 << splat(2); let db5 = d5 << splat(2); let db6 = d6 << splat(2); let db7 = d7 << splat(2);
+
+        vscatter_masked(pd_head, do0 + db4, o0_4 * inv0, rok0 && dok4);
+        vscatter_masked(pd_head, do0 + db5, o0_5 * inv0, rok0 && dok5);
+        vscatter_masked(pd_head, do0 + db6, o0_6 * inv0, rok0 && dok6);
+        vscatter_masked(pd_head, do0 + db7, o0_7 * inv0, rok0 && dok7);
+        vscatter_masked(pd_head, do1 + db4, o1_4 * inv1, rok1 && dok4);
+        vscatter_masked(pd_head, do1 + db5, o1_5 * inv1, rok1 && dok5);
+        vscatter_masked(pd_head, do1 + db6, o1_6 * inv1, rok1 && dok6);
+        vscatter_masked(pd_head, do1 + db7, o1_7 * inv1, rok1 && dok7);
+    }
+}

@@ -333,6 +333,152 @@ kernel fa_gen(
         }
     }
 
+    // Fast register-resident path for D=64/128/256 F16 KV + F32 Q on W=32 (Turing/Warp32):
+    // Keeps entire Q and O in registers, zero shared/tmp32 bounce inside the KV loop!
+    if const IS_LARGE_D == 0 && W == 32 {
+        if (dk == 128 && dv == 128) && (flags & 0x00ff1082) == 0 {
+            let pqf = pq as ptr<f32>;
+            let q0 = vload(pqf);
+            let q1 = vload(pqf + 32);
+            let q2 = vload(pqf + 64);
+            let q3 = vload(pqf + 96);
+
+            let mut o0 = splat(0.0);
+            let mut o1 = splat(0.0);
+            let mut o2 = splat(0.0);
+            let mut o3 = splat(0.0);
+
+            let has_mask = (flags & 1) != 0;
+            let slope = sload(wg_f, 0);
+            let ik_end = sload(wg_u, 1);
+            let mut ik_f = sload(wg_u, 0) + wid;
+            let mut pk_f = byte_offset(pk_base, mul_wide(ik_f, k_nb1)) as ptr<f16>;
+            let mut pv_f = byte_offset(pv_base, mul_wide(ik_f, v_nb1)) as ptr<f16>;
+            let k_step = k_nb1 * NUM_WAVES;
+            let v_step = v_nb1 * NUM_WAVES;
+
+            while ik_f < ik_end {
+                let mut skip = false;
+                let mut bias_sum: f32 = 0.0;
+                if has_mask {
+                    let mv = load(pm + ik_f);
+                    if bitcast_u32(mv) == 0xff800000 {
+                        skip = true;
+                    } else {
+                        bias_sum = mv * slope;
+                    }
+                }
+                if !skip {
+                    let k0 = vload(pk_f);
+                    let k1 = vload(pk_f + 32);
+                    let k2 = vload(pk_f + 64);
+                    let k3 = vload(pk_f + 96);
+                    let mut dot = q0 * k0;
+                    dot = fma(q1, k1, dot);
+                    dot = fma(q2, k2, dot);
+                    dot = fma(q3, k3, dot);
+                    let s = fma(reduce_sum(dot), scale, bias_sum);
+
+                    if bitcast_u32(s) != 0xff800000 {
+                        let m_new = max(m_val, s);
+                        let mut alpha: f32 = 0.0;
+                        if bitcast_u32(m_val) != 0xff800000 {
+                            alpha = exp(m_val - m_new);
+                        }
+                        let p = exp(s - m_new);
+                        l_val = fma(l_val, alpha, p);
+                        m_val = m_new;
+
+                        let va = splat(alpha);
+                        let vp = splat(p);
+                        let v0 = vload(pv_f);
+                        let v1 = vload(pv_f + 32);
+                        let v2 = vload(pv_f + 64);
+                        let v3 = vload(pv_f + 96);
+                        o0 = fma(vp, v0, o0 * va);
+                        o1 = fma(vp, v1, o1 * va);
+                        o2 = fma(vp, v2, o2 * va);
+                        o3 = fma(vp, v3, o3 * va);
+                    }
+                }
+                ik_f = ik_f + NUM_WAVES;
+                pk_f = byte_offset(pk_f, k_step);
+                pv_f = byte_offset(pv_f, v_step);
+            }
+
+            let ob = wid * 512;
+            svstore(o_acc, ob, o0);
+            svstore(o_acc, ob + 32, o1);
+            svstore(o_acc, ob + 64, o2);
+            svstore(o_acc, ob + 96, o3);
+            did_fast = true;
+        }
+        if !did_fast && (dk == 256 && dv == 256) && (flags & 0x00ff1082) == 0 {
+            let pqf = pq as ptr<f32>;
+            let q0 = vload(pqf);       let q1 = vload(pqf + 32);  let q2 = vload(pqf + 64);  let q3 = vload(pqf + 96);
+            let q4 = vload(pqf + 128); let q5 = vload(pqf + 160); let q6 = vload(pqf + 192); let q7 = vload(pqf + 224);
+
+            let mut o0 = splat(0.0); let mut o1 = splat(0.0); let mut o2 = splat(0.0); let mut o3 = splat(0.0);
+            let mut o4 = splat(0.0); let mut o5 = splat(0.0); let mut o6 = splat(0.0); let mut o7 = splat(0.0);
+
+            let has_mask = (flags & 1) != 0;
+            let slope = sload(wg_f, 0);
+            let ik_end = sload(wg_u, 1);
+            let mut ik_f = sload(wg_u, 0) + wid;
+            let mut pk_f = byte_offset(pk_base, mul_wide(ik_f, k_nb1)) as ptr<f16>;
+            let mut pv_f = byte_offset(pv_base, mul_wide(ik_f, v_nb1)) as ptr<f16>;
+            let k_step = k_nb1 * NUM_WAVES;
+            let v_step = v_nb1 * NUM_WAVES;
+
+            while ik_f < ik_end {
+                let mut skip = false;
+                let mut bias_sum: f32 = 0.0;
+                if has_mask {
+                    let mv = load(pm + ik_f);
+                    if bitcast_u32(mv) == 0xff800000 {
+                        skip = true;
+                    } else {
+                        bias_sum = mv * slope;
+                    }
+                }
+                if !skip {
+                    let k0 = vload(pk_f);       let k1 = vload(pk_f + 32);  let k2 = vload(pk_f + 64);  let k3 = vload(pk_f + 96);
+                    let k4 = vload(pk_f + 128); let k5 = vload(pk_f + 160); let k6 = vload(pk_f + 192); let k7 = vload(pk_f + 224);
+                    let mut dot = q0 * k0;
+                    dot = fma(q1, k1, dot); dot = fma(q2, k2, dot); dot = fma(q3, k3, dot);
+                    dot = fma(q4, k4, dot); dot = fma(q5, k5, dot); dot = fma(q6, k6, dot); dot = fma(q7, k7, dot);
+                    let s = fma(reduce_sum(dot), scale, bias_sum);
+
+                    if bitcast_u32(s) != 0xff800000 {
+                        let m_new = max(m_val, s);
+                        let mut alpha: f32 = 0.0;
+                        if bitcast_u32(m_val) != 0xff800000 {
+                            alpha = exp(m_val - m_new);
+                        }
+                        let p = exp(s - m_new);
+                        l_val = fma(l_val, alpha, p);
+                        m_val = m_new;
+
+                        let va = splat(alpha);
+                        let vp = splat(p);
+                        let v0 = vload(pv_f);       let v1 = vload(pv_f + 32);  let v2 = vload(pv_f + 64);  let v3 = vload(pv_f + 96);
+                        let v4 = vload(pv_f + 128); let v5 = vload(pv_f + 160); let v6 = vload(pv_f + 192); let v7 = vload(pv_f + 224);
+                        o0 = fma(vp, v0, o0 * va); o1 = fma(vp, v1, o1 * va); o2 = fma(vp, v2, o2 * va); o3 = fma(vp, v3, o3 * va);
+                        o4 = fma(vp, v4, o4 * va); o5 = fma(vp, v5, o5 * va); o6 = fma(vp, v6, o6 * va); o7 = fma(vp, v7, o7 * va);
+                    }
+                }
+                ik_f = ik_f + NUM_WAVES;
+                pk_f = byte_offset(pk_f, k_step);
+                pv_f = byte_offset(pv_f, v_step);
+            }
+
+            let ob = wid * 512;
+            svstore(o_acc, ob, o0);       svstore(o_acc, ob + 32, o1);  svstore(o_acc, ob + 64, o2);  svstore(o_acc, ob + 96, o3);
+            svstore(o_acc, ob + 128, o4); svstore(o_acc, ob + 160, o5); svstore(o_acc, ob + 192, o6); svstore(o_acc, ob + 224, o7);
+            did_fast = true;
+        }
+    }
+
     // Zero O accumulator
     if !did_fast && dv > 0 {
         let mut d: u32 = 0;
