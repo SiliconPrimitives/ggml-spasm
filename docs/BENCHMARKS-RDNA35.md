@@ -1,6 +1,6 @@
 # Benchmarks — RDNA 3.5 APU (`AMD Radeon 890M`, `gfx1150`)
 
-Head-to-head benchmarks comparing `llama.cpp`'s **ROCm/HIP**, **Vulkan (RADV)**, and **SPASM** backends on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 6 models (dense, MoE, looped, sparse-attention, speculative, and multimodal vision). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for discrete RDNA 4 (`gfx1201`) results and [APU Memory Configuration](README.md#apu-memory-configuration-linux--kfd) for Linux/KFD UMA carveout guidance.
+Head-to-head benchmarks comparing `llama.cpp`'s **ROCm/HIP**, **Vulkan (RADV)**, and **SPASM** backends on an integrated AMD Radeon 890M (`gfx1150`, 16 CUs) across 6 models (dense, MoE, looped, sparse-attention, speculative, and multimodal vision). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) for discrete RDNA 4 (`gfx1201`) results and [APU Memory Configuration](APU-MEMORY.md) for Linux/KFD UMA carveout guidance.
 
 All head-to-head comparisons standardize on **`q8_0` KV cache** (`-ctk q8_0 -ctv q8_0`). SPASM wins **102 / 106 (96.2%)** head-to-head cells overall: **37 / 37** context-sweep prefill, **36 / 37** context-sweep decode, **12 / 12** `llama-server` plain, **9 / 12** speculative decoding, and **8 / 8** multimodal vision (`mmproj`).
 
@@ -30,7 +30,7 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | Vulkan | Mesa `26.3.2` RADV STRIX1 |
 
 - **Flags:** Single idle GPU, `-fa on -ctk q8_0 -ctv q8_0 -ub 1024` (`-p 2048 -r 3` for `llama-bench`; `-fit off -c 32768 --temp 0`, `n=256` via `/v1/chat/completions` for `llama-server`). Default `-ngl` (`-1` / all layers) and `-b 2048` are used.
-- **Context depths:** `0`, `8K` use `llama-bench` (`pp2048` / `tg128`); `32K`, `64K`, `128K`, `256K`, `1M` (marked `*`) use [`tools/bench_deep_ctx.cpp`](tools/bench_deep_ctx.cpp) (`1M` uses `pp512` / `tg32` at `-ub 128`).
+- **Context depths:** `0`, `8K` use `llama-bench` (`pp2048` / `tg128`); `32K`, `64K`, `128K`, `256K`, `1M` (marked `*`) use [`tools/bench_deep_ctx.cpp`](../tools/bench_deep_ctx.cpp) (`1M` uses `pp512` / `tg32` at `-ub 128`).
 - **Thermal control:** Between every test (and between `pp` and `tg` stages), the harness cools the APU back to `<= 45 °C` (30 s fallback if sensor unavailable, 60 s max wait) to minimize STAPM `fclk` drift across consecutive runs.
 - **Formatting:** Fastest backend in each row is **`bolded`**. `OOM` indicates the configuration exceeded device memory; blank cells indicate no `mmproj` available. `Theo tg` and `% Theo` reference the hardware memory-bandwidth decode roofline (see [Theoretical Decode Roofline](#theoretical-decode-roofline)).
 
@@ -384,13 +384,13 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 Single-token autoregressive decode (`tg128`) is memory-bandwidth bound: each generated token must stream all active model weights, recurrent state updates, and active KV cache entries from memory.
 
 - **Hardware DRAM pin peak (`BW_peak`):** **`120.0 GB/s`** (decimal `10^9 B/s`, 128-bit LPDDR5X-7500 unified bus: `7500 MT/s × 16 B`).
-- **Formula** (computed from exact GGUF tensor headers via [`tools/calc_roofline.py`](tools/calc_roofline.py) `--bw 120.0`):
+- **Formula** (computed from exact GGUF tensor headers via [`tools/calc_roofline.py`](../tools/calc_roofline.py) `--bw 120.0`):
   $$\text{Theo tg}(d) = \frac{\text{BW}_{\text{peak}}}{B_{\text{weights,active}} + B_{\text{state,rw}} + B_{\text{KV,active}}(d + n_{\text{tg}}/2)}$$
   Excludes 1-row embedding lookups (`token_embd.weight` when a separate `output.weight` exists, `per_layer_token_embd.weight`) and unexecuted MTP blocks; includes tied `token_embd.weight` (`Gemma-4-31B`); scales MoE `*_exps` by $K/E$ and looped blocks by `loop.count`; counts recurrent GDN/GDP state as read + write ($2\times$ F32); and models full, SWA-capped, and sparse `top_k = 2048` KV + indexer geometry.
 
 ## Numerical Fidelity (Perplexity & KL Divergence vs. CPU `f16`)
 
-Measured with [`tools/check_kld.py`](tools/check_kld.py) using `llama-perplexity` (`--save-all-logits` / `--kl-divergence`) against a cached **CPU `f16`-KV baseline** (`-dev none -ngl 0 -fa on -ctk f16 -ctv f16`) on `wikitext-2-raw/wiki.test.raw`, in both **prefill** (`-b 512 -ub 512`, `2` chunks except `1` chunk on `Gemma-4-31B`) and **single-token decode** (`-b 1 -ub 1`, `1` chunk). Lower KLD is closer to CPU.
+Measured with [`tools/check_kld.py`](../tools/check_kld.py) using `llama-perplexity` (`--save-all-logits` / `--kl-divergence`) against a cached **CPU `f16`-KV baseline** (`-dev none -ngl 0 -fa on -ctk f16 -ctv f16`) on `wikitext-2-raw/wiki.test.raw`, in both **prefill** (`-b 512 -ub 512`, `2` chunks except `1` chunk on `Gemma-4-31B`) and **single-token decode** (`-b 1 -ub 1`, `1` chunk). Lower KLD is closer to CPU.
 
 ### Cross-Backend Fidelity (`ROCm` vs. `Vulkan` vs. `SPASM`, `q8_0` KV)
 

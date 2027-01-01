@@ -35,7 +35,7 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 | Vulkan | Mesa `26.2.8` RADV (`GFX1201`) |
 
 - **Flags:** `-fa on -ctk q8_0 -ctv q8_0 -ub 1024` (`-p 2048 -r 3` for `llama-bench`; `-fit off -c 32768 --temp 0`, `n=256`, 2 reps via `/v1/chat/completions` for `llama-server`). Default `-ngl` (`-1` / all layers) and `-b 2048` are used.
-- **Context depths:** `0`, `8K`, `32K` use `llama-bench` (`pp2048` / `tg128`); `64K`, `128K`, `256K`, `1M` (marked `*`) use [`tools/bench_deep_ctx.cpp`](tools/bench_deep_ctx.cpp) (`1M` uses `pp512` / `tg32` at `-ub 128`).
+- **Context depths:** `0`, `8K`, `32K` use `llama-bench` (`pp2048` / `tg128`); `64K`, `128K`, `256K`, `1M` (marked `*`) use [`tools/bench_deep_ctx.cpp`](../tools/bench_deep_ctx.cpp) (`1M` uses `pp512` / `tg32` at `-ub 128`).
 - **Formatting:** Fastest backend in each row is **`bolded`**. `OOM` indicates the configuration exceeded device memory; blank cells indicate no `mmproj` available. `Theo tg` and `% Theo` reference the hardware memory-bandwidth decode roofline (see [Theoretical Decode Roofline](#theoretical-decode-roofline)).
 
 ---
@@ -388,13 +388,13 @@ Throughput in tokens/sec (`t/s`, higher is better) and vision latency in `ms` (l
 Single-token autoregressive decode (`tg128`) is memory-bandwidth bound: each generated token must stream all active model weights, recurrent state updates, and active KV cache entries from memory.
 
 - **Hardware VRAM pin peak (`BW_peak`):** **`640.0 GB/s`** (decimal `10^9 B/s`, 256-bit GDDR6 @ 20 Gbps: `32 B × 20 GT/s`).
-- **Formula** (computed from exact GGUF tensor headers via [`tools/calc_roofline.py`](tools/calc_roofline.py) `--bw 640.0`):
+- **Formula** (computed from exact GGUF tensor headers via [`tools/calc_roofline.py`](../tools/calc_roofline.py) `--bw 640.0`):
   $$\text{Theo tg}(d) = \frac{\text{BW}_{\text{peak}}}{B_{\text{weights,active}} + B_{\text{state,rw}} + B_{\text{KV,active}}(d + n_{\text{tg}}/2)}$$
   Excludes 1-row embedding lookups (`token_embd.weight` when a separate `output.weight` exists, `per_layer_token_embd.weight`) and unexecuted MTP blocks; includes tied `token_embd.weight` (`Gemma-4-31B`); scales MoE `*_exps` by $K/E$ and looped blocks by `loop.count`; counts recurrent GDN/GDP state as read + write ($2\times$ F32); and models full, SWA-capped, and sparse `top_k = 2048` KV + indexer geometry.
 
 ## Numerical Fidelity (Perplexity & KL Divergence vs. CPU `f16`)
 
-Measured with [`tools/check_kld.py`](tools/check_kld.py) using `llama-perplexity` (`--save-all-logits` / `--kl-divergence`) against a cached **CPU `f16`-KV baseline** (`-dev none -ngl 0 -fa on -ctk f16 -ctv f16`) on `wikitext-2-raw/wiki.test.raw`, in both **prefill** (`-b 512 -ub 512`, `2` chunks except `1` chunk on `Gemma-4-31B`) and **single-token decode** (`-b 1 -ub 1`, `1` chunk). Lower KLD is closer to CPU.
+Measured with [`tools/check_kld.py`](../tools/check_kld.py) using `llama-perplexity` (`--save-all-logits` / `--kl-divergence`) against a cached **CPU `f16`-KV baseline** (`-dev none -ngl 0 -fa on -ctk f16 -ctv f16`) on `wikitext-2-raw/wiki.test.raw`, in both **prefill** (`-b 512 -ub 512`, `2` chunks except `1` chunk on `Gemma-4-31B`) and **single-token decode** (`-b 1 -ub 1`, `1` chunk). Lower KLD is closer to CPU.
 
 ### Cross-Backend Fidelity (`ROCm` vs. `Vulkan` vs. `SPASM`, `q8_0` KV)
 
