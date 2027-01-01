@@ -229,14 +229,15 @@ kernel fa_w32_prefill(
     pad2: u32,
 ) {
     shared sm_q: [f32; 32 * D_HEAD];
-    shared sm_kv: [f32; 1040];     // K: 16 * 65 = 1040; V: 8 * D_HEAD <= 1024
-    shared sm_p: [f32; 32 * 68];   // 32 Q-rows x 64 KV-cols (stride 68 = 0 bank conflicts)
+    shared sm_kv: [f32; 1088];     // K: 16 * 68 = 1088 (16B-aligned LDS.128); V: 8 * D_HEAD <= 1024
+    shared sm_p: [f32; 32 * 68];   // 32 Q-rows x 64 KV-cols (stride 68 = 16B-aligned, 0 bank conflicts)
     shared wg_active: [u32; 1];
 
     let wid = wave_id();       // 0..7
     let l = lane_id();
     let r_g = l >> splat(4);   // 0..1
     let c_g = l & splat(15);   // 0..15
+    let c_g4 = c_g << splat(2); // 0, 4, 8, ..., 60 (16B-aligned quad index)
 
     let q_base = gid.x * 32;
     let ihq = gid.y;
@@ -296,12 +297,11 @@ kernel fa_w32_prefill(
     let mo0 = select(rok0, rg0, splat(0)) * splat(m_nb1);
     let mo1 = select(rok1, rg0 + splat(1), splat(0)) * splat(m_nb1);
 
-    // Bank-conflict-free K-load coordinates: 8 warps x 4 iters x 2 rows = 64 rows,
-    // l<16 and l>=16 differ by 16 in j_loc -> 0 bank conflicts on sm_kv[d_loc*65 + j_loc]
+    // K staging coordinates into sm_kv[d_loc * 68 + j_loc] (stride 68 = 16B-aligned for LDS.128)
     let k_jbase_w = splat((wid >> 2) * 32 + (wid & 3) * 4) + (r_g << splat(4));
-    let k_sm_base = c_g * splat(65) + k_jbase_w;
+    let k_sm_base = c_g * splat(68) + k_jbase_w;
     let p_sm_base = rl0 * splat(68);
-    let p_wr_base = p_sm_base + c_g;
+    let p_wr_base = p_sm_base + c_g4;
 
     // Running online softmax state & O accumulators (2 Q-rows x D_HEAD/16 D-cols = 16 regs for D=128!)
     let neg_inf = splat(bitcast_f32(0xff800000));
@@ -329,30 +329,51 @@ kernel fa_w32_prefill(
             }
             barrier();
 
+            // 4x fewer LDS via 16B-aligned LDS.128 on both Q (4 consecutive d) and K (4 consecutive j)!
             let q0_d = rl0 * splat(D_HEAD) + splat(d_blk);
-            let mut qv0 = svload_at(sm_q, q0_d);
-            let mut qv1 = svload_at(sm_q, q0_d + splat(D_HEAD));
-            let mut kv0 = svload_at(sm_kv, c_g);
-            let mut kv1 = svload_at(sm_kv, c_g + splat(16));
-            let mut kv2 = svload_at(sm_kv, c_g + splat(32));
-            let mut kv3 = svload_at(sm_kv, c_g + splat(48));
+            let (kv0_i, kv1_i, kv2_i, kv3_i) = svload4_at(sm_kv, c_g4);
+            let mut kv0 = kv0_i; let mut kv1 = kv1_i; let mut kv2 = kv2_i; let mut kv3 = kv3_i;
 
-            @unroll for dl in 0..15 {
-                let nq0 = svload_at(sm_q, q0_d + splat(dl + 1));
-                let nq1 = svload_at(sm_q, q0_d + splat(D_HEAD + dl + 1));
-                let nk0 = svload_at(sm_kv, c_g + splat((dl + 1) * 65));
-                let nk1 = svload_at(sm_kv, c_g + splat((dl + 1) * 65 + 16));
-                let nk2 = svload_at(sm_kv, c_g + splat((dl + 1) * 65 + 32));
-                let nk3 = svload_at(sm_kv, c_g + splat((dl + 1) * 65 + 48));
+            @unroll for dl4 in 0..12 step 4 {
+                let (q0_0, q0_1, q0_2, q0_3) = svload4_at(sm_q, q0_d + splat(dl4));
+                let (q1_0, q1_1, q1_2, q1_3) = svload4_at(sm_q, q0_d + splat(D_HEAD + dl4));
 
-                s00 = fma(qv0, kv0, s00); s01 = fma(qv0, kv1, s01); s02 = fma(qv0, kv2, s02); s03 = fma(qv0, kv3, s03);
-                s10 = fma(qv1, kv0, s10); s11 = fma(qv1, kv1, s11); s12 = fma(qv1, kv2, s12); s13 = fma(qv1, kv3, s13);
+                let (nk0, nk1, nk2, nk3) = svload4_at(sm_kv, c_g4 + splat((dl4 + 1) * 68));
+                s00 = fma(q0_0, kv0, s00); s01 = fma(q0_0, kv1, s01); s02 = fma(q0_0, kv2, s02); s03 = fma(q0_0, kv3, s03);
+                s10 = fma(q1_0, kv0, s10); s11 = fma(q1_0, kv1, s11); s12 = fma(q1_0, kv2, s12); s13 = fma(q1_0, kv3, s13);
 
-                qv0 = nq0; qv1 = nq1;
-                kv0 = nk0; kv1 = nk1; kv2 = nk2; kv3 = nk3;
+                let (pk0, pk1, pk2, pk3) = svload4_at(sm_kv, c_g4 + splat((dl4 + 2) * 68));
+                s00 = fma(q0_1, nk0, s00); s01 = fma(q0_1, nk1, s01); s02 = fma(q0_1, nk2, s02); s03 = fma(q0_1, nk3, s03);
+                s10 = fma(q1_1, nk0, s10); s11 = fma(q1_1, nk1, s11); s12 = fma(q1_1, nk2, s12); s13 = fma(q1_1, nk3, s13);
+
+                let (rk0, rk1, rk2, rk3) = svload4_at(sm_kv, c_g4 + splat((dl4 + 3) * 68));
+                s00 = fma(q0_2, pk0, s00); s01 = fma(q0_2, pk1, s01); s02 = fma(q0_2, pk2, s02); s03 = fma(q0_2, pk3, s03);
+                s10 = fma(q1_2, pk0, s10); s11 = fma(q1_2, pk1, s11); s12 = fma(q1_2, pk2, s12); s13 = fma(q1_2, pk3, s13);
+
+                let (tk0, tk1, tk2, tk3) = svload4_at(sm_kv, c_g4 + splat((dl4 + 4) * 68));
+                s00 = fma(q0_3, rk0, s00); s01 = fma(q0_3, rk1, s01); s02 = fma(q0_3, rk2, s02); s03 = fma(q0_3, rk3, s03);
+                s10 = fma(q1_3, rk0, s10); s11 = fma(q1_3, rk1, s11); s12 = fma(q1_3, rk2, s12); s13 = fma(q1_3, rk3, s13);
+
+                kv0 = tk0; kv1 = tk1; kv2 = tk2; kv3 = tk3;
             }
-            s00 = fma(qv0, kv0, s00); s01 = fma(qv0, kv1, s01); s02 = fma(qv0, kv2, s02); s03 = fma(qv0, kv3, s03);
-            s10 = fma(qv1, kv0, s10); s11 = fma(qv1, kv1, s11); s12 = fma(qv1, kv2, s12); s13 = fma(qv1, kv3, s13);
+            // Final 4 d-steps (dl = 12, 13, 14, 15)
+            let (ql0_0, ql0_1, ql0_2, ql0_3) = svload4_at(sm_q, q0_d + splat(12));
+            let (ql1_0, ql1_1, ql1_2, ql1_3) = svload4_at(sm_q, q0_d + splat(D_HEAD + 12));
+
+            let (lk1_0, lk1_1, lk1_2, lk1_3) = svload4_at(sm_kv, c_g4 + splat(13 * 68));
+            s00 = fma(ql0_0, kv0, s00); s01 = fma(ql0_0, kv1, s01); s02 = fma(ql0_0, kv2, s02); s03 = fma(ql0_0, kv3, s03);
+            s10 = fma(ql1_0, kv0, s10); s11 = fma(ql1_0, kv1, s11); s12 = fma(ql1_0, kv2, s12); s13 = fma(ql1_0, kv3, s13);
+
+            let (lk2_0, lk2_1, lk2_2, lk2_3) = svload4_at(sm_kv, c_g4 + splat(14 * 68));
+            s00 = fma(ql0_1, lk1_0, s00); s01 = fma(ql0_1, lk1_1, s01); s02 = fma(ql0_1, lk1_2, s02); s03 = fma(ql0_1, lk1_3, s03);
+            s10 = fma(ql1_1, lk1_0, s10); s11 = fma(ql1_1, lk1_1, s11); s12 = fma(ql1_1, lk1_2, s12); s13 = fma(ql1_1, lk1_3, s13);
+
+            let (lk3_0, lk3_1, lk3_2, lk3_3) = svload4_at(sm_kv, c_g4 + splat(15 * 68));
+            s00 = fma(ql0_2, lk2_0, s00); s01 = fma(ql0_2, lk2_1, s01); s02 = fma(ql0_2, lk2_2, s02); s03 = fma(ql0_2, lk2_3, s03);
+            s10 = fma(ql1_2, lk2_0, s10); s11 = fma(ql1_2, lk2_1, s11); s12 = fma(ql1_2, lk2_2, s12); s13 = fma(ql1_2, lk2_3, s13);
+
+            s00 = fma(ql0_3, lk3_0, s00); s01 = fma(ql0_3, lk3_1, s01); s02 = fma(ql0_3, lk3_2, s02); s03 = fma(ql0_3, lk3_3, s03);
+            s10 = fma(ql1_3, lk3_0, s10); s11 = fma(ql1_3, lk3_1, s11); s12 = fma(ql1_3, lk3_2, s12); s13 = fma(ql1_3, lk3_3, s13);
 
             barrier();
             d_blk = d_blk + 16;
@@ -369,10 +390,10 @@ kernel fa_w32_prefill(
             s10 = v_sc * tanh(s10); s11 = v_sc * tanh(s11); s12 = v_sc * tanh(s12); s13 = v_sc * tanh(s13);
         }
 
-        let j0 = splat(j_base) + c_g;
-        let j1 = j0 + splat(16);
-        let j2 = j0 + splat(32);
-        let j3 = j0 + splat(48);
+        let j0 = splat(j_base) + c_g4;
+        let j1 = j0 + splat(1);
+        let j2 = j0 + splat(2);
+        let j3 = j0 + splat(3);
         let jok0 = j0 < splat(nkv);
         let jok1 = j1 < splat(nkv);
         let jok2 = j2 < splat(nkv);
@@ -421,20 +442,14 @@ kernel fa_w32_prefill(
         s01 = select((bitcast_u32(s01) != splat(0xff800000)) && vm0, exp(s01 - mn0), splat(0.0));
         s02 = select((bitcast_u32(s02) != splat(0xff800000)) && vm0, exp(s02 - mn0), splat(0.0));
         s03 = select((bitcast_u32(s03) != splat(0xff800000)) && vm0, exp(s03 - mn0), splat(0.0));
-        svstore_at(sm_p, p_wr_base,             s00);
-        svstore_at(sm_p, p_wr_base + splat(16), s01);
-        svstore_at(sm_p, p_wr_base + splat(32), s02);
-        svstore_at(sm_p, p_wr_base + splat(48), s03);
+        svstore4_at(sm_p, p_wr_base, s00, s01, s02, s03);
         l0 = fma(l0, al0, reduce_sum_16((s00 + s01) + (s02 + s03)));
 
         s10 = select((bitcast_u32(s10) != splat(0xff800000)) && vm1, exp(s10 - mn1), splat(0.0));
         s11 = select((bitcast_u32(s11) != splat(0xff800000)) && vm1, exp(s11 - mn1), splat(0.0));
         s12 = select((bitcast_u32(s12) != splat(0xff800000)) && vm1, exp(s12 - mn1), splat(0.0));
         s13 = select((bitcast_u32(s13) != splat(0xff800000)) && vm1, exp(s13 - mn1), splat(0.0));
-        svstore_at(sm_p, p_wr_base + splat(68),      s10);
-        svstore_at(sm_p, p_wr_base + splat(68 + 16), s11);
-        svstore_at(sm_p, p_wr_base + splat(68 + 32), s12);
-        svstore_at(sm_p, p_wr_base + splat(68 + 48), s13);
+        svstore4_at(sm_p, p_wr_base + splat(68), s10, s11, s12, s13);
         l1 = fma(l1, al1, reduce_sum_16((s10 + s11) + (s12 + s13)));
         m0 = mn0; m1 = mn1;
 
@@ -458,50 +473,109 @@ kernel fa_w32_prefill(
             }
             barrier();
 
+            // 4x fewer LDS via 16B-aligned LDS.128 on P (4 consecutive u) and V (4 consecutive d)!
             let p_c = p_sm_base + splat(chunk);
-            let mut p0 = svload_at(sm_p, p_c);
-            let mut p1 = svload_at(sm_p, p_c + splat(68));
-            let mut v0 = svload_at(sm_kv, c_g);
-            let mut v1 = svload_at(sm_kv, c_g + splat(16));
-            let mut v2 = svload_at(sm_kv, c_g + splat(32));
-            let mut v3 = svload_at(sm_kv, c_g + splat(48));
-            let mut v4 = splat(0.0); let mut v5 = splat(0.0); let mut v6 = splat(0.0); let mut v7 = splat(0.0);
+            let (p0_0, p0_1, p0_2, p0_3) = svload4_at(sm_p, p_c);
+            let (p1_0, p1_1, p1_2, p1_3) = svload4_at(sm_p, p_c + splat(68));
+            let (v0_0, v0_1, v0_2, v0_3) = svload4_at(sm_kv, c_g4);
+            let mut v0_4 = splat(0.0); let mut v0_5 = splat(0.0); let mut v0_6 = splat(0.0); let mut v0_7 = splat(0.0);
             if const D_HEAD == 128 {
-                v4 = svload_at(sm_kv, c_g + splat(64));
-                v5 = svload_at(sm_kv, c_g + splat(80));
-                v6 = svload_at(sm_kv, c_g + splat(96));
-                v7 = svload_at(sm_kv, c_g + splat(112));
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(64));
+                v0_4 = t4; v0_5 = t5; v0_6 = t6; v0_7 = t7;
             }
 
-            @unroll for u in 0..7 {
-                let np0 = svload_at(sm_p, p_c + splat(u + 1));
-                let np1 = svload_at(sm_p, p_c + splat(68 + u + 1));
-                let nv0 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD));
-                let nv1 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 16));
-                let nv2 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 32));
-                let nv3 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 48));
-
-                o0_0 = fma(p0, v0, o0_0); o0_1 = fma(p0, v1, o0_1); o0_2 = fma(p0, v2, o0_2); o0_3 = fma(p0, v3, o0_3);
-                o1_0 = fma(p1, v0, o1_0); o1_1 = fma(p1, v1, o1_1); o1_2 = fma(p1, v2, o1_2); o1_3 = fma(p1, v3, o1_3);
-
-                if const D_HEAD == 128 {
-                    let nv4 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 64));
-                    let nv5 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 80));
-                    let nv6 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 96));
-                    let nv7 = svload_at(sm_kv, c_g + splat((u + 1) * D_HEAD + 112));
-
-                    o0_4 = fma(p0, v4, o0_4); o0_5 = fma(p0, v5, o0_5); o0_6 = fma(p0, v6, o0_6); o0_7 = fma(p0, v7, o0_7);
-                    o1_4 = fma(p1, v4, o1_4); o1_5 = fma(p1, v5, o1_5); o1_6 = fma(p1, v6, o1_6); o1_7 = fma(p1, v7, o1_7);
-                    v4 = nv4; v5 = nv5; v6 = nv6; v7 = nv7;
-                }
-                p0 = np0; p1 = np1;
-                v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
-            }
-            o0_0 = fma(p0, v0, o0_0); o0_1 = fma(p0, v1, o0_1); o0_2 = fma(p0, v2, o0_2); o0_3 = fma(p0, v3, o0_3);
-            o1_0 = fma(p1, v0, o1_0); o1_1 = fma(p1, v1, o1_1); o1_2 = fma(p1, v2, o1_2); o1_3 = fma(p1, v3, o1_3);
+            // u = 0 (preload u = 1)
+            let (v1_0, v1_1, v1_2, v1_3) = svload4_at(sm_kv, c_g4 + splat(1 * D_HEAD));
+            o0_0 = fma(p0_0, v0_0, o0_0); o0_1 = fma(p0_0, v0_1, o0_1); o0_2 = fma(p0_0, v0_2, o0_2); o0_3 = fma(p0_0, v0_3, o0_3);
+            o1_0 = fma(p1_0, v0_0, o1_0); o1_1 = fma(p1_0, v0_1, o1_1); o1_2 = fma(p1_0, v0_2, o1_2); o1_3 = fma(p1_0, v0_3, o1_3);
+            let mut v1_4 = splat(0.0); let mut v1_5 = splat(0.0); let mut v1_6 = splat(0.0); let mut v1_7 = splat(0.0);
             if const D_HEAD == 128 {
-                o0_4 = fma(p0, v4, o0_4); o0_5 = fma(p0, v5, o0_5); o0_6 = fma(p0, v6, o0_6); o0_7 = fma(p0, v7, o0_7);
-                o1_4 = fma(p1, v4, o1_4); o1_5 = fma(p1, v5, o1_5); o1_6 = fma(p1, v6, o1_6); o1_7 = fma(p1, v7, o1_7);
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(1 * D_HEAD + 64));
+                o0_4 = fma(p0_0, v0_4, o0_4); o0_5 = fma(p0_0, v0_5, o0_5); o0_6 = fma(p0_0, v0_6, o0_6); o0_7 = fma(p0_0, v0_7, o0_7);
+                o1_4 = fma(p1_0, v0_4, o1_4); o1_5 = fma(p1_0, v0_5, o1_5); o1_6 = fma(p1_0, v0_6, o1_6); o1_7 = fma(p1_0, v0_7, o1_7);
+                v1_4 = t4; v1_5 = t5; v1_6 = t6; v1_7 = t7;
+            }
+
+            // u = 1 (preload u = 2)
+            let (v2_0, v2_1, v2_2, v2_3) = svload4_at(sm_kv, c_g4 + splat(2 * D_HEAD));
+            o0_0 = fma(p0_1, v1_0, o0_0); o0_1 = fma(p0_1, v1_1, o0_1); o0_2 = fma(p0_1, v1_2, o0_2); o0_3 = fma(p0_1, v1_3, o0_3);
+            o1_0 = fma(p1_1, v1_0, o1_0); o1_1 = fma(p1_1, v1_1, o1_1); o1_2 = fma(p1_1, v1_2, o1_2); o1_3 = fma(p1_1, v1_3, o1_3);
+            let mut v2_4 = splat(0.0); let mut v2_5 = splat(0.0); let mut v2_6 = splat(0.0); let mut v2_7 = splat(0.0);
+            if const D_HEAD == 128 {
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(2 * D_HEAD + 64));
+                o0_4 = fma(p0_1, v1_4, o0_4); o0_5 = fma(p0_1, v1_5, o0_5); o0_6 = fma(p0_1, v1_6, o0_6); o0_7 = fma(p0_1, v1_7, o0_7);
+                o1_4 = fma(p1_1, v1_4, o1_4); o1_5 = fma(p1_1, v1_5, o1_5); o1_6 = fma(p1_1, v1_6, o1_6); o1_7 = fma(p1_1, v1_7, o1_7);
+                v2_4 = t4; v2_5 = t5; v2_6 = t6; v2_7 = t7;
+            }
+
+            // u = 2 (preload u = 3)
+            let (v3_0, v3_1, v3_2, v3_3) = svload4_at(sm_kv, c_g4 + splat(3 * D_HEAD));
+            o0_0 = fma(p0_2, v2_0, o0_0); o0_1 = fma(p0_2, v2_1, o0_1); o0_2 = fma(p0_2, v2_2, o0_2); o0_3 = fma(p0_2, v2_3, o0_3);
+            o1_0 = fma(p1_2, v2_0, o1_0); o1_1 = fma(p1_2, v2_1, o1_1); o1_2 = fma(p1_2, v2_2, o1_2); o1_3 = fma(p1_2, v2_3, o1_3);
+            let mut v3_4 = splat(0.0); let mut v3_5 = splat(0.0); let mut v3_6 = splat(0.0); let mut v3_7 = splat(0.0);
+            if const D_HEAD == 128 {
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(3 * D_HEAD + 64));
+                o0_4 = fma(p0_2, v2_4, o0_4); o0_5 = fma(p0_2, v2_5, o0_5); o0_6 = fma(p0_2, v2_6, o0_6); o0_7 = fma(p0_2, v2_7, o0_7);
+                o1_4 = fma(p1_2, v2_4, o1_4); o1_5 = fma(p1_2, v2_5, o1_5); o1_6 = fma(p1_2, v2_6, o1_6); o1_7 = fma(p1_2, v2_7, o1_7);
+                v3_4 = t4; v3_5 = t5; v3_6 = t6; v3_7 = t7;
+            }
+
+            // u = 3 (preload P[4..7] and V[4])
+            let (p0_4, p0_5, p0_6, p0_7) = svload4_at(sm_p, p_c + splat(4));
+            let (p1_4, p1_5, p1_6, p1_7) = svload4_at(sm_p, p_c + splat(68 + 4));
+            let (v4_0, v4_1, v4_2, v4_3) = svload4_at(sm_kv, c_g4 + splat(4 * D_HEAD));
+            o0_0 = fma(p0_3, v3_0, o0_0); o0_1 = fma(p0_3, v3_1, o0_1); o0_2 = fma(p0_3, v3_2, o0_2); o0_3 = fma(p0_3, v3_3, o0_3);
+            o1_0 = fma(p1_3, v3_0, o1_0); o1_1 = fma(p1_3, v3_1, o1_1); o1_2 = fma(p1_3, v3_2, o1_2); o1_3 = fma(p1_3, v3_3, o1_3);
+            let mut v4_4 = splat(0.0); let mut v4_5 = splat(0.0); let mut v4_6 = splat(0.0); let mut v4_7 = splat(0.0);
+            if const D_HEAD == 128 {
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(4 * D_HEAD + 64));
+                o0_4 = fma(p0_3, v3_4, o0_4); o0_5 = fma(p0_3, v3_5, o0_5); o0_6 = fma(p0_3, v3_6, o0_6); o0_7 = fma(p0_3, v3_7, o0_7);
+                o1_4 = fma(p1_3, v3_4, o1_4); o1_5 = fma(p1_3, v3_5, o1_5); o1_6 = fma(p1_3, v3_6, o1_6); o1_7 = fma(p1_3, v3_7, o1_7);
+                v4_4 = t4; v4_5 = t5; v4_6 = t6; v4_7 = t7;
+            }
+
+            // u = 4 (preload u = 5)
+            let (v5_0, v5_1, v5_2, v5_3) = svload4_at(sm_kv, c_g4 + splat(5 * D_HEAD));
+            o0_0 = fma(p0_4, v4_0, o0_0); o0_1 = fma(p0_4, v4_1, o0_1); o0_2 = fma(p0_4, v4_2, o0_2); o0_3 = fma(p0_4, v4_3, o0_3);
+            o1_0 = fma(p1_4, v4_0, o1_0); o1_1 = fma(p1_4, v4_1, o1_1); o1_2 = fma(p1_4, v4_2, o1_2); o1_3 = fma(p1_4, v4_3, o1_3);
+            let mut v5_4 = splat(0.0); let mut v5_5 = splat(0.0); let mut v5_6 = splat(0.0); let mut v5_7 = splat(0.0);
+            if const D_HEAD == 128 {
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(5 * D_HEAD + 64));
+                o0_4 = fma(p0_4, v4_4, o0_4); o0_5 = fma(p0_4, v4_5, o0_5); o0_6 = fma(p0_4, v4_6, o0_6); o0_7 = fma(p0_4, v4_7, o0_7);
+                o1_4 = fma(p1_4, v4_4, o1_4); o1_5 = fma(p1_4, v4_5, o1_5); o1_6 = fma(p1_4, v4_6, o1_6); o1_7 = fma(p1_4, v4_7, o1_7);
+                v5_4 = t4; v5_5 = t5; v5_6 = t6; v5_7 = t7;
+            }
+
+            // u = 5 (preload u = 6)
+            let (v6_0, v6_1, v6_2, v6_3) = svload4_at(sm_kv, c_g4 + splat(6 * D_HEAD));
+            o0_0 = fma(p0_5, v5_0, o0_0); o0_1 = fma(p0_5, v5_1, o0_1); o0_2 = fma(p0_5, v5_2, o0_2); o0_3 = fma(p0_5, v5_3, o0_3);
+            o1_0 = fma(p1_5, v5_0, o1_0); o1_1 = fma(p1_5, v5_1, o1_1); o1_2 = fma(p1_5, v5_2, o1_2); o1_3 = fma(p1_5, v5_3, o1_3);
+            let mut v6_4 = splat(0.0); let mut v6_5 = splat(0.0); let mut v6_6 = splat(0.0); let mut v6_7 = splat(0.0);
+            if const D_HEAD == 128 {
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(6 * D_HEAD + 64));
+                o0_4 = fma(p0_5, v5_4, o0_4); o0_5 = fma(p0_5, v5_5, o0_5); o0_6 = fma(p0_5, v5_6, o0_6); o0_7 = fma(p0_5, v5_7, o0_7);
+                o1_4 = fma(p1_5, v5_4, o1_4); o1_5 = fma(p1_5, v5_5, o1_5); o1_6 = fma(p1_5, v5_6, o1_6); o1_7 = fma(p1_5, v5_7, o1_7);
+                v6_4 = t4; v6_5 = t5; v6_6 = t6; v6_7 = t7;
+            }
+
+            // u = 6 (preload u = 7)
+            let (v7_0, v7_1, v7_2, v7_3) = svload4_at(sm_kv, c_g4 + splat(7 * D_HEAD));
+            o0_0 = fma(p0_6, v6_0, o0_0); o0_1 = fma(p0_6, v6_1, o0_1); o0_2 = fma(p0_6, v6_2, o0_2); o0_3 = fma(p0_6, v6_3, o0_3);
+            o1_0 = fma(p1_6, v6_0, o1_0); o1_1 = fma(p1_6, v6_1, o1_1); o1_2 = fma(p1_6, v6_2, o1_2); o1_3 = fma(p1_6, v6_3, o1_3);
+            let mut v7_4 = splat(0.0); let mut v7_5 = splat(0.0); let mut v7_6 = splat(0.0); let mut v7_7 = splat(0.0);
+            if const D_HEAD == 128 {
+                let (t4, t5, t6, t7) = svload4_at(sm_kv, c_g4 + splat(7 * D_HEAD + 64));
+                o0_4 = fma(p0_6, v6_4, o0_4); o0_5 = fma(p0_6, v6_5, o0_5); o0_6 = fma(p0_6, v6_6, o0_6); o0_7 = fma(p0_6, v6_7, o0_7);
+                o1_4 = fma(p1_6, v6_4, o1_4); o1_5 = fma(p1_6, v6_5, o1_5); o1_6 = fma(p1_6, v6_6, o1_6); o1_7 = fma(p1_6, v6_7, o1_7);
+                v7_4 = t4; v7_5 = t5; v7_6 = t6; v7_7 = t7;
+            }
+
+            // u = 7
+            o0_0 = fma(p0_7, v7_0, o0_0); o0_1 = fma(p0_7, v7_1, o0_1); o0_2 = fma(p0_7, v7_2, o0_2); o0_3 = fma(p0_7, v7_3, o0_3);
+            o1_0 = fma(p1_7, v7_0, o1_0); o1_1 = fma(p1_7, v7_1, o1_1); o1_2 = fma(p1_7, v7_2, o1_2); o1_3 = fma(p1_7, v7_3, o1_3);
+            if const D_HEAD == 128 {
+                o0_4 = fma(p0_7, v7_4, o0_4); o0_5 = fma(p0_7, v7_5, o0_5); o0_6 = fma(p0_7, v7_6, o0_6); o0_7 = fma(p0_7, v7_7, o0_7);
+                o1_4 = fma(p1_7, v7_4, o1_4); o1_5 = fma(p1_7, v7_5, o1_5); o1_6 = fma(p1_7, v7_6, o1_6); o1_7 = fma(p1_7, v7_7, o1_7);
             }
             barrier();
             chunk = chunk + 8;
@@ -528,7 +602,7 @@ kernel fa_w32_prefill(
     let do0 = select(rok0, rg0, splat(0)) * splat(dst_nb2);
     let do1 = select(rok1, rg0 + splat(1), splat(0)) * splat(dst_nb2);
 
-    let d0 = c_g; let d1 = c_g + splat(16); let d2 = c_g + splat(32); let d3 = c_g + splat(48);
+    let d0 = c_g4; let d1 = d0 + splat(1); let d2 = d0 + splat(2); let d3 = d0 + splat(3);
     let dok0 = d0 < splat(dv); let dok1 = d1 < splat(dv); let dok2 = d2 < splat(dv); let dok3 = d3 < splat(dv);
     let db0 = d0 << splat(2); let db1 = d1 << splat(2); let db2 = d2 << splat(2); let db3 = d3 << splat(2);
 
@@ -542,7 +616,7 @@ kernel fa_w32_prefill(
     vscatter_masked(pd_head, do1 + db3, o1_3 * inv1, rok1 && dok3);
 
     if const D_HEAD == 128 {
-        let d4 = c_g + splat(64); let d5 = c_g + splat(80); let d6 = c_g + splat(96); let d7 = c_g + splat(112);
+        let d4 = c_g4 + splat(64); let d5 = d4 + splat(1); let d6 = d4 + splat(2); let d7 = d4 + splat(3);
         let dok4 = d4 < splat(dv); let dok5 = d5 < splat(dv); let dok6 = d6 < splat(dv); let dok7 = d7 < splat(dv);
         let db4 = d4 << splat(2); let db5 = d5 << splat(2); let db6 = d6 << splat(2); let db7 = d7 << splat(2);
 
