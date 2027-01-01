@@ -23,7 +23,37 @@ fn reduce_sum_8(v: vec<f32>) -> vec<f32> {
     return s2 + wave_shuffle_xor(s2, 1);
 }
 
-// Accumulate 1 pre-loaded B column into `acc` for one 4-row group.
+// Accumulate 1 pre-loaded B column into `acc` for one 4-row group (tiled prefill path).
+// Both Q4_K (mv * dm) and Q6_K (-32 * sc * d) fold their bsums term into pre-scaled f32 `mv_lo_f/mv_hi_f`
+// and pre-scaled f32 `bs_lo_f/bs_hi_f` (= bs * db), eliminating 64 IMAD + 32 I2F per superblock!
+fn s8_acc_from_b_tiled(
+    wl0: vec<u32>, wl1: vec<u32>, wl2: vec<u32>, wl3: vec<u32>,
+    wh0: vec<u32>, wh1: vec<u32>, wh2: vec<u32>, wh3: vec<u32>,
+    sc_lo: vec<i32>, sc_hi: vec<i32>,
+    mv_lo_f: vec<f32>, mv_hi_f: vec<f32>,
+    d: vec<f32>,
+    blo0: vec<u32>, blo1: vec<u32>, blo2: vec<u32>, blo3: vec<u32>,
+    bhi0: vec<u32>, bhi1: vec<u32>, bhi2: vec<u32>, bhi3: vec<u32>,
+    bs_lo_f: vec<f32>, bs_hi_f: vec<f32>,
+    db: vec<f32>,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let mut dp_lo = dot4_u8_i8(wl0, blo0, splat(0 as i32));
+    dp_lo = dot4_u8_i8(wl1, blo1, dp_lo);
+    dp_lo = dot4_u8_i8(wl2, blo2, dp_lo);
+    dp_lo = dot4_u8_i8(wl3, blo3, dp_lo);
+
+    let mut dp_hi = dot4_u8_i8(wh0, bhi0, splat(0 as i32));
+    dp_hi = dot4_u8_i8(wh1, bhi1, dp_hi);
+    dp_hi = dot4_u8_i8(wh2, bhi2, dp_hi);
+    dp_hi = dot4_u8_i8(wh3, bhi3, dp_hi);
+
+    let sum_sc = dp_lo * sc_lo + dp_hi * sc_hi;
+    let acc_mv = fma(bs_lo_f, mv_lo_f, fma(bs_hi_f, mv_hi_f, acc));
+    return fma(sum_sc as vec<f32>, d * db, acc_mv);
+}
+
+// Accumulate 1 pre-loaded B column into `acc` for one 4-row group (decode path).
 fn s8_acc_from_b(
     wl0: vec<u32>, wl1: vec<u32>, wl2: vec<u32>, wl3: vec<u32>,
     wh0: vec<u32>, wh1: vec<u32>, wh2: vec<u32>, wh3: vec<u32>,
@@ -109,11 +139,11 @@ kernel mm_q8_k_w32_s8(
 
     if const IS_TILED != 0 {
         // Prefill: @waves(8), BM_CTA = 64 (2 x 4-row groups per warp = 8 rows/warp), BN_CTA = 16
-        // Interleaved 4-word B buffer (16B-aligned per (col, sub)) with bank-conflict-free
-        // bit-3 swizzle so both STS.128 staging and LDS.128 reads have 0 SMEM bank conflicts.
-        shared sm_b_qs: [u32; 1024];
-        shared sm_b_bs: [i32; 256];
-        shared sm_b_d: [f32; 16];
+        // Double-buffered 16B-aligned SMEM (10.4 KB -> 1 barrier/sb) with bank-conflict-free
+        // bit-3 swizzle, pre-scaled f32 bsums, and column-pipelined LDS.128.
+        shared sm_b_qs: [u32; 2048];
+        shared sm_b_bs: [f32; 512];
+        shared sm_b_d: [f32; 32];
 
         let mut t_lo_q = splat(0);
         let mut t_hi_q = splat(0);
@@ -175,41 +205,66 @@ kernel mm_q8_k_w32_s8(
         let mut b8  = splat(0.0); let mut b9  = splat(0.0); let mut b10 = splat(0.0); let mut b11 = splat(0.0);
         let mut b12 = splat(0.0); let mut b13 = splat(0.0); let mut b14 = splat(0.0); let mut b15 = splat(0.0);
 
-        for sb in 0..n_sbs {
-            // Collaborative B load: 8 warps x 2 cols = 16 cols staged via LDG.E.128
-            let (q0_0, q0_1, q0_2, q0_3) = vload4_masked(p_qs0 + sb * 64, lo16, 0);
-            let (q1_0, q1_1, q1_2, q1_3) = vload4_masked(p_qs1 + sb * 64, lo16, 0);
-            let bs0_i = vload_masked(p_bs0 + sb * 16, lo16, 0 as i32);
-            let bs1_i = vload_masked(p_bs1 + sb * 16, lo16, 0 as i32);
-            let db_l0 = load(p_d0 + sb);
-            let db_l1 = load(p_d1 + sb);
+        // Prologue: stage superblock 0 of B into SMEM buffer 0
+        let (pq0_0, pq0_1, pq0_2, pq0_3) = vload4_masked(p_qs0, lo16, 0);
+        let (pq1_0, pq1_1, pq1_2, pq1_3) = vload4_masked(p_qs1, lo16, 0);
+        let pbs0_i = vload_masked(p_bs0, lo16, 0 as i32);
+        let pbs1_i = vload_masked(p_bs1, lo16, 0 as i32);
+        let pdb_l0 = load(p_d0);
+        let pdb_l1 = load(p_d1);
+        let pbs0_f = (pbs0_i as vec<f32>) * splat(pdb_l0);
+        let pbs1_f = (pbs1_i as vec<f32>) * splat(pdb_l1);
+        let sm_off0 = wid * 32;
+        svstore4_at(
+            sm_b_qs, sm_off_q,
+            select(lo16, pq0_0, wave_shuffle_xor(pq1_0, 16)),
+            select(lo16, pq0_1, wave_shuffle_xor(pq1_1, 16)),
+            select(lo16, pq0_2, wave_shuffle_xor(pq1_2, 16)),
+            select(lo16, pq0_3, wave_shuffle_xor(pq1_3, 16)),
+        );
+        svstore(sm_b_bs, sm_off0, select(lo16, pbs0_f, wave_shuffle_xor(pbs1_f, 16)));
+        sstore(sm_b_d, c0, pdb_l0);
+        sstore(sm_b_d, c1, pdb_l1);
+        barrier();
 
-            let sm_off = wid * 32;
+        for sb in 0..n_sbs {
+            let cur_s = sb & 1;
+            let nxt_s = cur_s ^ 1;
+            let sb_nxt = min(sb + 1, n_sbs - 1);
+
+            // Stage B[sb+1] into inactive SMEM buffer `nxt_s` BEFORE A[sb] loads so B[sb+1]
+            // temporaries are dead during A[sb] unpack (keeps Q6_K R_max well below 128 = 2 CTAs/SM!).
+            let (q0_0, q0_1, q0_2, q0_3) = vload4_masked(p_qs0 + sb_nxt * 64, lo16, 0);
+            let (q1_0, q1_1, q1_2, q1_3) = vload4_masked(p_qs1 + sb_nxt * 64, lo16, 0);
+            let bs0_i = vload_masked(p_bs0 + sb_nxt * 16, lo16, 0 as i32);
+            let bs1_i = vload_masked(p_bs1 + sb_nxt * 16, lo16, 0 as i32);
+            let db_l0 = load(p_d0 + sb_nxt);
+            let db_l1 = load(p_d1 + sb_nxt);
+            let bs0_f = (bs0_i as vec<f32>) * splat(db_l0);
+            let bs1_f = (bs1_i as vec<f32>) * splat(db_l1);
             svstore4_at(
-                sm_b_qs, sm_off_q,
+                sm_b_qs, sm_off_q + splat(nxt_s * 1024),
                 select(lo16, q0_0, wave_shuffle_xor(q1_0, 16)),
                 select(lo16, q0_1, wave_shuffle_xor(q1_1, 16)),
                 select(lo16, q0_2, wave_shuffle_xor(q1_2, 16)),
                 select(lo16, q0_3, wave_shuffle_xor(q1_3, 16)),
             );
-            svstore(sm_b_bs, sm_off, select(lo16, bs0_i, wave_shuffle_xor(bs1_i, 16)));
-            sstore(sm_b_d, c0, db_l0);
-            sstore(sm_b_d, c1, db_l1);
-
-            barrier();
+            svstore(sm_b_bs, wid * 32 + nxt_s * 256, select(lo16, bs0_f, wave_shuffle_xor(bs1_f, 16)));
+            sstore(sm_b_d, c0 + nxt_s * 16, db_l0);
+            sstore(sm_b_d, c1 + nxt_s * 16, db_l1);
 
             // Load & unpack BOTH 4-row groups (A: 4 rows, B: 4 rows = 8 rows/warp) ONCE!
             let mut wla0 = splat(0); let mut wla1 = splat(0); let mut wla2 = splat(0); let mut wla3 = splat(0);
             let mut wha0 = splat(0); let mut wha1 = splat(0); let mut wha2 = splat(0); let mut wha3 = splat(0);
             let mut scla = splat(0 as i32); let mut scha = splat(0 as i32);
-            let mut mvla = splat(0 as i32); let mut mvha = splat(0 as i32);
-            let mut da = splat(0.0); let mut dma = splat(0.0);
+            let mut mvla_f = splat(0.0); let mut mvha_f = splat(0.0);
+            let mut da = splat(0.0);
 
             let mut wlb0 = splat(0); let mut wlb1 = splat(0); let mut wlb2 = splat(0); let mut wlb3 = splat(0);
             let mut whb0 = splat(0); let mut whb1 = splat(0); let mut whb2 = splat(0); let mut whb3 = splat(0);
             let mut sclb = splat(0 as i32); let mut schb = splat(0 as i32);
-            let mut mvlb = splat(0 as i32); let mut mvhb = splat(0 as i32);
-            let mut db_row = splat(0.0); let mut dmb = splat(0.0);
+            let mut mvlb_f = splat(0.0); let mut mvhb_f = splat(0.0);
+            let mut db_row = splat(0.0);
 
             if const QUANT == "q4_k" {
                 let g = t >> splat(1);
@@ -221,17 +276,19 @@ kernel mm_q8_k_w32_s8(
                 let (qa0, qa1, qa2, qa3) = vgather4_masked(pa_a as ptr<u32>, off_a + splat(16) + (t << splat(4)), m_all, 0);
                 let (hb_u, ub0, ub1, ub2) = vgather4_masked(pa_b as ptr<u32>, off_b, m_all, 0);
                 let (qb0, qb1, qb2, qb3) = vgather4_masked(pa_b as ptr<u32>, off_b + splat(16) + (t << splat(4)), m_all, 0);
-                da = vgather_masked(pa_a as ptr<f16>, off_a, m_all, 0.0);
-                dma = -vgather_masked(pa_a as ptr<f16>, off_a + splat(2), m_all, 0.0);
-                db_row = vgather_masked(pa_b as ptr<f16>, off_b, m_all, 0.0);
-                dmb = -vgather_masked(pa_b as ptr<f16>, off_b + splat(2), m_all, 0.0);
+                da = unpack_f16x2_lo(ha_u);
+                let dma = -unpack_f16x2_hi(ha_u);
+                db_row = unpack_f16x2_lo(hb_u);
+                let dmb = -unpack_f16x2_hi(hb_u);
 
                 let sc_wa = select(ge2, (ua2 & splat(0x0f0f0f0f)) | ((ua0 >> splat(2)) & splat(0x30303030)), ua0 & splat(0x3f3f3f3f));
                 let mv_wa = select(ge2, ((ua2 >> splat(4)) & splat(0x0f0f0f0f)) | ((ua1 >> splat(2)) & splat(0x30303030)), ua1 & splat(0x3f3f3f3f));
                 scla = ((sc_wa >> sh_ev) & splat(0xff)) as vec<i32>;
                 scha = ((sc_wa >> sh_od) & splat(0xff)) as vec<i32>;
-                mvla = ((mv_wa >> sh_ev) & splat(0xff)) as vec<i32>;
-                mvha = ((mv_wa >> sh_od) & splat(0xff)) as vec<i32>;
+                let mvla = ((mv_wa >> sh_ev) & splat(0xff)) as vec<i32>;
+                let mvha = ((mv_wa >> sh_od) & splat(0xff)) as vec<i32>;
+                mvla_f = (mvla as vec<f32>) * dma;
+                mvha_f = (mvha as vec<f32>) * dma;
                 wla0 = qa0 & splat(0x0f0f0f0f); wha0 = (qa0 >> splat(4)) & splat(0x0f0f0f0f);
                 wla1 = qa1 & splat(0x0f0f0f0f); wha1 = (qa1 >> splat(4)) & splat(0x0f0f0f0f);
                 wla2 = qa2 & splat(0x0f0f0f0f); wha2 = (qa2 >> splat(4)) & splat(0x0f0f0f0f);
@@ -241,8 +298,10 @@ kernel mm_q8_k_w32_s8(
                 let mv_wb = select(ge2, ((ub2 >> splat(4)) & splat(0x0f0f0f0f)) | ((ub1 >> splat(2)) & splat(0x30303030)), ub1 & splat(0x3f3f3f3f));
                 sclb = ((sc_wb >> sh_ev) & splat(0xff)) as vec<i32>;
                 schb = ((sc_wb >> sh_od) & splat(0xff)) as vec<i32>;
-                mvlb = ((mv_wb >> sh_ev) & splat(0xff)) as vec<i32>;
-                mvhb = ((mv_wb >> sh_od) & splat(0xff)) as vec<i32>;
+                let mvlb = ((mv_wb >> sh_ev) & splat(0xff)) as vec<i32>;
+                let mvhb = ((mv_wb >> sh_od) & splat(0xff)) as vec<i32>;
+                mvlb_f = (mvlb as vec<f32>) * dmb;
+                mvhb_f = (mvhb as vec<f32>) * dmb;
                 wlb0 = qb0 & splat(0x0f0f0f0f); whb0 = (qb0 >> splat(4)) & splat(0x0f0f0f0f);
                 wlb1 = qb1 & splat(0x0f0f0f0f); whb1 = (qb1 >> splat(4)) & splat(0x0f0f0f0f);
                 wlb2 = qb2 & splat(0x0f0f0f0f); whb2 = (qb2 >> splat(4)) & splat(0x0f0f0f0f);
@@ -262,7 +321,6 @@ kernel mm_q8_k_w32_s8(
                 let adj_a = select(mis_a, splat(2), splat(0));
                 let mis_b = (row_par_b ^ sb_par) != splat(0);
                 let adj_b = select(mis_b, splat(2), splat(0));
-                // Issue all ql/qh/sc loads BEFORE f16 d loads (f16 emits immediate F2F barrier)
                 let qla_p = off_a + ql_rel;
                 let qla_o = qla_p + adj_a;
                 let la_h = vgather_masked(pa_a as ptr<u16>, qla_p, m_all, 0 as u16) as vec<u32>;
@@ -297,6 +355,13 @@ kernel mm_q8_k_w32_s8(
                 schb = vgather_masked(pa_b as ptr<i8>, off_b + splat(192) + t_hi, m_all, 0 as i8) as vec<i32>;
                 da = vgather_masked(pa_a as ptr<f16>, off_a + splat(208), m_all, 0.0);
                 db_row = vgather_masked(pa_b as ptr<f16>, off_b + splat(208), m_all, 0.0);
+
+                let dma_q6 = da * splat(-32.0);
+                let dmb_q6 = db_row * splat(-32.0);
+                mvla_f = (scla as vec<f32>) * dma_q6;
+                mvha_f = (scha as vec<f32>) * dma_q6;
+                mvlb_f = (sclb as vec<f32>) * dmb_q6;
+                mvhb_f = (schb as vec<f32>) * dmb_q6;
 
                 let qla0 = select(mis_a, la_h | (la0 << splat(16)), la0);
                 let qla1 = select(mis_a, (la0 >> splat(16)) | (la1 << splat(16)), la1);
@@ -333,119 +398,113 @@ kernel mm_q8_k_w32_s8(
                 whb3 = ((qlb3 >> splat(4)) & splat(0x0f0f0f0f)) | (((qhb3 >> sh_hi) & splat(0x03030303)) << splat(4));
             }
 
-            // 16 columns: each B column loaded ONCE via 2x LDS.128 (0 bank conflicts) + 2x LDS.32 + 1x sload
-            // and reused by BOTH 4-row groups (16 IDP4As per 5 LDS instead of 11!)
-            let (l0_0, l0_1, l0_2, l0_3) = svload4_at(sm_b_qs, t_lo_q + splat( 0*64));
-            let (h0_0, h0_1, h0_2, h0_3) = svload4_at(sm_b_qs, t_hi_q + splat( 0*64));
-            let bsl0 = svload_at(sm_b_bs, t_lo + splat( 0*16)); let bsh0 = svload_at(sm_b_bs, t_hi + splat( 0*16));
-            let dbc0 = sload(sm_b_d,  0);
-            a0  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l0_0, l0_1, l0_2, l0_3, h0_0, h0_1, h0_2, h0_3, bsl0, bsh0, dbc0, a0);
-            b0  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l0_0, l0_1, l0_2, l0_3, h0_0, h0_1, h0_2, h0_3, bsl0, bsh0, dbc0, b0);
+            // 16 columns from SMEM buffer `cur_s`, software-pipelined 1 column ahead (c+1 LDS overlaps c IDP4As)!
+            let r_lo_q = t_lo_q + splat(cur_s * 1024);
+            let r_hi_q = t_hi_q + splat(cur_s * 1024);
+            let r_bs_lo = t_lo + splat(cur_s * 256);
+            let r_bs_hi = t_hi + splat(cur_s * 256);
+            let r_d_base = splat(cur_s * 16);
 
-            let (l1_0, l1_1, l1_2, l1_3) = svload4_at(sm_b_qs, t_lo_q + splat( 1*64));
-            let (h1_0, h1_1, h1_2, h1_3) = svload4_at(sm_b_qs, t_hi_q + splat( 1*64));
-            let bsl1 = svload_at(sm_b_bs, t_lo + splat( 1*16)); let bsh1 = svload_at(sm_b_bs, t_hi + splat( 1*16));
-            let dbc1 = sload(sm_b_d,  1);
-            a1  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l1_0, l1_1, l1_2, l1_3, h1_0, h1_1, h1_2, h1_3, bsl1, bsh1, dbc1, a1);
-            b1  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l1_0, l1_1, l1_2, l1_3, h1_0, h1_1, h1_2, h1_3, bsl1, bsh1, dbc1, b1);
+            let (dbc0, dbc1, dbc2, dbc3) = svload4_at(sm_b_d, r_d_base);
+            let (l0_0, l0_1, l0_2, l0_3) = svload4_at(sm_b_qs, r_lo_q);
+            let (h0_0, h0_1, h0_2, h0_3) = svload4_at(sm_b_qs, r_hi_q);
+            let bsl0 = svload_at(sm_b_bs, r_bs_lo); let bsh0 = svload_at(sm_b_bs, r_bs_hi);
 
-            let (l2_0, l2_1, l2_2, l2_3) = svload4_at(sm_b_qs, t_lo_q + splat( 2*64));
-            let (h2_0, h2_1, h2_2, h2_3) = svload4_at(sm_b_qs, t_hi_q + splat( 2*64));
-            let bsl2 = svload_at(sm_b_bs, t_lo + splat( 2*16)); let bsh2 = svload_at(sm_b_bs, t_hi + splat( 2*16));
-            let dbc2 = sload(sm_b_d,  2);
-            a2  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l2_0, l2_1, l2_2, l2_3, h2_0, h2_1, h2_2, h2_3, bsl2, bsh2, dbc2, a2);
-            b2  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l2_0, l2_1, l2_2, l2_3, h2_0, h2_1, h2_2, h2_3, bsl2, bsh2, dbc2, b2);
+            let (l1_0, l1_1, l1_2, l1_3) = svload4_at(sm_b_qs, r_lo_q + splat( 1*64));
+            let (h1_0, h1_1, h1_2, h1_3) = svload4_at(sm_b_qs, r_hi_q + splat( 1*64));
+            let bsl1 = svload_at(sm_b_bs, r_bs_lo + splat( 1*16)); let bsh1 = svload_at(sm_b_bs, r_bs_hi + splat( 1*16));
+            a0  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l0_0, l0_1, l0_2, l0_3, h0_0, h0_1, h0_2, h0_3, bsl0, bsh0, dbc0, a0);
+            b0  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l0_0, l0_1, l0_2, l0_3, h0_0, h0_1, h0_2, h0_3, bsl0, bsh0, dbc0, b0);
 
-            let (l3_0, l3_1, l3_2, l3_3) = svload4_at(sm_b_qs, t_lo_q + splat( 3*64));
-            let (h3_0, h3_1, h3_2, h3_3) = svload4_at(sm_b_qs, t_hi_q + splat( 3*64));
-            let bsl3 = svload_at(sm_b_bs, t_lo + splat( 3*16)); let bsh3 = svload_at(sm_b_bs, t_hi + splat( 3*16));
-            let dbc3 = sload(sm_b_d,  3);
-            a3  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l3_0, l3_1, l3_2, l3_3, h3_0, h3_1, h3_2, h3_3, bsl3, bsh3, dbc3, a3);
-            b3  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l3_0, l3_1, l3_2, l3_3, h3_0, h3_1, h3_2, h3_3, bsl3, bsh3, dbc3, b3);
+            let (l2_0, l2_1, l2_2, l2_3) = svload4_at(sm_b_qs, r_lo_q + splat( 2*64));
+            let (h2_0, h2_1, h2_2, h2_3) = svload4_at(sm_b_qs, r_hi_q + splat( 2*64));
+            let bsl2 = svload_at(sm_b_bs, r_bs_lo + splat( 2*16)); let bsh2 = svload_at(sm_b_bs, r_bs_hi + splat( 2*16));
+            a1  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l1_0, l1_1, l1_2, l1_3, h1_0, h1_1, h1_2, h1_3, bsl1, bsh1, dbc1, a1);
+            b1  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l1_0, l1_1, l1_2, l1_3, h1_0, h1_1, h1_2, h1_3, bsl1, bsh1, dbc1, b1);
 
-            let (l4_0, l4_1, l4_2, l4_3) = svload4_at(sm_b_qs, t_lo_q + splat( 4*64));
-            let (h4_0, h4_1, h4_2, h4_3) = svload4_at(sm_b_qs, t_hi_q + splat( 4*64));
-            let bsl4 = svload_at(sm_b_bs, t_lo + splat( 4*16)); let bsh4 = svload_at(sm_b_bs, t_hi + splat( 4*16));
-            let dbc4 = sload(sm_b_d,  4);
-            a4  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l4_0, l4_1, l4_2, l4_3, h4_0, h4_1, h4_2, h4_3, bsl4, bsh4, dbc4, a4);
-            b4  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l4_0, l4_1, l4_2, l4_3, h4_0, h4_1, h4_2, h4_3, bsl4, bsh4, dbc4, b4);
+            let (l3_0, l3_1, l3_2, l3_3) = svload4_at(sm_b_qs, r_lo_q + splat( 3*64));
+            let (h3_0, h3_1, h3_2, h3_3) = svload4_at(sm_b_qs, r_hi_q + splat( 3*64));
+            let bsl3 = svload_at(sm_b_bs, r_bs_lo + splat( 3*16)); let bsh3 = svload_at(sm_b_bs, r_bs_hi + splat( 3*16));
+            a2  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l2_0, l2_1, l2_2, l2_3, h2_0, h2_1, h2_2, h2_3, bsl2, bsh2, dbc2, a2);
+            b2  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l2_0, l2_1, l2_2, l2_3, h2_0, h2_1, h2_2, h2_3, bsl2, bsh2, dbc2, b2);
 
-            let (l5_0, l5_1, l5_2, l5_3) = svload4_at(sm_b_qs, t_lo_q + splat( 5*64));
-            let (h5_0, h5_1, h5_2, h5_3) = svload4_at(sm_b_qs, t_hi_q + splat( 5*64));
-            let bsl5 = svload_at(sm_b_bs, t_lo + splat( 5*16)); let bsh5 = svload_at(sm_b_bs, t_hi + splat( 5*16));
-            let dbc5 = sload(sm_b_d,  5);
-            a5  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l5_0, l5_1, l5_2, l5_3, h5_0, h5_1, h5_2, h5_3, bsl5, bsh5, dbc5, a5);
-            b5  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l5_0, l5_1, l5_2, l5_3, h5_0, h5_1, h5_2, h5_3, bsl5, bsh5, dbc5, b5);
+            let (dbc4, dbc5, dbc6, dbc7) = svload4_at(sm_b_d, r_d_base + splat(4));
+            let (l4_0, l4_1, l4_2, l4_3) = svload4_at(sm_b_qs, r_lo_q + splat( 4*64));
+            let (h4_0, h4_1, h4_2, h4_3) = svload4_at(sm_b_qs, r_hi_q + splat( 4*64));
+            let bsl4 = svload_at(sm_b_bs, r_bs_lo + splat( 4*16)); let bsh4 = svload_at(sm_b_bs, r_bs_hi + splat( 4*16));
+            a3  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l3_0, l3_1, l3_2, l3_3, h3_0, h3_1, h3_2, h3_3, bsl3, bsh3, dbc3, a3);
+            b3  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l3_0, l3_1, l3_2, l3_3, h3_0, h3_1, h3_2, h3_3, bsl3, bsh3, dbc3, b3);
 
-            let (l6_0, l6_1, l6_2, l6_3) = svload4_at(sm_b_qs, t_lo_q + splat( 6*64));
-            let (h6_0, h6_1, h6_2, h6_3) = svload4_at(sm_b_qs, t_hi_q + splat( 6*64));
-            let bsl6 = svload_at(sm_b_bs, t_lo + splat( 6*16)); let bsh6 = svload_at(sm_b_bs, t_hi + splat( 6*16));
-            let dbc6 = sload(sm_b_d,  6);
-            a6  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l6_0, l6_1, l6_2, l6_3, h6_0, h6_1, h6_2, h6_3, bsl6, bsh6, dbc6, a6);
-            b6  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l6_0, l6_1, l6_2, l6_3, h6_0, h6_1, h6_2, h6_3, bsl6, bsh6, dbc6, b6);
+            let (l5_0, l5_1, l5_2, l5_3) = svload4_at(sm_b_qs, r_lo_q + splat( 5*64));
+            let (h5_0, h5_1, h5_2, h5_3) = svload4_at(sm_b_qs, r_hi_q + splat( 5*64));
+            let bsl5 = svload_at(sm_b_bs, r_bs_lo + splat( 5*16)); let bsh5 = svload_at(sm_b_bs, r_bs_hi + splat( 5*16));
+            a4  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l4_0, l4_1, l4_2, l4_3, h4_0, h4_1, h4_2, h4_3, bsl4, bsh4, dbc4, a4);
+            b4  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l4_0, l4_1, l4_2, l4_3, h4_0, h4_1, h4_2, h4_3, bsl4, bsh4, dbc4, b4);
 
-            let (l7_0, l7_1, l7_2, l7_3) = svload4_at(sm_b_qs, t_lo_q + splat( 7*64));
-            let (h7_0, h7_1, h7_2, h7_3) = svload4_at(sm_b_qs, t_hi_q + splat( 7*64));
-            let bsl7 = svload_at(sm_b_bs, t_lo + splat( 7*16)); let bsh7 = svload_at(sm_b_bs, t_hi + splat( 7*16));
-            let dbc7 = sload(sm_b_d,  7);
-            a7  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l7_0, l7_1, l7_2, l7_3, h7_0, h7_1, h7_2, h7_3, bsl7, bsh7, dbc7, a7);
-            b7  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l7_0, l7_1, l7_2, l7_3, h7_0, h7_1, h7_2, h7_3, bsl7, bsh7, dbc7, b7);
+            let (l6_0, l6_1, l6_2, l6_3) = svload4_at(sm_b_qs, r_lo_q + splat( 6*64));
+            let (h6_0, h6_1, h6_2, h6_3) = svload4_at(sm_b_qs, r_hi_q + splat( 6*64));
+            let bsl6 = svload_at(sm_b_bs, r_bs_lo + splat( 6*16)); let bsh6 = svload_at(sm_b_bs, r_bs_hi + splat( 6*16));
+            a5  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l5_0, l5_1, l5_2, l5_3, h5_0, h5_1, h5_2, h5_3, bsl5, bsh5, dbc5, a5);
+            b5  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l5_0, l5_1, l5_2, l5_3, h5_0, h5_1, h5_2, h5_3, bsl5, bsh5, dbc5, b5);
 
-            let (l8_0, l8_1, l8_2, l8_3) = svload4_at(sm_b_qs, t_lo_q + splat( 8*64));
-            let (h8_0, h8_1, h8_2, h8_3) = svload4_at(sm_b_qs, t_hi_q + splat( 8*64));
-            let bsl8 = svload_at(sm_b_bs, t_lo + splat( 8*16)); let bsh8 = svload_at(sm_b_bs, t_hi + splat( 8*16));
-            let dbc8 = sload(sm_b_d,  8);
-            a8  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l8_0, l8_1, l8_2, l8_3, h8_0, h8_1, h8_2, h8_3, bsl8, bsh8, dbc8, a8);
-            b8  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l8_0, l8_1, l8_2, l8_3, h8_0, h8_1, h8_2, h8_3, bsl8, bsh8, dbc8, b8);
+            let (l7_0, l7_1, l7_2, l7_3) = svload4_at(sm_b_qs, r_lo_q + splat( 7*64));
+            let (h7_0, h7_1, h7_2, h7_3) = svload4_at(sm_b_qs, r_hi_q + splat( 7*64));
+            let bsl7 = svload_at(sm_b_bs, r_bs_lo + splat( 7*16)); let bsh7 = svload_at(sm_b_bs, r_bs_hi + splat( 7*16));
+            a6  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l6_0, l6_1, l6_2, l6_3, h6_0, h6_1, h6_2, h6_3, bsl6, bsh6, dbc6, a6);
+            b6  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l6_0, l6_1, l6_2, l6_3, h6_0, h6_1, h6_2, h6_3, bsl6, bsh6, dbc6, b6);
 
-            let (l9_0, l9_1, l9_2, l9_3) = svload4_at(sm_b_qs, t_lo_q + splat( 9*64));
-            let (h9_0, h9_1, h9_2, h9_3) = svload4_at(sm_b_qs, t_hi_q + splat( 9*64));
-            let bsl9 = svload_at(sm_b_bs, t_lo + splat( 9*16)); let bsh9 = svload_at(sm_b_bs, t_hi + splat( 9*16));
-            let dbc9 = sload(sm_b_d,  9);
-            a9  = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l9_0, l9_1, l9_2, l9_3, h9_0, h9_1, h9_2, h9_3, bsl9, bsh9, dbc9, a9);
-            b9  = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l9_0, l9_1, l9_2, l9_3, h9_0, h9_1, h9_2, h9_3, bsl9, bsh9, dbc9, b9);
+            let (dbc8, dbc9, dbc10, dbc11) = svload4_at(sm_b_d, r_d_base + splat(8));
+            let (l8_0, l8_1, l8_2, l8_3) = svload4_at(sm_b_qs, r_lo_q + splat( 8*64));
+            let (h8_0, h8_1, h8_2, h8_3) = svload4_at(sm_b_qs, r_hi_q + splat( 8*64));
+            let bsl8 = svload_at(sm_b_bs, r_bs_lo + splat( 8*16)); let bsh8 = svload_at(sm_b_bs, r_bs_hi + splat( 8*16));
+            a7  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l7_0, l7_1, l7_2, l7_3, h7_0, h7_1, h7_2, h7_3, bsl7, bsh7, dbc7, a7);
+            b7  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l7_0, l7_1, l7_2, l7_3, h7_0, h7_1, h7_2, h7_3, bsl7, bsh7, dbc7, b7);
 
-            let (l10_0, l10_1, l10_2, l10_3) = svload4_at(sm_b_qs, t_lo_q + splat(10*64));
-            let (h10_0, h10_1, h10_2, h10_3) = svload4_at(sm_b_qs, t_hi_q + splat(10*64));
-            let bsl10 = svload_at(sm_b_bs, t_lo + splat(10*16)); let bsh10 = svload_at(sm_b_bs, t_hi + splat(10*16));
-            let dbc10 = sload(sm_b_d, 10);
-            a10 = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l10_0, l10_1, l10_2, l10_3, h10_0, h10_1, h10_2, h10_3, bsl10, bsh10, dbc10, a10);
-            b10 = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l10_0, l10_1, l10_2, l10_3, h10_0, h10_1, h10_2, h10_3, bsl10, bsh10, dbc10, b10);
+            let (l9_0, l9_1, l9_2, l9_3) = svload4_at(sm_b_qs, r_lo_q + splat( 9*64));
+            let (h9_0, h9_1, h9_2, h9_3) = svload4_at(sm_b_qs, r_hi_q + splat( 9*64));
+            let bsl9 = svload_at(sm_b_bs, r_bs_lo + splat( 9*16)); let bsh9 = svload_at(sm_b_bs, r_bs_hi + splat( 9*16));
+            a8  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l8_0, l8_1, l8_2, l8_3, h8_0, h8_1, h8_2, h8_3, bsl8, bsh8, dbc8, a8);
+            b8  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l8_0, l8_1, l8_2, l8_3, h8_0, h8_1, h8_2, h8_3, bsl8, bsh8, dbc8, b8);
 
-            let (l11_0, l11_1, l11_2, l11_3) = svload4_at(sm_b_qs, t_lo_q + splat(11*64));
-            let (h11_0, h11_1, h11_2, h11_3) = svload4_at(sm_b_qs, t_hi_q + splat(11*64));
-            let bsl11 = svload_at(sm_b_bs, t_lo + splat(11*16)); let bsh11 = svload_at(sm_b_bs, t_hi + splat(11*16));
-            let dbc11 = sload(sm_b_d, 11);
-            a11 = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l11_0, l11_1, l11_2, l11_3, h11_0, h11_1, h11_2, h11_3, bsl11, bsh11, dbc11, a11);
-            b11 = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l11_0, l11_1, l11_2, l11_3, h11_0, h11_1, h11_2, h11_3, bsl11, bsh11, dbc11, b11);
+            let (l10_0, l10_1, l10_2, l10_3) = svload4_at(sm_b_qs, r_lo_q + splat(10*64));
+            let (h10_0, h10_1, h10_2, h10_3) = svload4_at(sm_b_qs, r_hi_q + splat(10*64));
+            let bsl10 = svload_at(sm_b_bs, r_bs_lo + splat(10*16)); let bsh10 = svload_at(sm_b_bs, r_bs_hi + splat(10*16));
+            a9  = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l9_0, l9_1, l9_2, l9_3, h9_0, h9_1, h9_2, h9_3, bsl9, bsh9, dbc9, a9);
+            b9  = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l9_0, l9_1, l9_2, l9_3, h9_0, h9_1, h9_2, h9_3, bsl9, bsh9, dbc9, b9);
 
-            let (l12_0, l12_1, l12_2, l12_3) = svload4_at(sm_b_qs, t_lo_q + splat(12*64));
-            let (h12_0, h12_1, h12_2, h12_3) = svload4_at(sm_b_qs, t_hi_q + splat(12*64));
-            let bsl12 = svload_at(sm_b_bs, t_lo + splat(12*16)); let bsh12 = svload_at(sm_b_bs, t_hi + splat(12*16));
-            let dbc12 = sload(sm_b_d, 12);
-            a12 = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l12_0, l12_1, l12_2, l12_3, h12_0, h12_1, h12_2, h12_3, bsl12, bsh12, dbc12, a12);
-            b12 = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l12_0, l12_1, l12_2, l12_3, h12_0, h12_1, h12_2, h12_3, bsl12, bsh12, dbc12, b12);
+            let (l11_0, l11_1, l11_2, l11_3) = svload4_at(sm_b_qs, r_lo_q + splat(11*64));
+            let (h11_0, h11_1, h11_2, h11_3) = svload4_at(sm_b_qs, r_hi_q + splat(11*64));
+            let bsl11 = svload_at(sm_b_bs, r_bs_lo + splat(11*16)); let bsh11 = svload_at(sm_b_bs, r_bs_hi + splat(11*16));
+            a10 = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l10_0, l10_1, l10_2, l10_3, h10_0, h10_1, h10_2, h10_3, bsl10, bsh10, dbc10, a10);
+            b10 = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l10_0, l10_1, l10_2, l10_3, h10_0, h10_1, h10_2, h10_3, bsl10, bsh10, dbc10, b10);
 
-            let (l13_0, l13_1, l13_2, l13_3) = svload4_at(sm_b_qs, t_lo_q + splat(13*64));
-            let (h13_0, h13_1, h13_2, h13_3) = svload4_at(sm_b_qs, t_hi_q + splat(13*64));
-            let bsl13 = svload_at(sm_b_bs, t_lo + splat(13*16)); let bsh13 = svload_at(sm_b_bs, t_hi + splat(13*16));
-            let dbc13 = sload(sm_b_d, 13);
-            a13 = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l13_0, l13_1, l13_2, l13_3, h13_0, h13_1, h13_2, h13_3, bsl13, bsh13, dbc13, a13);
-            b13 = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l13_0, l13_1, l13_2, l13_3, h13_0, h13_1, h13_2, h13_3, bsl13, bsh13, dbc13, b13);
+            let (dbc12, dbc13, dbc14, dbc15) = svload4_at(sm_b_d, r_d_base + splat(12));
+            let (l12_0, l12_1, l12_2, l12_3) = svload4_at(sm_b_qs, r_lo_q + splat(12*64));
+            let (h12_0, h12_1, h12_2, h12_3) = svload4_at(sm_b_qs, r_hi_q + splat(12*64));
+            let bsl12 = svload_at(sm_b_bs, r_bs_lo + splat(12*16)); let bsh12 = svload_at(sm_b_bs, r_bs_hi + splat(12*16));
+            a11 = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l11_0, l11_1, l11_2, l11_3, h11_0, h11_1, h11_2, h11_3, bsl11, bsh11, dbc11, a11);
+            b11 = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l11_0, l11_1, l11_2, l11_3, h11_0, h11_1, h11_2, h11_3, bsl11, bsh11, dbc11, b11);
 
-            let (l14_0, l14_1, l14_2, l14_3) = svload4_at(sm_b_qs, t_lo_q + splat(14*64));
-            let (h14_0, h14_1, h14_2, h14_3) = svload4_at(sm_b_qs, t_hi_q + splat(14*64));
-            let bsl14 = svload_at(sm_b_bs, t_lo + splat(14*16)); let bsh14 = svload_at(sm_b_bs, t_hi + splat(14*16));
-            let dbc14 = sload(sm_b_d, 14);
-            a14 = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l14_0, l14_1, l14_2, l14_3, h14_0, h14_1, h14_2, h14_3, bsl14, bsh14, dbc14, a14);
-            b14 = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l14_0, l14_1, l14_2, l14_3, h14_0, h14_1, h14_2, h14_3, bsl14, bsh14, dbc14, b14);
+            let (l13_0, l13_1, l13_2, l13_3) = svload4_at(sm_b_qs, r_lo_q + splat(13*64));
+            let (h13_0, h13_1, h13_2, h13_3) = svload4_at(sm_b_qs, r_hi_q + splat(13*64));
+            let bsl13 = svload_at(sm_b_bs, r_bs_lo + splat(13*16)); let bsh13 = svload_at(sm_b_bs, r_bs_hi + splat(13*16));
+            a12 = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l12_0, l12_1, l12_2, l12_3, h12_0, h12_1, h12_2, h12_3, bsl12, bsh12, dbc12, a12);
+            b12 = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l12_0, l12_1, l12_2, l12_3, h12_0, h12_1, h12_2, h12_3, bsl12, bsh12, dbc12, b12);
 
-            let (l15_0, l15_1, l15_2, l15_3) = svload4_at(sm_b_qs, t_lo_q + splat(15*64));
-            let (h15_0, h15_1, h15_2, h15_3) = svload4_at(sm_b_qs, t_hi_q + splat(15*64));
-            let bsl15 = svload_at(sm_b_bs, t_lo + splat(15*16)); let bsh15 = svload_at(sm_b_bs, t_hi + splat(15*16));
-            let dbc15 = sload(sm_b_d, 15);
-            a15 = s8_acc_from_b(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla, mvha, da, dma, l15_0, l15_1, l15_2, l15_3, h15_0, h15_1, h15_2, h15_3, bsl15, bsh15, dbc15, a15);
-            b15 = s8_acc_from_b(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb, mvhb, db_row, dmb, l15_0, l15_1, l15_2, l15_3, h15_0, h15_1, h15_2, h15_3, bsl15, bsh15, dbc15, b15);
+            let (l14_0, l14_1, l14_2, l14_3) = svload4_at(sm_b_qs, r_lo_q + splat(14*64));
+            let (h14_0, h14_1, h14_2, h14_3) = svload4_at(sm_b_qs, r_hi_q + splat(14*64));
+            let bsl14 = svload_at(sm_b_bs, r_bs_lo + splat(14*16)); let bsh14 = svload_at(sm_b_bs, r_bs_hi + splat(14*16));
+            a13 = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l13_0, l13_1, l13_2, l13_3, h13_0, h13_1, h13_2, h13_3, bsl13, bsh13, dbc13, a13);
+            b13 = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l13_0, l13_1, l13_2, l13_3, h13_0, h13_1, h13_2, h13_3, bsl13, bsh13, dbc13, b13);
+
+            let (l15_0, l15_1, l15_2, l15_3) = svload4_at(sm_b_qs, r_lo_q + splat(15*64));
+            let (h15_0, h15_1, h15_2, h15_3) = svload4_at(sm_b_qs, r_hi_q + splat(15*64));
+            let bsl15 = svload_at(sm_b_bs, r_bs_lo + splat(15*16)); let bsh15 = svload_at(sm_b_bs, r_bs_hi + splat(15*16));
+            a14 = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l14_0, l14_1, l14_2, l14_3, h14_0, h14_1, h14_2, h14_3, bsl14, bsh14, dbc14, a14);
+            b14 = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l14_0, l14_1, l14_2, l14_3, h14_0, h14_1, h14_2, h14_3, bsl14, bsh14, dbc14, b14);
+
+            a15 = s8_acc_from_b_tiled(wla0, wla1, wla2, wla3, wha0, wha1, wha2, wha3, scla, scha, mvla_f, mvha_f, da, l15_0, l15_1, l15_2, l15_3, h15_0, h15_1, h15_2, h15_3, bsl15, bsh15, dbc15, a15);
+            b15 = s8_acc_from_b_tiled(wlb0, wlb1, wlb2, wlb3, whb0, whb1, whb2, whb3, sclb, schb, mvlb_f, mvhb_f, db_row, l15_0, l15_1, l15_2, l15_3, h15_0, h15_1, h15_2, h15_3, bsl15, bsh15, dbc15, b15);
 
             pa_a = byte_offset(pa_a, stride_sb);
             pa_b = byte_offset(pa_b, stride_sb);

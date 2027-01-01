@@ -158,9 +158,16 @@ static enum ggml_status op_mul_mat_portable(
                 (src0->nb[3] & 3u) == 0u &&
                 src0->nb[1] == (size_t)(K / 256) * 210u &&
                 src0->nb[1] <= (size_t)(UINT32_MAX / 4u);
+            const bool use_s4_q4k = can_s8_q4k && (N >= 17);
+            const bool use_s4_q6k = can_s8_q6k && (N >= 17);
+            const bool use_s4 = use_s4_q4k || use_s4_q6k;
             const bool use_s8 = can_s8_q4k || can_s8_q6k;
             struct spasm_kslot * q8k_w32 = NULL;
-            if (can_s8_q4k) {
+            if (use_s4_q4k) {
+                q8k_w32 = SPASM_K(bctx, "mm_q4k_w32_s4");
+            } else if (use_s4_q6k) {
+                q8k_w32 = SPASM_K(bctx, "mm_q6k_w32_s4");
+            } else if (can_s8_q4k) {
                 q8k_w32 = SPASM_KD(bctx, "mm_q8_k_w32_s8", is_tiled ? "QUANT=q4_k,IS_TILED=1" : "QUANT=q4_k,IS_TILED=0");
             } else if (can_s8_q6k) {
                 q8k_w32 = SPASM_KD(bctx, "mm_q8_k_w32_s8", is_tiled ? "QUANT=q6_k,IS_TILED=1" : "QUANT=q6_k,IS_TILED=0");
@@ -267,7 +274,8 @@ static enum ggml_status op_mul_mat_portable(
                             .n         = (uint32_t)chunk_n,
                             .ptr_a_up  = 0u,
                         };
-                        const uint32_t mm_gy = is_tiled ? (((uint32_t)chunk_n + 15u) / 16u) : (uint32_t)chunk_n;
+                        const uint32_t bn_cta = use_s4 ? 32u : (is_tiled ? 16u : 1u);
+                        const uint32_t mm_gy = (bn_cta > 1u) ? (((uint32_t)chunk_n + bn_cta - 1u) / bn_cta) : (uint32_t)chunk_n;
                         enum ggml_status st = dispatch_async(
                             bctx, q8k_w32,
                             mm_gx, mm_gy, (uint32_t)src1->ne[2],

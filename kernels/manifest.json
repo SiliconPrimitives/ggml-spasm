@@ -2273,5 +2273,15 @@
     "kernel": "common/mm_q8_k_w32_s8.spcl",
     "name": "mm_q8_k_w32_s8",
     "defines": "QUANT=q6_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q4k_w32_s4.spcl",
+    "name": "mm_q4k_w32_s4",
+    "defines": ""
+  },
+  {
+    "kernel": "common/mm_q6k_w32_s4.spcl",
+    "name": "mm_q6k_w32_s4",
+    "defines": ""
   }
 ]
