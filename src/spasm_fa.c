@@ -137,9 +137,9 @@ enum ggml_status op_flash_attn_ext_ex(
     }
 
     if (use_gen_vec) {
-        /* Fast tiled Warp32 FlashAttention-2 prefill (NVIDIA Turing / W==32, D <= 128) */
+        /* Fast tiled packed-FP16x2 FlashAttention-2 prefill (NVIDIA Turing W==32 & AMD GCN5 W==64, D <= 128) */
         const bool can_w32_prefill =
-            arch_is_nv(bctx->dev_ctx->arch) &&
+            (arch_is_nv(bctx->dev_ctx->arch) || arch_is_gcn5(bctx->dev_ctx->arch)) &&
             !has_bias &&
             nq >= 8u &&
             dk > 0u && dk <= 128u &&
@@ -162,7 +162,7 @@ enum ggml_status op_flash_attn_ext_ex(
                 const char * defs_h = is_d64 ? "D_HEAD=64" : "D_HEAD=128";
                 kd = SPASM_KD(bctx, "fa_w32_prefill_f16", defs_h);
             }
-            if (kd == NULL) {
+            if (kd == NULL && arch_is_nv(bctx->dev_ctx->arch)) {
                 const char * defs = is_d64
                     ? (is_f16 ? "D_HEAD=64,KV_F16_ONLY=1"  : "D_HEAD=64,KV_F16_ONLY=0")
                     : (is_f16 ? "D_HEAD=128,KV_F16_ONLY=1" : "D_HEAD=128,KV_F16_ONLY=0");

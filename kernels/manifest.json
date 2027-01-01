@@ -2308,5 +2308,60 @@
     "kernel": "common/mm_q8_0_w32_64x64.spcl",
     "name": "mm_q8_0_w32_64x64",
     "defines": ""
+  },
+  {
+    "kernel": "common/mm_f32_w64_gemv.spcl",
+    "name": "mm_f32_w64_gemv",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mm_f32_w64_gemv.spcl",
+    "name": "mm_f32_w64_gemv",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mm_f32_w64_gemv.spcl",
+    "name": "mm_f32_w64_gemv",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mm_f32_w64_gemv.spcl",
+    "name": "mm_f32_w64_gemv",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mm_f32_w64_gemv.spcl",
+    "name": "mm_f32_w64_gemv",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_64x64.spcl",
+    "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=q4_k"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_64x64.spcl",
+    "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=q5_k"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_64x64.spcl",
+    "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=q6_k"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_64x64.spcl",
+    "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=q8_0"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_64x64.spcl",
+    "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=q4_0"
+  },
+  {
+    "kernel": "common/mm_fp16x2_w64_64x64.spcl",
+    "name": "mm_fp16x2_w64_64x64",
+    "defines": "QUANT=f16"
   }
 ]

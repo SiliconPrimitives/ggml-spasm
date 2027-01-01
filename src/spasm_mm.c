@@ -139,6 +139,81 @@ static enum ggml_status op_mul_mat_portable(
         dst->nb[2]  <= (size_t)UINT32_MAX;
     const uint32_t r2_recip = (r2 <= 1) ? 0u : (uint32_t)((0x100000000ULL + (uint64_t)r2 - 1ULL) / (uint64_t)r2);
 
+    // Wave64 Packed-FP16x2 GPU path (e.g. AMD GCN 5 / Vega 7 `gfx90c`: HAS_FP16_2X && !HAS_DOT4):
+    // - N >= 8 (prefill): 64x64 2D-tiled `hfma2` (`v_pk_fma_f16`) GEMM directly on F32 activations.
+    // - N <  8 (decode):  4-row/Wave64 register-resident direct-F32 GEMV (0 LDS, K-cache headers).
+    if (arch_has_fp16_2x(bctx->dev_ctx->arch) &&
+        !arch_has_gpu_dot4(bctx->dev_ctx->arch) &&
+        arch_native_wave_size(bctx->dev_ctx->arch) == 64u &&
+        can_3d_base) {
+        const bool can_w64_gemm =
+            N >= 8 &&
+            src0->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
+            src1->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
+            (uint64_t)M * 4u <= (uint64_t)UINT32_MAX &&
+            (uint64_t)N * (uint64_t)dst->nb[1] <= (uint64_t)UINT32_MAX;
+        struct spasm_kslot * w64_kern = NULL;
+        bool is_gemm_64x64 = false;
+        if (can_w64_gemm) {
+            switch (src0->type) {
+                case GGML_TYPE_Q4_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q4_k"); is_gemm_64x64 = true; } break;
+                case GGML_TYPE_Q5_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q5_k"); is_gemm_64x64 = true; } break;
+                case GGML_TYPE_Q6_K: if ((K & 255) == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q6_k"); is_gemm_64x64 = true; } break;
+                case GGML_TYPE_Q8_0: if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q8_0"); is_gemm_64x64 = true; } break;
+                case GGML_TYPE_Q4_0: if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=q4_0"); is_gemm_64x64 = true; } break;
+                case GGML_TYPE_F16:  if ((K & 63)  == 0) { w64_kern = SPASM_KD(bctx, "mm_fp16x2_w64_64x64", "QUANT=f16");  is_gemm_64x64 = true; } break;
+                default: break;
+            }
+        }
+        if (w64_kern == NULL) {
+            const bool a_align4 = (((base_a | src0->nb[1] | src0->nb[2] | src0->nb[3]) & 3u) == 0u);
+            switch (src0->type) {
+                case GGML_TYPE_Q4_K: if ((K & 255) == 0 && a_align4) w64_kern = SPASM_KD(bctx, "mm_f32_w64_gemv", "QUANT=q4_k"); break;
+                case GGML_TYPE_Q5_K: if ((K & 255) == 0 && a_align4) w64_kern = SPASM_KD(bctx, "mm_f32_w64_gemv", "QUANT=q5_k"); break;
+                case GGML_TYPE_Q6_K: if ((K & 255) == 0)             w64_kern = SPASM_KD(bctx, "mm_f32_w64_gemv", "QUANT=q6_k"); break;
+                case GGML_TYPE_Q8_0: if ((K & 31)  == 0)             w64_kern = SPASM_KD(bctx, "mm_f32_w64_gemv", "QUANT=q8_0"); break;
+                case GGML_TYPE_Q4_0: if ((K & 31)  == 0)             w64_kern = SPASM_KD(bctx, "mm_f32_w64_gemv", "QUANT=q4_0"); break;
+                default: break;
+            }
+        }
+        if (w64_kern != NULL) {
+            const uint32_t wg_x = is_gemm_64x64 ? 256u : 128u;
+            const uint32_t bm   = is_gemm_64x64 ? 64u  : 8u;
+            const uint32_t gx   = (((uint32_t)M + bm - 1u) / bm) * wg_x;
+            for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
+                const int64_t i03 = i3 / r3;
+                for (int64_t n0 = 0; n0 < N; n0 += 65535) {
+                    const int64_t chunk_n = (N - n0 > 65535) ? 65535 : (N - n0);
+                    struct ka_mul_mat ka = {
+                        .ptr_a    = base_a + (uint64_t)i03 * src0->nb[3],
+                        .ptr_b    = base_b + (uint64_t)n0  * src1->nb[1] + (uint64_t)i3 * src1->nb[3],
+                        .ptr_c    = base_c + (uint64_t)n0  * dst->nb[1]  + (uint64_t)i3 * dst->nb[3],
+                        .k        = (uint32_t)K,
+                        .nb01     = (uint32_t)src0->nb[1],
+                        .nb02     = (uint32_t)src0->nb[2],
+                        .nb11     = (uint32_t)src1->nb[1],
+                        .nb12     = (uint32_t)src1->nb[2],
+                        .nb1      = (uint32_t)dst->nb[1],
+                        .nb2      = (uint32_t)dst->nb[2],
+                        .r2_shift = r2_recip,
+                        .m        = (uint32_t)M,
+                        .n        = (uint32_t)chunk_n,
+                        .ptr_bias = 0u,
+                    };
+                    const uint32_t gy = is_gemm_64x64 ? (((uint32_t)chunk_n + 63u) / 64u) : (uint32_t)chunk_n;
+                    enum ggml_status st = dispatch_async(
+                        bctx, w64_kern,
+                        gx, gy, (uint32_t)src1->ne[2],
+                        wg_x, 1u, 1u,
+                        0u, &ka, sizeof(ka)
+                    );
+                    if (st != GGML_STATUS_SUCCESS) return st;
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+    }
+
     // NVIDIA Warp32 IDP4A path: 256-elem K-quants via flat SoA Q8_K (`mm_q8_k_w32`)
     // and 32-elem legacy quants via flat SoA Q8_1 (`mm_q8_1_w32`).
     if (arch_is_nv(bctx->dev_ctx->arch) && can_3d_base) {

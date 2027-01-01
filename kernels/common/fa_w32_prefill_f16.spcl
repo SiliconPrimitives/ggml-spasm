@@ -145,9 +145,9 @@ kernel fa_w32_prefill_f16(
     shared sm_p: [u32; 32 * 36];  // 32 Q-rows x 32 f16x2 pairs (stride 36 = 16B aligned)
     shared wg_active: [u32; 1];
 
-    let wid = wave_id();       // 0..7
+    let wid = wave_id();       // 0..7 on W=32, 0..3 on W=64
     let l = lane_id();
-    let r_g = l >> splat(4);   // 0..1
+    let tid = splat(wid * W) + l;
     let c_g = l & splat(15);   // 0..15
     let c_g2 = c_g << splat(1); // 0, 2, 4, ..., 30
     let c_g4 = c_g << splat(2); // 0, 4, 8, ..., 60 (16B-aligned quad index)
@@ -182,47 +182,98 @@ kernel fa_w32_prefill_f16(
     let q_f16 = (flags & 4096) != 0;
     let v_scale = splat(scale);
 
-    // 1. Collaboratively load & pre-scale Q tile (32 x D2 packed f16x2): 8 warps x 4 rows/warp
-    for r_i in 0..4 {
-        let r_loc = wid * 4 + r_i;
-        let r_glb = q_base + r_loc;
-        let row_ok = r_glb < nq;
-        let pq_row = byte_offset(pq_head, mul_wide(min(r_glb, nq - 1), q_nb1));
-        @unroll for d2_off in 0..(D_HEAD / 2) step 32 {
-            let mut qpk = splat(0);
-            if row_ok {
-                let d2 = splat(d2_off) + l;
-                let m = d2 < splat(dk2);
-                let d_lo = d2 << splat(1);
-                let d_hi = d_lo | splat(1);
+    // 1. Collaboratively load & pre-scale Q tile (32 x D2 packed f16x2)
+    if const W == 64 {
+        if const D_HEAD == 128 {
+            for r_i in 0..8 {
+                let r_loc = wid * 8 + r_i;
+                let r_glb = q_base + r_loc;
+                let row_ok = r_glb < nq;
+                let pq_row = byte_offset(pq_head, mul_wide(min(r_glb, nq - 1), q_nb1));
+                let mut qpk = splat(0);
+                if row_ok {
+                    let m = l < splat(dk2);
+                    let d_lo = l << splat(1);
+                    let d_hi = d_lo | splat(1);
+                    let mut q_lo = splat(0.0);
+                    let mut q_hi = splat(0.0);
+                    if q_f16 {
+                        q_lo = vgather_masked(pq_row as ptr<f16>, d_lo << splat(1), m, 0.0);
+                        q_hi = vgather_masked(pq_row as ptr<f16>, d_hi << splat(1), m, 0.0);
+                    } else {
+                        q_lo = vgather_masked(pq_row as ptr<f32>, d_lo << splat(2), m, 0.0);
+                        q_hi = vgather_masked(pq_row as ptr<f32>, d_hi << splat(2), m, 0.0);
+                    }
+                    qpk = pack_f16x2(q_lo * v_scale, q_hi * v_scale);
+                }
+                svstore(sm_q, r_loc * 64, qpk);
+            }
+        } else {
+            let sub = l >> splat(5);
+            let l32 = l & splat(31);
+            let d_lo = l32 << splat(1);
+            let d_hi = d_lo | splat(1);
+            for r_i in 0..4 {
+                let r_loc = splat(wid * 8 + r_i * 2) + sub;
+                let r_glb = splat(q_base) + r_loc;
+                let rok = r_glb < splat(nq);
+                let safe_r = min(r_glb, splat(nq - 1));
+                let r_boff = safe_r * splat(q_nb1);
+                let m = rok && (l32 < splat(dk2));
                 let mut q_lo = splat(0.0);
                 let mut q_hi = splat(0.0);
                 if q_f16 {
-                    q_lo = vgather_masked(pq_row as ptr<f16>, d_lo << splat(1), m, 0.0);
-                    q_hi = vgather_masked(pq_row as ptr<f16>, d_hi << splat(1), m, 0.0);
+                    q_lo = vgather_masked(pq_head as ptr<f16>, r_boff + (d_lo << splat(1)), m, 0.0);
+                    q_hi = vgather_masked(pq_head as ptr<f16>, r_boff + (d_hi << splat(1)), m, 0.0);
                 } else {
-                    q_lo = vgather_masked(pq_row as ptr<f32>, d_lo << splat(2), m, 0.0);
-                    q_hi = vgather_masked(pq_row as ptr<f32>, d_hi << splat(2), m, 0.0);
+                    q_lo = vgather_masked(pq_head as ptr<f32>, r_boff + (d_lo << splat(2)), m, 0.0);
+                    q_hi = vgather_masked(pq_head as ptr<f32>, r_boff + (d_hi << splat(2)), m, 0.0);
                 }
-                qpk = pack_f16x2(q_lo * v_scale, q_hi * v_scale);
+                svstore_at(sm_q, (r_loc << splat(5)) + l32, pack_f16x2(q_lo * v_scale, q_hi * v_scale));
             }
-            svstore(sm_q, r_loc * (D_HEAD / 2) + d2_off, qpk);
+        }
+    } else {
+        for r_i in 0..4 {
+            let r_loc = wid * 4 + r_i;
+            let r_glb = q_base + r_loc;
+            let row_ok = r_glb < nq;
+            let pq_row = byte_offset(pq_head, mul_wide(min(r_glb, nq - 1), q_nb1));
+            @unroll for d2_off in 0..(D_HEAD / 2) step 32 {
+                let mut qpk = splat(0);
+                if row_ok {
+                    let d2 = splat(d2_off) + l;
+                    let m = d2 < splat(dk2);
+                    let d_lo = d2 << splat(1);
+                    let d_hi = d_lo | splat(1);
+                    let mut q_lo = splat(0.0);
+                    let mut q_hi = splat(0.0);
+                    if q_f16 {
+                        q_lo = vgather_masked(pq_row as ptr<f16>, d_lo << splat(1), m, 0.0);
+                        q_hi = vgather_masked(pq_row as ptr<f16>, d_hi << splat(1), m, 0.0);
+                    } else {
+                        q_lo = vgather_masked(pq_row as ptr<f32>, d_lo << splat(2), m, 0.0);
+                        q_hi = vgather_masked(pq_row as ptr<f32>, d_hi << splat(2), m, 0.0);
+                    }
+                    qpk = pack_f16x2(q_lo * v_scale, q_hi * v_scale);
+                }
+                svstore(sm_q, r_loc * (D_HEAD / 2) + d2_off, qpk);
+            }
         }
     }
     barrier();
 
     // Minimal loop-invariant lane coordinates (2 Q-rows per lane)
-    let rl0 = splat(wid * 4) + (r_g << splat(1));
+    let rl0 = (tid >> splat(4)) << splat(1);
     let rg0 = splat(q_base) + rl0;
     let rok0 = rg0 < splat(nq);
     let rok1 = (rg0 + splat(1)) < splat(nq);
     let mo0 = select(rok0, rg0, splat(0)) * splat(m_nb1);
     let mo1 = select(rok1, rg0 + splat(1), splat(0)) * splat(m_nb1);
 
-    // K staging coordinates: 8 warps x 2 iters x 4 rows/warp = 64 rows, 8 f16x2 pairs/row
+    // K staging coordinates: 256 threads x 2 iters = 64 rows x 8 f16x2 pairs/row
     let k_d2 = l & splat(7);   // 0..7
-    let k_r  = l >> splat(3);  // 0..3
-    let k_jbase_w = splat(wid * 8) + k_r;
+    let k_r  = l >> splat(3);  // 0..3 on W=32, 0..7 on W=64
+    let k_jbase_w = splat(wid * (W / 4)) + k_r;
     let k_sm_base = k_d2 * splat(68) + k_jbase_w;
 
     let p_sm_base = rl0 * splat(36);
@@ -251,11 +302,11 @@ kernel fa_w32_prefill_f16(
             let d2_ok = d2_glb < splat(dk2);
             let d2_boff = d2_glb << splat(2);
             @unroll for u in 0..2 {
-                let j_glb = splat(j_base + u * 4) + k_jbase_w;
+                let j_glb = splat(j_base + u * (W / 8)) + k_jbase_w;
                 let j_ok = j_glb < splat(nkv);
                 let safe_j = select(j_ok, j_glb, splat(0));
                 let kv = vgather_masked(pk_head as ptr<u32>, safe_j * splat(k_nb1) + d2_boff, j_ok && d2_ok, 0);
-                svstore_at(sm_kv, k_sm_base + splat(u * 4), kv);
+                svstore_at(sm_kv, k_sm_base + splat(u * (W / 8)), kv);
             }
             barrier();
 
@@ -396,16 +447,41 @@ kernel fa_w32_prefill_f16(
 
         let mut chunk: u32 = 0;
         while chunk < 64 {
-            let v_glb = j_base + chunk + wid;
-            let v_ok = v_glb < nkv;
-            let pv_row = byte_offset(pv_head, mul_wide(min(v_glb, nkv - 1), v_nb1));
-            @unroll for d2_off in 0..(D_HEAD / 2) step 32 {
-                let mut vv = splat(0);
-                if v_ok {
-                    let m = (splat(d2_off) + l) < splat(dv2);
-                    vv = vload_masked((pv_row as ptr<u32>) + d2_off, m, 0);
+            if const W == 64 {
+                if const D_HEAD == 128 {
+                    @unroll for v_i in 0..2 {
+                        let v_loc = wid * 2 + v_i;
+                        let v_glb = j_base + chunk + v_loc;
+                        let v_ok = v_glb < nkv;
+                        let pv_row = byte_offset(pv_head, mul_wide(min(v_glb, nkv - 1), v_nb1));
+                        let mut vv = splat(0);
+                        if v_ok {
+                            vv = vload_masked(pv_row as ptr<u32>, l < splat(dv2), 0);
+                        }
+                        svstore(sm_kv, v_loc * 64, vv);
+                    }
+                } else {
+                    let sub = l >> splat(5);
+                    let l32 = l & splat(31);
+                    let v_loc = splat(wid * 2) + sub;
+                    let v_glb = splat(j_base + chunk) + v_loc;
+                    let v_ok = (v_glb < splat(nkv)) && (l32 < splat(dv2));
+                    let safe_v = min(v_glb, splat(nkv - 1));
+                    let vv = vgather_masked(pv_head as ptr<u32>, safe_v * splat(v_nb1) + (l32 << splat(2)), v_ok, 0);
+                    svstore_at(sm_kv, (v_loc << splat(5)) + l32, vv);
                 }
-                svstore(sm_kv, wid * (D_HEAD / 2) + d2_off, vv);
+            } else {
+                let v_glb = j_base + chunk + wid;
+                let v_ok = v_glb < nkv;
+                let pv_row = byte_offset(pv_head, mul_wide(min(v_glb, nkv - 1), v_nb1));
+                @unroll for d2_off in 0..(D_HEAD / 2) step 32 {
+                    let mut vv = splat(0);
+                    if v_ok {
+                        let m = (splat(d2_off) + l) < splat(dv2);
+                        vv = vload_masked((pv_row as ptr<u32>) + d2_off, m, 0);
+                    }
+                    svstore(sm_kv, wid * (D_HEAD / 2) + d2_off, vv);
+                }
             }
             barrier();
 
