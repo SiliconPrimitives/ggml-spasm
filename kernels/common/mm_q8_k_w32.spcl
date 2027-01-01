@@ -1,0 +1,768 @@
+// Portable Warp32 (`W == 32`) IDP4A MUL_MAT for 256-element K-quant superblocks
+// (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`) using flat SoA Q8_K activations.
+// Defines: QUANT = "q2_k" | "q3_k" | "q4_k" | "q5_k" | "q6_k" | "iq4_xs", IS_TILED = 0 | 1
+//
+// Alignment-safe for strict hardware (NVIDIA Turing SM75+):
+//   - Q4_K (144B), Q5_K (176B), Q2_K (84B), IQ4_XS (136B): 4/8/16-byte aligned -> coalesced u32 loads.
+//   - Q6_K (210B), Q3_K (110B): 2-byte aligned -> coalesced u16 pair loads + warp shuffle (zero misaligned traps).
+//
+// Geometry:
+//   - IS_TILED = 0 (N < 8 decode): @waves(4), 4 rows/warp (BM_CTA = 16), 0 B SMEM,
+//     hoisted 4-row loads for full GDDR6 MLP and 4x B reuse.
+//     Launch: grid = (ceil(M / 16) * 128, N, ne12), wg = (128, 1, 1)
+//   - IS_TILED = 1 (N >= 8 prefill): @waves(8), BM_CTA = 16 x BN_CTA = 16 (2 rows/warp x 16 cols),
+//     6.2 KB SMEM (0 bank conflicts, 16x weight reuse + 16x B DRAM reuse), 2-row x 2-col interleaved
+//     compute to hide SMEM/IDP4A/I2F latencies.
+//     Launch: grid = (ceil(M / 16) * 256, ceil(N / 16), ne12), wg = (256, 1, 1)
+
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+include "inc/vnni_quant.spcl";
+
+const QUANT: str = "q4_k";
+const IS_TILED: u32 = 1;
+
+// 2-byte-safe coalesced 128B unpack from two pre-loaded 64B u16 vectors.
+fn w32_pack_u32_from_2x16(h0: vec<u32>, h1: vec<u32>) -> vec<u32> {
+    let l = lane_id();
+    let p_ev = (l & splat(15)) << splat(1);
+    let p_od = p_ev | splat(1);
+    let lo16 = select(l < splat(16), vperm(h0, p_ev), vperm(h1, p_ev));
+    let hi16 = select(l < splat(16), vperm(h0, p_od), vperm(h1, p_od));
+    return lo16 | (hi16 << splat(16));
+}
+
+// 2-byte-safe coalesced 64B unpack (16 x u32) broadcast to Q6_K/Q3_K layout from pre-loaded u16 vector.
+fn w32_pack_u32_64b_q6k(h: vec<u32>) -> vec<u32> {
+    let l = lane_id();
+    let i_lo = (l & splat(16)) | ((l & splat(7)) << splat(1));
+    let lo16 = vperm(h, i_lo);
+    let hi16 = vperm(h, i_lo | splat(1));
+    return lo16 | (hi16 << splat(16));
+}
+
+// 2-byte-safe coalesced 32B load (8 x u32) broadcast to all 4 quarters (l & 7).
+fn w32_load_u32_2x16_32b_q3k(p: ptr<u8>) -> vec<u32> {
+    let l = lane_id();
+    let h = vload_masked(p as ptr<u16>, l < splat(16), 0 as u16) as vec<u32>;
+    let i_lo = (l & splat(7)) << splat(1);
+    let lo16 = vperm(h, i_lo);
+    let hi16 = vperm(h, i_lo | splat(1));
+    return lo16 | (hi16 << splat(16));
+}
+
+// Permute flat Q8_K superblock (vb0 = elems 0..127, vb1 = elems 128..255) to match weight layout.
+fn w32_perm_b_lo(vb0: vec<u32>, vb1: vec<u32>) -> vec<u32> {
+    let l = lane_id();
+    if const (QUANT == "q4_k") || (QUANT == "q5_k") {
+        let p_ev = ((l & splat(8)) << splat(1)) | (l & splat(7));
+        return select(l < splat(16), vperm(vb0, p_ev), vperm(vb1, p_ev));
+    } else if const QUANT == "iq4_xs" {
+        let p_lo = ((l & splat(12)) << splat(1)) | (l & splat(3));
+        return select(l < splat(16), vperm(vb0, p_lo), vperm(vb1, p_lo));
+    } else {
+        return select(l < splat(16), vb0, wave_shuffle_xor(vb1, 16));
+    }
+}
+
+fn w32_perm_b_hi(vb0: vec<u32>, vb1: vec<u32>) -> vec<u32> {
+    let l = lane_id();
+    if const (QUANT == "q4_k") || (QUANT == "q5_k") {
+        let p_od = ((l & splat(8)) << splat(1)) | (l & splat(7)) | splat(8);
+        return select(l < splat(16), vperm(vb0, p_od), vperm(vb1, p_od));
+    } else if const QUANT == "iq4_xs" {
+        let p_hi = ((l & splat(12)) << splat(1)) | (l & splat(3)) | splat(4);
+        return select(l < splat(16), vperm(vb0, p_hi), vperm(vb1, p_hi));
+    } else {
+        return select(l < splat(16), wave_shuffle_xor(vb0, 16), vb1);
+    }
+}
+
+// Evaluate Q4_K / Q5_K 1-col dot from pre-loaded header + raw vectors (zero R1/R2UR serialization).
+fn w32_q45k_eval_1col(
+    d: f32,
+    dm: f32,
+    hdr: vec<u32>,
+    raw: vec<u32>,
+    qh_raw: vec<u32>,
+    b_lo: vec<u32>,
+    b_hi: vec<u32>,
+    bs_f: vec<f32>,
+    db: f32,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let l = lane_id();
+    let u0 = vperm(hdr, splat(0));
+    let u1 = vperm(hdr, splat(1));
+    let u2 = vperm(hdr, splat(2));
+    let sc0_4 = u0 & splat(0x3f3f3f3f);
+    let mv0_4 = u1 & splat(0x3f3f3f3f);
+    let sc1_4 = (u2 & splat(0x0f0f0f0f)) | ((u0 >> splat(2)) & splat(0x30303030));
+    let mv1_4 = ((u2 >> splat(4)) & splat(0x0f0f0f0f)) | ((u1 >> splat(2)) & splat(0x30303030));
+
+    let mut w_lo = raw & splat(0x0f0f0f0f);
+    let mut w_hi = (raw >> splat(4)) & splat(0x0f0f0f0f);
+    if const QUANT == "q5_k" {
+        let qh = vperm(qh_raw, l & splat(7));
+        let g2 = (l >> splat(3)) << splat(1);
+        w_lo = w_lo | (((qh >> g2) & splat(0x01010101)) << splat(4));
+        w_hi = w_hi | (((qh >> (g2 | splat(1))) & splat(0x01010101)) << splat(4));
+    }
+
+    let sc_w = select(l >= splat(16), sc1_4, sc0_4);
+    let sh_ev = (l & splat(8)) << splat(1);
+    let sc_lo = ((sc_w >> sh_ev) & splat(0xff)) as vec<i32>;
+    let sc_hi = ((sc_w >> (sh_ev | splat(8))) & splat(0xff)) as vec<i32>;
+
+    let mv_w = select((l & splat(8)) != splat(0), mv1_4, mv0_4);
+    let mv_sh = ((l >> splat(1)) & splat(3)) << splat(3);
+    let mv_u = select(l < splat(16), (mv_w >> mv_sh) & splat(0x3f), splat(0));
+    let mv_dm = (mv_u as vec<f32>) * splat(dm);
+
+    let dp_lo = dot4_u8_i8(w_lo, b_lo, splat(0 as i32));
+    let dp_hi = dot4_u8_i8(w_hi, b_hi, splat(0 as i32));
+    let sum_i = dp_lo * sc_lo + dp_hi * sc_hi;
+    return fma(fma(mv_dm, bs_f, (sum_i as vec<f32>) * splat(d)), splat(db), acc);
+}
+
+// Evaluate Q6_K 1-col dot from pre-loaded ql/qh/scales vectors.
+fn w32_q6k_eval_1col(
+    d: f32,
+    ql0: vec<u32>,
+    ql1: vec<u32>,
+    qh_h: vec<u32>,
+    s_i8: vec<i32>,
+    b_lo: vec<u32>,
+    b_hi: vec<u32>,
+    bs_i: vec<i32>,
+    db: f32,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let l = lane_id();
+    let ql = w32_pack_u32_from_2x16(ql0, ql1);
+    let qh = w32_pack_u32_64b_q6k(qh_h);
+    let is_q2 = (l & splat(8)) != splat(0);
+    let w_lo = (ql & splat(0x0f0f0f0f)) | (((qh >> select(is_q2, splat(2), splat(0))) & splat(0x03030303)) << splat(4));
+    let w_hi = ((ql >> splat(4)) & splat(0x0f0f0f0f)) | (((qh >> select(is_q2, splat(6), splat(4))) & splat(0x03030303)) << splat(4));
+
+    let sc_idx = ((l & splat(16)) >> splat(1)) | ((l & splat(15)) >> splat(2));
+    let sc_lo = vperm(s_i8, sc_idx);
+    let sc_hi = vperm(s_i8, sc_idx | splat(4));
+    let sc_bs = select(l < splat(16), s_i8 * splat(-32 as i32), splat(0 as i32));
+
+    let dp_lo = dot4_u8_i8(w_lo, b_lo, splat(0 as i32));
+    let dp_hi = dot4_u8_i8(w_hi, b_hi, splat(0 as i32));
+    let sum_i = dp_lo * sc_lo + dp_hi * sc_hi + sc_bs * bs_i;
+    return fma(sum_i as vec<f32>, splat(d * db), acc);
+}
+
+// Single-column superblock dot for Q3_K / Q2_K / IQ4_XS decode (IS_TILED == 0).
+fn w32_other_sb_1col(
+    pb: ptr<u8>,
+    b_lo: vec<u32>,
+    b_hi: vec<u32>,
+    bs_u: vec<u32>,
+    db: f32,
+    iq4_lut: vec<u32>,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let l = lane_id();
+    if const QUANT == "q3_k" {
+        let d = load((pb + 108) as ptr<f16>);
+        let ax0 = load_u32_2x16(pb + 96);
+        let ax1 = load_u32_2x16(pb + 100);
+        let ax2 = load_u32_2x16(pb + 104);
+        let sc0 = (ax0 & 0x0f0f0f0f) | ((ax2 & 0x03030303) << 4);
+        let sc1 = (ax1 & 0x0f0f0f0f) | (((ax2 >> 2) & 0x03030303) << 4);
+        let sc2 = ((ax0 >> 4) & 0x0f0f0f0f) | (((ax2 >> 4) & 0x03030303) << 4);
+        let sc3 = ((ax1 >> 4) & 0x0f0f0f0f) | (((ax2 >> 6) & 0x03030303) << 4);
+
+        let hm = w32_load_u32_2x16_32b_q3k(pb);
+        let qs = w32_pack_u32_64b_q6k(vload((pb + 32) as ptr<u16>) as vec<u32>);
+        let is_q2 = (l & splat(8)) != splat(0);
+        let hbit_lo = ((l >> splat(4)) << splat(2)) | select(is_q2, splat(1), splat(0));
+        let hbit_hi = hbit_lo | splat(2);
+        let w_lo = ((qs >> select(is_q2, splat(2), splat(0))) & splat(0x03030303)) | (((hm >> hbit_lo) & splat(0x01010101)) << splat(2));
+        let w_hi = ((qs >> select(is_q2, splat(6), splat(4))) & splat(0x03030303)) | (((hm >> hbit_hi) & splat(0x01010101)) << splat(2));
+
+        let sh_grp = ((l & splat(15)) >> splat(2)) << splat(3);
+        let sc_lo = (((select(l < splat(16), splat(sc0), splat(sc2)) >> sh_grp) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+        let sc_hi = (((select(l < splat(16), splat(sc1), splat(sc3)) >> sh_grp) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+
+        let g4 = l >> splat(2);
+        let sc_w_bs = select((l & splat(8)) != splat(0),
+            select(g4 == splat(3), splat(sc3), splat(sc2)),
+            select(g4 == splat(1), splat(sc1), splat(sc0)));
+        let sc_bs_raw = (((sc_w_bs >> ((l & splat(3)) << splat(3))) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+        let sc_bs = select(l < splat(16), sc_bs_raw * splat(-4 as i32), splat(0 as i32));
+
+        let dp_lo = dot4_u8_i8(w_lo, b_lo, splat(0 as i32));
+        let dp_hi = dot4_u8_i8(w_hi, b_hi, splat(0 as i32));
+        let sum_i = dp_lo * sc_lo + dp_hi * sc_hi + sc_bs * (bs_u as vec<i32>);
+        return fma(sum_i as vec<f32>, splat(d * db), acc);
+    } else if const QUANT == "q2_k" {
+        let d = load((pb + 80) as ptr<f16>);
+        let dm = -load((pb + 82) as ptr<f16>);
+        let qs_raw = vload_masked((pb + 16) as ptr<u32>, l < splat(16), 0);
+        let qs = vperm(qs_raw, ((l >> splat(4)) << splat(3)) | (l & splat(7)));
+        let is_q2 = (l & splat(8)) != splat(0);
+        let w_lo = (qs >> select(is_q2, splat(2), splat(0))) & splat(0x03030303);
+        let w_hi = (qs >> select(is_q2, splat(6), splat(4))) & splat(0x03030303);
+
+        let s_u8 = vload_masked(pb, l < splat(16), 0 as u8) as vec<u32>;
+        let sc_all = (s_u8 & splat(15)) as vec<i32>;
+        let sc_idx = ((l & splat(16)) >> splat(1)) | ((l & splat(15)) >> splat(2));
+        let sc_lo = vperm(sc_all, sc_idx);
+        let sc_hi = vperm(sc_all, sc_idx | splat(4));
+        let mv_dm = select(l < splat(16), ((s_u8 >> splat(4)) as vec<f32>) * splat(dm), splat(0.0));
+
+        let dp_lo = dot4_u8_i8(w_lo, b_lo, splat(0 as i32));
+        let dp_hi = dot4_u8_i8(w_hi, b_hi, splat(0 as i32));
+        let sum_i = dp_lo * sc_lo + dp_hi * sc_hi;
+        return fma(fma(mv_dm, bitcast_f32(bs_u), (sum_i as vec<f32>) * splat(d)), splat(db), acc);
+    } else {
+        // IQ4_XS (136B, 8-byte aligned)
+        let d = load(pb as ptr<f16>);
+        let sh = load((pb + 2) as ptr<u16>) as u32;
+        let scl = load((pb + 4) as ptr<u32>);
+        let raw = vload((pb + 8) as ptr<u32>);
+        let w_lo = lut16_b8(iq4_lut, raw & splat(0x0f0f0f0f));
+        let w_hi = lut16_b8(iq4_lut, (raw >> splat(4)) & splat(0x0f0f0f0f));
+
+        let s = l >> splat(2);
+        let sc_lo = ((((splat(scl) >> (s << splat(2))) & splat(15)) | (((splat(sh) >> (s << splat(1))) & splat(3)) << splat(4))) as vec<i32>) - splat(32 as i32);
+        let sb_i = l >> splat(1);
+        let sc_bs_s = ((((splat(scl) >> (sb_i << splat(2))) & splat(15)) | (((splat(sh) >> (sb_i << splat(1))) & splat(3)) << splat(4))) as vec<i32>) - splat(32 as i32);
+        let sc_bs = select(l < splat(16), sc_bs_s * splat(-128 as i32), splat(0 as i32));
+
+        let dp = dot4_u8_i8(w_hi, b_hi, dot4_u8_i8(w_lo, b_lo, splat(0 as i32)));
+        let sum_i = dp * sc_lo + sc_bs * (bs_u as vec<i32>);
+        return fma(sum_i as vec<f32>, splat(d * db), acc);
+    }
+}
+
+// Accumulate 1 pre-loaded B column into `acc` for pre-unpacked weight superblock.
+fn w32_acc_from_b(
+    w_lo: vec<u32>,
+    w_hi: vec<u32>,
+    sc_lo: vec<i32>,
+    sc_hi: vec<i32>,
+    sc_bs: vec<i32>,
+    mv_dm: vec<f32>,
+    d: f32,
+    b_lo: vec<u32>,
+    b_hi: vec<u32>,
+    bs_u: vec<u32>,
+    db: f32,
+    acc: vec<f32>,
+) -> vec<f32> {
+    if const (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q2_k") {
+        let dp_lo = dot4_u8_i8(w_lo, b_lo, splat(0 as i32));
+        let dp_hi = dot4_u8_i8(w_hi, b_hi, splat(0 as i32));
+        let sum_i = dp_lo * sc_lo + dp_hi * sc_hi;
+        return fma(fma(mv_dm, bitcast_f32(bs_u), (sum_i as vec<f32>) * splat(d)), splat(db), acc);
+    } else if const QUANT == "iq4_xs" {
+        let dp = dot4_u8_i8(w_hi, b_hi, dot4_u8_i8(w_lo, b_lo, splat(0 as i32)));
+        let sum_i = dp * sc_lo + sc_bs * (bs_u as vec<i32>);
+        return fma(sum_i as vec<f32>, splat(d * db), acc);
+    } else {
+        let dp_lo = dot4_u8_i8(w_lo, b_lo, splat(0 as i32));
+        let dp_hi = dot4_u8_i8(w_hi, b_hi, splat(0 as i32));
+        let sum_i = dp_lo * sc_lo + dp_hi * sc_hi + sc_bs * (bs_u as vec<i32>);
+        return fma(sum_i as vec<f32>, splat(d * db), acc);
+    }
+}
+
+@waves(IS_TILED * 4 + 4)
+kernel mm_q8_k_w32(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_d: ptr<f32>,
+    ptr_bsums: ptr<i32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_recip: u32,
+    m: u32,
+    n: u32,
+    ptr_a_up: ptr<u8>,
+) {
+    let head = gid.z;
+    let head_a = gqa_head_a(head, r2_recip);
+    let base_a = byte_offset(ptr_a, mul_wide(head_a, nb02));
+    let base_c = byte_offset(ptr_c, mul_wide(head, nb2));
+    let n_sbs = k >> 8;
+    let d_stride = n_sbs * 4;
+    let bs_stride = n_sbs * 64;
+    let wid = wave_id();
+    let l = lane_id();
+
+    let mut stride_sb: u32 = 144;
+    if const QUANT == "q2_k" { stride_sb = 84; }
+    else if const QUANT == "q3_k" { stride_sb = 110; }
+    else if const QUANT == "q5_k" { stride_sb = 176; }
+    else if const QUANT == "q6_k" { stride_sb = 210; }
+    else if const QUANT == "iq4_xs" { stride_sb = 136; }
+
+    let mut iq4_lut = splat(0);
+    if const QUANT == "iq4_xs" {
+        iq4_lut = vnni_pack_iq4nl_lut_u8();
+    }
+
+    if const IS_TILED != 0 {
+        // Prefill: @waves(8), BM_CTA = 16 (2 rows/warp), BN_CTA = 16 (2 cols loaded per warp)
+        // 2-row x 2-col interleaved inner loop: 2x fewer LDS, 2x less B DRAM, zero pipeline stalls!
+        shared sm_b_lo: [u32; 512];
+        shared sm_b_hi: [u32; 512];
+        shared sm_b_bs: [u32; 512];
+        shared sm_b_d: [f32; 16];
+
+        let row0 = gid.x * 16 + wid * 2;
+        let row1 = row0 + 1;
+        let safe_r0 = min(row0, m - 1);
+        let safe_r1 = min(row1, m - 1);
+        let mut pb0 = byte_offset(base_a, mul_wide(safe_r0, nb01));
+        let mut pb1 = byte_offset(base_a, mul_wide(safe_r1, nb01));
+
+        let col_base = gid.y * 16;
+        let c0 = wid * 2;
+        let c1 = c0 + 1;
+        let col0 = min(col_base + c0, n - 1);
+        let col1 = min(col_base + c1, n - 1);
+        let cidx0 = head * n + col0;
+        let cidx1 = head * n + col1;
+        let p_qs0 = byte_offset(ptr_qs, mul_wide(cidx0, k)) as ptr<u32>;
+        let p_qs1 = byte_offset(ptr_qs, mul_wide(cidx1, k)) as ptr<u32>;
+        let p_d0 = byte_offset(ptr_d, mul_wide(cidx0, d_stride));
+        let p_d1 = byte_offset(ptr_d, mul_wide(cidx1, d_stride));
+        let p_bs0 = byte_offset(ptr_bsums, mul_wide(cidx0, bs_stride));
+        let p_bs1 = byte_offset(ptr_bsums, mul_wide(cidx1, bs_stride));
+
+        let mut a0  = splat(0.0); let mut a1  = splat(0.0); let mut a2  = splat(0.0); let mut a3  = splat(0.0);
+        let mut a4  = splat(0.0); let mut a5  = splat(0.0); let mut a6  = splat(0.0); let mut a7  = splat(0.0);
+        let mut a8  = splat(0.0); let mut a9  = splat(0.0); let mut a10 = splat(0.0); let mut a11 = splat(0.0);
+        let mut a12 = splat(0.0); let mut a13 = splat(0.0); let mut a14 = splat(0.0); let mut a15 = splat(0.0);
+
+        let mut b0  = splat(0.0); let mut b1  = splat(0.0); let mut b2  = splat(0.0); let mut b3  = splat(0.0);
+        let mut b4  = splat(0.0); let mut b5  = splat(0.0); let mut b6  = splat(0.0); let mut b7  = splat(0.0);
+        let mut b8  = splat(0.0); let mut b9  = splat(0.0); let mut b10 = splat(0.0); let mut b11 = splat(0.0);
+        let mut b12 = splat(0.0); let mut b13 = splat(0.0); let mut b14 = splat(0.0); let mut b15 = splat(0.0);
+
+        for sb in 0..n_sbs {
+            // Collaborative B load: 8 warps x 2 cols = 16 cols staged into SMEM
+            let pq0 = p_qs0 + sb * 64;
+            let pq1 = p_qs1 + sb * 64;
+            let vb0_0 = vload(pq0);
+            let vb1_0 = vload(pq0 + 32);
+            let vb0_1 = vload(pq1);
+            let vb1_1 = vload(pq1 + 32);
+            let bs0_i = vload_masked(p_bs0 + sb * 16, l < splat(16), 0 as i32);
+            let bs1_i = vload_masked(p_bs1 + sb * 16, l < splat(16), 0 as i32);
+            let db_l0 = load(p_d0 + sb);
+            let db_l1 = load(p_d1 + sb);
+
+            svstore(sm_b_lo, c0 * 32, w32_perm_b_lo(vb0_0, vb1_0));
+            svstore(sm_b_hi, c0 * 32, w32_perm_b_hi(vb0_0, vb1_0));
+            svstore(sm_b_lo, c1 * 32, w32_perm_b_lo(vb0_1, vb1_1));
+            svstore(sm_b_hi, c1 * 32, w32_perm_b_hi(vb0_1, vb1_1));
+            if const (QUANT == "q4_k") || (QUANT == "q5_k") || (QUANT == "q2_k") {
+                svstore(sm_b_bs, c0 * 32, bitcast_u32(bs0_i as vec<f32>));
+                svstore(sm_b_bs, c1 * 32, bitcast_u32(bs1_i as vec<f32>));
+            } else {
+                svstore(sm_b_bs, c0 * 32, bs0_i as vec<u32>);
+                svstore(sm_b_bs, c1 * 32, bs1_i as vec<u32>);
+            }
+            sstore(sm_b_d, c0, db_l0);
+            sstore(sm_b_d, c1, db_l1);
+
+            barrier();
+
+            // Unpack BOTH rows' weight superblocks ONCE (hoisted loads!), reuse across all 16 cols!
+            let mut w_lo0 = splat(0); let mut w_hi0 = splat(0);
+            let mut sc_lo0 = splat(0 as i32); let mut sc_hi0 = splat(0 as i32);
+            let mut sc_bs0 = splat(0 as i32); let mut mv_dm0 = splat(0.0); let mut d0: f32 = 0.0;
+
+            let mut w_lo1 = splat(0); let mut w_hi1 = splat(0);
+            let mut sc_lo1 = splat(0 as i32); let mut sc_hi1 = splat(0 as i32);
+            let mut sc_bs1 = splat(0 as i32); let mut mv_dm1 = splat(0.0); let mut d1: f32 = 0.0;
+
+            if const (QUANT == "q4_k") || (QUANT == "q5_k") {
+                d0 = load(pb0 as ptr<f16>);
+                let dm0 = -load((pb0 + 2) as ptr<f16>);
+                let hdr0 = vload_masked((pb0 + 4) as ptr<u32>, l < splat(3), 0);
+                d1 = load(pb1 as ptr<f16>);
+                let dm1 = -load((pb1 + 2) as ptr<f16>);
+                let hdr1 = vload_masked((pb1 + 4) as ptr<u32>, l < splat(3), 0);
+
+                let mut raw0 = splat(0); let mut raw1 = splat(0);
+                let mut qh0_raw = splat(0); let mut qh1_raw = splat(0);
+                if const QUANT == "q4_k" {
+                    raw0 = vload((pb0 + 16) as ptr<u32>);
+                    raw1 = vload((pb1 + 16) as ptr<u32>);
+                } else {
+                    raw0 = vload((pb0 + 48) as ptr<u32>);
+                    raw1 = vload((pb1 + 48) as ptr<u32>);
+                    qh0_raw = vload_masked((pb0 + 16) as ptr<u32>, l < splat(8), 0);
+                    qh1_raw = vload_masked((pb1 + 16) as ptr<u32>, l < splat(8), 0);
+                }
+
+                let u0_0 = vperm(hdr0, splat(0)); let u1_0 = vperm(hdr0, splat(1)); let u2_0 = vperm(hdr0, splat(2));
+                let sc0_0 = u0_0 & splat(0x3f3f3f3f); let mv0_0 = u1_0 & splat(0x3f3f3f3f);
+                let sc1_0 = (u2_0 & splat(0x0f0f0f0f)) | ((u0_0 >> splat(2)) & splat(0x30303030));
+                let mv1_0 = ((u2_0 >> splat(4)) & splat(0x0f0f0f0f)) | ((u1_0 >> splat(2)) & splat(0x30303030));
+                w_lo0 = raw0 & splat(0x0f0f0f0f);
+                w_hi0 = (raw0 >> splat(4)) & splat(0x0f0f0f0f);
+                if const QUANT == "q5_k" {
+                    let qh0 = vperm(qh0_raw, l & splat(7));
+                    let g2 = (l >> splat(3)) << splat(1);
+                    w_lo0 = w_lo0 | (((qh0 >> g2) & splat(0x01010101)) << splat(4));
+                    w_hi0 = w_hi0 | (((qh0 >> (g2 | splat(1))) & splat(0x01010101)) << splat(4));
+                }
+                let sh_ev = (l & splat(8)) << splat(1);
+                let mv_sh = ((l >> splat(1)) & splat(3)) << splat(3);
+                let sc_w0 = select(l >= splat(16), sc1_0, sc0_0);
+                sc_lo0 = ((sc_w0 >> sh_ev) & splat(0xff)) as vec<i32>;
+                sc_hi0 = ((sc_w0 >> (sh_ev | splat(8))) & splat(0xff)) as vec<i32>;
+                let mv_w0 = select((l & splat(8)) != splat(0), mv1_0, mv0_0);
+                mv_dm0 = (select(l < splat(16), (mv_w0 >> mv_sh) & splat(0x3f), splat(0)) as vec<f32>) * splat(dm0);
+
+                let u0_1 = vperm(hdr1, splat(0)); let u1_1 = vperm(hdr1, splat(1)); let u2_1 = vperm(hdr1, splat(2));
+                let sc0_1 = u0_1 & splat(0x3f3f3f3f); let mv0_1 = u1_1 & splat(0x3f3f3f3f);
+                let sc1_1 = (u2_1 & splat(0x0f0f0f0f)) | ((u0_1 >> splat(2)) & splat(0x30303030));
+                let mv1_1 = ((u2_1 >> splat(4)) & splat(0x0f0f0f0f)) | ((u1_1 >> splat(2)) & splat(0x30303030));
+                w_lo1 = raw1 & splat(0x0f0f0f0f);
+                w_hi1 = (raw1 >> splat(4)) & splat(0x0f0f0f0f);
+                if const QUANT == "q5_k" {
+                    let qh1 = vperm(qh1_raw, l & splat(7));
+                    let g2 = (l >> splat(3)) << splat(1);
+                    w_lo1 = w_lo1 | (((qh1 >> g2) & splat(0x01010101)) << splat(4));
+                    w_hi1 = w_hi1 | (((qh1 >> (g2 | splat(1))) & splat(0x01010101)) << splat(4));
+                }
+                let sc_w1 = select(l >= splat(16), sc1_1, sc0_1);
+                sc_lo1 = ((sc_w1 >> sh_ev) & splat(0xff)) as vec<i32>;
+                sc_hi1 = ((sc_w1 >> (sh_ev | splat(8))) & splat(0xff)) as vec<i32>;
+                let mv_w1 = select((l & splat(8)) != splat(0), mv1_1, mv0_1);
+                mv_dm1 = (select(l < splat(16), (mv_w1 >> mv_sh) & splat(0x3f), splat(0)) as vec<f32>) * splat(dm1);
+            } else if const QUANT == "q6_k" {
+                d0 = load((pb0 + 208) as ptr<f16>);
+                let ql0_0 = vload(pb0 as ptr<u16>) as vec<u32>;
+                let ql1_0 = vload((pb0 + 64) as ptr<u16>) as vec<u32>;
+                let qh_h0 = vload((pb0 + 128) as ptr<u16>) as vec<u32>;
+                let s0_i8 = vload_masked((pb0 + 192) as ptr<i8>, l < splat(16), 0 as i8) as vec<i32>;
+
+                d1 = load((pb1 + 208) as ptr<f16>);
+                let ql0_1 = vload(pb1 as ptr<u16>) as vec<u32>;
+                let ql1_1 = vload((pb1 + 64) as ptr<u16>) as vec<u32>;
+                let qh_h1 = vload((pb1 + 128) as ptr<u16>) as vec<u32>;
+                let s1_i8 = vload_masked((pb1 + 192) as ptr<i8>, l < splat(16), 0 as i8) as vec<i32>;
+
+                let is_q2 = (l & splat(8)) != splat(0);
+                let sc_idx = ((l & splat(16)) >> splat(1)) | ((l & splat(15)) >> splat(2));
+
+                let ql0 = w32_pack_u32_from_2x16(ql0_0, ql1_0);
+                let qh0 = w32_pack_u32_64b_q6k(qh_h0);
+                w_lo0 = (ql0 & splat(0x0f0f0f0f)) | (((qh0 >> select(is_q2, splat(2), splat(0))) & splat(0x03030303)) << splat(4));
+                w_hi0 = ((ql0 >> splat(4)) & splat(0x0f0f0f0f)) | (((qh0 >> select(is_q2, splat(6), splat(4))) & splat(0x03030303)) << splat(4));
+                sc_lo0 = vperm(s0_i8, sc_idx);
+                sc_hi0 = vperm(s0_i8, sc_idx | splat(4));
+                sc_bs0 = select(l < splat(16), s0_i8 * splat(-32 as i32), splat(0 as i32));
+
+                let ql1 = w32_pack_u32_from_2x16(ql0_1, ql1_1);
+                let qh1 = w32_pack_u32_64b_q6k(qh_h1);
+                w_lo1 = (ql1 & splat(0x0f0f0f0f)) | (((qh1 >> select(is_q2, splat(2), splat(0))) & splat(0x03030303)) << splat(4));
+                w_hi1 = ((ql1 >> splat(4)) & splat(0x0f0f0f0f)) | (((qh1 >> select(is_q2, splat(6), splat(4))) & splat(0x03030303)) << splat(4));
+                sc_lo1 = vperm(s1_i8, sc_idx);
+                sc_hi1 = vperm(s1_i8, sc_idx | splat(4));
+                sc_bs1 = select(l < splat(16), s1_i8 * splat(-32 as i32), splat(0 as i32));
+            } else if const QUANT == "q3_k" {
+                let is_q2 = (l & splat(8)) != splat(0);
+                let hbit_lo = ((l >> splat(4)) << splat(2)) | select(is_q2, splat(1), splat(0));
+                let hbit_hi = hbit_lo | splat(2);
+                let sh_grp = ((l & splat(15)) >> splat(2)) << splat(3);
+                let g4 = l >> splat(2);
+
+                d0 = load((pb0 + 108) as ptr<f16>);
+                let ax0_0 = load_u32_2x16(pb0 + 96); let ax1_0 = load_u32_2x16(pb0 + 100); let ax2_0 = load_u32_2x16(pb0 + 104);
+                let sc0_0 = (ax0_0 & 0x0f0f0f0f) | ((ax2_0 & 0x03030303) << 4);
+                let sc1_0 = (ax1_0 & 0x0f0f0f0f) | (((ax2_0 >> 2) & 0x03030303) << 4);
+                let sc2_0 = ((ax0_0 >> 4) & 0x0f0f0f0f) | (((ax2_0 >> 4) & 0x03030303) << 4);
+                let sc3_0 = ((ax1_0 >> 4) & 0x0f0f0f0f) | (((ax2_0 >> 6) & 0x03030303) << 4);
+                let hm0 = w32_load_u32_2x16_32b_q3k(pb0);
+                let qs0 = w32_pack_u32_64b_q6k(vload((pb0 + 32) as ptr<u16>) as vec<u32>);
+                w_lo0 = ((qs0 >> select(is_q2, splat(2), splat(0))) & splat(0x03030303)) | (((hm0 >> hbit_lo) & splat(0x01010101)) << splat(2));
+                w_hi0 = ((qs0 >> select(is_q2, splat(6), splat(4))) & splat(0x03030303)) | (((hm0 >> hbit_hi) & splat(0x01010101)) << splat(2));
+                sc_lo0 = (((select(l < splat(16), splat(sc0_0), splat(sc2_0)) >> sh_grp) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+                sc_hi0 = (((select(l < splat(16), splat(sc1_0), splat(sc3_0)) >> sh_grp) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+                let sc_w0 = select((l & splat(8)) != splat(0), select(g4 == splat(3), splat(sc3_0), splat(sc2_0)), select(g4 == splat(1), splat(sc1_0), splat(sc0_0)));
+                sc_bs0 = select(l < splat(16), ((((sc_w0 >> ((l & splat(3)) << splat(3))) & splat(0x3f)) as vec<i32>) - splat(32 as i32)) * splat(-4 as i32), splat(0 as i32));
+
+                d1 = load((pb1 + 108) as ptr<f16>);
+                let ax0_1 = load_u32_2x16(pb1 + 96); let ax1_1 = load_u32_2x16(pb1 + 100); let ax2_1 = load_u32_2x16(pb1 + 104);
+                let sc0_1 = (ax0_1 & 0x0f0f0f0f) | ((ax2_1 & 0x03030303) << 4);
+                let sc1_1 = (ax1_1 & 0x0f0f0f0f) | (((ax2_1 >> 2) & 0x03030303) << 4);
+                let sc2_1 = ((ax0_1 >> 4) & 0x0f0f0f0f) | (((ax2_1 >> 4) & 0x03030303) << 4);
+                let sc3_1 = ((ax1_1 >> 4) & 0x0f0f0f0f) | (((ax2_1 >> 6) & 0x03030303) << 4);
+                let hm1 = w32_load_u32_2x16_32b_q3k(pb1);
+                let qs1 = w32_pack_u32_64b_q6k(vload((pb1 + 32) as ptr<u16>) as vec<u32>);
+                w_lo1 = ((qs1 >> select(is_q2, splat(2), splat(0))) & splat(0x03030303)) | (((hm1 >> hbit_lo) & splat(0x01010101)) << splat(2));
+                w_hi1 = ((qs1 >> select(is_q2, splat(6), splat(4))) & splat(0x03030303)) | (((hm1 >> hbit_hi) & splat(0x01010101)) << splat(2));
+                sc_lo1 = (((select(l < splat(16), splat(sc0_1), splat(sc2_1)) >> sh_grp) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+                sc_hi1 = (((select(l < splat(16), splat(sc1_1), splat(sc3_1)) >> sh_grp) & splat(0x3f)) as vec<i32>) - splat(32 as i32);
+                let sc_w1 = select((l & splat(8)) != splat(0), select(g4 == splat(3), splat(sc3_1), splat(sc2_1)), select(g4 == splat(1), splat(sc1_1), splat(sc0_1)));
+                sc_bs1 = select(l < splat(16), ((((sc_w1 >> ((l & splat(3)) << splat(3))) & splat(0x3f)) as vec<i32>) - splat(32 as i32)) * splat(-4 as i32), splat(0 as i32));
+            } else if const QUANT == "q2_k" {
+                let is_q2 = (l & splat(8)) != splat(0);
+                let q_perm = ((l >> splat(4)) << splat(3)) | (l & splat(7));
+                let sc_idx = ((l & splat(16)) >> splat(1)) | ((l & splat(15)) >> splat(2));
+
+                d0 = load((pb0 + 80) as ptr<f16>);
+                let dm0 = -load((pb0 + 82) as ptr<f16>);
+                let qs0 = vperm(vload_masked((pb0 + 16) as ptr<u32>, l < splat(16), 0), q_perm);
+                let s0_u8 = vload_masked(pb0, l < splat(16), 0 as u8) as vec<u32>;
+                w_lo0 = (qs0 >> select(is_q2, splat(2), splat(0))) & splat(0x03030303);
+                w_hi0 = (qs0 >> select(is_q2, splat(6), splat(4))) & splat(0x03030303);
+                let sc_all0 = (s0_u8 & splat(15)) as vec<i32>;
+                sc_lo0 = vperm(sc_all0, sc_idx); sc_hi0 = vperm(sc_all0, sc_idx | splat(4));
+                mv_dm0 = select(l < splat(16), ((s0_u8 >> splat(4)) as vec<f32>) * splat(dm0), splat(0.0));
+
+                d1 = load((pb1 + 80) as ptr<f16>);
+                let dm1 = -load((pb1 + 82) as ptr<f16>);
+                let qs1 = vperm(vload_masked((pb1 + 16) as ptr<u32>, l < splat(16), 0), q_perm);
+                let s1_u8 = vload_masked(pb1, l < splat(16), 0 as u8) as vec<u32>;
+                w_lo1 = (qs1 >> select(is_q2, splat(2), splat(0))) & splat(0x03030303);
+                w_hi1 = (qs1 >> select(is_q2, splat(6), splat(4))) & splat(0x03030303);
+                let sc_all1 = (s1_u8 & splat(15)) as vec<i32>;
+                sc_lo1 = vperm(sc_all1, sc_idx); sc_hi1 = vperm(sc_all1, sc_idx | splat(4));
+                mv_dm1 = select(l < splat(16), ((s1_u8 >> splat(4)) as vec<f32>) * splat(dm1), splat(0.0));
+            } else {
+                // IQ4_XS
+                let s = l >> splat(2);
+                let sb_i = l >> splat(1);
+
+                d0 = load(pb0 as ptr<f16>);
+                let sh0 = load((pb0 + 2) as ptr<u16>) as u32;
+                let scl0 = load((pb0 + 4) as ptr<u32>);
+                let raw0 = vload((pb0 + 8) as ptr<u32>);
+                w_lo0 = lut16_b8(iq4_lut, raw0 & splat(0x0f0f0f0f));
+                w_hi0 = lut16_b8(iq4_lut, (raw0 >> splat(4)) & splat(0x0f0f0f0f));
+                sc_lo0 = ((((splat(scl0) >> (s << splat(2))) & splat(15)) | (((splat(sh0) >> (s << splat(1))) & splat(3)) << splat(4))) as vec<i32>) - splat(32 as i32);
+                let sc_bs0_s = ((((splat(scl0) >> (sb_i << splat(2))) & splat(15)) | (((splat(sh0) >> (sb_i << splat(1))) & splat(3)) << splat(4))) as vec<i32>) - splat(32 as i32);
+                sc_bs0 = select(l < splat(16), sc_bs0_s * splat(-128 as i32), splat(0 as i32));
+
+                d1 = load(pb1 as ptr<f16>);
+                let sh1 = load((pb1 + 2) as ptr<u16>) as u32;
+                let scl1 = load((pb1 + 4) as ptr<u32>);
+                let raw1 = vload((pb1 + 8) as ptr<u32>);
+                w_lo1 = lut16_b8(iq4_lut, raw1 & splat(0x0f0f0f0f));
+                w_hi1 = lut16_b8(iq4_lut, (raw1 >> splat(4)) & splat(0x0f0f0f0f));
+                sc_lo1 = ((((splat(scl1) >> (s << splat(2))) & splat(15)) | (((splat(sh1) >> (s << splat(1))) & splat(3)) << splat(4))) as vec<i32>) - splat(32 as i32);
+                let sc_bs1_s = ((((splat(scl1) >> (sb_i << splat(2))) & splat(15)) | (((splat(sh1) >> (sb_i << splat(1))) & splat(3)) << splat(4))) as vec<i32>) - splat(32 as i32);
+                sc_bs1 = select(l < splat(16), sc_bs1_s * splat(-128 as i32), splat(0 as i32));
+            }
+
+            // 16 columns processed in 8 pairs, each B column loaded ONCE and reused for BOTH row0 & row1!
+            // Pre-loading pair (2*p, 2*p+1) together overlaps SMEM LDS latency across 4 outputs!
+            let mut blo0 = svload(sm_b_lo,  0*32); let mut bhi0 = svload(sm_b_hi,  0*32); let mut bs0 = svload(sm_b_bs,  0*32); let mut db0 = sload(sm_b_d,  0);
+            let mut blo1 = svload(sm_b_lo,  1*32); let mut bhi1 = svload(sm_b_hi,  1*32); let mut bs1 = svload(sm_b_bs,  1*32); let mut db1 = sload(sm_b_d,  1);
+            a0 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a0);
+            b0 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b0);
+            a1 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a1);
+            b1 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b1);
+
+            blo0 = svload(sm_b_lo,  2*32); bhi0 = svload(sm_b_hi,  2*32); bs0 = svload(sm_b_bs,  2*32); db0 = sload(sm_b_d,  2);
+            blo1 = svload(sm_b_lo,  3*32); bhi1 = svload(sm_b_hi,  3*32); bs1 = svload(sm_b_bs,  3*32); db1 = sload(sm_b_d,  3);
+            a2 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a2);
+            b2 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b2);
+            a3 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a3);
+            b3 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b3);
+
+            blo0 = svload(sm_b_lo,  4*32); bhi0 = svload(sm_b_hi,  4*32); bs0 = svload(sm_b_bs,  4*32); db0 = sload(sm_b_d,  4);
+            blo1 = svload(sm_b_lo,  5*32); bhi1 = svload(sm_b_hi,  5*32); bs1 = svload(sm_b_bs,  5*32); db1 = sload(sm_b_d,  5);
+            a4 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a4);
+            b4 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b4);
+            a5 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a5);
+            b5 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b5);
+
+            blo0 = svload(sm_b_lo,  6*32); bhi0 = svload(sm_b_hi,  6*32); bs0 = svload(sm_b_bs,  6*32); db0 = sload(sm_b_d,  6);
+            blo1 = svload(sm_b_lo,  7*32); bhi1 = svload(sm_b_hi,  7*32); bs1 = svload(sm_b_bs,  7*32); db1 = sload(sm_b_d,  7);
+            a6 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a6);
+            b6 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b6);
+            a7 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a7);
+            b7 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b7);
+
+            blo0 = svload(sm_b_lo,  8*32); bhi0 = svload(sm_b_hi,  8*32); bs0 = svload(sm_b_bs,  8*32); db0 = sload(sm_b_d,  8);
+            blo1 = svload(sm_b_lo,  9*32); bhi1 = svload(sm_b_hi,  9*32); bs1 = svload(sm_b_bs,  9*32); db1 = sload(sm_b_d,  9);
+            a8 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a8);
+            b8 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b8);
+            a9 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a9);
+            b9 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b9);
+
+            blo0 = svload(sm_b_lo, 10*32); bhi0 = svload(sm_b_hi, 10*32); bs0 = svload(sm_b_bs, 10*32); db0 = sload(sm_b_d, 10);
+            blo1 = svload(sm_b_lo, 11*32); bhi1 = svload(sm_b_hi, 11*32); bs1 = svload(sm_b_bs, 11*32); db1 = sload(sm_b_d, 11);
+            a10 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a10);
+            b10 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b10);
+            a11 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a11);
+            b11 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b11);
+
+            blo0 = svload(sm_b_lo, 12*32); bhi0 = svload(sm_b_hi, 12*32); bs0 = svload(sm_b_bs, 12*32); db0 = sload(sm_b_d, 12);
+            blo1 = svload(sm_b_lo, 13*32); bhi1 = svload(sm_b_hi, 13*32); bs1 = svload(sm_b_bs, 13*32); db1 = sload(sm_b_d, 13);
+            a12 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a12);
+            b12 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b12);
+            a13 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a13);
+            b13 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b13);
+
+            blo0 = svload(sm_b_lo, 14*32); bhi0 = svload(sm_b_hi, 14*32); bs0 = svload(sm_b_bs, 14*32); db0 = sload(sm_b_d, 14);
+            blo1 = svload(sm_b_lo, 15*32); bhi1 = svload(sm_b_hi, 15*32); bs1 = svload(sm_b_bs, 15*32); db1 = sload(sm_b_d, 15);
+            a14 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo0, bhi0, bs0, db0, a14);
+            b14 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo0, bhi0, bs0, db0, b14);
+            a15 = w32_acc_from_b(w_lo0, w_hi0, sc_lo0, sc_hi0, sc_bs0, mv_dm0, d0, blo1, bhi1, bs1, db1, a15);
+            b15 = w32_acc_from_b(w_lo1, w_hi1, sc_lo1, sc_hi1, sc_bs1, mv_dm1, d1, blo1, bhi1, bs1, db1, b15);
+
+            pb0 = byte_offset(pb0, stride_sb);
+            pb1 = byte_offset(pb1, stride_sb);
+            barrier();
+        }
+
+        if row0 < m {
+            let pc0 = byte_offset(base_c, mul_wide(col_base, nb1)) + row0;
+            if col_base +  0 < n { store(byte_offset(pc0, mul_wide( 0, nb1)), reduce_sum(a0));  }
+            if col_base +  1 < n { store(byte_offset(pc0, mul_wide( 1, nb1)), reduce_sum(a1));  }
+            if col_base +  2 < n { store(byte_offset(pc0, mul_wide( 2, nb1)), reduce_sum(a2));  }
+            if col_base +  3 < n { store(byte_offset(pc0, mul_wide( 3, nb1)), reduce_sum(a3));  }
+            if col_base +  4 < n { store(byte_offset(pc0, mul_wide( 4, nb1)), reduce_sum(a4));  }
+            if col_base +  5 < n { store(byte_offset(pc0, mul_wide( 5, nb1)), reduce_sum(a5));  }
+            if col_base +  6 < n { store(byte_offset(pc0, mul_wide( 6, nb1)), reduce_sum(a6));  }
+            if col_base +  7 < n { store(byte_offset(pc0, mul_wide( 7, nb1)), reduce_sum(a7));  }
+            if col_base +  8 < n { store(byte_offset(pc0, mul_wide( 8, nb1)), reduce_sum(a8));  }
+            if col_base +  9 < n { store(byte_offset(pc0, mul_wide( 9, nb1)), reduce_sum(a9));  }
+            if col_base + 10 < n { store(byte_offset(pc0, mul_wide(10, nb1)), reduce_sum(a10)); }
+            if col_base + 11 < n { store(byte_offset(pc0, mul_wide(11, nb1)), reduce_sum(a11)); }
+            if col_base + 12 < n { store(byte_offset(pc0, mul_wide(12, nb1)), reduce_sum(a12)); }
+            if col_base + 13 < n { store(byte_offset(pc0, mul_wide(13, nb1)), reduce_sum(a13)); }
+            if col_base + 14 < n { store(byte_offset(pc0, mul_wide(14, nb1)), reduce_sum(a14)); }
+            if col_base + 15 < n { store(byte_offset(pc0, mul_wide(15, nb1)), reduce_sum(a15)); }
+        }
+        if row1 < m {
+            let pc1 = byte_offset(base_c, mul_wide(col_base, nb1)) + row1;
+            if col_base +  0 < n { store(byte_offset(pc1, mul_wide( 0, nb1)), reduce_sum(b0));  }
+            if col_base +  1 < n { store(byte_offset(pc1, mul_wide( 1, nb1)), reduce_sum(b1));  }
+            if col_base +  2 < n { store(byte_offset(pc1, mul_wide( 2, nb1)), reduce_sum(b2));  }
+            if col_base +  3 < n { store(byte_offset(pc1, mul_wide( 3, nb1)), reduce_sum(b3));  }
+            if col_base +  4 < n { store(byte_offset(pc1, mul_wide( 4, nb1)), reduce_sum(b4));  }
+            if col_base +  5 < n { store(byte_offset(pc1, mul_wide( 5, nb1)), reduce_sum(b5));  }
+            if col_base +  6 < n { store(byte_offset(pc1, mul_wide( 6, nb1)), reduce_sum(b6));  }
+            if col_base +  7 < n { store(byte_offset(pc1, mul_wide( 7, nb1)), reduce_sum(b7));  }
+            if col_base +  8 < n { store(byte_offset(pc1, mul_wide( 8, nb1)), reduce_sum(b8));  }
+            if col_base +  9 < n { store(byte_offset(pc1, mul_wide( 9, nb1)), reduce_sum(b9));  }
+            if col_base + 10 < n { store(byte_offset(pc1, mul_wide(10, nb1)), reduce_sum(b10)); }
+            if col_base + 11 < n { store(byte_offset(pc1, mul_wide(11, nb1)), reduce_sum(b11)); }
+            if col_base + 12 < n { store(byte_offset(pc1, mul_wide(12, nb1)), reduce_sum(b12)); }
+            if col_base + 13 < n { store(byte_offset(pc1, mul_wide(13, nb1)), reduce_sum(b13)); }
+            if col_base + 14 < n { store(byte_offset(pc1, mul_wide(14, nb1)), reduce_sum(b14)); }
+            if col_base + 15 < n { store(byte_offset(pc1, mul_wide(15, nb1)), reduce_sum(b15)); }
+        }
+    } else {
+        // Decode: @waves(4), 4 rows/warp (BM_CTA = 16), 0 B SMEM, hoisted 4-row loads!
+        let row0 = gid.x * 16 + wid * 4;
+        if row0 < m {
+            let r1 = min(row0 + 1, m - 1);
+            let r2 = min(row0 + 2, m - 1);
+            let r3 = min(row0 + 3, m - 1);
+            let mut pa0 = byte_offset(base_a, mul_wide(row0, nb01));
+            let mut pa1 = byte_offset(base_a, mul_wide(r1, nb01));
+            let mut pa2 = byte_offset(base_a, mul_wide(r2, nb01));
+            let mut pa3 = byte_offset(base_a, mul_wide(r3, nb01));
+
+            let col = gid.y;
+            let col_idx = head * n + col;
+            let p_qs = byte_offset(ptr_qs, mul_wide(col_idx, k)) as ptr<u32>;
+            let p_d = byte_offset(ptr_d, mul_wide(col_idx, d_stride));
+            let p_bs = byte_offset(ptr_bsums, mul_wide(col_idx, bs_stride));
+
+            let mut acc0 = splat(0.0);
+            let mut acc1 = splat(0.0);
+            let mut acc2 = splat(0.0);
+            let mut acc3 = splat(0.0);
+            for sb in 0..n_sbs {
+                let pq = p_qs + sb * 64;
+                let vb0 = vload(pq);
+                let vb1 = vload(pq + 32);
+                let bs_i = vload_masked(p_bs + sb * 16, l < splat(16), 0 as i32);
+                let db = load(p_d + sb);
+
+                if const (QUANT == "q4_k") || (QUANT == "q5_k") {
+                    // Hoist ALL 4 rows' LDGs together before computing -> 4x GDDR6 MLP + 0 R1/R2UR stalls!
+                    let d0 = load(pa0 as ptr<f16>); let dm0 = -load((pa0 + 2) as ptr<f16>); let hdr0 = vload_masked((pa0 + 4) as ptr<u32>, l < splat(3), 0);
+                    let d1 = load(pa1 as ptr<f16>); let dm1 = -load((pa1 + 2) as ptr<f16>); let hdr1 = vload_masked((pa1 + 4) as ptr<u32>, l < splat(3), 0);
+                    let d2 = load(pa2 as ptr<f16>); let dm2 = -load((pa2 + 2) as ptr<f16>); let hdr2 = vload_masked((pa2 + 4) as ptr<u32>, l < splat(3), 0);
+                    let d3 = load(pa3 as ptr<f16>); let dm3 = -load((pa3 + 2) as ptr<f16>); let hdr3 = vload_masked((pa3 + 4) as ptr<u32>, l < splat(3), 0);
+                    let mut raw0 = splat(0); let mut raw1 = splat(0); let mut raw2 = splat(0); let mut raw3 = splat(0);
+                    let mut qh0 = splat(0); let mut qh1 = splat(0); let mut qh2 = splat(0); let mut qh3 = splat(0);
+                    if const QUANT == "q4_k" {
+                        raw0 = vload((pa0 + 16) as ptr<u32>);
+                        raw1 = vload((pa1 + 16) as ptr<u32>);
+                        raw2 = vload((pa2 + 16) as ptr<u32>);
+                        raw3 = vload((pa3 + 16) as ptr<u32>);
+                    } else {
+                        raw0 = vload((pa0 + 48) as ptr<u32>); qh0 = vload_masked((pa0 + 16) as ptr<u32>, l < splat(8), 0);
+                        raw1 = vload((pa1 + 48) as ptr<u32>); qh1 = vload_masked((pa1 + 16) as ptr<u32>, l < splat(8), 0);
+                        raw2 = vload((pa2 + 48) as ptr<u32>); qh2 = vload_masked((pa2 + 16) as ptr<u32>, l < splat(8), 0);
+                        raw3 = vload((pa3 + 48) as ptr<u32>); qh3 = vload_masked((pa3 + 16) as ptr<u32>, l < splat(8), 0);
+                    }
+                    let b_lo = w32_perm_b_lo(vb0, vb1);
+                    let b_hi = w32_perm_b_hi(vb0, vb1);
+                    let bs_f = bs_i as vec<f32>;
+                    acc0 = w32_q45k_eval_1col(d0, dm0, hdr0, raw0, qh0, b_lo, b_hi, bs_f, db, acc0);
+                    acc1 = w32_q45k_eval_1col(d1, dm1, hdr1, raw1, qh1, b_lo, b_hi, bs_f, db, acc1);
+                    acc2 = w32_q45k_eval_1col(d2, dm2, hdr2, raw2, qh2, b_lo, b_hi, bs_f, db, acc2);
+                    acc3 = w32_q45k_eval_1col(d3, dm3, hdr3, raw3, qh3, b_lo, b_hi, bs_f, db, acc3);
+                } else if const QUANT == "q6_k" {
+                    // Hoist pairs (r0, r1) then (r2, r3) to keep GPR count <= 48 while overlapping LDGs!
+                    let b_lo = w32_perm_b_lo(vb0, vb1);
+                    let b_hi = w32_perm_b_hi(vb0, vb1);
+                    let d0 = load((pa0 + 208) as ptr<f16>);
+                    let ql0_0 = vload(pa0 as ptr<u16>) as vec<u32>; let ql1_0 = vload((pa0 + 64) as ptr<u16>) as vec<u32>;
+                    let qh_0 = vload((pa0 + 128) as ptr<u16>) as vec<u32>; let s0 = vload_masked((pa0 + 192) as ptr<i8>, l < splat(16), 0 as i8) as vec<i32>;
+                    let d1 = load((pa1 + 208) as ptr<f16>);
+                    let ql0_1 = vload(pa1 as ptr<u16>) as vec<u32>; let ql1_1 = vload((pa1 + 64) as ptr<u16>) as vec<u32>;
+                    let qh_1 = vload((pa1 + 128) as ptr<u16>) as vec<u32>; let s1 = vload_masked((pa1 + 192) as ptr<i8>, l < splat(16), 0 as i8) as vec<i32>;
+                    acc0 = w32_q6k_eval_1col(d0, ql0_0, ql1_0, qh_0, s0, b_lo, b_hi, bs_i, db, acc0);
+                    acc1 = w32_q6k_eval_1col(d1, ql0_1, ql1_1, qh_1, s1, b_lo, b_hi, bs_i, db, acc1);
+
+                    let d2 = load((pa2 + 208) as ptr<f16>);
+                    let ql0_2 = vload(pa2 as ptr<u16>) as vec<u32>; let ql1_2 = vload((pa2 + 64) as ptr<u16>) as vec<u32>;
+                    let qh_2 = vload((pa2 + 128) as ptr<u16>) as vec<u32>; let s2 = vload_masked((pa2 + 192) as ptr<i8>, l < splat(16), 0 as i8) as vec<i32>;
+                    let d3 = load((pa3 + 208) as ptr<f16>);
+                    let ql0_3 = vload(pa3 as ptr<u16>) as vec<u32>; let ql1_3 = vload((pa3 + 64) as ptr<u16>) as vec<u32>;
+                    let qh_3 = vload((pa3 + 128) as ptr<u16>) as vec<u32>; let s3 = vload_masked((pa3 + 192) as ptr<i8>, l < splat(16), 0 as i8) as vec<i32>;
+                    acc2 = w32_q6k_eval_1col(d2, ql0_2, ql1_2, qh_2, s2, b_lo, b_hi, bs_i, db, acc2);
+                    acc3 = w32_q6k_eval_1col(d3, ql0_3, ql1_3, qh_3, s3, b_lo, b_hi, bs_i, db, acc3);
+                } else {
+                    let b_lo = w32_perm_b_lo(vb0, vb1);
+                    let b_hi = w32_perm_b_hi(vb0, vb1);
+                    let mut bs_u = bs_i as vec<u32>;
+                    if const QUANT == "q2_k" {
+                        bs_u = bitcast_u32(bs_i as vec<f32>);
+                    }
+                    acc0 = w32_other_sb_1col(pa0, b_lo, b_hi, bs_u, db, iq4_lut, acc0);
+                    acc1 = w32_other_sb_1col(pa1, b_lo, b_hi, bs_u, db, iq4_lut, acc1);
+                    acc2 = w32_other_sb_1col(pa2, b_lo, b_hi, bs_u, db, iq4_lut, acc2);
+                    acc3 = w32_other_sb_1col(pa3, b_lo, b_hi, bs_u, db, iq4_lut, acc3);
+                }
+                pa0 = byte_offset(pa0, stride_sb);
+                pa1 = byte_offset(pa1, stride_sb);
+                pa2 = byte_offset(pa2, stride_sb);
+                pa3 = byte_offset(pa3, stride_sb);
+            }
+
+            let pc = byte_offset(base_c, mul_wide(col, nb1)) + row0;
+            store(pc, reduce_sum(acc0));
+            if row0 + 1 < m { store(pc + 1, reduce_sum(acc1)); }
+            if row0 + 2 < m { store(pc + 2, reduce_sum(acc2)); }
+            if row0 + 3 < m { store(pc + 3, reduce_sum(acc3)); }
+        }
+    }
+}

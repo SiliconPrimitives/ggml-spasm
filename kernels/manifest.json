@@ -2093,5 +2093,155 @@
     "kernel": "common/mm_q8_1_mmi_grp.spcl",
     "name": "mm_q8_1_mmi_grp",
     "defines": "QUANT=mxfp4,IS_SWIGLU=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q2_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q2_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q3_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q3_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q4_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q4_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q5_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q5_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q6_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=q6_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=iq4_xs,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32.spcl",
+    "name": "mm_q8_k_w32",
+    "defines": "QUANT=iq4_xs,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q8_0,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q8_0,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q4_0,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q4_0,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q4_1,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q4_1,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q5_0,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q5_0,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q5_1,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=q5_1,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=iq4_nl,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=iq4_nl,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=mxfp4,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_1_w32.spcl",
+    "name": "mm_q8_1_w32",
+    "defines": "QUANT=mxfp4,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32_s8.spcl",
+    "name": "mm_q8_k_w32_s8",
+    "defines": "QUANT=q4_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32_s8.spcl",
+    "name": "mm_q8_k_w32_s8",
+    "defines": "QUANT=q4_k,IS_TILED=1"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32_s8.spcl",
+    "name": "mm_q8_k_w32_s8",
+    "defines": "QUANT=q6_k,IS_TILED=0"
+  },
+  {
+    "kernel": "common/mm_q8_k_w32_s8.spcl",
+    "name": "mm_q8_k_w32_s8",
+    "defines": "QUANT=q6_k,IS_TILED=1"
   }
 ]

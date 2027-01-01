@@ -1,0 +1,421 @@
+// Portable Warp32 (`W == 32`) IDP4A MUL_MAT for 32-element block quants
+// (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `MXFP4`) using flat SoA Q8_1 activations.
+// Defines: QUANT = "q8_0" | "q4_0" | "q4_1" | "q5_0" | "q5_1" | "iq4_nl" | "mxfp4", IS_TILED = 0 | 1
+//
+// Processes 4 x 32-element blocks (128 elements = 32 lanes x 4 elems/lane) per iteration with
+// masked tail handling so ANY K % 32 == 0 works with zero divergent branches.
+// Alignment-safe for strict hardware (NVIDIA Turing SM75+):
+//   - Q4_1 (20B), Q5_1 (24B): 4-byte aligned -> coalesced u32 gathers.
+//   - Q8_0 (34B), Q4_0 (18B), Q5_0 (22B), IQ4_NL (18B): 2-byte aligned -> u16 pair gathers.
+//   - MXFP4 (17B): 1-byte aligned -> u8 gathers.
+//
+// Geometry:
+//   - IS_TILED = 0 (N < 8 decode): @waves(4), 2 rows/warp (BM_CTA = 8), 0 B SMEM.
+//     Launch: grid = (ceil(M / 8) * 128, N, ne12), wg = (128, 1, 1)
+//   - IS_TILED = 1 (N >= 8 prefill): @waves(8), BM_CTA = 8 x BN_CTA = 16 (1 row/warp x 16 cols),
+//     6.1 KB SMEM (0 bank conflicts, 16x weight-unpack reuse + 8x B DRAM reuse).
+//     Launch: grid = (ceil(M / 8) * 256, ceil(N / 16), ne12), wg = (256, 1, 1)
+
+include "inc/dequant.spcl";
+include "inc/mm_q8_1_dot.spcl";
+include "inc/vnni_quant.spcl";
+
+const QUANT: str = "q8_0";
+const IS_TILED: u32 = 1;
+
+// Accumulate 1 column from SMEM into `acc` for pre-unpacked 4-block weight chunk.
+fn w32_q81_col_step(
+    w: vec<u32>,
+    da: vec<f32>,
+    ma: vec<f32>,
+    sm_b_qs: shared<u32>,
+    sm_b_d: shared<f32>,
+    sm_b_bs: shared<u32>,
+    c: u32,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let b = svload(sm_b_qs, c * 32);
+    let db = svload(sm_b_d, c * 32);
+    if const QUANT == "q8_0" {
+        let dp = dot4_i8_i8(w, b, splat(0 as i32));
+        return fma(dp as vec<f32>, da * db, acc);
+    } else if const (QUANT == "q4_1") || (QUANT == "q5_1") {
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        let bs_f = bitcast_f32(svload(sm_b_bs, c * 32));
+        return fma(fma(ma, bs_f, (dp as vec<f32>) * da), db, acc);
+    } else {
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        let bs_i = svload(sm_b_bs, c * 32) as vec<i32>;
+        let mut bias: i32 = -8 as i32;
+        if const QUANT == "q5_0" { bias = -16 as i32; }
+        else if const QUANT == "iq4_nl" { bias = -128 as i32; }
+        else if const QUANT == "mxfp4" { bias = -12 as i32; }
+        let sum_i = dp + bs_i * splat(bias);
+        return fma(sum_i as vec<f32>, da * db, acc);
+    }
+}
+
+// Single-column 4-block dot for decode (IS_TILED == 0), reusing pre-loaded B.
+fn w32_q81_row_1col(
+    pb: ptr<u8>,
+    b: vec<u32>,
+    db: vec<f32>,
+    bs_u: vec<u32>,
+    valid: mask,
+    lut_v: vec<u32>,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let l = lane_id();
+    let b_in4 = l >> splat(3);
+    let j_in8 = l & splat(7);
+    let is_hi = (j_in8 & splat(4)) != splat(0);
+    let j4 = (j_in8 & splat(3)) << splat(2);
+
+    if const QUANT == "q8_0" {
+        let pb_off = b_in4 * splat(34);
+        let da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+        let q_off = pb_off + splat(2) + (j_in8 << splat(2));
+        let lo16 = vgather_masked(pb as ptr<u16>, q_off, valid, 0 as u16) as vec<u32>;
+        let hi16 = vgather_masked(pb as ptr<u16>, q_off + splat(2), valid, 0 as u16) as vec<u32>;
+        let w = lo16 | (hi16 << splat(16));
+        let dp = dot4_i8_i8(w, b, splat(0 as i32));
+        return fma(dp as vec<f32>, da * db, acc);
+    } else if const (QUANT == "q4_0") || (QUANT == "iq4_nl") {
+        let pb_off = b_in4 * splat(18);
+        let da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+        let q_off = pb_off + splat(2) + j4;
+        let lo16 = vgather_masked(pb as ptr<u16>, q_off, valid, 0 as u16) as vec<u32>;
+        let hi16 = vgather_masked(pb as ptr<u16>, q_off + splat(2), valid, 0 as u16) as vec<u32>;
+        let raw = lo16 | (hi16 << splat(16));
+        let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+        let mut w = nib;
+        if const QUANT == "iq4_nl" {
+            w = lut16_b8(lut_v, nib);
+        }
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        let mut bias: i32 = -8 as i32;
+        if const QUANT == "iq4_nl" { bias = -128 as i32; }
+        let sum_i = dp + (bs_u as vec<i32>) * splat(bias);
+        return fma(sum_i as vec<f32>, da * db, acc);
+    } else if const QUANT == "q4_1" {
+        let pb_off = b_in4 * splat(20);
+        let da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+        let ma = vgather_masked(pb as ptr<f16>, pb_off + splat(2), valid, 0.0);
+        let raw = vgather_masked(pb as ptr<u32>, pb_off + splat(4) + j4, valid, 0);
+        let w = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        return fma(fma(ma, bitcast_f32(bs_u), (dp as vec<f32>) * da), db, acc);
+    } else if const QUANT == "q5_0" {
+        let pb_off = b_in4 * splat(22);
+        let da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+        let qh_lo = vgather_masked(pb as ptr<u16>, pb_off + splat(2), valid, 0 as u16) as vec<u32>;
+        let qh_hi = vgather_masked(pb as ptr<u16>, pb_off + splat(4), valid, 0 as u16) as vec<u32>;
+        let qh = qh_lo | (qh_hi << splat(16));
+        let q_off = pb_off + splat(6) + j4;
+        let lo16 = vgather_masked(pb as ptr<u16>, q_off, valid, 0 as u16) as vec<u32>;
+        let hi16 = vgather_masked(pb as ptr<u16>, q_off + splat(2), valid, 0 as u16) as vec<u32>;
+        let raw = lo16 | (hi16 << splat(16));
+        let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+        let bits4 = (qh >> (j_in8 << splat(2))) & splat(15);
+        let w = nib | ((bits4 * splat(0x02040810)) & splat(0x10101010));
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        let sum_i = dp + (bs_u as vec<i32>) * splat(-16 as i32);
+        return fma(sum_i as vec<f32>, da * db, acc);
+    } else if const QUANT == "q5_1" {
+        let pb_off = b_in4 * splat(24);
+        let da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+        let ma = vgather_masked(pb as ptr<f16>, pb_off + splat(2), valid, 0.0);
+        let qh = vgather_masked(pb as ptr<u32>, pb_off + splat(4), valid, 0);
+        let raw = vgather_masked(pb as ptr<u32>, pb_off + splat(8) + j4, valid, 0);
+        let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+        let bits4 = (qh >> (j_in8 << splat(2))) & splat(15);
+        let w = nib | ((bits4 * splat(0x02040810)) & splat(0x10101010));
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        return fma(fma(ma, bitcast_f32(bs_u), (dp as vec<f32>) * da), db, acc);
+    } else {
+        // MXFP4 (17B, 1-byte aligned)
+        let pb_off = b_in4 * splat(17);
+        let e = vgather_masked(pb, pb_off, valid, 0 as u8) as vec<u32>;
+        let da = select(valid, select(e < splat(2), bitcast_f32(splat(0x00200000) << e), bitcast_f32((e - splat(1)) << splat(23))), splat(0.0));
+        let q_off = pb_off + splat(1) + j4;
+        let b0 = vgather_masked(pb, q_off, valid, 0 as u8) as vec<u32>;
+        let b1 = vgather_masked(pb, q_off + splat(1), valid, 0 as u8) as vec<u32>;
+        let b2 = vgather_masked(pb, q_off + splat(2), valid, 0 as u8) as vec<u32>;
+        let b3 = vgather_masked(pb, q_off + splat(3), valid, 0 as u8) as vec<u32>;
+        let raw = b0 | (b1 << splat(8)) | (b2 << splat(16)) | (b3 << splat(24));
+        let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+        let w = lut16_b8(lut_v, nib);
+        let dp = dot4_u8_i8(w, b, splat(0 as i32));
+        let sum_i = dp + (bs_u as vec<i32>) * splat(-12 as i32);
+        return fma(sum_i as vec<f32>, da * db, acc);
+    }
+}
+
+@waves(IS_TILED * 4 + 4)
+kernel mm_q8_1_w32(
+    ptr_a: ptr<u8>,
+    ptr_qs: ptr<i8>,
+    ptr_ds: ptr<u32>,
+    ptr_c: ptr<f32>,
+    k: u32,
+    nb01: u32,
+    nb02: u32,
+    nb1: u32,
+    nb2: u32,
+    r2_recip: u32,
+    m: u32,
+    n: u32,
+    ptr_lut: ptr<u8>,
+) {
+    let head = gid.z;
+    let head_a = gqa_head_a(head, r2_recip);
+    let base_a = byte_offset(ptr_a, mul_wide(head_a, nb02));
+    let base_c = byte_offset(ptr_c, mul_wide(head, nb2));
+    let n_blks = k >> 5;
+    let ds_stride = n_blks * 8;
+    let wid = wave_id();
+    let l = lane_id();
+    let b_in4 = l >> splat(3);
+    let j_in8 = l & splat(7);
+    let is_j0 = j_in8 == splat(0);
+    let is_hi = (j_in8 & splat(4)) != splat(0);
+    let j4 = (j_in8 & splat(3)) << splat(2);
+
+    let mut stride_4b: u32 = 34 * 4;
+    if const (QUANT == "q4_0") || (QUANT == "iq4_nl") { stride_4b = 18 * 4; }
+    else if const QUANT == "q4_1" { stride_4b = 20 * 4; }
+    else if const QUANT == "q5_0" { stride_4b = 22 * 4; }
+    else if const QUANT == "q5_1" { stride_4b = 24 * 4; }
+    else if const QUANT == "mxfp4" { stride_4b = 17 * 4; }
+
+    let mut lut_v = splat(0);
+    if const QUANT == "iq4_nl" {
+        lut_v = vnni_pack_iq4nl_lut_u8();
+    } else if const QUANT == "mxfp4" {
+        lut_v = vnni_pack_fp4_lut_u8();
+    }
+
+    if const IS_TILED != 0 {
+        // Prefill: @waves(8), BM_CTA = 8 (1 row/warp), BN_CTA = 16 (2 cols loaded per warp)
+        shared sm_b_qs: [u32; 512];
+        shared sm_b_d: [f32; 512];
+        shared sm_b_bs: [u32; 512];
+
+        let row = gid.x * 8 + wid;
+        let safe_row = min(row, m - 1);
+        let pa_row = byte_offset(base_a, mul_wide(safe_row, nb01));
+
+        let col_base = gid.y * 16;
+        let c0 = wid * 2;
+        let c1 = c0 + 1;
+        let col0 = min(col_base + c0, n - 1);
+        let col1 = min(col_base + c1, n - 1);
+        let cidx0 = head * n + col0;
+        let cidx1 = head * n + col1;
+        let p_qs0 = byte_offset(ptr_qs, mul_wide(cidx0, k)) as ptr<u32>;
+        let p_qs1 = byte_offset(ptr_qs, mul_wide(cidx1, k)) as ptr<u32>;
+        let p_ds0 = byte_offset(ptr_ds, mul_wide(cidx0, ds_stride));
+        let p_ds1 = byte_offset(ptr_ds, mul_wide(cidx1, ds_stride));
+
+        let mut a0  = splat(0.0); let mut a1  = splat(0.0); let mut a2  = splat(0.0); let mut a3  = splat(0.0);
+        let mut a4  = splat(0.0); let mut a5  = splat(0.0); let mut a6  = splat(0.0); let mut a7  = splat(0.0);
+        let mut a8  = splat(0.0); let mut a9  = splat(0.0); let mut a10 = splat(0.0); let mut a11 = splat(0.0);
+        let mut a12 = splat(0.0); let mut a13 = splat(0.0); let mut a14 = splat(0.0); let mut a15 = splat(0.0);
+
+        let mut pb = pa_row;
+        let mut blk: u32 = 0;
+        while blk < n_blks {
+            let valid = (splat(blk) + b_in4) < splat(n_blks);
+            let ds_valid = (l < splat(8)) && ((splat(blk) + (l >> splat(1))) < splat(n_blks));
+
+            // Collaborative B load: 8 warps x 2 cols = 16 cols staged into SMEM
+            svstore(sm_b_qs, c0 * 32, vload_masked(p_qs0 + blk * 8, valid, 0));
+            let ds0 = vload_masked(p_ds0 + blk * 2, ds_valid, 0);
+            svstore(sm_b_d, c0 * 32, bitcast_f32(vperm(ds0, b_in4 << splat(1))));
+            if const QUANT != "q8_0" {
+                let sp0 = vperm(ds0, (b_in4 << splat(1)) | splat(1));
+                let s0_i = (((sp0 << splat(16)) as vec<i32>) >> splat(16 as i32)) + ((sp0 as vec<i32>) >> splat(16 as i32));
+                let bs0 = select(is_j0, s0_i, splat(0 as i32));
+                if const (QUANT == "q4_1") || (QUANT == "q5_1") {
+                    svstore(sm_b_bs, c0 * 32, bitcast_u32(bs0 as vec<f32>));
+                } else {
+                    svstore(sm_b_bs, c0 * 32, bs0 as vec<u32>);
+                }
+            }
+
+            svstore(sm_b_qs, c1 * 32, vload_masked(p_qs1 + blk * 8, valid, 0));
+            let ds1 = vload_masked(p_ds1 + blk * 2, ds_valid, 0);
+            svstore(sm_b_d, c1 * 32, bitcast_f32(vperm(ds1, b_in4 << splat(1))));
+            if const QUANT != "q8_0" {
+                let sp1 = vperm(ds1, (b_in4 << splat(1)) | splat(1));
+                let s1_i = (((sp1 << splat(16)) as vec<i32>) >> splat(16 as i32)) + ((sp1 as vec<i32>) >> splat(16 as i32));
+                let bs1 = select(is_j0, s1_i, splat(0 as i32));
+                if const (QUANT == "q4_1") || (QUANT == "q5_1") {
+                    svstore(sm_b_bs, c1 * 32, bitcast_u32(bs1 as vec<f32>));
+                } else {
+                    svstore(sm_b_bs, c1 * 32, bs1 as vec<u32>);
+                }
+            }
+
+            barrier();
+
+            // Unpack 4 blocks of `safe_row` ONCE, reuse across all 16 columns!
+            let mut w = splat(0);
+            let mut da = splat(0.0);
+            let mut ma = splat(0.0);
+
+            if const QUANT == "q8_0" {
+                let pb_off = b_in4 * splat(34);
+                da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+                let q_off = pb_off + splat(2) + (j_in8 << splat(2));
+                let lo16 = vgather_masked(pb as ptr<u16>, q_off, valid, 0 as u16) as vec<u32>;
+                let hi16 = vgather_masked(pb as ptr<u16>, q_off + splat(2), valid, 0 as u16) as vec<u32>;
+                w = lo16 | (hi16 << splat(16));
+            } else if const (QUANT == "q4_0") || (QUANT == "iq4_nl") {
+                let pb_off = b_in4 * splat(18);
+                da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+                let q_off = pb_off + splat(2) + j4;
+                let lo16 = vgather_masked(pb as ptr<u16>, q_off, valid, 0 as u16) as vec<u32>;
+                let hi16 = vgather_masked(pb as ptr<u16>, q_off + splat(2), valid, 0 as u16) as vec<u32>;
+                let raw = lo16 | (hi16 << splat(16));
+                let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+                if const QUANT == "iq4_nl" { w = lut16_b8(lut_v, nib); }
+                else { w = nib; }
+            } else if const QUANT == "q4_1" {
+                let pb_off = b_in4 * splat(20);
+                da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+                ma = vgather_masked(pb as ptr<f16>, pb_off + splat(2), valid, 0.0);
+                let raw = vgather_masked(pb as ptr<u32>, pb_off + splat(4) + j4, valid, 0);
+                w = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+            } else if const QUANT == "q5_0" {
+                let pb_off = b_in4 * splat(22);
+                da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+                let qh_lo = vgather_masked(pb as ptr<u16>, pb_off + splat(2), valid, 0 as u16) as vec<u32>;
+                let qh_hi = vgather_masked(pb as ptr<u16>, pb_off + splat(4), valid, 0 as u16) as vec<u32>;
+                let qh = qh_lo | (qh_hi << splat(16));
+                let q_off = pb_off + splat(6) + j4;
+                let lo16 = vgather_masked(pb as ptr<u16>, q_off, valid, 0 as u16) as vec<u32>;
+                let hi16 = vgather_masked(pb as ptr<u16>, q_off + splat(2), valid, 0 as u16) as vec<u32>;
+                let raw = lo16 | (hi16 << splat(16));
+                let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+                let bits4 = (qh >> (j_in8 << splat(2))) & splat(15);
+                w = nib | ((bits4 * splat(0x02040810)) & splat(0x10101010));
+            } else if const QUANT == "q5_1" {
+                let pb_off = b_in4 * splat(24);
+                da = vgather_masked(pb as ptr<f16>, pb_off, valid, 0.0);
+                ma = vgather_masked(pb as ptr<f16>, pb_off + splat(2), valid, 0.0);
+                let qh = vgather_masked(pb as ptr<u32>, pb_off + splat(4), valid, 0);
+                let raw = vgather_masked(pb as ptr<u32>, pb_off + splat(8) + j4, valid, 0);
+                let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+                let bits4 = (qh >> (j_in8 << splat(2))) & splat(15);
+                w = nib | ((bits4 * splat(0x02040810)) & splat(0x10101010));
+            } else {
+                // MXFP4
+                let pb_off = b_in4 * splat(17);
+                let e = vgather_masked(pb, pb_off, valid, 0 as u8) as vec<u32>;
+                da = select(valid, select(e < splat(2), bitcast_f32(splat(0x00200000) << e), bitcast_f32((e - splat(1)) << splat(23))), splat(0.0));
+                let q_off = pb_off + splat(1) + j4;
+                let b0 = vgather_masked(pb, q_off, valid, 0 as u8) as vec<u32>;
+                let b1 = vgather_masked(pb, q_off + splat(1), valid, 0 as u8) as vec<u32>;
+                let b2 = vgather_masked(pb, q_off + splat(2), valid, 0 as u8) as vec<u32>;
+                let b3 = vgather_masked(pb, q_off + splat(3), valid, 0 as u8) as vec<u32>;
+                let raw = b0 | (b1 << splat(8)) | (b2 << splat(16)) | (b3 << splat(24));
+                let nib = select(is_hi, raw >> splat(4), raw) & splat(0x0f0f0f0f);
+                w = lut16_b8(lut_v, nib);
+            }
+
+            a0  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  0, a0);
+            a1  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  1, a1);
+            a2  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  2, a2);
+            a3  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  3, a3);
+            a4  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  4, a4);
+            a5  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  5, a5);
+            a6  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  6, a6);
+            a7  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  7, a7);
+            a8  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  8, a8);
+            a9  = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs,  9, a9);
+            a10 = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs, 10, a10);
+            a11 = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs, 11, a11);
+            a12 = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs, 12, a12);
+            a13 = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs, 13, a13);
+            a14 = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs, 14, a14);
+            a15 = w32_q81_col_step(w, da, ma, sm_b_qs, sm_b_d, sm_b_bs, 15, a15);
+
+            pb = byte_offset(pb, stride_4b);
+            blk = blk + 4;
+            barrier();
+        }
+
+        if row < m {
+            let pc0 = byte_offset(base_c, mul_wide(col_base, nb1)) + row;
+            if col_base +  0 < n { store(byte_offset(pc0, mul_wide( 0, nb1)), reduce_sum(a0));  }
+            if col_base +  1 < n { store(byte_offset(pc0, mul_wide( 1, nb1)), reduce_sum(a1));  }
+            if col_base +  2 < n { store(byte_offset(pc0, mul_wide( 2, nb1)), reduce_sum(a2));  }
+            if col_base +  3 < n { store(byte_offset(pc0, mul_wide( 3, nb1)), reduce_sum(a3));  }
+            if col_base +  4 < n { store(byte_offset(pc0, mul_wide( 4, nb1)), reduce_sum(a4));  }
+            if col_base +  5 < n { store(byte_offset(pc0, mul_wide( 5, nb1)), reduce_sum(a5));  }
+            if col_base +  6 < n { store(byte_offset(pc0, mul_wide( 6, nb1)), reduce_sum(a6));  }
+            if col_base +  7 < n { store(byte_offset(pc0, mul_wide( 7, nb1)), reduce_sum(a7));  }
+            if col_base +  8 < n { store(byte_offset(pc0, mul_wide( 8, nb1)), reduce_sum(a8));  }
+            if col_base +  9 < n { store(byte_offset(pc0, mul_wide( 9, nb1)), reduce_sum(a9));  }
+            if col_base + 10 < n { store(byte_offset(pc0, mul_wide(10, nb1)), reduce_sum(a10)); }
+            if col_base + 11 < n { store(byte_offset(pc0, mul_wide(11, nb1)), reduce_sum(a11)); }
+            if col_base + 12 < n { store(byte_offset(pc0, mul_wide(12, nb1)), reduce_sum(a12)); }
+            if col_base + 13 < n { store(byte_offset(pc0, mul_wide(13, nb1)), reduce_sum(a13)); }
+            if col_base + 14 < n { store(byte_offset(pc0, mul_wide(14, nb1)), reduce_sum(a14)); }
+            if col_base + 15 < n { store(byte_offset(pc0, mul_wide(15, nb1)), reduce_sum(a15)); }
+        }
+    } else {
+        // Decode: @waves(4), 2 rows/warp (BM_CTA = 8), 0 B SMEM.
+        let row0 = gid.x * 8 + wid * 2;
+        if row0 < m {
+            let row1 = row0 + 1;
+            let has_r1 = row1 < m;
+            let mut pa0 = byte_offset(base_a, mul_wide(row0, nb01));
+            let mut pa1 = pa0;
+            if has_r1 {
+                pa1 = byte_offset(pa0, nb01);
+            }
+
+            let col = gid.y;
+            let col_idx = head * n + col;
+            let p_qs = byte_offset(ptr_qs, mul_wide(col_idx, k)) as ptr<u32>;
+            let p_ds = byte_offset(ptr_ds, mul_wide(col_idx, ds_stride));
+
+            let mut acc0 = splat(0.0);
+            let mut acc1 = splat(0.0);
+            let mut blk: u32 = 0;
+            while blk < n_blks {
+                let valid = (splat(blk) + b_in4) < splat(n_blks);
+                let ds_valid = (l < splat(8)) && ((splat(blk) + (l >> splat(1))) < splat(n_blks));
+
+                let b = vload_masked(p_qs + blk * 8, valid, 0);
+                let ds = vload_masked(p_ds + blk * 2, ds_valid, 0);
+                let db = bitcast_f32(vperm(ds, b_in4 << splat(1)));
+                let mut bs_u = splat(0);
+                if const QUANT != "q8_0" {
+                    let sp = vperm(ds, (b_in4 << splat(1)) | splat(1));
+                    let s_i = (((sp << splat(16)) as vec<i32>) >> splat(16 as i32)) + ((sp as vec<i32>) >> splat(16 as i32));
+                    let bs = select(is_j0, s_i, splat(0 as i32));
+                    if const (QUANT == "q4_1") || (QUANT == "q5_1") {
+                        bs_u = bitcast_u32(bs as vec<f32>);
+                    } else {
+                        bs_u = bs as vec<u32>;
+                    }
+                }
+
+                acc0 = w32_q81_row_1col(pa0, b, db, bs_u, valid, lut_v, acc0);
+                acc1 = w32_q81_row_1col(pa1, b, db, bs_u, valid, lut_v, acc1);
+                pa0 = byte_offset(pa0, stride_4b);
+                pa1 = byte_offset(pa1, stride_4b);
+                blk = blk + 4;
+            }
+
+            let pc = byte_offset(base_c, mul_wide(col, nb1)) + row0;
+            store(pc, reduce_sum(acc0));
+            if has_r1 {
+                store(pc + 1, reduce_sum(acc1));
+            }
+        }
+    }
+}
