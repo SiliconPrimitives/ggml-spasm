@@ -153,10 +153,21 @@ enum ggml_status op_flash_attn_ext_ex(
         if (can_w32_prefill) {
             const bool is_d64 = (dk <= 64u && dv <= 64u);
             const bool is_f16 = (k_tid == 0 && v_tid == 0);
-            const char * defs = is_d64
-                ? (is_f16 ? "D_HEAD=64,KV_F16_ONLY=1"  : "D_HEAD=64,KV_F16_ONLY=0")
-                : (is_f16 ? "D_HEAD=128,KV_F16_ONLY=1" : "D_HEAD=128,KV_F16_ONLY=0");
-            struct spasm_kslot * kd = SPASM_KD(bctx, "fa_w32_prefill", defs);
+            const bool can_f16x2 = is_f16 &&
+                ((dk & 1u) == 0u) && ((dv & 1u) == 0u) &&
+                ((k->nb[1] & 3u) == 0u) && ((v->nb[1] & 3u) == 0u) &&
+                ((ka.ptr_k & 3u) == 0u) && ((ka.ptr_v & 3u) == 0u);
+            struct spasm_kslot * kd = NULL;
+            if (can_f16x2) {
+                const char * defs_h = is_d64 ? "D_HEAD=64" : "D_HEAD=128";
+                kd = SPASM_KD(bctx, "fa_w32_prefill_f16", defs_h);
+            }
+            if (kd == NULL) {
+                const char * defs = is_d64
+                    ? (is_f16 ? "D_HEAD=64,KV_F16_ONLY=1"  : "D_HEAD=64,KV_F16_ONLY=0")
+                    : (is_f16 ? "D_HEAD=128,KV_F16_ONLY=1" : "D_HEAD=128,KV_F16_ONLY=0");
+                kd = SPASM_KD(bctx, "fa_w32_prefill", defs);
+            }
             if (kd != NULL) {
                 const uint32_t q_tiles = (nq + 31u) / 32u;
                 return dispatch_async(
