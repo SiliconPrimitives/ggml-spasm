@@ -159,13 +159,17 @@ static enum ggml_status op_mul_mat_portable(
                 src0->nb[1] == (size_t)(K / 256) * 210u &&
                 src0->nb[1] <= (size_t)(UINT32_MAX / 4u);
             const bool use_64x64_q4k = can_s8_q4k && (N >= 48);
+            const bool use_64x64_q6k = can_s8_q6k && (N >= 48);
+            const bool use_64x64 = use_64x64_q4k || use_64x64_q6k;
             const bool use_s4_q4k = can_s8_q4k && (N >= 17) && !use_64x64_q4k;
-            const bool use_s4_q6k = can_s8_q6k && (N >= 17);
+            const bool use_s4_q6k = can_s8_q6k && (N >= 17) && !use_64x64_q6k;
             const bool use_s4 = use_s4_q4k || use_s4_q6k;
             const bool use_s8 = can_s8_q4k || can_s8_q6k;
             struct spasm_kslot * q8k_w32 = NULL;
             if (use_64x64_q4k) {
                 q8k_w32 = SPASM_K(bctx, "mm_q4k_w32_64x64");
+            } else if (use_64x64_q6k) {
+                q8k_w32 = SPASM_K(bctx, "mm_q6k_w32_64x64");
             } else if (use_s4_q4k) {
                 q8k_w32 = SPASM_K(bctx, "mm_q4k_w32_s4");
             } else if (use_s4_q6k) {
@@ -277,7 +281,7 @@ static enum ggml_status op_mul_mat_portable(
                             .n         = (uint32_t)chunk_n,
                             .ptr_a_up  = 0u,
                         };
-                        const uint32_t bn_cta = use_64x64_q4k ? 64u : (use_s4 ? 32u : (is_tiled ? 16u : 1u));
+                        const uint32_t bn_cta = use_64x64 ? 64u : (use_s4 ? 32u : (is_tiled ? 16u : 1u));
                         const uint32_t mm_gy = (bn_cta > 1u) ? (((uint32_t)chunk_n + bn_cta - 1u) / bn_cta) : (uint32_t)chunk_n;
                         enum ggml_status st = dispatch_async(
                             bctx, q8k_w32,
@@ -293,22 +297,39 @@ static enum ggml_status op_mul_mat_portable(
         }
 
         if ((K & 31) == 0) {
+            const bool can_s8_q8_0 =
+                src0->type == GGML_TYPE_Q8_0 &&
+                (K & 63) == 0 &&
+                (base_a & 3u) == 0u &&
+                (src0->nb[1] & 3u) == 0u &&
+                (src0->nb[2] & 3u) == 0u &&
+                (src0->nb[3] & 3u) == 0u &&
+                src0->nb[1] <= (size_t)(UINT32_MAX / 4u);
+            const bool use_64x64_q8_0 = can_s8_q8_0 && (N >= 24);
+            const bool use_s8_q8_0 = can_s8_q8_0 && !use_64x64_q8_0;
             struct spasm_kslot * q81_w32 = NULL;
-            switch (src0->type) {
-                case GGML_TYPE_Q8_0:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q8_0,IS_TILED=1"   : "QUANT=q8_0,IS_TILED=0"); break;
-                case GGML_TYPE_Q4_0:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q4_0,IS_TILED=1"   : "QUANT=q4_0,IS_TILED=0"); break;
-                case GGML_TYPE_Q4_1:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q4_1,IS_TILED=1"   : "QUANT=q4_1,IS_TILED=0"); break;
-                case GGML_TYPE_Q5_0:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q5_0,IS_TILED=1"   : "QUANT=q5_0,IS_TILED=0"); break;
-                case GGML_TYPE_Q5_1:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q5_1,IS_TILED=1"   : "QUANT=q5_1,IS_TILED=0"); break;
-                case GGML_TYPE_IQ4_NL: q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=iq4_nl,IS_TILED=1" : "QUANT=iq4_nl,IS_TILED=0"); break;
-                case GGML_TYPE_MXFP4:  q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=mxfp4,IS_TILED=1"  : "QUANT=mxfp4,IS_TILED=0"); break;
-                default: break;
+            if (use_64x64_q8_0) {
+                q81_w32 = SPASM_K(bctx, "mm_q8_0_w32_64x64");
+            } else if (use_s8_q8_0) {
+                q81_w32 = SPASM_KD(bctx, "mm_q8_0_w32_s8", is_tiled ? "IS_TILED=1" : "IS_TILED=0");
+            } else {
+                switch (src0->type) {
+                    case GGML_TYPE_Q8_0:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q8_0,IS_TILED=1"   : "QUANT=q8_0,IS_TILED=0"); break;
+                    case GGML_TYPE_Q4_0:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q4_0,IS_TILED=1"   : "QUANT=q4_0,IS_TILED=0"); break;
+                    case GGML_TYPE_Q4_1:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q4_1,IS_TILED=1"   : "QUANT=q4_1,IS_TILED=0"); break;
+                    case GGML_TYPE_Q5_0:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q5_0,IS_TILED=1"   : "QUANT=q5_0,IS_TILED=0"); break;
+                    case GGML_TYPE_Q5_1:   q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=q5_1,IS_TILED=1"   : "QUANT=q5_1,IS_TILED=0"); break;
+                    case GGML_TYPE_IQ4_NL: q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=iq4_nl,IS_TILED=1" : "QUANT=iq4_nl,IS_TILED=0"); break;
+                    case GGML_TYPE_MXFP4:  q81_w32 = SPASM_KD(bctx, "mm_q8_1_w32", is_tiled ? "QUANT=mxfp4,IS_TILED=1"  : "QUANT=mxfp4,IS_TILED=0"); break;
+                    default: break;
+                }
             }
             if (q81_w32 != NULL) {
                 const uint32_t n_blks = (uint32_t)(K / 32);
                 const uint32_t q_gx   = ((n_blks + 31u) / 32u) * 128u;
                 const uint32_t mm_wg  = is_tiled ? 256u : 128u;
-                const uint32_t mm_gx  = (((uint32_t)M + 7u) / 8u) * mm_wg;
+                const uint32_t bm_cta = use_64x64_q8_0 ? 64u : (use_s8_q8_0 ? (is_tiled ? 32u : 16u) : 8u);
+                const uint32_t mm_gx  = (((uint32_t)M + bm_cta - 1u) / bm_cta) * mm_wg;
                 const bool can_cache  = (src1->ne[3] == 1 && N <= 65535);
                 for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
                     const int64_t i03 = i3 / r3;
@@ -389,7 +410,8 @@ static enum ggml_status op_mul_mat_portable(
                             .n        = (uint32_t)chunk_n,
                             .ptr_lut  = 0u,
                         };
-                        const uint32_t mm_gy = is_tiled ? (((uint32_t)chunk_n + 15u) / 16u) : (uint32_t)chunk_n;
+                        const uint32_t bn_cta = use_64x64_q8_0 ? 64u : (is_tiled ? 16u : 1u);
+                        const uint32_t mm_gy = (bn_cta > 1u) ? (((uint32_t)chunk_n + bn_cta - 1u) / bn_cta) : (uint32_t)chunk_n;
                         enum ggml_status st = dispatch_async(
                             bctx, q81_w32,
                             mm_gx, mm_gy, (uint32_t)src1->ne[2],
