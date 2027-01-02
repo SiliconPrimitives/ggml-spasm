@@ -74,33 +74,56 @@ kernel situ_f32(
             let blk_off = b * 32;
             let elem_base = tile_base + blk_off;
             if elem_base < ne0 {
-                let mut amax: f32 = 0.0;
-                for c in 0..32 step W {
-                    let v = svload(blk_f, blk_off + c);
-                    amax = max(amax, reduce_max(abs(v)));
-                }
-                let d_scale = amax * inv_127;
-                let mut inv_d: f32 = 0.0;
-                if amax > 0.0 {
-                    inv_d = 127.0 * rcp(amax);
-                }
-                let vinv_d = splat(inv_d);
-                let mut sum_lo: i32 = 0 as i32;
-                let mut sum_hi: i32 = 0 as i32;
-                for c in 0..32 step W {
-                    let v = svload(blk_f, blk_off + c);
-                    let scaled = max(min(v * vinv_d, splat(127.0)), splat(-127.0));
+                if const W > 32 {
+                    let m32 = lane_id() < splat(32);
+                    let idx32 = select(m32, splat(blk_off) + lane_id(), splat(0));
+                    let v = select(m32, svload_at(blk_f, idx32), splat(0.0));
+                    let amax = reduce_max(abs(v));
+                    let d_scale = amax * inv_127;
+                    let mut inv_d: f32 = 0.0;
+                    if amax > 0.0 {
+                        inv_d = 127.0 * rcp(amax);
+                    }
+                    let scaled = max(min(v * splat(inv_d), splat(127.0)), splat(-127.0));
                     let qi = floor(scaled + select(scaled >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
-                    vstore(p_qs + (elem_base + c), qi as vec<i8>);
-                    let lane_c = splat(c) + lane_id();
-                    let m_lo = lane_c < splat(16);
-                    sum_lo = sum_lo + reduce_sum(select(m_lo, qi, splat(0 as i32)));
-                    sum_hi = sum_hi + reduce_sum(select(!m_lo, qi, splat(0 as i32)));
+                    vstore_masked(p_qs + elem_base, qi as vec<i8>, m32);
+                    let m_lo = lane_id() < splat(16);
+                    let m_hi = m32 && !m_lo;
+                    let sum_lo = reduce_sum(select(m_lo, qi, splat(0 as i32)));
+                    let sum_hi = reduce_sum(select(m_hi, qi, splat(0 as i32)));
+                    let packed_s = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                    let blk_idx = elem_base >> 5;
+                    store(p_ds + (blk_idx << 1), bitcast_u32(d_scale));
+                    store(p_ds + ((blk_idx << 1) + 1), packed_s);
+                } else {
+                    let mut amax: f32 = 0.0;
+                    for c in 0..32 step W {
+                        let v = svload(blk_f, blk_off + c);
+                        amax = max(amax, reduce_max(abs(v)));
+                    }
+                    let d_scale = amax * inv_127;
+                    let mut inv_d: f32 = 0.0;
+                    if amax > 0.0 {
+                        inv_d = 127.0 * rcp(amax);
+                    }
+                    let vinv_d = splat(inv_d);
+                    let mut sum_lo: i32 = 0 as i32;
+                    let mut sum_hi: i32 = 0 as i32;
+                    for c in 0..32 step W {
+                        let v = svload(blk_f, blk_off + c);
+                        let scaled = max(min(v * vinv_d, splat(127.0)), splat(-127.0));
+                        let qi = floor(scaled + select(scaled >= splat(0.0), splat(0.5), splat(-0.5))) as vec<i32>;
+                        vstore(p_qs + (elem_base + c), qi as vec<i8>);
+                        let lane_c = splat(c) + lane_id();
+                        let m_lo = lane_c < splat(16);
+                        sum_lo = sum_lo + reduce_sum(select(m_lo, qi, splat(0 as i32)));
+                        sum_hi = sum_hi + reduce_sum(select(!m_lo, qi, splat(0 as i32)));
+                    }
+                    let packed_s = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
+                    let blk_idx = elem_base >> 5;
+                    store(p_ds + (blk_idx << 1), bitcast_u32(d_scale));
+                    store(p_ds + ((blk_idx << 1) + 1), packed_s);
                 }
-                let packed_s = ((sum_lo as u32) & 0xffff) | (((sum_hi as u32) & 0xffff) << 16);
-                let blk_idx = elem_base >> 5;
-                store(p_ds + (blk_idx << 1), bitcast_u32(d_scale));
-                store(p_ds + ((blk_idx << 1) + 1), packed_s);
             }
             b = b + NUM_WAVES;
         }

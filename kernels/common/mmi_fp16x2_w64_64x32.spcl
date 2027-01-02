@@ -20,6 +20,12 @@ include "inc/dequant.spcl";
 
 const QUANT: str = "q4_k";
 
+fn mxfp4_scale_v(e: vec<u32>) -> vec<f32> {
+    let lo = splat(0x00200000) << e;
+    let hi = (e - splat(1)) << splat(23);
+    return bitcast_f32(select(e < splat(2), lo, hi));
+}
+
 @waves(4)
 kernel mmi_fp16x2_w64_64x32(
     ptr_a: ptr<u8>,
@@ -64,10 +70,13 @@ kernel mmi_fp16x2_w64_64x32(
         let m_all = l < splat(64);
         let tid = splat(wid * 64) + l; // 0..127
 
-        // Load tile metadata (packed_st -> B & C byte offsets) and IQ4_XS LUT once
+        // Load tile metadata (packed_st -> B & C byte offsets) and LUT once
         if wid == 0 {
             if const QUANT == "iq4_xs" {
                 init_iq4nl_lut(lut16);
+            }
+            if const (QUANT == "mxfp4") || (QUANT == "nvfp4") {
+                init_fp4_lut(lut16);
             }
             let c32 = l & splat(31);
             // Lanes 0..31 hold valid c=0..31; lanes 32..63 duplicate c=0..31 with exact same values!
@@ -584,6 +593,69 @@ kernel mmi_fp16x2_w64_64x32(
                         }
                     }
                     pa_cur = pa_cur + 68;
+                } else if const QUANT == "mxfp4" {
+                    // MXFP4 (17B / 32 elems, 34B / 64 elems, byte-aligned)
+                    let b_c0 = (st_c & splat(7)) << splat(1);
+                    let b_c1 = b_c0 + splat(1);
+                    let nsh = (st_c & splat(8)) >> splat(1);
+                    @unroll for g in 0..2 {
+                        let mut o0 = oa0; let mut o1 = oa1; let mut o2 = oa2; let mut o3 = oa3;
+                        if const g == 1 { o0 = oa4; o1 = oa5; o2 = oa6; o3 = oa7; }
+                        @unroll for ri in 0..4 {
+                            let mut o = o0;
+                            if const ri == 1 { o = o1; }
+                            if const ri == 2 { o = o2; }
+                            if const ri == 3 { o = o3; }
+                            let d0 = mxfp4_scale_v(vgather_masked(pa_cur,      o, m_all, 0) as vec<u32>);
+                            let d1 = mxfp4_scale_v(vgather_masked(pa_cur + 17, o, m_all, 0) as vec<u32>);
+                            let b0a = vgather_masked(pa_cur + 1,  o + b_c0, m_all, 0) as vec<u32>;
+                            let b0b = vgather_masked(pa_cur + 1,  o + b_c1, m_all, 0) as vec<u32>;
+                            let b1a = vgather_masked(pa_cur + 18, o + b_c0, m_all, 0) as vec<u32>;
+                            let b1b = vgather_masked(pa_cur + 18, o + b_c1, m_all, 0) as vec<u32>;
+                            let q00 = svload_at(lut16, (b0a >> nsh) & splat(15)) as vec<f32>;
+                            let q01 = svload_at(lut16, (b0b >> nsh) & splat(15)) as vec<f32>;
+                            let q10 = svload_at(lut16, (b1a >> nsh) & splat(15)) as vec<f32>;
+                            let q11 = svload_at(lut16, (b1b >> nsh) & splat(15)) as vec<f32>;
+                            let dst_lo = sm_a_off0 + splat((g * 4 + ri) * 288);
+                            svstore_at(sm_a, dst_lo,            pack_f16x2(q00 * d0, q01 * d0));
+                            svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q10 * d1, q11 * d1));
+                        }
+                    }
+                    pa_cur = pa_cur + 34;
+                } else if const QUANT == "nvfp4" {
+                    // NVFP4 (36B / 64 elems, 4-byte aligned: u8[4] ue4m3 scales + u8[32] qs)
+                    let sub0 = st_c >> splat(3);                  // 0 or 1 (elems 0..31)
+                    let sc_sh0 = sub0 << splat(3);                // 0 or 8
+                    let sc_sh1 = (sub0 + splat(2)) << splat(3);   // 16 or 24
+                    let b_c = splat(4) + (sub0 << splat(3)) + ((st_c & splat(3)) << splat(1));
+                    let nsh = st_c & splat(4);                    // 0 or 4
+                    @unroll for g in 0..2 {
+                        let mut o0 = oa0; let mut o1 = oa1; let mut o2 = oa2; let mut o3 = oa3;
+                        if const g == 1 { o0 = oa4; o1 = oa5; o2 = oa6; o3 = oa7; }
+                        @unroll for ri in 0..4 {
+                            let mut o = o0;
+                            if const ri == 1 { o = o1; }
+                            if const ri == 2 { o = o2; }
+                            if const ri == 3 { o = o3; }
+                            let dw = vgather_masked(pa_cur as ptr<u32>, o, m_all, 0);
+                            // Prescale NVFP4 weights by 2^-8 before FP16 staging/hfma2: unscaled NVFP4
+                            // blocks (with external per-tensor `.scale`) reach |q*d| <= 2688, which
+                            // overflows FP16 (65504) during 64-elem hfma2 accumulation. 2^-8 maps max
+                            // to 10.5 while keeping even min UE4M3 subnormals (2^-18) exact in FP16.
+                            let d0 = decode_ue4m3_v((dw >> sc_sh0) & splat(255)) * splat(0.00390625);
+                            let d1 = decode_ue4m3_v((dw >> sc_sh1) & splat(255)) * splat(0.00390625);
+                            let w0 = vgather_masked(pa_cur as ptr<u16>, o + b_c, m_all, 0 as u16) as vec<u32>;
+                            let w1 = vgather_masked((pa_cur + 16) as ptr<u16>, o + b_c, m_all, 0 as u16) as vec<u32>;
+                            let q00 = svload_at(lut16, (w0 >> nsh) & splat(15)) as vec<f32>;
+                            let q01 = svload_at(lut16, ((w0 >> splat(8)) >> nsh) & splat(15)) as vec<f32>;
+                            let q10 = svload_at(lut16, (w1 >> nsh) & splat(15)) as vec<f32>;
+                            let q11 = svload_at(lut16, ((w1 >> splat(8)) >> nsh) & splat(15)) as vec<f32>;
+                            let dst_lo = sm_a_off0 + splat((g * 4 + ri) * 288);
+                            svstore_at(sm_a, dst_lo,            pack_f16x2(q00 * d0, q01 * d0));
+                            svstore_at(sm_a, dst_lo + splat(16), pack_f16x2(q10 * d1, q11 * d1));
+                        }
+                    }
+                    pa_cur = pa_cur + 36;
                 } else {
                     let b_c = (st_c & splat(7)) << splat(1);
                     let nsh = (st_c & splat(8)) >> splat(1);
@@ -695,6 +767,12 @@ kernel mmi_fp16x2_w64_64x32(
         }
 
         // ---- Epilogue: scatter 4x4 FP32 outputs to ptr_c via sm_coff ----
+        if const QUANT == "nvfp4" {
+            c00 = c00 * splat(256.0); c01 = c01 * splat(256.0); c02 = c02 * splat(256.0); c03 = c03 * splat(256.0);
+            c10 = c10 * splat(256.0); c11 = c11 * splat(256.0); c12 = c12 * splat(256.0); c13 = c13 * splat(256.0);
+            c20 = c20 * splat(256.0); c21 = c21 * splat(256.0); c22 = c22 * splat(256.0); c23 = c23 * splat(256.0);
+            c30 = c30 * splat(256.0); c31 = c31 * splat(256.0); c32 = c32 * splat(256.0); c33 = c33 * splat(256.0);
+        }
         let r0 = splat(row_base + wid * 32) + lr;
         let r1 = r0 + splat(8);
         let r2 = r0 + splat(16);

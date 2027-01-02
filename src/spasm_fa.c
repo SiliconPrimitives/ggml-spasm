@@ -138,9 +138,12 @@ enum ggml_status op_flash_attn_ext_ex(
 
     if (use_gen_vec) {
         /* Fast tiled packed-FP16x2 FlashAttention-2 prefill (NVIDIA Turing W==32 & AMD GCN5 W==64, D <= 128) */
+        const bool bias_u32_ok = !has_bias || (
+            ((uint64_t)nq * bias_indices->nb[1] + (uint64_t)nkv * 4u <= (uint64_t)UINT32_MAX) &&
+            ((uint64_t)nq * bias_table->nb[2] + (uint64_t)bias_table->ne[0] * 4u <= (uint64_t)UINT32_MAX));
         const bool can_w32_prefill =
             (arch_is_nv(bctx->dev_ctx->arch) || arch_is_gcn5(bctx->dev_ctx->arch)) &&
-            !has_bias &&
+            bias_u32_ok &&
             nq >= 8u &&
             dk > 0u && dk <= 128u &&
             dv > 0u && dv <= 128u &&
@@ -153,16 +156,24 @@ enum ggml_status op_flash_attn_ext_ex(
         if (can_w32_prefill) {
             const bool is_d64 = (dk <= 64u && dv <= 64u);
             const bool is_f16 = (k_tid == 0 && v_tid == 0);
+            const bool is_q8  = (k_tid == 3 && v_tid == 3);
             const bool can_f16x2 = is_f16 &&
                 ((dk & 1u) == 0u) && ((dv & 1u) == 0u) &&
                 ((k->nb[1] & 3u) == 0u) && ((v->nb[1] & 3u) == 0u) &&
                 ((ka.ptr_k & 3u) == 0u) && ((ka.ptr_v & 3u) == 0u);
+            const bool can_q8_f16x2 = is_q8 &&
+                ((dk & 31u) == 0u) && ((dv & 31u) == 0u) &&
+                ((k->nb[1] & 1u) == 0u) && ((v->nb[1] & 1u) == 0u) &&
+                ((ka.ptr_k & 1u) == 0u) && ((ka.ptr_v & 1u) == 0u);
             struct spasm_kslot * kd = NULL;
             if (can_f16x2) {
-                const char * defs_h = is_d64 ? "D_HEAD=64" : "D_HEAD=128";
+                const char * defs_h = is_d64 ? "D_HEAD=64,KV_Q8=0" : "D_HEAD=128,KV_Q8=0";
                 kd = SPASM_KD(bctx, "fa_w32_prefill_f16", defs_h);
+            } else if (can_q8_f16x2) {
+                const char * defs_q8 = is_d64 ? "D_HEAD=64,KV_Q8=1" : "D_HEAD=128,KV_Q8=1";
+                kd = SPASM_KD(bctx, "fa_w32_prefill_f16", defs_q8);
             }
-            if (kd == NULL && arch_is_nv(bctx->dev_ctx->arch)) {
+            if (kd == NULL && !has_bias && arch_is_nv(bctx->dev_ctx->arch)) {
                 const char * defs = is_d64
                     ? (is_f16 ? "D_HEAD=64,KV_F16_ONLY=1"  : "D_HEAD=64,KV_F16_ONLY=0")
                     : (is_f16 ? "D_HEAD=128,KV_F16_ONLY=1" : "D_HEAD=128,KV_F16_ONLY=0");
@@ -180,12 +191,14 @@ enum ggml_status op_flash_attn_ext_ex(
         }
 
         struct spasm_kslot * kd_dec = SPASM_KD(bctx, "fa_gen", "IS_LARGE_D=0");
-        if (arch_is_gcn5(bctx->dev_ctx->arch) &&
-            !has_bias &&
-            k_tid == 0 && v_tid == 0 &&
+        if ((arch_is_gcn5(bctx->dev_ctx->arch) || arch_is_nv(bctx->dev_ctx->arch)) &&
+            ((k_tid == 0 && v_tid == 0) || (k_tid == 3 && v_tid == 3)) &&
             (flags & 4096u) == 0u &&
             ((dk == 64u && dv == 64u) || (dk == 128u && dv == 128u) || (dk == 256u && dv == 256u))) {
-            const char * defs_d = (dk == 64u) ? "D_HEAD=64" : (dk == 128u ? "D_HEAD=128" : "D_HEAD=256");
+            const bool is_q8_dec = (k_tid == 3);
+            const char * defs_d = is_q8_dec
+                ? ((dk == 64u) ? "D_HEAD=64,KV_Q8=1" : (dk == 128u ? "D_HEAD=128,KV_Q8=1" : "D_HEAD=256,KV_Q8=1"))
+                : ((dk == 64u) ? "D_HEAD=64,KV_Q8=0" : (dk == 128u ? "D_HEAD=128,KV_Q8=0" : "D_HEAD=256,KV_Q8=0"));
             struct spasm_kslot * kd_fast = SPASM_KD(bctx, "fa_w64_decode_f16", defs_d);
             if (kd_fast != NULL) {
                 kd_dec = kd_fast;

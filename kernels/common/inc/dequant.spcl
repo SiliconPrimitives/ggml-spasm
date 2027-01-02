@@ -60,6 +60,13 @@ fn decode_ue4m3(ue: u32) -> f32 {
     return d;
 }
 
+fn decode_ue4m3_v(ue: vec<u32>) -> vec<f32> {
+    let sub = ((ue & splat(7)) as vec<f32>) * splat(bitcast_f32(0x3a800000));
+    let nrm = bitcast_f32(splat(0x3b800000) + ((ue & splat(0x7f)) << splat(20)));
+    let d = select((ue & splat(0x78)) == splat(0), sub, nrm);
+    return select(ue == splat(0x7f), splat(0.0), d);
+}
+
 // Decode IQ4_NL / IQ4_XS nibble (0..15) LUT into shared i32[16].
 fn init_iq4nl_lut(lut: shared<i32>) {
     sstore(lut, 0, -127 as i32);  sstore(lut, 1, -104 as i32);

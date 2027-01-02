@@ -14,6 +14,7 @@
 //   Launch: grid = (ceil(nq / 32) * 256, hq, b), wg = (256, 1, 1).
 
 const D_HEAD: u32 = 128;
+const KV_Q8: u32 = 0;
 
 fn udiv_u32(num: u32, den: u32) -> u32 {
     let mut q = ((num as f32) * rcp(den as f32)) as u32;
@@ -179,8 +180,16 @@ kernel fa_w32_prefill_f16(
 
     let has_mask = (flags & 1) != 0;
     let has_softcap = (flags & 2) != 0;
+    let has_bias = (flags & 128) != 0;
     let q_f16 = (flags & 4096) != 0;
     let v_scale = splat(scale);
+    let mut p_bt_head = ptr_bias_tbl;
+    let mut p_bi_head = ptr_bias_idx;
+    if has_bias {
+        let row_b = ib * nq;
+        p_bt_head = byte_offset(ptr_bias_tbl, mul_wide(row_b, bt_nb2) + mul_wide(ihq, bt_nb1));
+        p_bi_head = byte_offset(ptr_bias_idx, mul_wide(row_b, bi_nb1));
+    }
 
     // 1. Collaboratively load & pre-scale Q tile (32 x D2 packed f16x2)
     if const W == 64 {
@@ -269,6 +278,10 @@ kernel fa_w32_prefill_f16(
     let rok1 = (rg0 + splat(1)) < splat(nq);
     let mo0 = select(rok0, rg0, splat(0)) * splat(m_nb1);
     let mo1 = select(rok1, rg0 + splat(1), splat(0)) * splat(m_nb1);
+    let bt_o0 = select(rok0, rg0, splat(0)) * splat(bt_nb2);
+    let bt_o1 = select(rok1, rg0 + splat(1), splat(0)) * splat(bt_nb2);
+    let bi_o0 = select(rok0, rg0, splat(0)) * splat(bi_nb1);
+    let bi_o1 = select(rok1, rg0 + splat(1), splat(0)) * splat(bi_nb1);
 
     // K staging coordinates: 256 threads x 2 iters = 64 rows x 8 f16x2 pairs/row
     let k_d2 = l & splat(7);   // 0..7
@@ -301,11 +314,24 @@ kernel fa_w32_prefill_f16(
             let d2_glb = splat(d2_blk) + k_d2;
             let d2_ok = d2_glb < splat(dk2);
             let d2_boff = d2_glb << splat(2);
+            let k_blk_boff = (d2_blk >> 4) * 34;
+            let k_q_off = splat(k_blk_boff + 2 + ((d2_blk & 15) << 1)) + (k_d2 << splat(1));
             @unroll for u in 0..2 {
                 let j_glb = splat(j_base + u * (W / 8)) + k_jbase_w;
                 let j_ok = j_glb < splat(nkv);
+                let ok = j_ok && d2_ok;
                 let safe_j = select(j_ok, j_glb, splat(0));
-                let kv = vgather_masked(pk_head as ptr<u32>, safe_j * splat(k_nb1) + d2_boff, j_ok && d2_ok, 0);
+                let row_off = safe_j * splat(k_nb1);
+                let mut kv = splat(0);
+                if const KV_Q8 != 0 {
+                    let d_f = vgather_masked(pk_head as ptr<f16>, row_off + splat(k_blk_boff), ok, 0.0);
+                    let w16 = vgather_masked(pk_head as ptr<u16>, row_off + k_q_off, ok, 0) as vec<u32>;
+                    let q_lo = ((((w16 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                    let q_hi = ((((w16 >> splat(8)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                    kv = pack_f16x2(q_lo * d_f, q_hi * d_f);
+                } else {
+                    kv = vgather_masked(pk_head as ptr<u32>, row_off + d2_boff, ok, 0);
+                }
                 svstore_at(sm_kv, k_sm_base + splat(u * (W / 8)), kv);
             }
             barrier();
@@ -414,6 +440,29 @@ kernel fa_w32_prefill_f16(
             s10 = select(jok0, s10, neg_inf); s11 = select(jok1, s11, neg_inf); s12 = select(jok2, s12, neg_inf); s13 = select(jok3, s13, neg_inf);
         }
 
+        if has_bias {
+            let j4_0 = j0 << splat(2); let j4_1 = j1 << splat(2);
+            let j4_2 = j2 << splat(2); let j4_3 = j3 << splat(2);
+            let ok00 = rok0 && jok0; let ok01 = rok0 && jok1; let ok02 = rok0 && jok2; let ok03 = rok0 && jok3;
+            let ok10 = rok1 && jok0; let ok11 = rok1 && jok1; let ok12 = rok1 && jok2; let ok13 = rok1 && jok3;
+            let i00 = vgather_masked(p_bi_head, bi_o0 + j4_0, ok00, 0);
+            let i01 = vgather_masked(p_bi_head, bi_o0 + j4_1, ok01, 0);
+            let i02 = vgather_masked(p_bi_head, bi_o0 + j4_2, ok02, 0);
+            let i03 = vgather_masked(p_bi_head, bi_o0 + j4_3, ok03, 0);
+            s00 = s00 + vgather_masked(p_bt_head, bt_o0 + (i00 << splat(2)), ok00, 0.0);
+            s01 = s01 + vgather_masked(p_bt_head, bt_o0 + (i01 << splat(2)), ok01, 0.0);
+            s02 = s02 + vgather_masked(p_bt_head, bt_o0 + (i02 << splat(2)), ok02, 0.0);
+            s03 = s03 + vgather_masked(p_bt_head, bt_o0 + (i03 << splat(2)), ok03, 0.0);
+            let i10 = vgather_masked(p_bi_head, bi_o1 + j4_0, ok10, 0);
+            let i11 = vgather_masked(p_bi_head, bi_o1 + j4_1, ok11, 0);
+            let i12 = vgather_masked(p_bi_head, bi_o1 + j4_2, ok12, 0);
+            let i13 = vgather_masked(p_bi_head, bi_o1 + j4_3, ok13, 0);
+            s10 = s10 + vgather_masked(p_bt_head, bt_o1 + (i10 << splat(2)), ok10, 0.0);
+            s11 = s11 + vgather_masked(p_bt_head, bt_o1 + (i11 << splat(2)), ok11, 0.0);
+            s12 = s12 + vgather_masked(p_bt_head, bt_o1 + (i12 << splat(2)), ok12, 0.0);
+            s13 = s13 + vgather_masked(p_bt_head, bt_o1 + (i13 << splat(2)), ok13, 0.0);
+        }
+
         let tm0 = reduce_max_16(max(max(s00, s01), max(s02, s03)));
         let tm1 = reduce_max_16(max(max(s10, s11), max(s12, s13)));
         let mn0 = max(m0, tm0);
@@ -449,6 +498,9 @@ kernel fa_w32_prefill_f16(
         while chunk < 64 {
             if const W == 64 {
                 if const D_HEAD == 128 {
+                    let v_boff = (l >> splat(4)) * splat(34);
+                    let v_qoff = v_boff + splat(2) + ((l & splat(15)) << splat(1));
+                    let vm = l < splat(dv2);
                     @unroll for v_i in 0..2 {
                         let v_loc = wid * 2 + v_i;
                         let v_glb = j_base + chunk + v_loc;
@@ -456,7 +508,15 @@ kernel fa_w32_prefill_f16(
                         let pv_row = byte_offset(pv_head, mul_wide(min(v_glb, nkv - 1), v_nb1));
                         let mut vv = splat(0);
                         if v_ok {
-                            vv = vload_masked(pv_row as ptr<u32>, l < splat(dv2), 0);
+                            if const KV_Q8 != 0 {
+                                let d_f = vgather_masked(pv_row as ptr<f16>, v_boff, vm, 0.0);
+                                let w16 = vgather_masked(pv_row as ptr<u16>, v_qoff, vm, 0) as vec<u32>;
+                                let q_lo = ((((w16 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                                let q_hi = ((((w16 >> splat(8)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                                vv = pack_f16x2(q_lo * d_f, q_hi * d_f);
+                            } else {
+                                vv = vload_masked(pv_row as ptr<u32>, vm, 0);
+                            }
                         }
                         svstore(sm_kv, v_loc * 64, vv);
                     }
@@ -467,7 +527,19 @@ kernel fa_w32_prefill_f16(
                     let v_glb = splat(j_base + chunk) + v_loc;
                     let v_ok = (v_glb < splat(nkv)) && (l32 < splat(dv2));
                     let safe_v = min(v_glb, splat(nkv - 1));
-                    let vv = vgather_masked(pv_head as ptr<u32>, safe_v * splat(v_nb1) + (l32 << splat(2)), v_ok, 0);
+                    let v_row_off = safe_v * splat(v_nb1);
+                    let mut vv = splat(0);
+                    if const KV_Q8 != 0 {
+                        let v_boff = (l32 >> splat(4)) * splat(34);
+                        let v_qoff = v_boff + splat(2) + ((l32 & splat(15)) << splat(1));
+                        let d_f = vgather_masked(pv_head as ptr<f16>, v_row_off + v_boff, v_ok, 0.0);
+                        let w16 = vgather_masked(pv_head as ptr<u16>, v_row_off + v_qoff, v_ok, 0) as vec<u32>;
+                        let q_lo = ((((w16 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                        let q_hi = ((((w16 >> splat(8)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                        vv = pack_f16x2(q_lo * d_f, q_hi * d_f);
+                    } else {
+                        vv = vgather_masked(pv_head as ptr<u32>, v_row_off + (l32 << splat(2)), v_ok, 0);
+                    }
                     svstore_at(sm_kv, (v_loc << splat(5)) + l32, vv);
                 }
             } else {
@@ -477,8 +549,19 @@ kernel fa_w32_prefill_f16(
                 @unroll for d2_off in 0..(D_HEAD / 2) step 32 {
                     let mut vv = splat(0);
                     if v_ok {
-                        let m = (splat(d2_off) + l) < splat(dv2);
-                        vv = vload_masked((pv_row as ptr<u32>) + d2_off, m, 0);
+                        let d2 = splat(d2_off) + l;
+                        let m = d2 < splat(dv2);
+                        if const KV_Q8 != 0 {
+                            let v_boff = (d2 >> splat(4)) * splat(34);
+                            let v_qoff = v_boff + splat(2) + ((d2 & splat(15)) << splat(1));
+                            let d_f = vgather_masked(pv_row as ptr<f16>, v_boff, m, 0.0);
+                            let w16 = vgather_masked(pv_row as ptr<u16>, v_qoff, m, 0) as vec<u32>;
+                            let q_lo = ((((w16 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                            let q_hi = ((((w16 >> splat(8)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                            vv = pack_f16x2(q_lo * d_f, q_hi * d_f);
+                        } else {
+                            vv = vload_masked((pv_row as ptr<u32>) + d2_off, m, 0);
+                        }
                     }
                     svstore(sm_kv, wid * (D_HEAD / 2) + d2_off, vv);
                 }

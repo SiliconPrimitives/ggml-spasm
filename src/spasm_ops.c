@@ -2063,7 +2063,8 @@ enum ggml_status op_situ_f32(
     }
     uint64_t ptr_qs = 0u;
     uint64_t ptr_ds = 0u;
-    const bool want_q8 = (dst->ne[0] >= 32 && (dst->ne[0] % 32) == 0 &&
+    const bool want_q8 = (arch_is_rdna(bctx->dev_ctx->arch) || arch_has_gpu_dot4(bctx->dev_ctx->arch)) &&
+                         (dst->ne[0] >= 32 && (dst->ne[0] % 32) == 0 &&
                           dst->ne[1] >= 1 && dst->ne[2] >= 1 && dst->ne[2] <= 16 &&
                           dst->ne[3] == 1 && ggml_is_contiguous(dst));
     if (want_q8) {

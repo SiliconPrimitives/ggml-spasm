@@ -401,6 +401,8 @@ static struct spasm_kslot * select_w64_mmi_gemv_kernel(
         case GGML_TYPE_IQ4_XS: return ((K & 255) == 0) ? SPASM_KD(bctx, "mmi_f32_w64_gemv", "QUANT=iq4_xs") : NULL;
         case GGML_TYPE_Q8_0:   return ((K &  31) == 0) ? SPASM_KD(bctx, "mmi_f32_w64_gemv", "QUANT=q8_0")   : NULL;
         case GGML_TYPE_Q4_0:   return ((K &  31) == 0) ? SPASM_KD(bctx, "mmi_f32_w64_gemv", "QUANT=q4_0")   : NULL;
+        case GGML_TYPE_MXFP4:  return ((K &  31) == 0) ? SPASM_KD(bctx, "mmi_f32_w64_gemv", "QUANT=mxfp4")  : NULL;
+        case GGML_TYPE_NVFP4:  return ((K &  63) == 0) ? SPASM_KD(bctx, "mmi_f32_w64_gemv", "QUANT=nvfp4")  : NULL;
         default: return NULL;
     }
 }
@@ -417,6 +419,8 @@ static struct spasm_kslot * select_w64_mmi_64x32_kernel(
         case GGML_TYPE_IQ4_XS: return ((K & 255) == 0) ? SPASM_KD(bctx, "mmi_fp16x2_w64_64x32", "QUANT=iq4_xs") : NULL;
         case GGML_TYPE_Q8_0:   return ((K &  63) == 0) ? SPASM_KD(bctx, "mmi_fp16x2_w64_64x32", "QUANT=q8_0")   : NULL;
         case GGML_TYPE_Q4_0:   return ((K &  63) == 0) ? SPASM_KD(bctx, "mmi_fp16x2_w64_64x32", "QUANT=q4_0")   : NULL;
+        case GGML_TYPE_MXFP4:  return ((K &  63) == 0) ? SPASM_KD(bctx, "mmi_fp16x2_w64_64x32", "QUANT=mxfp4")  : NULL;
+        case GGML_TYPE_NVFP4:  return ((K &  63) == 0) ? SPASM_KD(bctx, "mmi_fp16x2_w64_64x32", "QUANT=nvfp4")  : NULL;
         default: return NULL;
     }
 }
@@ -433,6 +437,8 @@ static struct spasm_kslot * select_w32_mmi_q8_1_grp_kernel(
         case GGML_TYPE_IQ4_XS: return ((K & 255) == 0) ? SPASM_KD(bctx, "mmi_q8_1_w32_grp", "QUANT=iq4_xs") : NULL;
         case GGML_TYPE_Q8_0:   return ((K &  31) == 0) ? SPASM_KD(bctx, "mmi_q8_1_w32_grp", "QUANT=q8_0")   : NULL;
         case GGML_TYPE_Q4_0:   return ((K &  31) == 0) ? SPASM_KD(bctx, "mmi_q8_1_w32_grp", "QUANT=q4_0")   : NULL;
+        case GGML_TYPE_MXFP4:  return ((K &  31) == 0) ? SPASM_KD(bctx, "mmi_q8_1_w32_grp", "QUANT=mxfp4")  : NULL;
+        case GGML_TYPE_NVFP4:  return ((K &  63) == 0) ? SPASM_KD(bctx, "mmi_q8_1_w32_grp", "QUANT=nvfp4")  : NULL;
         default: return NULL;
     }
 }
