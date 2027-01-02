@@ -293,6 +293,24 @@ fn mxfp4_scale(e: u32) -> f32 {
     return d_s;
 }
 
+fn mmi_eval_nvfp4_8elem(
+    raw: vec<u32>,
+    d: vec<f32>,
+    b_lo0: vec<f32>, b_lo1: vec<f32>, b_lo2: vec<f32>, b_lo3: vec<f32>,
+    b_hi0: vec<f32>, b_hi1: vec<f32>, b_hi2: vec<f32>, b_hi3: vec<f32>,
+    acc: vec<f32>,
+) -> vec<f32> {
+    let dot_lo = fma(decode_fp4_v(raw & splat(15)), b_lo0,
+                 fma(decode_fp4_v((raw >> splat(8)) & splat(15)), b_lo1,
+                 fma(decode_fp4_v((raw >> splat(16)) & splat(15)), b_lo2,
+                     decode_fp4_v((raw >> splat(24)) & splat(15)) * b_lo3)));
+    let dot_hi = fma(decode_fp4_v((raw >> splat(4)) & splat(15)), b_hi0,
+                 fma(decode_fp4_v((raw >> splat(12)) & splat(15)), b_hi1,
+                 fma(decode_fp4_v((raw >> splat(20)) & splat(15)), b_hi2,
+                     decode_fp4_v(raw >> splat(28)) * b_hi3)));
+    return fma(dot_lo + dot_hi, d, acc);
+}
+
 @waves(4)
 kernel mmi_f32_w64_gemv(
     ptr_a: ptr<u8>,
@@ -309,13 +327,12 @@ kernel mmi_f32_w64_gemv(
     m: u32,
     ids_nb1: u32,
     ptr_ids: ptr<i32>,
-    pad0: u32,
-    pad1: u32,
+    ptr_wscale: ptr<f32>,
 ) {
     if const W == 64 {
         shared lut16: [i32; 16];
         let wid = wave_id();
-        if const (QUANT == "iq4_xs") || (QUANT == "mxfp4") || (QUANT == "nvfp4") {
+        if const (QUANT == "iq4_xs") || (QUANT == "mxfp4") {
             if wid == 0 {
                 if const QUANT == "iq4_xs" {
                     init_iq4nl_lut(lut16);
@@ -874,13 +891,28 @@ kernel mmi_f32_w64_gemv(
                     }
                 }
             } else if const QUANT == "nvfp4" {
-                // NVFP4 (36B / 64 elems: u8[4] ue4m3 scales + u8[32] qs = 4 sub-blocks of 16 elems)
+                // NVFP4 (36B / 64 elems: u8[4] ue4m3 scales + u8[32] qs = 8 u32 words)
+                // Main loop: 8 blocks = 512 elems = 288B per iter (coalesced u32 weight loads + 1 u8 scale/lane, zero LDS LUT!)
                 let n_b64 = k >> 6;
-                let sub = l >> splat(4);                      // 0..3
-                let j = l & splat(15);                        // 0..15
-                let b_idx = splat(4) + (sub << splat(3)) + (j & splat(7));
-                let nib_sh = (j >> splat(3)) << splat(2);     // 0 or 4
-                let sc_sh = sub << splat(3);                  // 0, 8, 16, 24
+                let blk_in = l >> splat(3);                   // 0..7
+                let w_in = l & splat(7);                      // 0..7
+                let sub8 = w_in >> splat(1);                  // 0..3
+                let half4 = w_in & splat(1);                  // 0 or 1
+                let q_off8 = blk_in * splat(36) + splat(4) + (w_in << splat(2));
+                let sc_off8 = blk_in * splat(36) + sub8;
+                let e_lo8 = ((blk_in << splat(6)) + (sub8 << splat(4)) + (half4 << splat(2))) << splat(2);
+
+                // Tail 1-block (64 elems) coordinates
+                let sub1 = l >> splat(4);                     // 0..3
+                let j1 = l & splat(15);                       // 0..15
+                let b_idx1 = splat(4) + (sub1 << splat(3)) + (j1 & splat(7));
+                let nib_sh1 = (j1 >> splat(3)) << splat(2);   // 0 or 4
+                let sc_sh1 = sub1 << splat(3);                // 0, 8, 16, 24
+
+                let mut wsc: f32 = 1.0;
+                if !is_null(ptr_wscale) {
+                    wsc = load(ptr_wscale + (eid as u32));
+                }
 
                 if row0 + 4 <= m {
                     let mut p0 = byte_offset(pa_head, mul_wide(row0, nb01));
@@ -889,48 +921,112 @@ kernel mmi_f32_w64_gemv(
                     let mut p3 = byte_offset(p2, nb01);
                     let mut acc0 = splat(0.0); let mut acc1 = splat(0.0);
                     let mut acc2 = splat(0.0); let mut acc3 = splat(0.0);
-                    for blk in 0..n_b64 {
-                        let bv = vload(pb_col + blk * 64);
-                        let dw0 = load(p0 as ptr<u32>);
-                        let dw1 = load(p1 as ptr<u32>);
-                        let dw2 = load(p2 as ptr<u32>);
-                        let dw3 = load(p3 as ptr<u32>);
-                        let r0 = vgather_masked(p0, b_idx, m_all, 0) as vec<u32>;
-                        let r1 = vgather_masked(p1, b_idx, m_all, 0) as vec<u32>;
-                        let r2 = vgather_masked(p2, b_idx, m_all, 0) as vec<u32>;
-                        let r3 = vgather_masked(p3, b_idx, m_all, 0) as vec<u32>;
-                        let d0 = decode_ue4m3_v((splat(dw0) >> sc_sh) & splat(255));
-                        let d1 = decode_ue4m3_v((splat(dw1) >> sc_sh) & splat(255));
-                        let d2 = decode_ue4m3_v((splat(dw2) >> sc_sh) & splat(255));
-                        let d3 = decode_ue4m3_v((splat(dw3) >> sc_sh) & splat(255));
-                        let q0 = svload_at(lut16, (r0 >> nib_sh) & splat(15)) as vec<f32>;
-                        let q1 = svload_at(lut16, (r1 >> nib_sh) & splat(15)) as vec<f32>;
-                        let q2 = svload_at(lut16, (r2 >> nib_sh) & splat(15)) as vec<f32>;
-                        let q3 = svload_at(lut16, (r3 >> nib_sh) & splat(15)) as vec<f32>;
-                        acc0 = fma(q0 * d0, bv, acc0);
-                        acc1 = fma(q1 * d1, bv, acc1);
-                        acc2 = fma(q2 * d2, bv, acc2);
-                        acc3 = fma(q3 * d3, bv, acc3);
-                        p0 = p0 + 36; p1 = p1 + 36; p2 = p2 + 36; p3 = p3 + 36;
+                    let mut pb_k = pb_col;
+                    let mut blk: u32 = 0;
+
+                    while blk + 8 <= n_b64 {
+                        let (b_lo0, b_lo1, b_lo2, b_lo3) = vgather4_masked(pb_k,     e_lo8, m_all, 0.0);
+                        let (b_hi0, b_hi1, b_hi2, b_hi3) = vgather4_masked(pb_k + 8, e_lo8, m_all, 0.0);
+                        let raw0 = vgather_masked(p0 as ptr<u32>, q_off8, m_all, 0);
+                        let raw1 = vgather_masked(p1 as ptr<u32>, q_off8, m_all, 0);
+                        let raw2 = vgather_masked(p2 as ptr<u32>, q_off8, m_all, 0);
+                        let raw3 = vgather_masked(p3 as ptr<u32>, q_off8, m_all, 0);
+                        let sc0 = vgather_masked(p0, sc_off8, m_all, 0) as vec<u32>;
+                        let sc1 = vgather_masked(p1, sc_off8, m_all, 0) as vec<u32>;
+                        let sc2 = vgather_masked(p2, sc_off8, m_all, 0) as vec<u32>;
+                        let sc3 = vgather_masked(p3, sc_off8, m_all, 0) as vec<u32>;
+
+                        acc0 = mmi_eval_nvfp4_8elem(raw0, decode_ue4m3_v(sc0), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc0);
+                        acc1 = mmi_eval_nvfp4_8elem(raw1, decode_ue4m3_v(sc1), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc1);
+                        acc2 = mmi_eval_nvfp4_8elem(raw2, decode_ue4m3_v(sc2), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc2);
+                        acc3 = mmi_eval_nvfp4_8elem(raw3, decode_ue4m3_v(sc3), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc3);
+
+                        p0 = p0 + 288; p1 = p1 + 288; p2 = p2 + 288; p3 = p3 + 288;
+                        pb_k = pb_k + 512;
+                        blk = blk + 8;
                     }
-                    store(pc, reduce_sum(acc0)); store(pc + 1, reduce_sum(acc1));
-                    store(pc + 2, reduce_sum(acc2)); store(pc + 3, reduce_sum(acc3));
+                    if blk + 4 <= n_b64 {
+                        let (b_lo0, b_lo1, b_lo2, b_lo3) = vgather4_masked(pb_k,     e_lo8, lo32, 0.0);
+                        let (b_hi0, b_hi1, b_hi2, b_hi3) = vgather4_masked(pb_k + 8, e_lo8, lo32, 0.0);
+                        let raw0 = vgather_masked(p0 as ptr<u32>, q_off8, lo32, 0);
+                        let raw1 = vgather_masked(p1 as ptr<u32>, q_off8, lo32, 0);
+                        let raw2 = vgather_masked(p2 as ptr<u32>, q_off8, lo32, 0);
+                        let raw3 = vgather_masked(p3 as ptr<u32>, q_off8, lo32, 0);
+                        let sc0 = vgather_masked(p0, sc_off8, lo32, 0) as vec<u32>;
+                        let sc1 = vgather_masked(p1, sc_off8, lo32, 0) as vec<u32>;
+                        let sc2 = vgather_masked(p2, sc_off8, lo32, 0) as vec<u32>;
+                        let sc3 = vgather_masked(p3, sc_off8, lo32, 0) as vec<u32>;
+
+                        acc0 = mmi_eval_nvfp4_8elem(raw0, decode_ue4m3_v(sc0), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc0);
+                        acc1 = mmi_eval_nvfp4_8elem(raw1, decode_ue4m3_v(sc1), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc1);
+                        acc2 = mmi_eval_nvfp4_8elem(raw2, decode_ue4m3_v(sc2), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc2);
+                        acc3 = mmi_eval_nvfp4_8elem(raw3, decode_ue4m3_v(sc3), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc3);
+
+                        p0 = p0 + 144; p1 = p1 + 144; p2 = p2 + 144; p3 = p3 + 144;
+                        pb_k = pb_k + 256;
+                        blk = blk + 4;
+                    }
+                    while blk < n_b64 {
+                        let bv = vload(pb_k);
+                        let dw0 = load(p0 as ptr<u32>); let dw1 = load(p1 as ptr<u32>);
+                        let dw2 = load(p2 as ptr<u32>); let dw3 = load(p3 as ptr<u32>);
+                        let r0 = vgather_masked(p0, b_idx1, m_all, 0) as vec<u32>;
+                        let r1 = vgather_masked(p1, b_idx1, m_all, 0) as vec<u32>;
+                        let r2 = vgather_masked(p2, b_idx1, m_all, 0) as vec<u32>;
+                        let r3 = vgather_masked(p3, b_idx1, m_all, 0) as vec<u32>;
+                        let d0 = decode_ue4m3_v((splat(dw0) >> sc_sh1) & splat(255));
+                        let d1 = decode_ue4m3_v((splat(dw1) >> sc_sh1) & splat(255));
+                        let d2 = decode_ue4m3_v((splat(dw2) >> sc_sh1) & splat(255));
+                        let d3 = decode_ue4m3_v((splat(dw3) >> sc_sh1) & splat(255));
+                        acc0 = fma(decode_fp4_v((r0 >> nib_sh1) & splat(15)) * d0, bv, acc0);
+                        acc1 = fma(decode_fp4_v((r1 >> nib_sh1) & splat(15)) * d1, bv, acc1);
+                        acc2 = fma(decode_fp4_v((r2 >> nib_sh1) & splat(15)) * d2, bv, acc2);
+                        acc3 = fma(decode_fp4_v((r3 >> nib_sh1) & splat(15)) * d3, bv, acc3);
+                        p0 = p0 + 36; p1 = p1 + 36; p2 = p2 + 36; p3 = p3 + 36;
+                        pb_k = pb_k + 64;
+                        blk = blk + 1;
+                    }
+                    store(pc,     reduce_sum(acc0) * wsc); store(pc + 1, reduce_sum(acc1) * wsc);
+                    store(pc + 2, reduce_sum(acc2) * wsc); store(pc + 3, reduce_sum(acc3) * wsc);
                 } else {
                     for r in 0..4 {
                         let row = row0 + r;
                         if row < m {
                             let mut p0 = byte_offset(pa_head, mul_wide(row, nb01));
                             let mut acc = splat(0.0);
-                            for blk in 0..n_b64 {
-                                let bv = vload(pb_col + blk * 64);
-                                let dw0 = load(p0 as ptr<u32>);
-                                let r0 = vgather_masked(p0, b_idx, m_all, 0) as vec<u32>;
-                                let d0 = decode_ue4m3_v((splat(dw0) >> sc_sh) & splat(255));
-                                let q0 = svload_at(lut16, (r0 >> nib_sh) & splat(15)) as vec<f32>;
-                                acc = fma(q0 * d0, bv, acc);
-                                p0 = p0 + 36;
+                            let mut pb_k = pb_col;
+                            let mut blk: u32 = 0;
+                            while blk + 8 <= n_b64 {
+                                let (b_lo0, b_lo1, b_lo2, b_lo3) = vgather4_masked(pb_k,     e_lo8, m_all, 0.0);
+                                let (b_hi0, b_hi1, b_hi2, b_hi3) = vgather4_masked(pb_k + 8, e_lo8, m_all, 0.0);
+                                let raw0 = vgather_masked(p0 as ptr<u32>, q_off8, m_all, 0);
+                                let sc0 = vgather_masked(p0, sc_off8, m_all, 0) as vec<u32>;
+                                acc = mmi_eval_nvfp4_8elem(raw0, decode_ue4m3_v(sc0), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc);
+                                p0 = p0 + 288;
+                                pb_k = pb_k + 512;
+                                blk = blk + 8;
                             }
-                            store(pc + r, reduce_sum(acc));
+                            if blk + 4 <= n_b64 {
+                                let (b_lo0, b_lo1, b_lo2, b_lo3) = vgather4_masked(pb_k,     e_lo8, lo32, 0.0);
+                                let (b_hi0, b_hi1, b_hi2, b_hi3) = vgather4_masked(pb_k + 8, e_lo8, lo32, 0.0);
+                                let raw0 = vgather_masked(p0 as ptr<u32>, q_off8, lo32, 0);
+                                let sc0 = vgather_masked(p0, sc_off8, lo32, 0) as vec<u32>;
+                                acc = mmi_eval_nvfp4_8elem(raw0, decode_ue4m3_v(sc0), b_lo0, b_lo1, b_lo2, b_lo3, b_hi0, b_hi1, b_hi2, b_hi3, acc);
+                                p0 = p0 + 144;
+                                pb_k = pb_k + 256;
+                                blk = blk + 4;
+                            }
+                            while blk < n_b64 {
+                                let bv = vload(pb_k);
+                                let dw0 = load(p0 as ptr<u32>);
+                                let r0 = vgather_masked(p0, b_idx1, m_all, 0) as vec<u32>;
+                                let d0 = decode_ue4m3_v((splat(dw0) >> sc_sh1) & splat(255));
+                                acc = fma(decode_fp4_v((r0 >> nib_sh1) & splat(15)) * d0, bv, acc);
+                                p0 = p0 + 36;
+                                pb_k = pb_k + 64;
+                                blk = blk + 1;
+                            }
+                            store(pc + r, reduce_sum(acc) * wsc);
                         }
                     }
                 }

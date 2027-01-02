@@ -3637,9 +3637,14 @@ static bool can_fuse_top_k_mask_fa(
     const struct ggml_tensor * tkm,
     int * out_fa_idx
 ) {
+    const bool has_sparse_wmma =
+        SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1") != NULL &&
+        SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") != NULL;
+    const bool has_sparse_w32 =
+        arch_is_nv(bctx->dev_ctx->arch) &&
+        SPASM_KD(bctx, "fa_gqa_sparse_f16", "D_HEAD=256,KV_Q8=1") != NULL;
     if (!SPASM_K(bctx, "fa_top_k_to_idx") ||
-        !SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=0,FA_F16_ONLY=0,FA_SPARSE=1") ||
-        !SPASM_KD(bctx, "fa_gqa_wmma", "FA_IS_512=1,FA_F16_ONLY=0,FA_SPARSE=1") ||
+        (!has_sparse_wmma && !has_sparse_w32) ||
         !tkm || (tkm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         tkm->type != GGML_TYPE_F16 ||
         ref_table_get(bctx, tkm) != 1) {
@@ -3706,14 +3711,21 @@ static bool can_fuse_top_k_mask_fa(
             const uint32_t rk2 = (uint32_t)(q->ne[2] / k->ne[2]);
             const uint32_t rv2 = (uint32_t)(q->ne[2] / v->ne[2]);
             const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
-            const bool k_ok = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0);
-            const bool v_ok = (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0);
+            const bool k_ok = has_sparse_wmma
+                ? (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0)
+                : ((k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && k->type == v->type);
+            const bool v_ok = has_sparse_wmma
+                ? (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0)
+                : (v->type == k->type);
+            const bool d_ok = has_sparse_wmma
+                ? (dk <= 512u && dv <= 512u && (dk % 16u) == 0u && (dv % 32u) == 0u)
+                : ((dk == 64u && dv == 64u) || (dk == 128u && dv == 128u) || (dk == 256u && dv == 256u));
             const bool nq_ok = (nq == 1u) || (nq >= 1u && blocks == NULL && extra == NULL);
-            const uint32_t sparse_tiles_per_kv = (rk2 + 15u) / 16u;
+            const uint32_t sparse_tiles_per_kv = has_sparse_wmma ? ((rk2 + 15u) / 16u) : ((rk2 + 7u) / 8u);
             const uint64_t sparse_y_groups_64  = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sparse_tiles_per_kv;
             const uint64_t idx_bytes_64 = (((uint64_t)tkm->ne[3] * (uint64_t)nq * (uint64_t)n_kv_max * 4u) + 255u) & ~(uint64_t)255u;
 
-            if (!k_ok || !v_ok || q->type != GGML_TYPE_F32 ||
+            if (!k_ok || !v_ok || !d_ok || q->type != GGML_TYPE_F32 ||
                 !nq_ok ||
                 (uint32_t)tkm->ne[0] != nkv || (uint32_t)tkm->ne[1] < nq ||
                 (uint32_t)keep->ne[0] != nkv || (keep->ne[1] != 1 && (uint32_t)keep->ne[1] < nq) ||
@@ -3721,7 +3733,6 @@ static bool can_fuse_top_k_mask_fa(
                 max_emitted > (uint64_t)n_kv_max ||
                 rk2 != rv2 || rk2 < 1u ||
                 sparse_y_groups_64 == 0u || sparse_y_groups_64 > 65535u || b > 65535u ||
-                dk > 512u || dv > 512u || (dk % 16u) != 0u || (dv % 32u) != 0u ||
                 ((k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (dk % 32u) != 0u) ||
                 ((v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) && (dv % 32u) != 0u) ||
                 ((uint64_t)nkv * k->nb[1] > (uint64_t)UINT32_MAX) ||

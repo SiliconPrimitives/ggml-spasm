@@ -34,7 +34,7 @@ kernel mmi_q8_1_w32_grp(
     b_ne1: u32,
     b_col_stride: u32,
     pad0: u32,
-    pad1: u32,
+    ptr_wscale: ptr<f32>,
 ) {
     if const HAS_DOT4 && (W == 32) {
         shared sm_a: [u32; 768];      // 64 rows x 12 u32 (3.0 KiB, 0-bc LDS.128)
@@ -664,6 +664,15 @@ kernel mmi_q8_1_w32_grp(
         }
 
         // ---- 4. Epilogue: scatter 4x4 FP32 outputs to ptr_c via sm_coff ----
+        if const QUANT == "nvfp4" {
+            if !is_null(ptr_wscale) {
+                let vsc = splat(load(ptr_wscale + eid));
+                c00 = c00 * vsc; c01 = c01 * vsc; c02 = c02 * vsc; c03 = c03 * vsc;
+                c10 = c10 * vsc; c11 = c11 * vsc; c12 = c12 * vsc; c13 = c13 * vsc;
+                c20 = c20 * vsc; c21 = c21 * vsc; c22 = c22 * vsc; c23 = c23 * vsc;
+                c30 = c30 * vsc; c31 = c31 * vsc; c32 = c32 * vsc; c33 = c33 * vsc;
+            }
+        }
         let r0 = splat(row_base + wid * 16) + lr;
         let r1 = r0 + splat(4);
         let r2 = r0 + splat(8);

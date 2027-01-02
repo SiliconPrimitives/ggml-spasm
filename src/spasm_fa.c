@@ -136,8 +136,230 @@ enum ggml_status op_flash_attn_ext_ex(
         );
     }
 
+    const uint32_t rk2 = ka.rk2;
+    const uint32_t rv2 = ka.rv2;
+    const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
+
+    int32_t n_kv_max_i32 = 0;
+    if (mask) {
+        memcpy(&n_kv_max_i32, (const int32_t *)dst->op_params + 4, sizeof(int32_t));
+    }
+    uint32_t n_kv_max = (mask && n_kv_max_i32 > 0) ? (uint32_t)n_kv_max_i32 : 0u;
+    if (n_kv_max == 0u) {
+        const struct ggml_tensor * tkm_meta = fused_tkm;
+        if (tkm_meta == NULL && mask != NULL) {
+            const struct ggml_tensor * m_base = mask;
+            while (m_base->op == GGML_OP_RESHAPE && m_base->src[0] != NULL) {
+                m_base = m_base->src[0];
+            }
+            if (m_base->op == GGML_OP_TOP_K_MASK) {
+                tkm_meta = m_base;
+            }
+        }
+        if (tkm_meta != NULL && tkm_meta->src[1] != NULL) {
+            const uint64_t n_blk_f = tkm_meta->src[3] ? (uint64_t)tkm_meta->src[3]->ne[0] : 1u;
+            const uint64_t n_ext_f = tkm_meta->src[4] ? (uint64_t)tkm_meta->src[4]->ne[0] : 0u;
+            const uint64_t em_f    = (uint64_t)tkm_meta->src[1]->ne[0] * n_blk_f + n_ext_f;
+            if (em_f > 0u && em_f <= (uint64_t)UINT32_MAX) {
+                n_kv_max = (uint32_t)em_f;
+            }
+        }
+    }
+
     if (use_gen_vec) {
-        /* Fast tiled packed-FP16x2 FlashAttention-2 prefill (NVIDIA Turing W==32 & AMD GCN5 W==64, D <= 128) */
+        /* Sparse-KV compacted GQA-8 path for Warp32 GPUs (NVIDIA Turing sm75, prefill & decode) */
+        const uint32_t sp_w32_tiles = (rk2 + 7u) / 8u;
+        const uint64_t sp_w32_y64   = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sp_w32_tiles;
+        const bool can_sparse_w32 =
+            arch_is_nv(bctx->dev_ctx->arch) &&
+            SPASM_K(bctx, "fa_sparse_compact") != NULL &&
+            mask != NULL && n_kv_max > 0u &&
+            max_bias == 0.0f && logit_softcap == 0.0f && !has_bias && !q_f16 &&
+            mask->type == GGML_TYPE_F16 &&
+            (uint32_t)mask->ne[0] == nkv && (uint32_t)mask->ne[1] >= nq && mask->ne[2] == 1 &&
+            nkv >= 4096u && (uint64_t)nkv >= 2u * (uint64_t)n_kv_max &&
+            ((k_tid == 0 && v_tid == 0) || (k_tid == 3 && v_tid == 3)) &&
+            ((dk == 64u && dv == 64u) || (dk == 128u && dv == 128u) || (dk == 256u && dv == 256u)) &&
+            rk2 == rv2 && rk2 >= 1u &&
+            sp_w32_y64 > 0u && sp_w32_y64 <= 65535u && b <= 65535u &&
+            ((uint64_t)nq * 256u <= (uint64_t)UINT32_MAX);
+        if (can_sparse_w32) {
+            const bool is_q8_sp = (k_tid == 3);
+            const char * defs_sp = is_q8_sp
+                ? ((dk == 64u) ? "D_HEAD=64,KV_Q8=1" : (dk == 128u ? "D_HEAD=128,KV_Q8=1" : "D_HEAD=256,KV_Q8=1"))
+                : ((dk == 64u) ? "D_HEAD=64,KV_Q8=0" : (dk == 128u ? "D_HEAD=128,KV_Q8=0" : "D_HEAD=256,KV_Q8=0"));
+            struct spasm_kslot * sp_kern = SPASM_KD(bctx, "fa_gqa_sparse_f16", defs_sp);
+            if (sp_kern != NULL) {
+                const uint32_t sp_y_groups = (uint32_t)sp_w32_y64;
+                const uint64_t base_wgs = (uint64_t)sp_y_groups * (uint64_t)b;
+                const uint64_t idx_bytes_64 = (((uint64_t)ka.bm * (uint64_t)nq * (uint64_t)n_kv_max * 4u) + 255u) & ~(uint64_t)255u;
+
+                uint32_t n_splits = 1u;
+                if (n_kv_max >= 256u && base_wgs < 64u) {
+                    const uint32_t target_wgs = 128u;
+                    uint32_t max_by_kv = n_kv_max / 64u;
+                    if (max_by_kv > 32u) max_by_kv = 32u;
+                    n_splits = (uint32_t)((target_wgs + base_wgs - 1u) / base_wgs);
+                    if (n_splits > max_by_kv) n_splits = max_by_kv;
+                    if (n_splits < 2u) n_splits = 1u;
+                }
+                uint32_t split_kv = n_kv_max;
+                const uint32_t partial_bytes = 1040u;
+                uint64_t part_bytes_64 = 0u;
+                if (n_splits > 1u && (uint64_t)n_splits * 128u <= (uint64_t)UINT32_MAX) {
+                    split_kv = (((n_kv_max + n_splits - 1u) / n_splits) + 3u) & ~3u;
+                    n_splits = (n_kv_max + split_kv - 1u) / split_kv;
+                    if (n_splits > 1u) {
+                        part_bytes_64 = (uint64_t)nq * (uint64_t)hq * (uint64_t)b * (uint64_t)n_splits * (uint64_t)partial_bytes;
+                    } else {
+                        split_kv = n_kv_max;
+                    }
+                } else {
+                    n_splits = 1u;
+                }
+                if (idx_bytes_64 + part_bytes_64 > (64u << 20)) {
+                    n_splits = 1u;
+                    split_kv = n_kv_max;
+                    part_bytes_64 = 0u;
+                }
+                const uint64_t total_scratch_64 = idx_bytes_64 + part_bytes_64;
+                if (total_scratch_64 <= (64u << 20) && claim_q8_1_scratch(bctx, (size_t)total_scratch_64)) {
+                    bctx->q8_1_valid = false;
+                    bctx->moe_tiles_valid = false;
+                    const uint64_t idx_va = bctx->q8_1_scratch_va;
+                    enum ggml_status st;
+                    struct ka_flash_attn ka_sp = ka;
+                    if (fused_tkm != NULL && SPASM_K(bctx, "fa_top_k_to_idx") != NULL) {
+                        const struct ggml_tensor * keep   = fused_tkm->src[0];
+                        const struct ggml_tensor * top_k  = fused_tkm->src[1];
+                        const struct ggml_tensor * score  = fused_tkm->src[2];
+                        const struct ggml_tensor * blocks = fused_tkm->src[3];
+                        const struct ggml_tensor * extra  = fused_tkm->src[4];
+                        const uint32_t n_top   = (uint32_t)top_k->ne[0];
+                        const uint32_t n_blk   = blocks ? (uint32_t)blocks->ne[0] : 1u;
+                        const uint32_t n_pick  = blocks ? (uint32_t)blocks->ne[1] : (score ? (uint32_t)score->ne[0] : nkv);
+                        const uint32_t n_extra = extra ? (uint32_t)extra->ne[0] : 0u;
+                        uint32_t keep_all_finite = 0u;
+                        if (keep->op == GGML_OP_FILL) {
+                            float fval = 0.0f;
+                            memcpy(&fval, keep->op_params, sizeof(float));
+                            if (isfinite(fval)) {
+                                keep_all_finite = 1u;
+                            }
+                        }
+                        const uint32_t keep_m_nb1 = (keep->ne[1] == 1) ? 0u : (uint32_t)keep->nb[1];
+                        const uint32_t keep_m_nb2 = (keep->ne[2] == 1) ? 0u : (uint32_t)keep->nb[2];
+                        const uint32_t keep_m_nb3 = (keep->ne[3] == 1) ? 0u : (uint32_t)keep->nb[3];
+                        struct ka_fa_top_k_to_idx ka_tki = {
+                            .ptr_mask        = tensor_va(keep),
+                            .ptr_topk        = tensor_va(top_k),
+                            .ptr_score       = score  ? tensor_va(score)  : 0u,
+                            .ptr_blocks      = blocks ? tensor_va(blocks) : 0u,
+                            .ptr_extra       = extra  ? tensor_va(extra)  : 0u,
+                            .ptr_idx         = idx_va,
+                            .n_kv            = nkv,
+                            .n_top           = n_top,
+                            .n_blk           = n_blk,
+                            .n_pick          = n_pick,
+                            .n_extra         = n_extra,
+                            .n_kv_max        = n_kv_max,
+                            .nq              = nq,
+                            .hm              = ka.hm,
+                            .mask_nb1        = keep_m_nb1,
+                            .mask_nb2        = keep_m_nb2,
+                            .mask_nb3        = keep_m_nb3,
+                            .keep_all_finite = keep_all_finite,
+                            .topk_nb0        = (uint32_t)top_k->nb[0],
+                            .topk_nb1        = (top_k->ne[1] == 1) ? 0u : (uint32_t)top_k->nb[1],
+                            .topk_nb2        = (top_k->ne[2] == 1) ? 0u : (uint32_t)top_k->nb[2],
+                            .topk_nb3        = (top_k->ne[3] == 1) ? 0u : (uint32_t)top_k->nb[3],
+                            .score_nb0       = score  ? (uint32_t)score->nb[0]  : 0u,
+                            .score_nb1       = (score && score->ne[1] > 1) ? (uint32_t)score->nb[1] : 0u,
+                            .score_nb2       = (score && score->ne[2] > 1) ? (uint32_t)score->nb[2] : 0u,
+                            .score_nb3       = (score && score->ne[3] > 1) ? (uint32_t)score->nb[3] : 0u,
+                            .blk_nb0         = blocks ? (uint32_t)blocks->nb[0] : 0u,
+                            .blk_nb1         = blocks ? (uint32_t)blocks->nb[1] : 0u,
+                            .extra_nb0       = extra  ? (uint32_t)extra->nb[0]  : 0u,
+                            .extra_nb1       = (extra && extra->ne[1] > 1) ? (uint32_t)extra->nb[1] : 0u,
+                            .extra_nb2       = (extra && extra->ne[2] > 1) ? (uint32_t)extra->nb[2] : 0u,
+                            .extra_nb3       = (extra && extra->ne[3] > 1) ? (uint32_t)extra->nb[3] : 0u,
+                            .pad             = {0u, 0u},
+                        };
+                        st = dispatch_async(
+                            bctx, SPASM_K(bctx, "fa_top_k_to_idx"),
+                            nq * 256u, ka.hm, ka.bm,
+                            256u, 1u, 1u,
+                            0u, &ka_tki, sizeof(ka_tki)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                        ka_sp.ptr_mask = tensor_va(keep);
+                        ka_sp.m_nb1    = keep_m_nb1;
+                        ka_sp.m_nb2    = keep_m_nb2;
+                        ka_sp.m_nb3    = keep_m_nb3;
+                    } else {
+                        struct ka_fa_sparse_compact ka_cmp = {
+                            .ptr_mask = ka.ptr_mask,
+                            .ptr_idx  = idx_va,
+                            .nkv      = nkv,
+                            .n_kv_max = n_kv_max,
+                            .nq       = nq,
+                            .hm       = ka.hm,
+                            .m_nb1    = ka.m_nb1,
+                            .m_nb2    = ka.m_nb2,
+                            .m_nb3    = ka.m_nb3,
+                            .pad      = 0u,
+                        };
+                        st = dispatch_async(
+                            bctx, SPASM_K(bctx, "fa_sparse_compact"),
+                            nq * 256u, ka.hm, ka.bm,
+                            256u, 1u, 1u,
+                            0u, &ka_cmp, sizeof(ka_cmp)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                    }
+
+                    ka_sp.ptr_bias_tbl = idx_va;
+                    ka_sp.bt_nb1       = n_kv_max;
+                    ka_sp.bt_nb2       = hkv;
+                    ka_sp.bi_nb1       = sp_w32_tiles;
+
+                    if (n_splits > 1u) {
+                        const uint64_t part_va = idx_va + idx_bytes_64;
+                        ka_sp.ptr_dst       = part_va;
+                        ka_sp.flags        |= 64u;
+                        ka_sp.n_splits      = n_splits;
+                        ka_sp.split_kv      = split_kv;
+                        ka_sp.partial_bytes = partial_bytes;
+                        st = dispatch_async(
+                            bctx, sp_kern,
+                            n_splits * 128u, sp_y_groups, b,
+                            128u, 1u, 1u,
+                            0u, &ka_sp, sizeof(ka_sp)
+                        );
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return st;
+                        }
+                        return dispatch_fa_split_reduce(
+                            bctx, part_va, sinks, dst,
+                            dv, nq, hq, b, n_splits, partial_bytes, flags, 0u,
+                            fused_gate, final_dst, used_fused_gate
+                        );
+                    }
+                    return dispatch_async(
+                        bctx, sp_kern,
+                        128u, sp_y_groups, b,
+                        128u, 1u, 1u,
+                        0u, &ka_sp, sizeof(ka_sp)
+                    );
+                }
+            }
+        }
+
+        /* Fast tiled packed-FP16x2 FlashAttention-2 prefill (NVIDIA Turing W==32 & AMD GCN5 W==64, D <= 256) */
         const bool bias_u32_ok = !has_bias || (
             ((uint64_t)nq * bias_indices->nb[1] + (uint64_t)nkv * 4u <= (uint64_t)UINT32_MAX) &&
             ((uint64_t)nq * bias_table->nb[2] + (uint64_t)bias_table->ne[0] * 4u <= (uint64_t)UINT32_MAX));
@@ -145,8 +367,8 @@ enum ggml_status op_flash_attn_ext_ex(
             (arch_is_nv(bctx->dev_ctx->arch) || arch_is_gcn5(bctx->dev_ctx->arch)) &&
             bias_u32_ok &&
             nq >= 8u &&
-            dk > 0u && dk <= 128u &&
-            dv > 0u && dv <= 128u &&
+            dk > 0u && dk <= 256u &&
+            dv > 0u && dv <= 256u &&
             k_tid >= 0 && k_tid <= 4 &&
             v_tid >= 0 && v_tid <= 4 &&
             ((uint64_t)nkv * k->nb[1] <= (uint64_t)UINT32_MAX) &&
@@ -154,9 +376,10 @@ enum ggml_status op_flash_attn_ext_ex(
             ((uint64_t)nq * dst->nb[2] <= (uint64_t)UINT32_MAX) &&
             (!mask || ((uint64_t)nq * mask->nb[1] + (uint64_t)nkv * 2u <= (uint64_t)UINT32_MAX));
         if (can_w32_prefill) {
-            const bool is_d64 = (dk <= 64u && dv <= 64u);
-            const bool is_f16 = (k_tid == 0 && v_tid == 0);
-            const bool is_q8  = (k_tid == 3 && v_tid == 3);
+            const bool is_d64  = (dk <= 64u && dv <= 64u);
+            const bool is_d128 = (!is_d64 && dk <= 128u && dv <= 128u);
+            const bool is_f16  = (k_tid == 0 && v_tid == 0);
+            const bool is_q8   = (k_tid == 3 && v_tid == 3);
             const bool can_f16x2 = is_f16 &&
                 ((dk & 1u) == 0u) && ((dv & 1u) == 0u) &&
                 ((k->nb[1] & 3u) == 0u) && ((v->nb[1] & 3u) == 0u) &&
@@ -167,13 +390,13 @@ enum ggml_status op_flash_attn_ext_ex(
                 ((ka.ptr_k & 1u) == 0u) && ((ka.ptr_v & 1u) == 0u);
             struct spasm_kslot * kd = NULL;
             if (can_f16x2) {
-                const char * defs_h = is_d64 ? "D_HEAD=64,KV_Q8=0" : "D_HEAD=128,KV_Q8=0";
+                const char * defs_h = is_d64 ? "D_HEAD=64,KV_Q8=0" : (is_d128 ? "D_HEAD=128,KV_Q8=0" : "D_HEAD=256,KV_Q8=0");
                 kd = SPASM_KD(bctx, "fa_w32_prefill_f16", defs_h);
             } else if (can_q8_f16x2) {
-                const char * defs_q8 = is_d64 ? "D_HEAD=64,KV_Q8=1" : "D_HEAD=128,KV_Q8=1";
+                const char * defs_q8 = is_d64 ? "D_HEAD=64,KV_Q8=1" : (is_d128 ? "D_HEAD=128,KV_Q8=1" : "D_HEAD=256,KV_Q8=1");
                 kd = SPASM_KD(bctx, "fa_w32_prefill_f16", defs_q8);
             }
-            if (kd == NULL && !has_bias && arch_is_nv(bctx->dev_ctx->arch)) {
+            if (kd == NULL && (is_d64 || is_d128) && !has_bias && arch_is_nv(bctx->dev_ctx->arch)) {
                 const char * defs = is_d64
                     ? (is_f16 ? "D_HEAD=64,KV_F16_ONLY=1"  : "D_HEAD=64,KV_F16_ONLY=0")
                     : (is_f16 ? "D_HEAD=128,KV_F16_ONLY=1" : "D_HEAD=128,KV_F16_ONLY=0");
@@ -256,36 +479,7 @@ enum ggml_status op_flash_attn_ext_ex(
         );
     }
 
-    const uint32_t rk2 = ka.rk2;
-    const uint32_t rv2 = ka.rv2;
-    const uint32_t hkv = (rk2 > 0u) ? (hq / rk2) : 0u;
-
     /* Sparse-KV compacted gather WMMA path (RDNA 3.5, n_kv_max > 0 or fused TOP_K_MASK, F16/Q8_0/Q4_0 KV, decode & prefill) */
-    int32_t n_kv_max_i32 = 0;
-    if (mask) {
-        memcpy(&n_kv_max_i32, (const int32_t *)dst->op_params + 4, sizeof(int32_t));
-    }
-    uint32_t n_kv_max = (mask && n_kv_max_i32 > 0) ? (uint32_t)n_kv_max_i32 : 0u;
-    if (n_kv_max == 0u) {
-        const struct ggml_tensor * tkm_meta = fused_tkm;
-        if (tkm_meta == NULL && mask != NULL) {
-            const struct ggml_tensor * m_base = mask;
-            while (m_base->op == GGML_OP_RESHAPE && m_base->src[0] != NULL) {
-                m_base = m_base->src[0];
-            }
-            if (m_base->op == GGML_OP_TOP_K_MASK) {
-                tkm_meta = m_base;
-            }
-        }
-        if (tkm_meta != NULL && tkm_meta->src[1] != NULL) {
-            const uint64_t n_blk_f = tkm_meta->src[3] ? (uint64_t)tkm_meta->src[3]->ne[0] : 1u;
-            const uint64_t n_ext_f = tkm_meta->src[4] ? (uint64_t)tkm_meta->src[4]->ne[0] : 0u;
-            const uint64_t em_f    = (uint64_t)tkm_meta->src[1]->ne[0] * n_blk_f + n_ext_f;
-            if (em_f > 0u && em_f <= (uint64_t)UINT32_MAX) {
-                n_kv_max = (uint32_t)em_f;
-            }
-        }
-    }
     const uint32_t sparse_tiles_per_kv = (rk2 + 15u) / 16u;
     const uint64_t sparse_y_groups_64 = (uint64_t)nq * (uint64_t)hkv * (uint64_t)sparse_tiles_per_kv;
     const bool can_sparse_wmma =
@@ -1873,6 +2067,97 @@ enum ggml_status op_lightning_indexer_ex(
                     .pad0     = 0u,
                 };
                 enum ggml_status st = dispatch_async(bctx, li_wmma, gx, gy, 1u, 128u, 1u, 1u, 8720u, &ka, sizeof(ka));
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    /* Portable 2D-tiled exact-FP32 prefill path for Turing (sm75) & GCN5 (gfx90c) */
+    struct spasm_kslot * li_tiled = SPASM_K(bctx, "lightning_indexer_tiled");
+    if (!is_indexed && li_tiled != NULL &&
+        (arch_is_nv(bctx->dev_ctx->arch) || arch_is_gcn5(bctx->dev_ctx->arch)) &&
+        (eff_k_type == GGML_TYPE_F32 || eff_k_type == GGML_TYPE_F16 || eff_k_type == GGML_TYPE_BF16 ||
+         eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) &&
+        n_tokens >= 4 &&
+        n_embd <= (int64_t)UINT32_MAX &&
+        (!(eff_k_type == GGML_TYPE_Q8_0 || eff_k_type == GGML_TYPE_Q4_0) || (n_embd % 32) == 0) &&
+        n_kv <= (int64_t)UINT32_MAX && n_tokens <= (int64_t)UINT32_MAX &&
+        ((uint64_t)(n_kv + 63) / 64u) * 256u <= (uint64_t)UINT32_MAX &&
+        q->nb[2] <= (size_t)(UINT32_MAX / 64u) &&
+        k->nb[2] <= (size_t)(UINT32_MAX / 64u) &&
+        w->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
+        m->nb[1] <= (size_t)(UINT32_MAX / 64u) &&
+        dst->nb[1] <= (size_t)(UINT32_MAX / 64u)) {
+        const uint32_t gx = (uint32_t)(((n_kv + 63) / 64) * 256);
+        if (m->ne[3] == 1 || m->ne[3] >= n_stream) {
+            const uint32_t m_s_mod = (m->ne[3] == 1) ? 1u : 0u;
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535 * 64) {
+                int64_t chunk = n_tokens - t0;
+                if (chunk > 65535 * 64) chunk = 65535 * 64;
+                const uint32_t gy = (uint32_t)((chunk + 63) / 64);
+                struct ka_lightning_indexer ka = {
+                    .ptr_q    = base_q + (uint64_t)t0 * q->nb[2],
+                    .ptr_k    = base_k,
+                    .ptr_w    = base_w + (uint64_t)t0 * w->nb[1],
+                    .ptr_m    = base_m + (uint64_t)t0 * m->nb[1],
+                    .ptr_dst  = base_d + (uint64_t)t0 * dst->nb[1],
+                    .n_embd   = (uint32_t)n_embd,
+                    .n_head   = (uint32_t)n_head,
+                    .k_type   = (uint32_t)kt,
+                    .m_s_mod  = m_s_mod,
+                    .nbq1     = (uint32_t)q->nb[1],
+                    .nbq2     = (uint32_t)q->nb[2],
+                    .nbq3     = (uint32_t)q->nb[3],
+                    .nbk2     = (uint32_t)k->nb[2],
+                    .nbk3     = (uint32_t)k->nb[3],
+                    .nbw1     = (uint32_t)w->nb[1],
+                    .nbw3     = (uint32_t)w->nb[3],
+                    .nbm1     = (uint32_t)m->nb[1],
+                    .nbm3     = (uint32_t)m->nb[3],
+                    .nbd1     = (uint32_t)dst->nb[1],
+                    .nbd3     = (uint32_t)dst->nb[3],
+                    .n_kv     = (uint32_t)n_kv,
+                    .n_tokens = (uint32_t)chunk,
+                    .pad0     = 0u,
+                };
+                enum ggml_status st = dispatch_async(bctx, li_tiled, gx, gy, (uint32_t)n_stream, 256u, 1u, 1u, 0u, &ka, sizeof(ka));
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+        for (int64_t s = 0; s < n_stream; s++) {
+            int64_t sm = s % m->ne[3];
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += 65535 * 64) {
+                int64_t chunk = n_tokens - t0;
+                if (chunk > 65535 * 64) chunk = 65535 * 64;
+                const uint32_t gy = (uint32_t)((chunk + 63) / 64);
+                struct ka_lightning_indexer ka = {
+                    .ptr_q    = base_q + (uint64_t)t0 * q->nb[2] + (uint64_t)s  * q->nb[3],
+                    .ptr_k    = base_k +                           (uint64_t)s  * k->nb[3],
+                    .ptr_w    = base_w + (uint64_t)t0 * w->nb[1] + (uint64_t)s  * w->nb[3],
+                    .ptr_m    = base_m + (uint64_t)t0 * m->nb[1] + (uint64_t)sm * m->nb[3],
+                    .ptr_dst  = base_d + (uint64_t)t0 * dst->nb[1] + (uint64_t)s * dst->nb[3],
+                    .n_embd   = (uint32_t)n_embd,
+                    .n_head   = (uint32_t)n_head,
+                    .k_type   = (uint32_t)kt,
+                    .m_s_mod  = 0u,
+                    .nbq1     = (uint32_t)q->nb[1],
+                    .nbq2     = (uint32_t)q->nb[2],
+                    .nbq3     = (uint32_t)q->nb[3],
+                    .nbk2     = (uint32_t)k->nb[2],
+                    .nbk3     = (uint32_t)k->nb[3],
+                    .nbw1     = (uint32_t)w->nb[1],
+                    .nbw3     = (uint32_t)w->nb[3],
+                    .nbm1     = (uint32_t)m->nb[1],
+                    .nbm3     = (uint32_t)m->nb[3],
+                    .nbd1     = (uint32_t)dst->nb[1],
+                    .nbd3     = (uint32_t)dst->nb[3],
+                    .n_kv     = (uint32_t)n_kv,
+                    .n_tokens = (uint32_t)chunk,
+                    .pad0     = 0u,
+                };
+                enum ggml_status st = dispatch_async(bctx, li_tiled, gx, gy, 1u, 256u, 1u, 1u, 0u, &ka, sizeof(ka));
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
         }

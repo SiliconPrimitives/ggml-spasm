@@ -1,0 +1,287 @@
+// Portable 2D-Tiled Exact-FP32 GGML_OP_LIGHTNING_INDEXER Prefill Kernel (W == 32 or W == 64)
+// dst[ik, tok, st] = m[ik, tok, st % nm] + sum_{h=0..n_head-1} max(dot(q[:, h, tok, st], k[:, ik, st]), 0) * w[h, tok, st]
+//
+// Tile geometry (@waves(8) = 256 threads/WG):
+//   BM_TOK = 64 tokens x BN_KV = 64 k-rows -> 4x4 register tile per thread (16 FP32 FMAs per 2 LDS.128!)
+//   d-tile = 16 dims -> sm_q[16 x 68] + sm_k[16 x 68] = 8.5 KiB SMEM/LDS (high occupancy!)
+//   Supports k_type = 0 (F32), 1 (F16), 2 (BF16), 3 (Q8_0), 4 (Q4_0).
+// Launch: grid = (ceil(n_kv / 64) * 256, ceil(n_tokens / 64), n_stream), wg = (256, 1, 1).
+
+@waves(8)
+kernel lightning_indexer_tiled(
+    ptr_q: ptr<f32>,
+    ptr_k: ptr<u8>,
+    ptr_w: ptr<f32>,
+    ptr_m: ptr<f16>,
+    ptr_dst: ptr<f32>,
+    n_embd: u32,
+    n_head: u32,
+    k_type: u32,
+    m_s_mod: u32,
+    nbq1: u32,
+    nbq2: u32,
+    nbq3: u32,
+    nbk2: u32,
+    nbk3: u32,
+    nbw1: u32,
+    nbw3: u32,
+    nbm1: u32,
+    nbm3: u32,
+    nbd1: u32,
+    nbd3: u32,
+    n_kv: u32,
+    n_tokens: u32,
+    pad0: u32,
+    ptr_ids: ptr<u32>,
+    n_k_rows: u32,
+    pad1: u32,
+) {
+    shared sm_q: [f32; 16 * 68];
+    shared sm_k: [f32; 16 * 68];
+
+    let wid = wave_id();
+    let l = lane_id();
+    let tid = splat(wid * W) + l;
+
+    let kv_base = gid.x * 64;
+    let tok_base = gid.y * 64;
+    let st = gid.z;
+
+    // Staging coordinates: 256 threads -> 64 rows x 4 groups of 4 consecutive dims
+    let ld_row = tid >> splat(2);          // 0..63
+    let ld_d4  = (tid & splat(3)) << splat(2); // 0, 4, 8, 12
+
+    let tok_ld_ok = (splat(tok_base) + ld_row) < splat(n_tokens);
+    let safe_tok_ld = select(tok_ld_ok, ld_row, splat(0));
+    let q_row_boff = safe_tok_ld * splat(nbq2);
+
+    let kv_ld_ok = (splat(kv_base) + ld_row) < splat(n_kv);
+    let safe_kv_ld = select(kv_ld_ok, ld_row, splat(0));
+    let k_row_boff = safe_kv_ld * splat(nbk2);
+
+    // Transposed SMEM write offsets: sm[(ld_d4 + s) * 68 + ld_row]
+    let sm_wr0 = ld_d4 * splat(68) + ld_row;
+    let sm_wr1 = sm_wr0 + splat(68);
+    let sm_wr2 = sm_wr0 + splat(136);
+    let sm_wr3 = sm_wr0 + splat(204);
+
+    // 4x4 output tile coordinates per thread
+    let tr = (tid >> splat(4)) << splat(2);    // 0, 4, ..., 60 (tokens)
+    let tc = (tid & splat(15)) << splat(2);    // 0, 4, ..., 60 (k-rows)
+
+    let tok_ok0 = (splat(tok_base) + tr) < splat(n_tokens);
+    let tok_ok1 = (splat(tok_base) + tr + splat(1)) < splat(n_tokens);
+    let tok_ok2 = (splat(tok_base) + tr + splat(2)) < splat(n_tokens);
+    let tok_ok3 = (splat(tok_base) + tr + splat(3)) < splat(n_tokens);
+
+    let w_off0 = select(tok_ok0, tr, splat(0)) * splat(nbw1);
+    let w_off1 = select(tok_ok1, tr + splat(1), splat(0)) * splat(nbw1);
+    let w_off2 = select(tok_ok2, tr + splat(2), splat(0)) * splat(nbw1);
+    let w_off3 = select(tok_ok3, tr + splat(3), splat(0)) * splat(nbw1);
+
+    let pq_st = byte_offset(ptr_q, mul_wide(tok_base, nbq2) + mul_wide(st, nbq3));
+    let pk_tile = byte_offset(ptr_k, mul_wide(kv_base, nbk2) + mul_wide(st, nbk3));
+    let pw_tile = byte_offset(ptr_w, mul_wide(tok_base, nbw1) + mul_wide(st, nbw3));
+
+    // Running score accumulators across all n_head heads (4 tokens x 4 k-rows)
+    let mut sc00 = splat(0.0); let mut sc01 = splat(0.0); let mut sc02 = splat(0.0); let mut sc03 = splat(0.0);
+    let mut sc10 = splat(0.0); let mut sc11 = splat(0.0); let mut sc12 = splat(0.0); let mut sc13 = splat(0.0);
+    let mut sc20 = splat(0.0); let mut sc21 = splat(0.0); let mut sc22 = splat(0.0); let mut sc23 = splat(0.0);
+    let mut sc30 = splat(0.0); let mut sc31 = splat(0.0); let mut sc32 = splat(0.0); let mut sc33 = splat(0.0);
+
+    let zero = splat(0.0);
+
+    for h in 0..n_head {
+        let pq_h = byte_offset(pq_st, mul_wide(h, nbq1));
+
+        let mut c00 = zero; let mut c01 = zero; let mut c02 = zero; let mut c03 = zero;
+        let mut c10 = zero; let mut c11 = zero; let mut c12 = zero; let mut c13 = zero;
+        let mut c20 = zero; let mut c21 = zero; let mut c22 = zero; let mut c23 = zero;
+        let mut c30 = zero; let mut c31 = zero; let mut c32 = zero; let mut c33 = zero;
+
+        let mut d_blk: u32 = 0;
+        while d_blk < n_embd {
+            let d0 = splat(d_blk) + ld_d4;
+            let d1 = d0 + splat(1);
+            let d2 = d0 + splat(2);
+            let d3 = d0 + splat(3);
+            let dm0 = d0 < splat(n_embd);
+            let dm1 = d1 < splat(n_embd);
+            let dm2 = d2 < splat(n_embd);
+            let dm3 = d3 < splat(n_embd);
+
+            // Stage Q[64 x 16] transposed into sm_q[16 x 68]
+            let qv0 = vgather_masked(pq_h, q_row_boff + (d0 << splat(2)), tok_ld_ok && dm0, 0.0);
+            let qv1 = vgather_masked(pq_h, q_row_boff + (d1 << splat(2)), tok_ld_ok && dm1, 0.0);
+            let qv2 = vgather_masked(pq_h, q_row_boff + (d2 << splat(2)), tok_ld_ok && dm2, 0.0);
+            let qv3 = vgather_masked(pq_h, q_row_boff + (d3 << splat(2)), tok_ld_ok && dm3, 0.0);
+            svstore_at(sm_q, sm_wr0, qv0);
+            svstore_at(sm_q, sm_wr1, qv1);
+            svstore_at(sm_q, sm_wr2, qv2);
+            svstore_at(sm_q, sm_wr3, qv3);
+
+            // Stage K[64 x 16] transposed into sm_k[16 x 68]
+            let mut kv0 = zero; let mut kv1 = zero; let mut kv2 = zero; let mut kv3 = zero;
+            if k_type == 0 {
+                let pkf = pk_tile as ptr<f32>;
+                kv0 = vgather_masked(pkf, k_row_boff + (d0 << splat(2)), kv_ld_ok && dm0, 0.0);
+                kv1 = vgather_masked(pkf, k_row_boff + (d1 << splat(2)), kv_ld_ok && dm1, 0.0);
+                kv2 = vgather_masked(pkf, k_row_boff + (d2 << splat(2)), kv_ld_ok && dm2, 0.0);
+                kv3 = vgather_masked(pkf, k_row_boff + (d3 << splat(2)), kv_ld_ok && dm3, 0.0);
+            } else if k_type == 1 {
+                let pkh = pk_tile as ptr<f16>;
+                kv0 = vgather_masked(pkh, k_row_boff + (d0 << splat(1)), kv_ld_ok && dm0, 0.0);
+                kv1 = vgather_masked(pkh, k_row_boff + (d1 << splat(1)), kv_ld_ok && dm1, 0.0);
+                kv2 = vgather_masked(pkh, k_row_boff + (d2 << splat(1)), kv_ld_ok && dm2, 0.0);
+                kv3 = vgather_masked(pkh, k_row_boff + (d3 << splat(1)), kv_ld_ok && dm3, 0.0);
+            } else if k_type == 2 {
+                let pkb = pk_tile as ptr<bf16>;
+                kv0 = vgather_masked(pkb, k_row_boff + (d0 << splat(1)), kv_ld_ok && dm0, 0.0);
+                kv1 = vgather_masked(pkb, k_row_boff + (d1 << splat(1)), kv_ld_ok && dm1, 0.0);
+                kv2 = vgather_masked(pkb, k_row_boff + (d2 << splat(1)), kv_ld_ok && dm2, 0.0);
+                kv3 = vgather_masked(pkb, k_row_boff + (d3 << splat(1)), kv_ld_ok && dm3, 0.0);
+            } else if k_type == 3 {
+                // Q8_0: 34B per 32-elem block (2B f16 scale + 32B int8 qs)
+                let blk_off = (d_blk >> 5) * 34;
+                let q_off = k_row_boff + splat(blk_off + 2 + (d_blk & 31)) + ld_d4;
+                let d_f = vgather_masked(pk_tile as ptr<f16>, k_row_boff + splat(blk_off), kv_ld_ok && dm0, 0.0);
+                let w01 = vgather_masked(pk_tile as ptr<u16>, q_off, kv_ld_ok && dm0, 0 as u16) as vec<u32>;
+                let w23 = vgather_masked(pk_tile as ptr<u16>, q_off + splat(2), kv_ld_ok && dm2, 0 as u16) as vec<u32>;
+                kv0 = ((((w01 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32> * d_f;
+                kv1 = ((((w01 >> splat(8))  ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32> * d_f;
+                kv2 = ((((w23 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32> * d_f;
+                kv3 = ((((w23 >> splat(8))  ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32> * d_f;
+            } else {
+                // Q4_0: 18B per 32-elem block (2B f16 scale + 16B packed nibbles; lo=0..15, hi=16..31)
+                let blk_off = (d_blk >> 5) * 18;
+                let q_off = k_row_boff + splat(blk_off + 2) + ld_d4;
+                let d_f = vgather_masked(pk_tile as ptr<f16>, k_row_boff + splat(blk_off), kv_ld_ok && dm0, 0.0);
+                let w01 = vgather_masked(pk_tile as ptr<u16>, q_off, kv_ld_ok && dm0, 0 as u16) as vec<u32>;
+                let w23 = vgather_masked(pk_tile as ptr<u16>, q_off + splat(2), kv_ld_ok && dm2, 0 as u16) as vec<u32>;
+                let is_hi = (d_blk & 16) != 0;
+                let mut n0 = w01 & splat(15);
+                let mut n1 = (w01 >> splat(8)) & splat(15);
+                let mut n2 = w23 & splat(15);
+                let mut n3 = (w23 >> splat(8)) & splat(15);
+                if is_hi {
+                    n0 = (w01 >> splat(4)) & splat(15);
+                    n1 = (w01 >> splat(12)) & splat(15);
+                    n2 = (w23 >> splat(4)) & splat(15);
+                    n3 = (w23 >> splat(12)) & splat(15);
+                }
+                kv0 = ((n0 as vec<i32>) - splat(8 as i32)) as vec<f32> * d_f;
+                kv1 = ((n1 as vec<i32>) - splat(8 as i32)) as vec<f32> * d_f;
+                kv2 = ((n2 as vec<i32>) - splat(8 as i32)) as vec<f32> * d_f;
+                kv3 = ((n3 as vec<i32>) - splat(8 as i32)) as vec<f32> * d_f;
+            }
+            svstore_at(sm_k, sm_wr0, kv0);
+            svstore_at(sm_k, sm_wr1, kv1);
+            svstore_at(sm_k, sm_wr2, kv2);
+            svstore_at(sm_k, sm_wr3, kv3);
+
+            barrier();
+
+            // 16 outer products (2 LDS.128 + 16 FP32 FMAs per step)
+            @unroll for d in 0..16 {
+                let off_q = splat(d * 68) + tr;
+                let off_k = splat(d * 68) + tc;
+                let (q0, q1, q2, q3) = svload4_at(sm_q, off_q);
+                let (k0, k1, k2, k3) = svload4_at(sm_k, off_k);
+
+                c00 = fma(q0, k0, c00); c01 = fma(q0, k1, c01); c02 = fma(q0, k2, c02); c03 = fma(q0, k3, c03);
+                c10 = fma(q1, k0, c10); c11 = fma(q1, k1, c11); c12 = fma(q1, k2, c12); c13 = fma(q1, k3, c13);
+                c20 = fma(q2, k0, c20); c21 = fma(q2, k1, c21); c22 = fma(q2, k2, c22); c23 = fma(q2, k3, c23);
+                c30 = fma(q3, k0, c30); c31 = fma(q3, k1, c31); c32 = fma(q3, k2, c32); c33 = fma(q3, k3, c33);
+            }
+
+            barrier();
+            d_blk = d_blk + 16;
+        }
+
+        // ReLU(dot) * w[h, tok]
+        let pw_h = pw_tile + h;
+        let w0 = vgather_masked(pw_h, w_off0, tok_ok0, 0.0);
+        let w1 = vgather_masked(pw_h, w_off1, tok_ok1, 0.0);
+        let w2 = vgather_masked(pw_h, w_off2, tok_ok2, 0.0);
+        let w3 = vgather_masked(pw_h, w_off3, tok_ok3, 0.0);
+
+        sc00 = fma(max(c00, zero), w0, sc00); sc01 = fma(max(c01, zero), w0, sc01);
+        sc02 = fma(max(c02, zero), w0, sc02); sc03 = fma(max(c03, zero), w0, sc03);
+        sc10 = fma(max(c10, zero), w1, sc10); sc11 = fma(max(c11, zero), w1, sc11);
+        sc12 = fma(max(c12, zero), w1, sc12); sc13 = fma(max(c13, zero), w1, sc13);
+        sc20 = fma(max(c20, zero), w2, sc20); sc21 = fma(max(c21, zero), w2, sc21);
+        sc22 = fma(max(c22, zero), w2, sc22); sc23 = fma(max(c23, zero), w2, sc23);
+        sc30 = fma(max(c30, zero), w3, sc30); sc31 = fma(max(c31, zero), w3, sc31);
+        sc32 = fma(max(c32, zero), w3, sc32); sc33 = fma(max(c33, zero), w3, sc33);
+    }
+
+    // Epilogue: add F16 mask and store 4x4 tile to dst
+    let mut pm_tile = byte_offset(ptr_m + kv_base, mul_wide(tok_base, nbm1));
+    if m_s_mod == 0 {
+        pm_tile = byte_offset(pm_tile, mul_wide(st, nbm3));
+    }
+    let pd_tile = byte_offset(ptr_dst + kv_base, mul_wide(tok_base, nbd1) + mul_wide(st, nbd3));
+
+    let kv_ok0 = (splat(kv_base) + tc) < splat(n_kv);
+    let kv_ok1 = (splat(kv_base) + tc + splat(1)) < splat(n_kv);
+    let kv_ok2 = (splat(kv_base) + tc + splat(2)) < splat(n_kv);
+    let kv_ok3 = (splat(kv_base) + tc + splat(3)) < splat(n_kv);
+
+    let mc0 = tc << splat(1);
+    let mc1 = (tc + splat(1)) << splat(1);
+    let mc2 = (tc + splat(2)) << splat(1);
+    let mc3 = (tc + splat(3)) << splat(1);
+
+    let dc0 = tc << splat(2);
+    let dc1 = (tc + splat(1)) << splat(2);
+    let dc2 = (tc + splat(2)) << splat(2);
+    let dc3 = (tc + splat(3)) << splat(2);
+
+    // Row 0
+    let mr0 = select(tok_ok0, tr, splat(0)) * splat(nbm1);
+    let dr0 = select(tok_ok0, tr, splat(0)) * splat(nbd1);
+    let m00 = vgather_masked(pm_tile, mr0 + mc0, tok_ok0 && kv_ok0, 0.0);
+    let m01 = vgather_masked(pm_tile, mr0 + mc1, tok_ok0 && kv_ok1, 0.0);
+    let m02 = vgather_masked(pm_tile, mr0 + mc2, tok_ok0 && kv_ok2, 0.0);
+    let m03 = vgather_masked(pm_tile, mr0 + mc3, tok_ok0 && kv_ok3, 0.0);
+    vscatter_masked(pd_tile, dr0 + dc0, sc00 + m00, tok_ok0 && kv_ok0);
+    vscatter_masked(pd_tile, dr0 + dc1, sc01 + m01, tok_ok0 && kv_ok1);
+    vscatter_masked(pd_tile, dr0 + dc2, sc02 + m02, tok_ok0 && kv_ok2);
+    vscatter_masked(pd_tile, dr0 + dc3, sc03 + m03, tok_ok0 && kv_ok3);
+
+    // Row 1
+    let mr1 = select(tok_ok1, tr + splat(1), splat(0)) * splat(nbm1);
+    let dr1 = select(tok_ok1, tr + splat(1), splat(0)) * splat(nbd1);
+    let m10 = vgather_masked(pm_tile, mr1 + mc0, tok_ok1 && kv_ok0, 0.0);
+    let m11 = vgather_masked(pm_tile, mr1 + mc1, tok_ok1 && kv_ok1, 0.0);
+    let m12 = vgather_masked(pm_tile, mr1 + mc2, tok_ok1 && kv_ok2, 0.0);
+    let m13 = vgather_masked(pm_tile, mr1 + mc3, tok_ok1 && kv_ok3, 0.0);
+    vscatter_masked(pd_tile, dr1 + dc0, sc10 + m10, tok_ok1 && kv_ok0);
+    vscatter_masked(pd_tile, dr1 + dc1, sc11 + m11, tok_ok1 && kv_ok1);
+    vscatter_masked(pd_tile, dr1 + dc2, sc12 + m12, tok_ok1 && kv_ok2);
+    vscatter_masked(pd_tile, dr1 + dc3, sc13 + m13, tok_ok1 && kv_ok3);
+
+    // Row 2
+    let mr2 = select(tok_ok2, tr + splat(2), splat(0)) * splat(nbm1);
+    let dr2 = select(tok_ok2, tr + splat(2), splat(0)) * splat(nbd1);
+    let m20 = vgather_masked(pm_tile, mr2 + mc0, tok_ok2 && kv_ok0, 0.0);
+    let m21 = vgather_masked(pm_tile, mr2 + mc1, tok_ok2 && kv_ok1, 0.0);
+    let m22 = vgather_masked(pm_tile, mr2 + mc2, tok_ok2 && kv_ok2, 0.0);
+    let m23 = vgather_masked(pm_tile, mr2 + mc3, tok_ok2 && kv_ok3, 0.0);
+    vscatter_masked(pd_tile, dr2 + dc0, sc20 + m20, tok_ok2 && kv_ok0);
+    vscatter_masked(pd_tile, dr2 + dc1, sc21 + m21, tok_ok2 && kv_ok1);
+    vscatter_masked(pd_tile, dr2 + dc2, sc22 + m22, tok_ok2 && kv_ok2);
+    vscatter_masked(pd_tile, dr2 + dc3, sc23 + m23, tok_ok2 && kv_ok3);
+
+    // Row 3
+    let mr3 = select(tok_ok3, tr + splat(3), splat(0)) * splat(nbm1);
+    let dr3 = select(tok_ok3, tr + splat(3), splat(0)) * splat(nbd1);
+    let m30 = vgather_masked(pm_tile, mr3 + mc0, tok_ok3 && kv_ok0, 0.0);
+    let m31 = vgather_masked(pm_tile, mr3 + mc1, tok_ok3 && kv_ok1, 0.0);
+    let m32 = vgather_masked(pm_tile, mr3 + mc2, tok_ok3 && kv_ok2, 0.0);
+    let m33 = vgather_masked(pm_tile, mr3 + mc3, tok_ok3 && kv_ok3, 0.0);
+    vscatter_masked(pd_tile, dr3 + dc0, sc30 + m30, tok_ok3 && kv_ok0);
+    vscatter_masked(pd_tile, dr3 + dc1, sc31 + m31, tok_ok3 && kv_ok1);
+    vscatter_masked(pd_tile, dr3 + dc2, sc32 + m32, tok_ok3 && kv_ok2);
+    vscatter_masked(pd_tile, dr3 + dc3, sc33 + m33, tok_ok3 && kv_ok3);
+}

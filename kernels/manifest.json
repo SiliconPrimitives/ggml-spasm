@@ -1770,6 +1770,16 @@
     "defines": "D_HEAD=128,KV_Q8=1"
   },
   {
+    "kernel": "common/fa_w32_prefill_f16.spcl",
+    "name": "fa_w32_prefill_f16",
+    "defines": "D_HEAD=256,KV_Q8=0"
+  },
+  {
+    "kernel": "common/fa_w32_prefill_f16.spcl",
+    "name": "fa_w32_prefill_f16",
+    "defines": "D_HEAD=256,KV_Q8=1"
+  },
+  {
     "kernel": "common/fa_w64_decode_f16.spcl",
     "name": "fa_w64_decode_f16",
     "defines": "D_HEAD=64,KV_Q8=0"
@@ -1798,6 +1808,40 @@
     "kernel": "common/fa_w64_decode_f16.spcl",
     "name": "fa_w64_decode_f16",
     "defines": "D_HEAD=256,KV_Q8=1"
+  },
+  {
+    "kernel": "common/fa_gqa_sparse_f16.spcl",
+    "name": "fa_gqa_sparse_f16",
+    "defines": "D_HEAD=64,KV_Q8=0"
+  },
+  {
+    "kernel": "common/fa_gqa_sparse_f16.spcl",
+    "name": "fa_gqa_sparse_f16",
+    "defines": "D_HEAD=128,KV_Q8=0"
+  },
+  {
+    "kernel": "common/fa_gqa_sparse_f16.spcl",
+    "name": "fa_gqa_sparse_f16",
+    "defines": "D_HEAD=256,KV_Q8=0"
+  },
+  {
+    "kernel": "common/fa_gqa_sparse_f16.spcl",
+    "name": "fa_gqa_sparse_f16",
+    "defines": "D_HEAD=64,KV_Q8=1"
+  },
+  {
+    "kernel": "common/fa_gqa_sparse_f16.spcl",
+    "name": "fa_gqa_sparse_f16",
+    "defines": "D_HEAD=128,KV_Q8=1"
+  },
+  {
+    "kernel": "common/fa_gqa_sparse_f16.spcl",
+    "name": "fa_gqa_sparse_f16",
+    "defines": "D_HEAD=256,KV_Q8=1"
+  },
+  {
+    "kernel": "common/lightning_indexer_tiled.spcl",
+    "name": "lightning_indexer_tiled"
   },
   {
     "kernel": "common/mm_q8_1_tiled_vnni.spcl",

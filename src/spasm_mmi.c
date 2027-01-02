@@ -448,7 +448,9 @@ static enum ggml_status op_mul_mat_id_portable(
     const struct ggml_tensor * as,
     const struct ggml_tensor * b,
     const struct ggml_tensor * ids,
-    struct ggml_tensor * dst
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * wscale,
+    bool * out_wscale_folded
 ) {
     const int64_t K         = as->ne[0];
     const int64_t M         = as->ne[1];
@@ -459,6 +461,13 @@ static enum ggml_status op_mul_mat_id_portable(
     const uint64_t base_b   = tensor_va(b);
     const uint64_t base_ids = tensor_va(ids);
     const uint64_t base_c   = tensor_va(dst);
+    const bool can_fold_wscale = (wscale != NULL) &&
+        (as->type == GGML_TYPE_NVFP4) &&
+        (wscale->type == GGML_TYPE_F32) &&
+        !(wscale->ne[0] == M && wscale->ne[1] == n_experts) &&
+        (ggml_nelements(wscale) == n_experts) &&
+        (wscale->nb[0] == sizeof(float));
+    const uint64_t wscale_va = can_fold_wscale ? tensor_va(wscale) : 0u;
 
     // Wave64 (GCN 5 / Vega) native FP16x2 + Direct-F32 MoE Fast Path:
     // - Grouped prefill (`mmi_fp16x2_w64_64x32` + cached `moe_group_ids` TILE_SHIFT=5):
@@ -555,21 +564,25 @@ static enum ggml_status op_mul_mat_id_portable(
                         bctx->moe_tiles_max_tiles = (uint32_t)max_tiles;
                     }
                     struct ka_mmi_w64_64x32 mka = {
-                        .ptr_a     = base_a,
-                        .ptr_b     = base_b,
-                        .ptr_c     = base_c,
-                        .ptr_tiles = ptr_tiles,
-                        .k         = (uint32_t)K,
-                        .nb01      = (uint32_t)as->nb[1],
-                        .nb02      = (uint32_t)as->nb[2],
-                        .nb11      = nb11_eff,
-                        .nb12      = (uint32_t)b->nb[2],
-                        .nb1       = (uint32_t)dst->nb[1],
-                        .nb2       = (uint32_t)dst->nb[2],
-                        .m         = (uint32_t)M,
-                        .n_experts = (uint32_t)n_experts,
-                        .pad       = {0u, 0u, 0u},
+                        .ptr_a      = base_a,
+                        .ptr_b      = base_b,
+                        .ptr_c      = base_c,
+                        .ptr_tiles  = ptr_tiles,
+                        .k          = (uint32_t)K,
+                        .nb01       = (uint32_t)as->nb[1],
+                        .nb02       = (uint32_t)as->nb[2],
+                        .nb11       = nb11_eff,
+                        .nb12       = (uint32_t)b->nb[2],
+                        .nb1        = (uint32_t)dst->nb[1],
+                        .nb2        = (uint32_t)dst->nb[2],
+                        .m          = (uint32_t)M,
+                        .n_experts  = (uint32_t)n_experts,
+                        .pad0       = 0u,
+                        .ptr_wscale = wscale_va,
                     };
+                    if (out_wscale_folded && can_fold_wscale) {
+                        *out_wscale_folded = true;
+                    }
                     if (!tiles_hit) {
                         bctx->next_no_barrier = false;
                     }
@@ -601,10 +614,13 @@ static enum ggml_status op_mul_mat_id_portable(
                     .nb2     = (uint32_t)dst->nb[2],
                     .ids_nb0 = (uint32_t)ids->nb[0],
                     .m       = (uint32_t)M,
-                    .ids_nb1 = (uint32_t)ids->nb[1],
-                    .ptr_ids = base_ids + (uint64_t)t0 * ids->nb[1],
-                    .pad     = {0u, 0u},
+                    .ids_nb1    = (uint32_t)ids->nb[1],
+                    .ptr_ids    = base_ids + (uint64_t)t0 * ids->nb[1],
+                    .ptr_wscale = wscale_va,
                 };
+                if (out_wscale_folded && can_fold_wscale) {
+                    *out_wscale_folded = true;
+                }
                 enum ggml_status st = dispatch_async(
                     bctx, w64_gemv,
                     gx, (uint32_t)n_used, t_chunk,
@@ -782,8 +798,12 @@ static enum ggml_status op_mul_mat_id_portable(
                         .n_experts    = (uint32_t)n_experts,
                         .b_ne1        = (uint32_t)b->ne[1],
                         .b_col_stride = (b->ne[1] == 1) ? 0u : 1u,
-                        .pad          = {0u, 0u},
+                        .pad0         = 0u,
+                        .ptr_wscale   = wscale_va,
                     };
+                    if (out_wscale_folded && can_fold_wscale) {
+                        *out_wscale_folded = true;
+                    }
                     if (!tiles_hit || !q8_hit) {
                         bctx->next_no_barrier = false;
                     }
@@ -1045,9 +1065,9 @@ fallback_ungrouped:
                 .nb2     = (uint32_t)dst->nb[2],
                 .ids_nb0 = (uint32_t)ids->nb[0],
                 .m       = (uint32_t)M,
-                .ids_nb1 = (uint32_t)ids->nb[1],
-                .ptr_ids = base_ids + (uint64_t)t0 * ids->nb[1],
-                .pad     = {0u, 0u},
+                .ids_nb1    = (uint32_t)ids->nb[1],
+                .ptr_ids    = base_ids + (uint64_t)t0 * ids->nb[1],
+                .ptr_wscale = 0u,
             };
             enum ggml_status st = dispatch_async(
                 bctx, basic_kern,
@@ -1226,7 +1246,7 @@ enum ggml_status op_mul_mat_id_ex(
     const uint64_t base_c   = tensor_va(dst);
 
     if (!arch_is_rdna(bctx->dev_ctx->arch)) {
-        return op_mul_mat_id_portable(bctx, as, b, ids, dst);
+        return op_mul_mat_id_portable(bctx, as, b, ids, dst, mmid_node->src[3], out_wscale_folded);
     }
 
     /* Expert-grouped FP16/BF16/INT8 WMMA prefill path */
@@ -1987,9 +2007,9 @@ enum ggml_status op_mul_mat_id_ex(
             .nb2     = (uint32_t)dst->nb[2],
             .ids_nb0 = (uint32_t)ids->nb[0],
             .m       = (uint32_t)M,
-            .ids_nb1 = (uint32_t)ids->nb[1],
-            .ptr_ids = base_ids + (uint64_t)t0 * ids->nb[1],
-            .pad     = {0, 0},
+            .ids_nb1    = (uint32_t)ids->nb[1],
+            .ptr_ids    = base_ids + (uint64_t)t0 * ids->nb[1],
+            .ptr_wscale = 0u,
         };
         enum ggml_status st = dispatch_async(
             bctx, kern,

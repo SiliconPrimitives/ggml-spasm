@@ -376,16 +376,35 @@ kernel fa_w64_decode_f16(
                             }
                             let mut dot = splat(0.0);
                             if const KV_Q8 != 0 {
-                                dot = fma(q1, load_q8_32(pk_b + 34), q0 * load_q8_32(pk_b));
-                                if const D_HEAD >= 128 {
-                                    dot = fma(q2, load_q8_32(pk_b + 68), dot);
-                                    dot = fma(q3, load_q8_32(pk_b + 102), dot);
-                                }
                                 if const D_HEAD == 256 {
-                                    dot = fma(q4, load_q8_32(pk_b + 136), dot);
-                                    dot = fma(q5, load_q8_32(pk_b + 170), dot);
-                                    dot = fma(q6, load_q8_32(pk_b + 204), dot);
-                                    dot = fma(q7, load_q8_32(pk_b + 238), dot);
+                                    // Hoist all 8 Q8_0 K block loads in parallel for full GDDR6 MLP
+                                    let kd0 = load(pk_b as ptr<f16>);       let kq0 = vload((pk_b + 2) as ptr<i8>);
+                                    let kd1 = load((pk_b + 34) as ptr<f16>);  let kq1 = vload((pk_b + 36) as ptr<i8>);
+                                    let kd2 = load((pk_b + 68) as ptr<f16>);  let kq2 = vload((pk_b + 70) as ptr<i8>);
+                                    let kd3 = load((pk_b + 102) as ptr<f16>); let kq3 = vload((pk_b + 104) as ptr<i8>);
+                                    let kd4 = load((pk_b + 136) as ptr<f16>); let kq4 = vload((pk_b + 138) as ptr<i8>);
+                                    let kd5 = load((pk_b + 170) as ptr<f16>); let kq5 = vload((pk_b + 172) as ptr<i8>);
+                                    let kd6 = load((pk_b + 204) as ptr<f16>); let kq6 = vload((pk_b + 206) as ptr<i8>);
+                                    let kd7 = load((pk_b + 238) as ptr<f16>); let kq7 = vload((pk_b + 240) as ptr<i8>);
+                                    dot = (q0 * ((kq0 as vec<i32>) as vec<f32>)) * splat(kd0);
+                                    dot = fma(q1 * ((kq1 as vec<i32>) as vec<f32>), splat(kd1), dot);
+                                    dot = fma(q2 * ((kq2 as vec<i32>) as vec<f32>), splat(kd2), dot);
+                                    dot = fma(q3 * ((kq3 as vec<i32>) as vec<f32>), splat(kd3), dot);
+                                    dot = fma(q4 * ((kq4 as vec<i32>) as vec<f32>), splat(kd4), dot);
+                                    dot = fma(q5 * ((kq5 as vec<i32>) as vec<f32>), splat(kd5), dot);
+                                    dot = fma(q6 * ((kq6 as vec<i32>) as vec<f32>), splat(kd6), dot);
+                                    dot = fma(q7 * ((kq7 as vec<i32>) as vec<f32>), splat(kd7), dot);
+                                } else if const D_HEAD == 128 {
+                                    let kd0 = load(pk_b as ptr<f16>);       let kq0 = vload((pk_b + 2) as ptr<i8>);
+                                    let kd1 = load((pk_b + 34) as ptr<f16>);  let kq1 = vload((pk_b + 36) as ptr<i8>);
+                                    let kd2 = load((pk_b + 68) as ptr<f16>);  let kq2 = vload((pk_b + 70) as ptr<i8>);
+                                    let kd3 = load((pk_b + 102) as ptr<f16>); let kq3 = vload((pk_b + 104) as ptr<i8>);
+                                    dot = (q0 * ((kq0 as vec<i32>) as vec<f32>)) * splat(kd0);
+                                    dot = fma(q1 * ((kq1 as vec<i32>) as vec<f32>), splat(kd1), dot);
+                                    dot = fma(q2 * ((kq2 as vec<i32>) as vec<f32>), splat(kd2), dot);
+                                    dot = fma(q3 * ((kq3 as vec<i32>) as vec<f32>), splat(kd3), dot);
+                                } else {
+                                    dot = fma(q1, load_q8_32(pk_b + 34), q0 * load_q8_32(pk_b));
                                 }
                             } else {
                                 let pk_f = pk_b as ptr<f16>;
@@ -419,17 +438,35 @@ kernel fa_w64_decode_f16(
 
                                 let va = splat(alpha);
                                 if const KV_Q8 != 0 {
-                                    o0 = fma(o0, va, load_q8_32_scaled(pv_b, p));
-                                    o1 = fma(o1, va, load_q8_32_scaled(pv_b + 34, p));
-                                    if const D_HEAD >= 128 {
-                                        o2 = fma(o2, va, load_q8_32_scaled(pv_b + 68, p));
-                                        o3 = fma(o3, va, load_q8_32_scaled(pv_b + 102, p));
-                                    }
                                     if const D_HEAD == 256 {
-                                        o4 = fma(o4, va, load_q8_32_scaled(pv_b + 136, p));
-                                        o5 = fma(o5, va, load_q8_32_scaled(pv_b + 170, p));
-                                        o6 = fma(o6, va, load_q8_32_scaled(pv_b + 204, p));
-                                        o7 = fma(o7, va, load_q8_32_scaled(pv_b + 238, p));
+                                        let vd0 = load(pv_b as ptr<f16>) * p;       let vq0 = vload((pv_b + 2) as ptr<i8>);
+                                        let vd1 = load((pv_b + 34) as ptr<f16>) * p;  let vq1 = vload((pv_b + 36) as ptr<i8>);
+                                        let vd2 = load((pv_b + 68) as ptr<f16>) * p;  let vq2 = vload((pv_b + 70) as ptr<i8>);
+                                        let vd3 = load((pv_b + 102) as ptr<f16>) * p; let vq3 = vload((pv_b + 104) as ptr<i8>);
+                                        let vd4 = load((pv_b + 136) as ptr<f16>) * p; let vq4 = vload((pv_b + 138) as ptr<i8>);
+                                        let vd5 = load((pv_b + 170) as ptr<f16>) * p; let vq5 = vload((pv_b + 172) as ptr<i8>);
+                                        let vd6 = load((pv_b + 204) as ptr<f16>) * p; let vq6 = vload((pv_b + 206) as ptr<i8>);
+                                        let vd7 = load((pv_b + 238) as ptr<f16>) * p; let vq7 = vload((pv_b + 240) as ptr<i8>);
+                                        o0 = fma(((vq0 as vec<i32>) as vec<f32>), splat(vd0), o0 * va);
+                                        o1 = fma(((vq1 as vec<i32>) as vec<f32>), splat(vd1), o1 * va);
+                                        o2 = fma(((vq2 as vec<i32>) as vec<f32>), splat(vd2), o2 * va);
+                                        o3 = fma(((vq3 as vec<i32>) as vec<f32>), splat(vd3), o3 * va);
+                                        o4 = fma(((vq4 as vec<i32>) as vec<f32>), splat(vd4), o4 * va);
+                                        o5 = fma(((vq5 as vec<i32>) as vec<f32>), splat(vd5), o5 * va);
+                                        o6 = fma(((vq6 as vec<i32>) as vec<f32>), splat(vd6), o6 * va);
+                                        o7 = fma(((vq7 as vec<i32>) as vec<f32>), splat(vd7), o7 * va);
+                                    } else if const D_HEAD == 128 {
+                                        let vd0 = load(pv_b as ptr<f16>) * p;       let vq0 = vload((pv_b + 2) as ptr<i8>);
+                                        let vd1 = load((pv_b + 34) as ptr<f16>) * p;  let vq1 = vload((pv_b + 36) as ptr<i8>);
+                                        let vd2 = load((pv_b + 68) as ptr<f16>) * p;  let vq2 = vload((pv_b + 70) as ptr<i8>);
+                                        let vd3 = load((pv_b + 102) as ptr<f16>) * p; let vq3 = vload((pv_b + 104) as ptr<i8>);
+                                        o0 = fma(((vq0 as vec<i32>) as vec<f32>), splat(vd0), o0 * va);
+                                        o1 = fma(((vq1 as vec<i32>) as vec<f32>), splat(vd1), o1 * va);
+                                        o2 = fma(((vq2 as vec<i32>) as vec<f32>), splat(vd2), o2 * va);
+                                        o3 = fma(((vq3 as vec<i32>) as vec<f32>), splat(vd3), o3 * va);
+                                    } else {
+                                        o0 = fma(o0, va, load_q8_32_scaled(pv_b, p));
+                                        o1 = fma(o1, va, load_q8_32_scaled(pv_b + 34, p));
                                     }
                                 } else {
                                     let vp = splat(p);

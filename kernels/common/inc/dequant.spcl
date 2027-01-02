@@ -67,6 +67,14 @@ fn decode_ue4m3_v(ue: vec<u32>) -> vec<f32> {
     return select(ue == splat(0x7f), splat(0.0), d);
 }
 
+// Branchless FP4 E2M1 (2x integer values: +/-{0,1,2,3,4,6,8,12}) -> vec<f32> (zero LDS LUT reads!)
+fn decode_fp4_v(nib: vec<u32>) -> vec<f32> {
+    let mag = nib & splat(7);
+    let big = bitcast_f32(splat(0x3f800000) + (mag << splat(22)));
+    let abs_v = select(mag < splat(2), mag as vec<f32>, big);
+    return bitcast_f32(bitcast_u32(abs_v) | ((nib & splat(8)) << splat(28)));
+}
+
 // Decode IQ4_NL / IQ4_XS nibble (0..15) LUT into shared i32[16].
 fn init_iq4nl_lut(lut: shared<i32>) {
     sstore(lut, 0, -127 as i32);  sstore(lut, 1, -104 as i32);

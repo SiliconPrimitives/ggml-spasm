@@ -2305,7 +2305,7 @@ struct ka_mul_mat_id {
     uint32_t m;
     uint32_t ids_nb1;
     uint64_t ptr_ids;
-    uint32_t pad[2];
+    uint64_t ptr_wscale;
 };
 
 struct ka_mmi_w64_64x32 {
@@ -2322,7 +2322,8 @@ struct ka_mmi_w64_64x32 {
     uint32_t nb2;
     uint32_t m;
     uint32_t n_experts;
-    uint32_t pad[3];
+    uint32_t pad0;
+    uint64_t ptr_wscale;
 };
 
 struct ka_mmi_q8_1_w32_grp {
@@ -2340,7 +2341,8 @@ struct ka_mmi_q8_1_w32_grp {
     uint32_t n_experts;
     uint32_t b_ne1;
     uint32_t b_col_stride;
-    uint32_t pad[2];
+    uint32_t pad0;
+    uint64_t ptr_wscale;
 };
 
 struct ka_mul_mat_id_q8_1 {

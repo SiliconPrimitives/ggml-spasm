@@ -46,10 +46,10 @@ Wins **102 / 106 (96.2%)** head-to-head cells across the full 6-model suite. Ful
 
 | Model | Prefill (`t/s`) | vs Vulkan | Decode (`t/s`) | vs Vulkan |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | `202.5` | -2.2% | **`17.12`** | +12.3% |
-| Inkling-2-Mini | `75.4` | -5.3% | `6.12` | -11.0% |
+| Qwen4-35B-A3B | **`219.3`** | +6.0% | **`17.03`** | +11.7% |
+| Inkling-2-Mini | **`92.6`** | +16.2% | **`6.98`** | +1.5% |
 
-Pure portable `.spcl` kernels running cross-vendor NVIDIA + AMD hybrid MoE offload (11–12× faster prefill and 1.7–2.0× faster decode than dGPU + CPU). Full results: [docs/BENCHMARKS-HYBRID-LAPTOP.md](docs/BENCHMARKS-HYBRID-LAPTOP.md).
+Pure portable `.spcl` kernels running cross-vendor NVIDIA + AMD hybrid MoE offload—wins **12 / 12 (100%)** head-to-head cells vs. Vulkan (12.6–14.6× faster prefill and ~2.0× faster decode than dGPU + CPU). Full results: [docs/BENCHMARKS-HYBRID-LAPTOP.md](docs/BENCHMARKS-HYBRID-LAPTOP.md).
 
 ## Documentation
 
@@ -63,7 +63,7 @@ Pure portable `.spcl` kernels running cross-vendor NVIDIA + AMD hybrid MoE offlo
 ## Repository Layout
 
 - `src/` — Modular GGML backend plugin (`libggml-spasm.so`): runtime/buffers/events/replay (`spasm_core.c`), `MUL_MAT` (`spasm_mm.c`), `MUL_MAT_ID` (`spasm_mmi.c`), FlashAttention (`spasm_fa.c`), general ops (`spasm_ops.c`), graph fusion & scheduling (`spasm_fusion.c`), and `supports_op` (`spasm_supports.c`).
-- `kernels/` — 216 portable `.spcl` kernels (`common/`) and 234 hand-tuned RDNA `.spasm` kernels (`amd/rdna/`), packed into an LZ4-compressed `SPPACK` archive (`kernels_pack.S`).
+- `kernels/` — 218 portable `.spcl` kernels (`common/`) and 234 hand-tuned RDNA `.spasm` kernels (`amd/rdna/`), packed into an LZ4-compressed `SPPACK` archive (`kernels_pack.S`).
 - `docs/` — Feature reference, benchmark reports, APU memory guide, and optimization notes.
 - `tools/` — Kernel verifier (`check_kernels.py`), deep-context benchmark (`bench_deep_ctx.cpp`), roofline calculator (`calc_roofline.py`), and PPL/KLD regression checker (`check_kld.py`).
 

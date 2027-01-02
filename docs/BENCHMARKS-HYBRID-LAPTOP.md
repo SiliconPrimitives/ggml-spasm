@@ -2,7 +2,7 @@
 
 Head-to-head benchmarks comparing `llama.cpp`'s **Vulkan** (`Vulkan1/Vulkan0`: NVIDIA Vulkan + Mesa RADV) and **SPASM** (`SPASM1/SPASM0`: clean-room `/dev/nvidia*` + native `/dev/kfd`) backends on a cross-vendor hybrid laptop combining a **6 GiB NVIDIA GeForce GTX 1660 Ti** (`sm75`) with an **AMD Radeon Vega 7** iGPU (`gfx90c`, `56.5 GiB` KFD GTT unified memory). See [BENCHMARKS-RDNA4.md](BENCHMARKS-RDNA4.md) and [BENCHMARKS-RDNA35.md](BENCHMARKS-RDNA35.md) for RDNA 4 and RDNA 3.5 results, and [APU Memory Configuration](APU-MEMORY.md) for Linux/KFD GTT setup.
 
-Both SPASM targets run **100% portable `.spcl` kernels**—no hand-written assembly, no CUDA/PTX/NVRTC, no ROCm/HIP, and no Vulkan runtime. Because the 6 GiB discrete GPU cannot hold multi-tens-of-GB MoE models on its own, placing the dense layers, KV cache, and as many routed MoE layers as fit on the GTX 1660 Ti (`288 GB/s` GDDR6) while offloading the remaining cold routed experts to the Vega 7 iGPU (`~51 GB/s` DDR4-3200 via GTT) yields **11.5–12.3× faster prefill** and **1.74–1.98× faster decode** than offloading those same experts to the CPU (`SPASM1 + CPU`).
+Both SPASM targets run **100% portable `.spcl` kernels**—no hand-written assembly, no CUDA/PTX/NVRTC, no ROCm/HIP, and no Vulkan runtime. Because the 6 GiB discrete GPU cannot hold multi-tens-of-GB MoE models on its own, placing the dense layers, KV cache, and as many routed MoE layers as fit on the GTX 1660 Ti (`288 GB/s` GDDR6) while offloading the remaining cold routed experts to the Vega 7 iGPU (`~51 GB/s` DDR4-3200 via GTT) yields **12.6–14.6× faster prefill** and **1.97–1.99× faster decode** than offloading those same experts to the CPU (`SPASM1 + CPU`), winning **12 / 12 (100%)** head-to-head cells against `Vulkan1/Vulkan0`.
 
 ## At a Glance (`q8_0` KV, `d=0`)
 
@@ -10,8 +10,8 @@ Throughput in tokens/sec (`t/s`, higher is better) with `-fa 1 -ctk q8_0 -ctv q8
 
 | Model | Architecture (Size) | dGPU / iGPU Split | `pp512` (vs Vulkan) | `pp2048` (vs Vulkan) | `tg128` (vs Vulkan) | vs `SPASM1 + CPU` (`pp512` / `tg`) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [Qwen4-35B-A3B](#qwen4-35b-a3b) | MoE 8/256, 30 GDN + 10 QSA (`32.76 GiB`) | `blk.0..3` dGPU, `blk.4..39` iGPU | **`195.19`** (+20.2%) | `202.49` (-2.2%) | **`17.12`** (+12.3%) | **12.3×** / **1.98×** |
-| [Inkling-2-Mini](#inkling-2-mini) | MoE 8/128, 3× loop, `NVFP4`/`Q5_K` (`15.46 GiB`) | `blk.6..9` (12/48 eff.) dGPU, rest iGPU | **`69.16`** (+7.1%) | `75.42` (-5.3%) | `6.12` (-11.0%) | **11.5×** / **1.74×** |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | MoE 8/256, 30 GDN + 10 QSA (`32.76 GiB`) | `blk.0..3` dGPU, `blk.4..39` iGPU | **`199.16`** (+22.7%) | **`219.34`** (+6.0%) | **`17.03`** (+11.7%) | **12.6×** / **1.97×** |
+| [Inkling-2-Mini](#inkling-2-mini) | MoE 8/128, 3× loop, `NVFP4`/`Q5_K` (`15.46 GiB`) | `blk.6..9` (12/48 eff.) dGPU, rest iGPU | **`88.09`** (+36.4%) | **`92.59`** (+16.2%) | **`6.98`** (+1.5%) | **14.6×** / **1.99×** |
 
 ## Test Environment & Methodology
 
@@ -39,12 +39,12 @@ Throughput in tokens/sec (`t/s`, higher is better) with `-fa 1 -ctk q8_0 -ctv q8
 
 | Depth | Test | `Vulkan1/Vulkan0` (`t/s`) | `SPASM1/SPASM0` (`t/s`) | vs Vulkan | `SPASM1 + CPU` (`t/s`) | Hybrid vs CPU |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 0 | `pp512` | `162.35 ± 7.81` | **`195.19 ± 1.20`** | +20.2% | `15.84 ± 0.47` | 12.3× |
-| 0 | `pp2048` | **`207.00 ± 1.19`** | `202.49 ± 0.78` | -2.2% | — | — |
-| 0 | `tg128` | `15.24 ± 0.08` | **`17.12 ± 0.17`** | +12.3% | `8.64 ± 0.60`* | 1.98× |
-| 8K | `pp512` | **`159.93 ± 1.26`** | `150.50 ± 0.28` | -5.9% | — | — |
-| 8K | `pp2048` | **`193.26 ± 0.92`** | `158.66 ± 0.43` | -17.9% | — | — |
-| 8K | `tg128` | **`15.26 ± 0.22`** | `15.19 ± 0.07` | -0.5% | — | — |
+| 0 | `pp512` | `162.35 ± 7.81` | **`199.16 ± 0.76`** | +22.7% | `15.84 ± 0.47` | 12.6× |
+| 0 | `pp2048` | `207.00 ± 1.19` | **`219.34 ± 0.63`** | +6.0% | — | — |
+| 0 | `tg128` | `15.24 ± 0.08` | **`17.03 ± 0.02`** | +11.7% | `8.64 ± 0.60`* | 1.97× |
+| 8K | `pp512` | `159.93 ± 1.26` | **`187.46 ± 3.47`** | +17.2% | — | — |
+| 8K | `pp2048` | `193.26 ± 0.92` | **`201.06 ± 0.13`** | +4.0% | — | — |
+| 8K | `tg128` | `15.26 ± 0.22` | **`16.48 ± 0.01`** | +8.0% | — | — |
 
 *\*`SPASM1 + CPU` decode measured as `tg64` (`-r 2`).*
 
@@ -68,15 +68,15 @@ llama-bench -m /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
 
 | Depth | Test | `Vulkan1/Vulkan0` (`t/s`) | `SPASM1/SPASM0` (`t/s`) | vs Vulkan | `SPASM1 + CPU` (`t/s`) | Hybrid vs CPU |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 0 | `pp512` | `64.57 ± 2.78` | **`69.16 ± 0.78`** | +7.1% | `6.02 ± 0.02` | 11.5× |
-| 0 | `pp2048` | **`79.68 ± 1.99`** | `75.42 ± 0.44` | -5.3% | — | — |
-| 0 | `tg128` | **`6.88 ± 0.08`** | `6.12 ± 0.02` | -11.0% | `3.51 ± 0.05`* | 1.74× |
-| 8K | `pp512` | `66.52 ± 0.83` | **`69.98 ± 0.51`** | +5.2% | — | — |
-| 8K | `pp2048` | **`79.94 ± 0.56`** | `73.44 ± 0.01` | -8.1% | — | — |
-| 8K | `tg128` | `timeout (>480 s)`† | **`6.00 ± 0.02`** | — | — | — |
+| 0 | `pp512` | `64.57 ± 2.78` | **`88.09 ± 0.42`** | +36.4% | `6.02 ± 0.02` | 14.6× |
+| 0 | `pp2048` | `79.68 ± 1.99` | **`92.59 ± 0.20`** | +16.2% | — | — |
+| 0 | `tg128` | `6.88 ± 0.08` | **`6.98 ± 0.02`** | +1.5% | `3.51 ± 0.05`* | 1.99× |
+| 8K | `pp512` | `66.52 ± 0.83` | **`87.34 ± 0.22`** | +31.3% | — | — |
+| 8K | `pp2048` | `79.94 ± 0.56` | **`90.21 ± 0.70`** | +12.8% | — | — |
+| 8K | `tg128` | `timeout (>480 s)`† | **`6.85 ± 0.04`** | — | — | — |
 
 *\*`SPASM1 + CPU` decode measured as `tg32` (`-r 2`).*  
-*†`Vulkan1/Vulkan0` `tg128 @ d8192` repeatedly timed out even at `-r 1` with a 480 s timeout; `SPASM1/SPASM0` completed `-r 2` cleanly at `6.00 ± 0.02 t/s`.*
+*†`Vulkan1/Vulkan0` `tg128 @ d8192` repeatedly timed out even at `-r 1` with a 480 s timeout; `SPASM1/SPASM0` completed `-r 2` cleanly at `6.85 ± 0.04 t/s`.*
 
 ### Reproducible Command
 

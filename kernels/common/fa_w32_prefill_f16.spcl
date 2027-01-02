@@ -1,6 +1,6 @@
 // Portable Warp32 (W == 32) Packed-FP16x2 (HFMA2 / v_pk_fma_f16) FlashAttention-2 Prefill
 // Defines:
-//   D_HEAD = 64 | 128 (handles any even dk <= D_HEAD && even dv <= D_HEAD, F16 K/V)
+//   D_HEAD = 64 | 128 | 256 (handles any even dk <= D_HEAD && even dv <= D_HEAD, F16 or Q8_0 K/V)
 //
 // Tile geometry (@waves(8) = 256 threads/CTA):
 //   BM_CTA = 32 Q-rows (8 warps x 4 Q-rows/warp)
@@ -140,11 +140,13 @@ kernel fa_w32_prefill_f16(
     bi_nb1: u32,
     pad2: u32,
 ) {
-    // D2 = D_HEAD / 2 packed f16x2 u32 words per head row (32 for D=64, 64 for D=128)
+    // D2 = D_HEAD / 2 packed f16x2 u32 words per head row (32 for D=64, 64 for D=128, 128 for D=256)
     shared sm_q: [u32; 32 * (D_HEAD / 2)];
-    shared sm_kv: [u32; 544];     // K: 8 * 68 = 544 u32; V: 8 * (D_HEAD/2) <= 512 u32
+    shared sm_kv: [u32; 544 + ((D_HEAD >> 8) * 480)]; // K: 8 * 68 = 544 u32; V: 8 * (D_HEAD/2) (1024 for D=256)
     shared sm_p: [u32; 32 * 36];  // 32 Q-rows x 32 f16x2 pairs (stride 36 = 16B aligned)
     shared wg_active: [u32; 1];
+
+    if const IS_GPU && !HAS_WMMA {
 
     let wid = wave_id();       // 0..7 on W=32, 0..3 on W=64
     let l = lane_id();
@@ -193,29 +195,32 @@ kernel fa_w32_prefill_f16(
 
     // 1. Collaboratively load & pre-scale Q tile (32 x D2 packed f16x2)
     if const W == 64 {
-        if const D_HEAD == 128 {
+        if const D_HEAD >= 128 {
             for r_i in 0..8 {
                 let r_loc = wid * 8 + r_i;
                 let r_glb = q_base + r_loc;
                 let row_ok = r_glb < nq;
                 let pq_row = byte_offset(pq_head, mul_wide(min(r_glb, nq - 1), q_nb1));
-                let mut qpk = splat(0);
-                if row_ok {
-                    let m = l < splat(dk2);
-                    let d_lo = l << splat(1);
-                    let d_hi = d_lo | splat(1);
-                    let mut q_lo = splat(0.0);
-                    let mut q_hi = splat(0.0);
-                    if q_f16 {
-                        q_lo = vgather_masked(pq_row as ptr<f16>, d_lo << splat(1), m, 0.0);
-                        q_hi = vgather_masked(pq_row as ptr<f16>, d_hi << splat(1), m, 0.0);
-                    } else {
-                        q_lo = vgather_masked(pq_row as ptr<f32>, d_lo << splat(2), m, 0.0);
-                        q_hi = vgather_masked(pq_row as ptr<f32>, d_hi << splat(2), m, 0.0);
+                @unroll for d2_off in 0..(D_HEAD / 2) step 64 {
+                    let mut qpk = splat(0);
+                    if row_ok {
+                        let d2 = splat(d2_off) + l;
+                        let m = d2 < splat(dk2);
+                        let d_lo = d2 << splat(1);
+                        let d_hi = d_lo | splat(1);
+                        let mut q_lo = splat(0.0);
+                        let mut q_hi = splat(0.0);
+                        if q_f16 {
+                            q_lo = vgather_masked(pq_row as ptr<f16>, d_lo << splat(1), m, 0.0);
+                            q_hi = vgather_masked(pq_row as ptr<f16>, d_hi << splat(1), m, 0.0);
+                        } else {
+                            q_lo = vgather_masked(pq_row as ptr<f32>, d_lo << splat(2), m, 0.0);
+                            q_hi = vgather_masked(pq_row as ptr<f32>, d_hi << splat(2), m, 0.0);
+                        }
+                        qpk = pack_f16x2(q_lo * v_scale, q_hi * v_scale);
                     }
-                    qpk = pack_f16x2(q_lo * v_scale, q_hi * v_scale);
+                    svstore(sm_q, r_loc * (D_HEAD / 2) + d2_off, qpk);
                 }
-                svstore(sm_q, r_loc * 64, qpk);
             }
         } else {
             let sub = l >> splat(5);
@@ -301,6 +306,10 @@ kernel fa_w32_prefill_f16(
     let mut o1_0 = splat(0.0); let mut o1_1 = splat(0.0); let mut o1_2 = splat(0.0); let mut o1_3 = splat(0.0);
     let mut o0_4 = splat(0.0); let mut o0_5 = splat(0.0); let mut o0_6 = splat(0.0); let mut o0_7 = splat(0.0);
     let mut o1_4 = splat(0.0); let mut o1_5 = splat(0.0); let mut o1_6 = splat(0.0); let mut o1_7 = splat(0.0);
+    let mut o0_8 = splat(0.0); let mut o0_9 = splat(0.0); let mut o0_10 = splat(0.0); let mut o0_11 = splat(0.0);
+    let mut o1_8 = splat(0.0); let mut o1_9 = splat(0.0); let mut o1_10 = splat(0.0); let mut o1_11 = splat(0.0);
+    let mut o0_12 = splat(0.0); let mut o0_13 = splat(0.0); let mut o0_14 = splat(0.0); let mut o0_15 = splat(0.0);
+    let mut o1_12 = splat(0.0); let mut o1_13 = splat(0.0); let mut o1_14 = splat(0.0); let mut o1_15 = splat(0.0);
 
     // 2. Main KV loop
     let mut j_base = skip_masked_tiles(pm_head, rok0, rok1, mo0, mo1, c_g, nkv, 0, has_mask, wg_active);
@@ -493,32 +502,37 @@ kernel fa_w32_prefill_f16(
         // Phase 2: O_tile = P @ V in packed f16x2 (HFMA2 .H0_H0 / .H1_H1), then accumulate into FP32 O!
         let mut ot0_0 = splat(0); let mut ot0_1 = splat(0); let mut ot0_2 = splat(0); let mut ot0_3 = splat(0);
         let mut ot1_0 = splat(0); let mut ot1_1 = splat(0); let mut ot1_2 = splat(0); let mut ot1_3 = splat(0);
+        let mut ot0_4 = splat(0); let mut ot0_5 = splat(0); let mut ot0_6 = splat(0); let mut ot0_7 = splat(0);
+        let mut ot1_4 = splat(0); let mut ot1_5 = splat(0); let mut ot1_6 = splat(0); let mut ot1_7 = splat(0);
 
         let mut chunk: u32 = 0;
         while chunk < 64 {
             if const W == 64 {
-                if const D_HEAD == 128 {
-                    let v_boff = (l >> splat(4)) * splat(34);
-                    let v_qoff = v_boff + splat(2) + ((l & splat(15)) << splat(1));
-                    let vm = l < splat(dv2);
+                if const D_HEAD >= 128 {
                     @unroll for v_i in 0..2 {
                         let v_loc = wid * 2 + v_i;
                         let v_glb = j_base + chunk + v_loc;
                         let v_ok = v_glb < nkv;
                         let pv_row = byte_offset(pv_head, mul_wide(min(v_glb, nkv - 1), v_nb1));
-                        let mut vv = splat(0);
-                        if v_ok {
-                            if const KV_Q8 != 0 {
-                                let d_f = vgather_masked(pv_row as ptr<f16>, v_boff, vm, 0.0);
-                                let w16 = vgather_masked(pv_row as ptr<u16>, v_qoff, vm, 0) as vec<u32>;
-                                let q_lo = ((((w16 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
-                                let q_hi = ((((w16 >> splat(8)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
-                                vv = pack_f16x2(q_lo * d_f, q_hi * d_f);
-                            } else {
-                                vv = vload_masked(pv_row as ptr<u32>, vm, 0);
+                        @unroll for d2_off in 0..(D_HEAD / 2) step 64 {
+                            let mut vv = splat(0);
+                            if v_ok {
+                                let d2 = splat(d2_off) + l;
+                                let vm = d2 < splat(dv2);
+                                if const KV_Q8 != 0 {
+                                    let v_boff = (d2 >> splat(4)) * splat(34);
+                                    let v_qoff = v_boff + splat(2) + ((d2 & splat(15)) << splat(1));
+                                    let d_f = vgather_masked(pv_row as ptr<f16>, v_boff, vm, 0.0);
+                                    let w16 = vgather_masked(pv_row as ptr<u16>, v_qoff, vm, 0) as vec<u32>;
+                                    let q_lo = ((((w16 & splat(255)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                                    let q_hi = ((((w16 >> splat(8)) ^ splat(128)) as vec<i32>) - splat(128 as i32)) as vec<f32>;
+                                    vv = pack_f16x2(q_lo * d_f, q_hi * d_f);
+                                } else {
+                                    vv = vload_masked((pv_row as ptr<u32>) + d2_off, vm, 0);
+                                }
                             }
+                            svstore(sm_kv, v_loc * (D_HEAD / 2) + d2_off, vv);
                         }
-                        svstore(sm_kv, v_loc * 64, vv);
                     }
                 } else {
                     let sub = l >> splat(5);
@@ -572,7 +586,56 @@ kernel fa_w32_prefill_f16(
             let (p0_01, p0_23, p0_45, p0_67) = svload4_at(sm_p, p_c);
             let (p1_01, p1_23, p1_45, p1_67) = svload4_at(sm_p, p_c + splat(36));
 
-            if const D_HEAD == 128 {
+            if const D_HEAD == 256 {
+                // D=256: D2=128 -> 8 u32s/lane = TWO LDS.128 halves per V row (c_g8 + 0..3, c_g8 + 4..7)
+                let c_g8 = c_g << splat(3);
+                @unroll for vr in 0..8 {
+                    let v_base = c_g8 + splat(vr * 128);
+                    let (va0, va1, va2, va3) = svload4_at(sm_kv, v_base);
+                    let (vb0, vb1, vb2, vb3) = svload4_at(sm_kv, v_base + splat(4));
+                    if const vr == 0 {
+                        ot0_0 = hfma2_lo(p0_01, va0, ot0_0); ot0_1 = hfma2_lo(p0_01, va1, ot0_1); ot0_2 = hfma2_lo(p0_01, va2, ot0_2); ot0_3 = hfma2_lo(p0_01, va3, ot0_3);
+                        ot1_0 = hfma2_lo(p1_01, va0, ot1_0); ot1_1 = hfma2_lo(p1_01, va1, ot1_1); ot1_2 = hfma2_lo(p1_01, va2, ot1_2); ot1_3 = hfma2_lo(p1_01, va3, ot1_3);
+                        ot0_4 = hfma2_lo(p0_01, vb0, ot0_4); ot0_5 = hfma2_lo(p0_01, vb1, ot0_5); ot0_6 = hfma2_lo(p0_01, vb2, ot0_6); ot0_7 = hfma2_lo(p0_01, vb3, ot0_7);
+                        ot1_4 = hfma2_lo(p1_01, vb0, ot1_4); ot1_5 = hfma2_lo(p1_01, vb1, ot1_5); ot1_6 = hfma2_lo(p1_01, vb2, ot1_6); ot1_7 = hfma2_lo(p1_01, vb3, ot1_7);
+                    } else if const vr == 1 {
+                        ot0_0 = hfma2_hi(p0_01, va0, ot0_0); ot0_1 = hfma2_hi(p0_01, va1, ot0_1); ot0_2 = hfma2_hi(p0_01, va2, ot0_2); ot0_3 = hfma2_hi(p0_01, va3, ot0_3);
+                        ot1_0 = hfma2_hi(p1_01, va0, ot1_0); ot1_1 = hfma2_hi(p1_01, va1, ot1_1); ot1_2 = hfma2_hi(p1_01, va2, ot1_2); ot1_3 = hfma2_hi(p1_01, va3, ot1_3);
+                        ot0_4 = hfma2_hi(p0_01, vb0, ot0_4); ot0_5 = hfma2_hi(p0_01, vb1, ot0_5); ot0_6 = hfma2_hi(p0_01, vb2, ot0_6); ot0_7 = hfma2_hi(p0_01, vb3, ot0_7);
+                        ot1_4 = hfma2_hi(p1_01, vb0, ot1_4); ot1_5 = hfma2_hi(p1_01, vb1, ot1_5); ot1_6 = hfma2_hi(p1_01, vb2, ot1_6); ot1_7 = hfma2_hi(p1_01, vb3, ot1_7);
+                    } else if const vr == 2 {
+                        ot0_0 = hfma2_lo(p0_23, va0, ot0_0); ot0_1 = hfma2_lo(p0_23, va1, ot0_1); ot0_2 = hfma2_lo(p0_23, va2, ot0_2); ot0_3 = hfma2_lo(p0_23, va3, ot0_3);
+                        ot1_0 = hfma2_lo(p1_23, va0, ot1_0); ot1_1 = hfma2_lo(p1_23, va1, ot1_1); ot1_2 = hfma2_lo(p1_23, va2, ot1_2); ot1_3 = hfma2_lo(p1_23, va3, ot1_3);
+                        ot0_4 = hfma2_lo(p0_23, vb0, ot0_4); ot0_5 = hfma2_lo(p0_23, vb1, ot0_5); ot0_6 = hfma2_lo(p0_23, vb2, ot0_6); ot0_7 = hfma2_lo(p0_23, vb3, ot0_7);
+                        ot1_4 = hfma2_lo(p1_23, vb0, ot1_4); ot1_5 = hfma2_lo(p1_23, vb1, ot1_5); ot1_6 = hfma2_lo(p1_23, vb2, ot1_6); ot1_7 = hfma2_lo(p1_23, vb3, ot1_7);
+                    } else if const vr == 3 {
+                        ot0_0 = hfma2_hi(p0_23, va0, ot0_0); ot0_1 = hfma2_hi(p0_23, va1, ot0_1); ot0_2 = hfma2_hi(p0_23, va2, ot0_2); ot0_3 = hfma2_hi(p0_23, va3, ot0_3);
+                        ot1_0 = hfma2_hi(p1_23, va0, ot1_0); ot1_1 = hfma2_hi(p1_23, va1, ot1_1); ot1_2 = hfma2_hi(p1_23, va2, ot1_2); ot1_3 = hfma2_hi(p1_23, va3, ot1_3);
+                        ot0_4 = hfma2_hi(p0_23, vb0, ot0_4); ot0_5 = hfma2_hi(p0_23, vb1, ot0_5); ot0_6 = hfma2_hi(p0_23, vb2, ot0_6); ot0_7 = hfma2_hi(p0_23, vb3, ot0_7);
+                        ot1_4 = hfma2_hi(p1_23, vb0, ot1_4); ot1_5 = hfma2_hi(p1_23, vb1, ot1_5); ot1_6 = hfma2_hi(p1_23, vb2, ot1_6); ot1_7 = hfma2_hi(p1_23, vb3, ot1_7);
+                    } else if const vr == 4 {
+                        ot0_0 = hfma2_lo(p0_45, va0, ot0_0); ot0_1 = hfma2_lo(p0_45, va1, ot0_1); ot0_2 = hfma2_lo(p0_45, va2, ot0_2); ot0_3 = hfma2_lo(p0_45, va3, ot0_3);
+                        ot1_0 = hfma2_lo(p1_45, va0, ot1_0); ot1_1 = hfma2_lo(p1_45, va1, ot1_1); ot1_2 = hfma2_lo(p1_45, va2, ot1_2); ot1_3 = hfma2_lo(p1_45, va3, ot1_3);
+                        ot0_4 = hfma2_lo(p0_45, vb0, ot0_4); ot0_5 = hfma2_lo(p0_45, vb1, ot0_5); ot0_6 = hfma2_lo(p0_45, vb2, ot0_6); ot0_7 = hfma2_lo(p0_45, vb3, ot0_7);
+                        ot1_4 = hfma2_lo(p1_45, vb0, ot1_4); ot1_5 = hfma2_lo(p1_45, vb1, ot1_5); ot1_6 = hfma2_lo(p1_45, vb2, ot1_6); ot1_7 = hfma2_lo(p1_45, vb3, ot1_7);
+                    } else if const vr == 5 {
+                        ot0_0 = hfma2_hi(p0_45, va0, ot0_0); ot0_1 = hfma2_hi(p0_45, va1, ot0_1); ot0_2 = hfma2_hi(p0_45, va2, ot0_2); ot0_3 = hfma2_hi(p0_45, va3, ot0_3);
+                        ot1_0 = hfma2_hi(p1_45, va0, ot1_0); ot1_1 = hfma2_hi(p1_45, va1, ot1_1); ot1_2 = hfma2_hi(p1_45, va2, ot1_2); ot1_3 = hfma2_hi(p1_45, va3, ot1_3);
+                        ot0_4 = hfma2_hi(p0_45, vb0, ot0_4); ot0_5 = hfma2_hi(p0_45, vb1, ot0_5); ot0_6 = hfma2_hi(p0_45, vb2, ot0_6); ot0_7 = hfma2_hi(p0_45, vb3, ot0_7);
+                        ot1_4 = hfma2_hi(p1_45, vb0, ot1_4); ot1_5 = hfma2_hi(p1_45, vb1, ot1_5); ot1_6 = hfma2_hi(p1_45, vb2, ot1_6); ot1_7 = hfma2_hi(p1_45, vb3, ot1_7);
+                    } else if const vr == 6 {
+                        ot0_0 = hfma2_lo(p0_67, va0, ot0_0); ot0_1 = hfma2_lo(p0_67, va1, ot0_1); ot0_2 = hfma2_lo(p0_67, va2, ot0_2); ot0_3 = hfma2_lo(p0_67, va3, ot0_3);
+                        ot1_0 = hfma2_lo(p1_67, va0, ot1_0); ot1_1 = hfma2_lo(p1_67, va1, ot1_1); ot1_2 = hfma2_lo(p1_67, va2, ot1_2); ot1_3 = hfma2_lo(p1_67, va3, ot1_3);
+                        ot0_4 = hfma2_lo(p0_67, vb0, ot0_4); ot0_5 = hfma2_lo(p0_67, vb1, ot0_5); ot0_6 = hfma2_lo(p0_67, vb2, ot0_6); ot0_7 = hfma2_lo(p0_67, vb3, ot0_7);
+                        ot1_4 = hfma2_lo(p1_67, vb0, ot1_4); ot1_5 = hfma2_lo(p1_67, vb1, ot1_5); ot1_6 = hfma2_lo(p1_67, vb2, ot1_6); ot1_7 = hfma2_lo(p1_67, vb3, ot1_7);
+                    } else {
+                        ot0_0 = hfma2_hi(p0_67, va0, ot0_0); ot0_1 = hfma2_hi(p0_67, va1, ot0_1); ot0_2 = hfma2_hi(p0_67, va2, ot0_2); ot0_3 = hfma2_hi(p0_67, va3, ot0_3);
+                        ot1_0 = hfma2_hi(p1_67, va0, ot1_0); ot1_1 = hfma2_hi(p1_67, va1, ot1_1); ot1_2 = hfma2_hi(p1_67, va2, ot1_2); ot1_3 = hfma2_hi(p1_67, va3, ot1_3);
+                        ot0_4 = hfma2_hi(p0_67, vb0, ot0_4); ot0_5 = hfma2_hi(p0_67, vb1, ot0_5); ot0_6 = hfma2_hi(p0_67, vb2, ot0_6); ot0_7 = hfma2_hi(p0_67, vb3, ot0_7);
+                        ot1_4 = hfma2_hi(p1_67, vb0, ot1_4); ot1_5 = hfma2_hi(p1_67, vb1, ot1_5); ot1_6 = hfma2_hi(p1_67, vb2, ot1_6); ot1_7 = hfma2_hi(p1_67, vb3, ot1_7);
+                    }
+                }
+            } else if const D_HEAD == 128 {
                 // D=128: D2=64 -> 4 u32s/lane = ONE LDS.128 per V row!
                 let (v0_0, v0_1, v0_2, v0_3) = svload4_at(sm_kv, c_g4);
 
@@ -669,7 +732,7 @@ kernel fa_w32_prefill_f16(
         o1_1 = fma(o1_1, al1, unpack_f16x2_hi(ot1_0));
         o1_2 = fma(o1_2, al1, unpack_f16x2_lo(ot1_1));
         o1_3 = fma(o1_3, al1, unpack_f16x2_hi(ot1_1));
-        if const D_HEAD == 128 {
+        if const D_HEAD >= 128 {
             o0_4 = fma(o0_4, al0, unpack_f16x2_lo(ot0_2));
             o0_5 = fma(o0_5, al0, unpack_f16x2_hi(ot0_2));
             o0_6 = fma(o0_6, al0, unpack_f16x2_lo(ot0_3));
@@ -678,6 +741,24 @@ kernel fa_w32_prefill_f16(
             o1_5 = fma(o1_5, al1, unpack_f16x2_hi(ot1_2));
             o1_6 = fma(o1_6, al1, unpack_f16x2_lo(ot1_3));
             o1_7 = fma(o1_7, al1, unpack_f16x2_hi(ot1_3));
+        }
+        if const D_HEAD == 256 {
+            o0_8  = fma(o0_8,  al0, unpack_f16x2_lo(ot0_4));
+            o0_9  = fma(o0_9,  al0, unpack_f16x2_hi(ot0_4));
+            o0_10 = fma(o0_10, al0, unpack_f16x2_lo(ot0_5));
+            o0_11 = fma(o0_11, al0, unpack_f16x2_hi(ot0_5));
+            o0_12 = fma(o0_12, al0, unpack_f16x2_lo(ot0_6));
+            o0_13 = fma(o0_13, al0, unpack_f16x2_hi(ot0_6));
+            o0_14 = fma(o0_14, al0, unpack_f16x2_lo(ot0_7));
+            o0_15 = fma(o0_15, al0, unpack_f16x2_hi(ot0_7));
+            o1_8  = fma(o1_8,  al1, unpack_f16x2_lo(ot1_4));
+            o1_9  = fma(o1_9,  al1, unpack_f16x2_hi(ot1_4));
+            o1_10 = fma(o1_10, al1, unpack_f16x2_lo(ot1_5));
+            o1_11 = fma(o1_11, al1, unpack_f16x2_hi(ot1_5));
+            o1_12 = fma(o1_12, al1, unpack_f16x2_lo(ot1_6));
+            o1_13 = fma(o1_13, al1, unpack_f16x2_hi(ot1_6));
+            o1_14 = fma(o1_14, al1, unpack_f16x2_lo(ot1_7));
+            o1_15 = fma(o1_15, al1, unpack_f16x2_hi(ot1_7));
         }
 
         j_base = skip_masked_tiles(pm_head, rok0, rok1, mo0, mo1, c_g, nkv, j_base + 64, has_mask, wg_active);
@@ -701,7 +782,41 @@ kernel fa_w32_prefill_f16(
     let do0 = select(rok0, rg0, splat(0)) * splat(dst_nb2);
     let do1 = select(rok1, rg0 + splat(1), splat(0)) * splat(dst_nb2);
 
-    if const D_HEAD == 128 {
+    if const D_HEAD == 256 {
+        let d_base = c_g << splat(4); // c_g * 16 + 0..15
+        vscatter_masked(pd_head, do0 + ((d_base + splat(0))  << splat(2)), o0_0  * inv0, rok0 && ((d_base + splat(0))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(1))  << splat(2)), o0_1  * inv0, rok0 && ((d_base + splat(1))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(2))  << splat(2)), o0_2  * inv0, rok0 && ((d_base + splat(2))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(3))  << splat(2)), o0_3  * inv0, rok0 && ((d_base + splat(3))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(4))  << splat(2)), o0_4  * inv0, rok0 && ((d_base + splat(4))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(5))  << splat(2)), o0_5  * inv0, rok0 && ((d_base + splat(5))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(6))  << splat(2)), o0_6  * inv0, rok0 && ((d_base + splat(6))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(7))  << splat(2)), o0_7  * inv0, rok0 && ((d_base + splat(7))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(8))  << splat(2)), o0_8  * inv0, rok0 && ((d_base + splat(8))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(9))  << splat(2)), o0_9  * inv0, rok0 && ((d_base + splat(9))  < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(10)) << splat(2)), o0_10 * inv0, rok0 && ((d_base + splat(10)) < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(11)) << splat(2)), o0_11 * inv0, rok0 && ((d_base + splat(11)) < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(12)) << splat(2)), o0_12 * inv0, rok0 && ((d_base + splat(12)) < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(13)) << splat(2)), o0_13 * inv0, rok0 && ((d_base + splat(13)) < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(14)) << splat(2)), o0_14 * inv0, rok0 && ((d_base + splat(14)) < splat(dv)));
+        vscatter_masked(pd_head, do0 + ((d_base + splat(15)) << splat(2)), o0_15 * inv0, rok0 && ((d_base + splat(15)) < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(0))  << splat(2)), o1_0  * inv1, rok1 && ((d_base + splat(0))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(1))  << splat(2)), o1_1  * inv1, rok1 && ((d_base + splat(1))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(2))  << splat(2)), o1_2  * inv1, rok1 && ((d_base + splat(2))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(3))  << splat(2)), o1_3  * inv1, rok1 && ((d_base + splat(3))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(4))  << splat(2)), o1_4  * inv1, rok1 && ((d_base + splat(4))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(5))  << splat(2)), o1_5  * inv1, rok1 && ((d_base + splat(5))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(6))  << splat(2)), o1_6  * inv1, rok1 && ((d_base + splat(6))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(7))  << splat(2)), o1_7  * inv1, rok1 && ((d_base + splat(7))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(8))  << splat(2)), o1_8  * inv1, rok1 && ((d_base + splat(8))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(9))  << splat(2)), o1_9  * inv1, rok1 && ((d_base + splat(9))  < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(10)) << splat(2)), o1_10 * inv1, rok1 && ((d_base + splat(10)) < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(11)) << splat(2)), o1_11 * inv1, rok1 && ((d_base + splat(11)) < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(12)) << splat(2)), o1_12 * inv1, rok1 && ((d_base + splat(12)) < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(13)) << splat(2)), o1_13 * inv1, rok1 && ((d_base + splat(13)) < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(14)) << splat(2)), o1_14 * inv1, rok1 && ((d_base + splat(14)) < splat(dv)));
+        vscatter_masked(pd_head, do1 + ((d_base + splat(15)) << splat(2)), o1_15 * inv1, rok1 && ((d_base + splat(15)) < splat(dv)));
+    } else if const D_HEAD == 128 {
         let d_base = c_g << splat(3); // c_g * 8 + 0..7
         let d0 = d_base;           let d1 = d_base + splat(1); let d2 = d_base + splat(2); let d3 = d_base + splat(3);
         let d4 = d_base + splat(4); let d5 = d_base + splat(5); let d6 = d_base + splat(6); let d7 = d_base + splat(7);
@@ -731,5 +846,6 @@ kernel fa_w32_prefill_f16(
         vscatter_masked(pd_head, do1 + (d1 << splat(2)), o1_1 * inv1, rok1 && (d1 < splat(dv)));
         vscatter_masked(pd_head, do1 + (d2 << splat(2)), o1_2 * inv1, rok1 && (d2 < splat(dv)));
         vscatter_masked(pd_head, do1 + (d3 << splat(2)), o1_3 * inv1, rok1 && (d3 < splat(dv)));
+    }
     }
 }
