@@ -53,16 +53,16 @@ static bool hazard_prepare_multi(
     const struct ggml_tensor * const * srcs,
     int n_srcs
 ) {
-    struct spasm_va_range w_rngs[2];
-    struct spasm_va_range r_rngs[GGML_MAX_SRC];
+    struct spasm_va_range w_rngs[4];
+    struct spasm_va_range r_rngs[16];
     int n_w = 0;
     int n_r = 0;
-    for (int d = 0; d < n_dsts && d < 2; d++) {
+    for (int d = 0; d < n_dsts && d < 4; d++) {
         if (dsts[d] && tensor_va_range(dsts[d], &w_rngs[n_w])) {
             n_w++;
         }
     }
-    for (int s = 0; s < n_srcs && s < GGML_MAX_SRC; s++) {
+    for (int s = 0; s < n_srcs && s < 16; s++) {
         if (srcs[s] && tensor_va_range(srcs[s], &r_rngs[n_r])) {
             n_r++;
         }
@@ -8316,6 +8316,25 @@ static enum ggml_status spasm_backend_graph_compute_impl(
                     if (qp->rope_node->src[2]) fsrcs[ns++] = qp->rope_node->src[2];
                 }
                 bctx->next_no_barrier = hazard_prepare_multi(&haz, fdsts, nd, fsrcs, ns);
+            }
+            if (bctx->q8_1_valid || bctx->q8_1_glu_valid || bctx->moe_tiles_valid) {
+                const struct ggml_tensor * qdsts[3] = { qp->q_out, qp->k_dst, qp->v_dst };
+                struct spasm_va_range d_rng;
+                for (int qd = 0; qd < 3; qd++) {
+                    if (!qdsts[qd] || !tensor_va_range(qdsts[qd], &d_rng)) continue;
+                    if (bctx->q8_1_valid) {
+                        struct spasm_va_range q_rng = { bctx->q8_1_src_lo, bctx->q8_1_src_hi };
+                        if (va_overlaps(&d_rng, &q_rng)) bctx->q8_1_valid = false;
+                    }
+                    if (bctx->q8_1_glu_valid) {
+                        struct spasm_va_range g_rng = { bctx->q8_1_glu_src_lo, bctx->q8_1_glu_src_hi };
+                        if (va_overlaps(&d_rng, &g_rng)) bctx->q8_1_glu_valid = false;
+                    }
+                    if (bctx->moe_tiles_valid) {
+                        struct spasm_va_range m_rng = { bctx->moe_tiles_ids_lo, bctx->moe_tiles_ids_hi };
+                        if (va_overlaps(&d_rng, &m_rng)) bctx->moe_tiles_valid = false;
+                    }
+                }
             }
             enum ggml_status qst = op_attn_qkv_prep(bctx, qp);
             bctx->next_no_barrier = false;

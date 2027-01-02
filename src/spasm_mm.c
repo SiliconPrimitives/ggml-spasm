@@ -1197,9 +1197,10 @@ enum ggml_status op_mul_mat_ex(
     const bool no_f16_src1 = (src1_prec == GGML_PREC_F32) ||
         (src1_prec == GGML_PREC_BF16 && src0->type != GGML_TYPE_BF16);
 
-    /* Zero-LDS 32x16 BF16 WMMA for small N (2..12) or small-M under-occupied grids (large K >= 1024) */
+    /* Zero-LDS 32x16 BF16 WMMA for medium N (5..12) or large-M small-N where Wave64 1..4-col is slower */
     if (bctx->has_wmma_mm && bias == NULL && !no_f16_src1 && src0->type == GGML_TYPE_BF16 &&
         SPASM_K(bctx, "mul_mat_bf16_wmma_16x16") != NULL &&
+        !(SPASM_KD(bctx, "mm_b16_w64", "IS_BF16=1") != NULL && (N <= 4 || (N <= 8 && M <= 512))) &&
         ((N >= 2 && N <= 12) ||
          (M <= 256 && N >= 2 &&
           ((M + 63) / 64) * ((N + 63) / 64) * src1->ne[2] < (int64_t)(bctx->dev_ctx->cu_count > 0u ? bctx->dev_ctx->cu_count : 16u))) &&
@@ -1262,7 +1263,12 @@ enum ggml_status op_mul_mat_ex(
             (src0->type == GGML_TYPE_Q6_K   && SPASM_KD(bctx, "mm_mc32_k256", "MC_QUANT=q6_k") != NULL))) ||
         (src0->type == GGML_TYPE_Q8_0 && K >= 64 && (K % 64) == 0 && SPASM_K(bctx, "mul_mat_q8_0_t16_q8_1_mc32") != NULL)
     );
-    const bool use_wmma_small_n = (N >= 2 && !has_multi_col_q8_1 && M >= 64);
+    const bool has_r35_b16_w64 = (
+        (src0->type == GGML_TYPE_F16  && SPASM_KD(bctx, "mm_b16_w64", "IS_BF16=0") != NULL) ||
+        (src0->type == GGML_TYPE_BF16 && SPASM_KD(bctx, "mm_b16_w64", "IS_BF16=1") != NULL)
+    ) && K >= 512 && (K % 8) == 0 && (uint64_t)M * 64u <= (uint64_t)UINT32_MAX;
+    const bool use_wmma_small_n = (N >= 2 && !has_multi_col_q8_1 && M >= 64 &&
+                                   !(has_r35_b16_w64 && (N <= 4 || (N <= 8 && M <= 512))));
     const bool wmma_k_ok = (K >= 32) && (
         (K % 32) == 0 ||
         ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) && (K % 16) == 0)
@@ -1539,12 +1545,13 @@ enum ggml_status op_mul_mat_ex(
         return GGML_STATUS_SUCCESS;
     }
 
-    /* RDNA 3.5 Wave64 1-row/wave 2x-pipelined F32 GEMV (N=1, M>64, K>=256, K%4==0) */
+    /* RDNA 3.5 Wave64 1-row/wave 1..4-col F32 GEMV (N<=8, M>64, K>=256, K%4==0) */
     if (can_3d && src0->type == GGML_TYPE_F32 &&
-        N == 1 && M > 64 && K >= 256 && (K % 4) == 0 &&
+        N <= 8 && M > 64 && K >= 256 && (K % 4) == 0 &&
         SPASM_K(bctx, "mul_mat_f32_w64") != NULL &&
         (uint64_t)M * 64u <= (uint64_t)UINT32_MAX) {
         const uint32_t gx = (uint32_t)M * 64u;
+        const uint32_t gy = ((uint32_t)N + 3u) / 4u;
         for (int64_t i3 = 0; i3 < src1->ne[3]; i3++) {
             const int64_t i03 = i3 / r3;
             struct ka_mul_mat ka = {
@@ -1567,7 +1574,7 @@ enum ggml_status op_mul_mat_ex(
             };
             enum ggml_status st = dispatch_async(
                 bctx, SPASM_K(bctx, "mul_mat_f32_w64"),
-                gx, (uint32_t)N, (uint32_t)src1->ne[2],
+                gx, gy, (uint32_t)src1->ne[2],
                 64u, 1u, 1u,
                 0u, &ka, sizeof(ka)
             );
@@ -1620,12 +1627,12 @@ enum ggml_status op_mul_mat_ex(
     if (can_3d_base && !no_f16_src1 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
         K >= 8 && (K % 8) == 0) {
         const bool use_f16_r35_w64 = (
-            src0->type == GGML_TYPE_F16 && N == 1 && K >= 512 &&
+            src0->type == GGML_TYPE_F16 && N <= 8 && K >= 512 &&
             SPASM_KD(bctx, "mm_b16_w64", "IS_BF16=0") != NULL &&
             (uint64_t)M * 64u <= (uint64_t)UINT32_MAX
         );
         const bool use_bf16_r35_w64 = (
-            src0->type == GGML_TYPE_BF16 && N == 1 && K >= 512 &&
+            src0->type == GGML_TYPE_BF16 && N <= 8 && K >= 512 &&
             SPASM_KD(bctx, "mm_b16_w64", "IS_BF16=1") != NULL &&
             (uint64_t)M * 64u <= (uint64_t)UINT32_MAX
         );
@@ -1668,9 +1675,10 @@ enum ggml_status op_mul_mat_ex(
                     .bias_nb1 = 0u,
                     .pad_bias = 0u,
                 };
+                const uint32_t gy = use_b16_r35_w64 ? (((uint32_t)chunk_n + 3u) / 4u) : (uint32_t)chunk_n;
                 enum ggml_status st = dispatch_async(
                     bctx, b16_kern,
-                    gx, (uint32_t)chunk_n, (uint32_t)src1->ne[2],
+                    gx, gy, (uint32_t)src1->ne[2],
                     wg_x, 1u, 1u,
                     0u, &ka, sizeof(ka)
                 );

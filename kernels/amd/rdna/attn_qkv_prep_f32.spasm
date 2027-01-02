@@ -183,18 +183,19 @@
     ARCH_V_MAX_F32_DPP v6, v6, v6, row_xmask:8
     v_permlanex16_b32  v7, v6, s70, s71
     ARCH_V_MAX_F32      v6, v6, v7
-    v_mul_f32          v7, s54, v6
-    v_cvt_f16_f32      v32, v7
-    v_rcp_f32          v8, v6
-    v_fma_f32          v9, -v6, v8, 1.0
+    v_mul_f32          v32, s54, v6
+    v_fma_f32          v7, -s55, v32, v6
+    v_fma_f32          v32, v7, s54, v32
+    v_rcp_f32          v8, v32
+    v_fma_f32          v9, -v32, v8, 1.0
     v_fma_f32          v8, v8, v9, v8
-    v_mul_f32          v8, s55, v8
+    v_cvt_f16_f32      v32, v32
     v_mov_b32          v9, 0
     v_cmp_lt_f32       vcc_lo, 0, v6
     v_cndmask_b32      v8, v9, v8, vcc_lo
     v_mul_f32          v8, \src_v, v8
-    v_and_b32          v9, s56, \src_v
-    v_or_b32           v9, v9, v37
+    ARCH_V_MED3_F32    v8, v8, -s55, s55
+    v_and_or_b32       v9, v8, s56, v37
     v_add_f32          v8, v8, v9
     v_cvt_i32_f32      v8, v8
     global_store_b8    v38, v8, s[6:7] offset:\off $(ARCH_SCOPE_CU)

@@ -33,14 +33,14 @@ Wins **89 / 106 (84.0%)** head-to-head cells across the full 6-model suite. Full
 
 | Model | Prefill (`t/s`) | vs Best | Decode (`t/s`) | vs Best |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | **`183.6`** | +52.3% | **`5.56`** | +1.8% |
+| Qwen3.8-27B | **`183.7`** | +52.3% | **`5.60`** | +2.6% |
 | Inkling-2-Mini | **`429.3`** | +41.3% | **`21.14`** | +10.1% |
 | Gemma-4-31B | **`154.6`** | +44.7% | **`5.16`** | +2.0% |
-| Qwen4-35B-A3B | **`722.3`** | +28.0% | **`25.07`** | +0.7% |
+| Qwen4-35B-A3B | **`704.5`** | +24.9% | **`25.29`** | +1.6% |
 | Muse-Glimmer-1.5-30B | **`190.1`** | +45.3% | **`6.41`** | +2.4% |
-| NemoChonk-Nano-95B-A7B | **`372.9`** | +32.1% | **`24.47`** | +2.5% |
+| NemoChonk-Nano-95B-A7B | **`373.2`** | +32.3% | **`24.65`** | +3.2% |
 
-Wins **102 / 106 (96.2%)** head-to-head cells across the full 6-model suite. Full results: [docs/BENCHMARKS-RDNA35.md](docs/BENCHMARKS-RDNA35.md).
+Wins **106 / 106 (100%)** head-to-head cells across the full 6-model suite. Full results: [docs/BENCHMARKS-RDNA35.md](docs/BENCHMARKS-RDNA35.md).
 
 ### Hybrid Laptop — NVIDIA GTX 1660 Ti + AMD Vega 7 (`sm75` + `gfx90c`, 6 GiB + 56.5 GiB GTT)
 
