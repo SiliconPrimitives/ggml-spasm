@@ -10,8 +10,8 @@ Source-verified summary of supported hardware targets, data types, GGML operator
 | --- | --- | --- | --- |
 | **AMD RDNA 4** (`gfx1200`, `gfx1201`) | Wave32 + FP16/BF16/INT8 WMMA | Hand-tuned `.spasm` + portable `.spcl` | Native `/dev/kfd` GFX12 PM4 queue (or HSA AQL), SDMA async transfers, 16-slot PM4 graph replay |
 | **AMD RDNA 3.5** (`gfx1150`–`gfx1153`) | Wave32/Wave64 + FP16/BF16/INT8 WMMA | Hand-tuned `.spasm` + portable `.spcl` | Native `/dev/kfd` GFX11.5 PM4 queue (or HSA AQL), GPU-cached GTT unified memory, 16-slot PM4 graph replay |
-| **AMD GCN 5 / Vega** (`gfx90c`) | Wave64 + 2×-rate packed FP16×2 (`hfma2`) | Pure `.spcl` (Wave64 GEMM/GEMV, grouped MoE, FA decode) | Native `/dev/kfd` GFX9 PM4 queue, GPU-cached GTT unified memory |
-| **NVIDIA Turing** (`sm75`) | Warp32 + INT8 `IDP4A` (`dp4a`) | Pure `.spcl` (2D-tiled `Q4_K`/`Q6_K`/`Q8_0` GEMM, grouped MoE) | Clean-room `/dev/nvidia*` user-mode channels & DMA (no CUDA/PTX/NVRTC) |
+| **AMD GCN 5 / Vega** (`gfx90c`) | Wave64 + 2×-rate packed FP16×2 (`hfma2`) | Pure `.spcl` (Wave64 GEMM/GEMV, grouped MoE, `F16`/`Q8_0` FA) | Native `/dev/kfd` GFX9 PM4 queue, GPU-cached GTT unified memory |
+| **NVIDIA Turing** (`sm75`) | Warp32 + INT8 `IDP4A` (`dp4a`) | Pure `.spcl` (2D-tiled `Q4_K`/`Q6_K`/`Q8_0` GEMM, grouped MoE, `F16`/`Q8_0` FA) | Clean-room `/dev/nvidia*` user-mode channels & DMA (no CUDA/PTX/NVRTC) |
 | **x86-64 CPU** (`AVX2`, `AVX-512` + `VNNI`) | 8/16-wide SIMD + `vpdpbusd` | Pure `.spcl` JIT (grouped `Q8_K`/`Q8_1` MoE & `MUL_MAT`) | Direct host memory, zero external runtime |
 
 ## Matrix Multiplication (`MUL_MAT`)
@@ -32,8 +32,8 @@ Source-verified summary of supported hardware targets, data types, GGML operator
 
 - Same full 28 weight types and `F32`/`F16`/`BF16` activation coverage as `MUL_MAT`, plus optional per-expert `src[3]` scaling and fused `ADD_ID`.
 - **RDNA 4 & RDNA 3.5:** Decode GEMV (direct-F32 small-`K` and native RDNA 3.5 Wave64 `Q8_0`/`Q6_K`/`IQ4_XS`/`Q2_K`), `grp8` multi-token kernels, and expert-grouped FP16/BF16/INT8 WMMA prefill (`wmma32`, `wmma64` for `MXFP4`/`NVFP4`/`IQ1_M`/`IQ2_*`/`IQ3_*`) with cached `moe_group_ids` tile grouping and optional fused MoE `gate+up+SwiGLU`.
-- **GCN 5 (`gfx90c`):** Direct-F32 Wave64 decode GEMV (`mmi_f32_w64_gemv`) and expert-grouped packed-FP16×2 `64×32` prefill (`mmi_fp16x2_w64_64x32`) with cached `moe_group_ids` tiles and dynamic `n_cols` skipping (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `Q4_0`).
-- **NVIDIA Turing (`sm75`):** Expert-grouped Warp32 INT8 `IDP4A` `64×32` prefill (`mmi_q8_1_w32_grp`) with cached `moe_group_ids` tiles and cached `Q8_1` activations across `gate → up → down` (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `Q4_0`), plus cached-`Q8_1` decode GEMV.
+- **GCN 5 (`gfx90c`):** Direct-F32 Wave64 decode GEMV (`mmi_f32_w64_gemv`) and expert-grouped packed-FP16×2 `64×32` prefill (`mmi_fp16x2_w64_64x32`) with cached `moe_group_ids` tiles and dynamic `n_cols` skipping (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `MXFP4`, `NVFP4`).
+- **NVIDIA Turing (`sm75`):** Expert-grouped Warp32 INT8 `IDP4A` `64×32` prefill (`mmi_q8_1_w32_grp`) with cached `moe_group_ids` tiles and cached `Q8_1` activations across `gate → up → down` (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `Q4_0`, `MXFP4`, `NVFP4`), plus cached-`Q8_1` decode GEMV.
 - **x86-64 CPU:** Synchronous host-grouped expert tiling (`1..8` cols/tile) with cached `Q8_K`/`Q8_1` activations.
 
 ## FlashAttention (`FLASH_ATTN_EXT`)
@@ -43,8 +43,8 @@ Source-verified summary of supported hardware targets, data types, GGML operator
 - **Capabilities:** Split-KV parallel reduction, sparse-KV index compaction + gather WMMA (`n_kv_max`), logit softcap, ALiBi, attention sinks, indexed relative position bias (`has_bias`), and arbitrary head dimensions (`DK > 576`, `DV > 512` via streaming paths).
 - **Architecture fast paths:**
   - **RDNA 4 & RDNA 3.5:** WMMA prefill (`D <= 128`, `256`, `512`, `576`) with zero-LDS K (`global_load_b128`), RDNA 4 hardware-transposed V (`global_load_tr_b128`), zero-scratch on-the-fly `Q4_0`/`Q8_0` WMMA prefill, GQA + query-token-folded WMMA split-KV decode/verify (`256`/`512` across `F16`/`Q8_0`/`Q4_0`), native RDNA 3.5 Wave64 sub-group `b128` split-KV GQA decode (`gqa2`/`gqa3`/`gqa4`/`gqa6`), and high-GQA (`nr2 >= 4`) multi-Q-head decode (`64`/`128`/`256`/`512`).
-  - **GCN 5 (`gfx90c`):** Dedicated Wave64 `F16`-KV decode fast path (`D = 64/128/256`, 64-token vectorized `-inf` mask skip) + portable streaming `fa_gen` fallback for all other types/dimensions.
-  - **Turing (`sm75`) & CPU:** Portable `fa_gen` covering all 11 KV types, split-KV, softcap, ALiBi, sinks, and arbitrary head sizes.
+  - **GCN 5 (`gfx90c`) & NVIDIA Turing (`sm75`):** Dedicated `F16` & `Q8_0` KV FlashAttention-2 prefill (`fa_w32_prefill_f16`, `D <= 256`, packed `HFMA2`) and split-KV decode (`fa_w64_decode_f16`, `D = 64/128/256`, Wave64 on `gfx90c` / 4-warp CTA on `sm75`), including indexed relative position bias (`has_bias`), plus portable streaming `fa_gen` fallback for all other KV types/dimensions.
+  - **x86-64 CPU:** Portable `fa_gen` covering all 11 KV types, split-KV, softcap, ALiBi, sinks, and arbitrary head sizes.
 
 ## Graph Operators
 

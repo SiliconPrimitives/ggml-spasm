@@ -42,11 +42,21 @@ Wins **89 / 106 (84.0%)** head-to-head cells across the full 6-model suite. Full
 
 Wins **102 / 106 (96.2%)** head-to-head cells across the full 6-model suite. Full results: [docs/BENCHMARKS-RDNA35.md](docs/BENCHMARKS-RDNA35.md).
 
+### Hybrid Laptop — NVIDIA GTX 1660 Ti + AMD Vega 7 (`sm75` + `gfx90c`, 6 GiB + 56.5 GiB GTT)
+
+| Model | Prefill (`t/s`) | vs Vulkan | Decode (`t/s`) | vs Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B | `202.5` | -2.2% | **`17.12`** | +12.3% |
+| Inkling-2-Mini | `75.4` | -5.3% | `6.12` | -11.0% |
+
+Pure portable `.spcl` kernels running cross-vendor NVIDIA + AMD hybrid MoE offload (11–12× faster prefill and 1.7–2.0× faster decode than dGPU + CPU). Full results: [docs/BENCHMARKS-HYBRID-LAPTOP.md](docs/BENCHMARKS-HYBRID-LAPTOP.md).
+
 ## Documentation
 
 - [docs/SUPPORTED-FEATURES.md](docs/SUPPORTED-FEATURES.md) — Supported architectures, data types, GGML operators, graph fusions, and runtime capabilities.
 - [docs/BENCHMARKS-RDNA4.md](docs/BENCHMARKS-RDNA4.md) — Complete RDNA 4 (`gfx1201`) benchmark suite, KV-quant sweeps, power scaling, and PPL/KLD fidelity.
 - [docs/BENCHMARKS-RDNA35.md](docs/BENCHMARKS-RDNA35.md) — Complete RDNA 3.5 APU (`gfx1150`) benchmark suite, KV-quant sweeps, and PPL/KLD fidelity.
+- [docs/BENCHMARKS-HYBRID-LAPTOP.md](docs/BENCHMARKS-HYBRID-LAPTOP.md) — Cross-vendor NVIDIA Turing (`sm75`) + AMD Vega 7 (`gfx90c`) hybrid MoE benchmarks vs. Vulkan.
 - [docs/APU-MEMORY.md](docs/APU-MEMORY.md) — Linux/KFD GTT vs. BIOS UMA carveout configuration for AMD APUs.
 - [docs/RDNA4-OPTIMIZATION-IDEAS.md](docs/RDNA4-OPTIMIZATION-IDEAS.md) — Decode optimization roadmap from RDNA 4 roofline analysis.
 
